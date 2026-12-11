@@ -180,7 +180,7 @@ cargo build --release
 
 ```toml
 [dependencies]
-limnifs-core = "0.1"
+limnifs-core = "0.3"
 ```
 
 ## License

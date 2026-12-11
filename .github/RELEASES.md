@@ -26,8 +26,8 @@ LimniFS releases are tag-driven. Push a `v*` tag to `main` and the
 
 v1 ships Ed25519 keypair signatures via `limni sign`. Signer holds a
 private key; verifiers check with the corresponding public key.
-Sigstore keyless (Fulcio + Rekor) is deferred — see
-[TODO.impl/05-crypto/05-signing-sigstore.md](../TODO.impl/05-crypto/05-signing-sigstore.md).
+Sigstore keyless (Fulcio + Rekor) is deferred; it is tracked in
+[limnifs/limnifs#268](https://github.com/limnifs/limnifs/issues/268).
 
 ## Cut a release
 
