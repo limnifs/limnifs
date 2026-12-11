@@ -1,10 +1,11 @@
-name: Phase 0 exit gate
+name: Cross-reader differential gate
 
-# The Phase 0 exit gate per TODO.impl/CAMPAIGN.md: both readers
-# (Rust + Python) must agree on every conformance vector's ManifestRoot.
-# This workflow builds both readers, places them on PATH, and runs the
-# differential test from limnifs-conformance. The job is green iff
-# every vector produces the same root in both implementations.
+# Cross-reader differential: both readers (Rust + Python) must agree
+# on every conformance vector's ManifestRoot. This workflow builds
+# both readers, places them on PATH, and runs the differential test
+# from limnifs-conformance. The job is green iff every vector produces
+# the same root in both implementations. This is the only workflow
+# that exercises limnifs-py; keep it.
 
 on:
   push:
