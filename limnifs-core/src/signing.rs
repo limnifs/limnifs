@@ -21,10 +21,10 @@
 //!
 //! ## Library dependencies
 //!
-//! `ed25519-dalek` (MIT OR Apache-2.0), `rand_core` (MIT OR Apache-2.0).
-//! Both permissive.
+//! `ed25519-dalek` (MIT OR Apache-2.0). Permissive.
 //!
-//! See task `05-signing-sigstore.md`.
+//! Sigstore keyless signing is deferred — tracked in
+//! limnifs/limnifs#268.
 
 #![cfg(feature = "signing")]
 
