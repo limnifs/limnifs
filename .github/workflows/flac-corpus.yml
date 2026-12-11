@@ -1,0 +1,54 @@
+name: FLAC corpus differential
+
+# Runs the #[ignore]d FLAC LPC differential test
+# (limnifs-conformance/tests/flac_corpus_differential.rs): omnizip-flac
+# vs the reference libFLAC CLI over the audio corpus. This is the only
+# workflow that executes it — the Rust matrix never runs ignored tests,
+# and the corpus is not in the tree. The fetch script downloads
+# public-domain audio best-effort and always generates three synthetic
+# WAV fixtures, and the corpus step below fails hard on an empty corpus,
+# so the test's silent-skip path can never produce a green run.
+# Tracking: limnifs/limnifs#266.
+
+on:
+  schedule:
+    # 06:30 UTC daily — ahead of the 08:00 UTC fuzz window.
+    - cron: "30 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flac-corpus
+  cancel-in-progress: false
+
+jobs:
+  differential:
+    name: omnizip-flac vs libFLAC
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flac-corpus
+      - name: Install libFLAC CLI
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends flac
+      - name: Cache corpus
+        uses: actions/cache@v4
+        with:
+          path: ~/flac_corpus
+          key: flac-corpus-${{ hashFiles('tests/audio_corpus/fetch_flac_corpus.sh') }}
+      - name: Fetch corpus (downloads best-effort; synthetic always generated)
+        run: ./tests/audio_corpus/fetch_flac_corpus.sh "$HOME/flac_corpus"
+      - name: Verify corpus is non-empty (guard against silent skip)
+        run: |
+          count=$(find "$HOME/flac_corpus" -name '*.wav' | wc -l)
+          echo "WAV files: $count"
+          test "$count" -ge 3
+      - name: Run FLAC differential (ignored test, forced)
+        run: cargo test -p limnifs-conformance --test flac_corpus_differential -- --ignored --nocapture

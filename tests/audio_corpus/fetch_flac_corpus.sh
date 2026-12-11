@@ -23,6 +23,10 @@
 set -euo pipefail
 
 DEST="${1:?Usage: $0 <dest_dir>}"
+# The synthetic-fixture generator below reads DEST from the environment;
+# without exporting it, the generated WAVs land in a hard-coded /tmp path
+# instead of the requested corpus directory.
+export DEST
 mkdir -p "$DEST"/{classical,speech,ambient,historic,synthetic}
 
 echo "=== FLAC LPC verification corpus ==="
