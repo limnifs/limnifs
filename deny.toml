@@ -8,6 +8,20 @@
 [graph]
 all-features = true
 
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0620 — curve25519-dalek 4.x AVX-512 scalar-multiplication
+    # bug; no 4.x patch exists (fix is >=5.1.0, reachable only via the new
+    # ed25519-dalek 3 / x25519-dalek 3 majors). Unreachable in our builds:
+    # 4.x's AVX-512 backend requires nightly compilation plus runtime CPU
+    # selection, we build on stable; x25519-dalek's x-only multiplication
+    # is explicitly unaffected; ed25519-dalek's worst case is a valid
+    # signature under an attacker-chosen key reading as invalid.
+    # Tracked in limnifs/limnifs#274 — remove when the dalek 3 migration
+    # ships.
+    "RUSTSEC-2026-0620",
+]
+
 [licenses]
 allow = [
     "MIT",
