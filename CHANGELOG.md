@@ -7,39 +7,697 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.59] — 2026-10-07
+
 ### Added
 
-- **Reproducible imaging knobs on `WriteConfig`** (tamatebako/tebako#718) —
-  `source_date_epoch: Option<u64>` pins every recorded inode mtime to
-  exactly that epoch (pin-to-epoch, never clamp), so imaging an
-  unchanged tree produces byte-identical bytes regardless of checkout
-  time. When the field is unset, the `SOURCE_DATE_EPOCH` environment
-  variable is honored (the reproducible-builds ecosystem standard); a
-  set-but-malformed value is a named error, never a silent fallback.
-  `normalize_metadata: bool` zeroes uid/gid and canonicalizes
-  permission bits (0o755 for directories and executable regular files,
-  0o777 for symlinks, 0o644 otherwise; type and exec bits preserved).
-  Builder methods: `with_source_date_epoch`, `with_normalized_metadata`.
-  Both govern filesystem-surveyed metadata (`write_directory*` /
-  `write_layer`, including the RW commit's staging walk); stream
-  entries keep their caller-supplied `EntryMeta` verbatim. Conformance
-  pin: `limnifs-write/tests/reproducible_imaging.rs` images the same
-  tree from two stagings with deliberately different host mtimes and
-  modes and asserts byte-identical manifest + slabs; a negative
-  control verifies the default mode still records real host mtimes.
+- **Reproducible imaging knobs on `WriteConfig`**
+  (tamatebako/tebako#718, PR #258) — rebuilding an unchanged tree
+  produced different image bytes: the survey recorded host
+  mtime/uid/gid/mode verbatim into every inode (reported as
+  tamatebako/tebako#718 — CI publish reruns hit OCI write-once
+  conflicts). `source_date_epoch: Option<u64>` pins every recorded
+  inode mtime to exactly that epoch (pin-to-epoch, never clamp), so
+  imaging an unchanged tree produces byte-identical bytes regardless
+  of checkout time. When the field is unset, the `SOURCE_DATE_EPOCH`
+  environment variable is honored (the reproducible-builds ecosystem
+  standard); a set-but-malformed value is a named error, never a
+  silent fallback. `normalize_metadata: bool` zeroes uid/gid and
+  canonicalizes permission bits (0o755 for directories and executable
+  regular files, 0o777 for symlinks, 0o644 otherwise; type and exec
+  bits preserved). Builder methods: `with_source_date_epoch`,
+  `with_normalized_metadata`. Both govern filesystem-surveyed metadata
+  (`write_directory*` / `write_layer`, including the RW commit's
+  staging walk); stream entries keep their caller-supplied `EntryMeta`
+  verbatim. Conformance pin:
+  `limnifs-write/tests/reproducible_imaging.rs` images the same tree
+  from two stagings with deliberately different host mtimes and modes
+  and asserts byte-identical manifest + slabs; a negative control
+  verifies the default mode still records real host mtimes.
 
 ### Fixed
 
-- **Dictionary section emission order** — `trained_dicts_by_class` is
-  a `HashMap` whose iteration order is per-instance random; when both
-  the text and binary classes trained a dictionary, identical inputs
-  could assemble into different manifests. The section is now emitted
-  in ascending class-id order.
+- **Dictionary section emission order** (PR #258) —
+  `trained_dicts_by_class` is a `HashMap` whose iteration order is
+  per-instance random; when both the text and binary classes trained a
+  dictionary, identical inputs could assemble into different manifests.
+  The section is now emitted in ascending class-id order.
+- **Named error + checked ceiling for the reproducible-builds epoch
+  pin** (PR #260) — `WriteError::InvalidSourceDateEpoch { source,
+  value }` replaces the `io::Error::other` carrier, naming the origin
+  (`SOURCE_DATE_EPOCH` vs `source_date_epoch`). `saturating_mul`
+  silently pinned epochs above `u64::MAX / 1e9` (~year 2554) to
+  `u64::MAX`; `checked_mul` now fails both sources at the single
+  resolution point. Specs cover env malformed/oversized and
+  config-field oversized, the exact boundary pins exactly, and
+  `write_layer` honors the knobs (previously untested wiring).
+- **Tests satisfy clippy 1.99 `assert_is_empty`; platform-aware inode
+  floor** — stable 1.99 made `clippy::assert_is_empty`
+  warn-by-default and the shared rust-ci clippy leg runs
+  `-W clippy::pedantic -D warnings`, so the lint broke every leg; the
+  three fired sites are rewritten as `len` comparisons. Also fixes a
+  Windows-only failure in `tests/reproducible_imaging.rs`: the ≥ 6
+  inode assertion assumed the unix-only symlink + hardlink entries
+  (non-unix stagings produce 5 inodes), so the floor is now
+  platform-aware. No behavior change to shipped code.
 
 ### Changed
 
-- Removed the unused `pipeline-parallelism` writer module/feature instead of wiring it: audit found the experimental producer/consumer code could pair bytes with the wrong `PendingFile` because read threads sent only data while the consumer assumed receive order. No public default path used it; deletion removes a footgun.
+- **CI: the Docs workflow removed** (PR #260) — a Confium scaffold
+  that never applied here: `docs.yml` rendered `docs/*.adoc` and
+  copied README.adoc, TODO.roadmap, TODO.finalize — none of which ever
+  existed in limnifs. It had failed on every docs-touching push since
+  2026-08-07 (six consecutive runs: asciidoctor "input file docs/*.adoc
+  is missing"). `docs/` holds only `.md`, rendered natively by GitHub.
 
+## [0.3.57] — 2026-10-01
+
+### Added
+
+- **Paged slab source + record-table parse over positioned readers**
+  (PR #257 — tebako spec 39 prerequisite) — lazy range-fetch mounting
+  (tebako#696) needs `limnifs-core` to read a slab whose bytes arrive
+  on demand over a positioned reader (HTTP range GETs), instead of only
+  from a resident `Vec` or mmap. Reader-side only; no format change.
+  `PositionedReader` is a pread-semantics trait over a positioned byte
+  source (short only at EOF) with a blanket impl for closures;
+  `PagedBytes` is a 256 KiB page cache with LRU eviction and
+  consecutive-miss coalescing over any `PositionedReader`, learning the
+  object length from short returns; `parse_slab_record_table` walks the
+  header + drop records over positioned reads only and never fetches
+  the solid window, mirroring `parse_slab`'s stop condition and named
+  errors; `PagedSlab` is the drop-level reader over `PagedBytes`,
+  sharing `SlabView`'s readability gates and decode path; and
+  `PagedSlabSet` does ordinal dispatch across paged slabs. The spec's
+  named shape was a third variant on the `SlabSource` enum, whose
+  `as_bytes() -> &[u8]` cannot serve a paged variant without API
+  breakage — the paged source implements the `SlabSource` trait
+  instead, so trait consumers take it unchanged.
+
+## [0.3.56] — 2026-09-28
+
+### Fixed
+
+- **`metadata_externalize_threshold` is honored in the raise
+  direction** (PR #256) — the inline-vs-sidecar decision clamped the
+  configured threshold to the default reader ceiling
+  (`DEFAULT_INLINE_METADATA_MAX_BYTES`, 1 MiB per spec §5.3) regardless
+  of config, so the documented per-image override (issue #187) was a
+  lie in the raise direction: a caller whose image contract requires
+  inline metadata past 1 MiB (self-contained single-file images that
+  cannot carry a sidecar — tebako's press path) could not produce one.
+  The clamp is gone: the configured threshold IS the decision. The
+  stock threshold (1 MiB − 24 KiB) is unchanged, so default-config
+  images are byte-identical to before; only a caller who explicitly
+  raises the knob sees new behavior, and its readers must carry the
+  same raise (default-ceiling readers refuse the image by name).
+- **CI: the `sites/registry` workflow is gone** — copied in with the
+  confium workflow set, but `sites/registry/` never landed in this
+  repo (the Pages deploy lives in the site repo); every run failed in
+  5 s with "working directory 'sites/registry': No such file or
+  directory" — 0 jobs of real signal, a permanent red check. A
+  duplicated paths line under `concurrency:` had also made the
+  workflow unparseable (every push reported a failed run with zero
+  jobs, and the `workflow_dispatch` trigger was swallowed into the
+  concurrency mapping); that was repaired first.
+
+## [0.3.55] — 2026-09-24
+
+### Changed
+
+- **Deps: omnizip fleet 0.21.113 → 0.21.117** (PR #255) — crates.io is
+  at 0.21.117 across the codec family; no API drift at our call sites,
+  full workspace suite green on the new pins.
+
+## [0.3.54] — 2026-09-23
+
+### Changed
+
+- **MSRV: `rust-version` 1.75 → 1.85; all 1.75-era lock pins
+  dropped** (PR #254) — the 1.75 MSRV was inherited, not chosen.
+  Omnizip 0.21.113 fixed the code-level break (omnizip#715), but the
+  floor itself served no consumer: it forced ten lock pins (zeroize,
+  clap, blake3-floor, constant_time_eq, proc-macro-crate, toml_edit,
+  indexmap, rayon, rayon-core, ed25519-dalek) whose only purpose was to
+  dodge edition2024 deps that need 1.85+. All dropped, deps float to
+  current; the MSRV leg re-points to 1.85 and is green. Any downstream
+  consumer who genuinely needs <1.85 can pin via their own lockfile.
+
+## [0.3.53] — 2026-09-23
+
+### Changed
+
+- **MSRV leg pinned in CI; README perf table refreshed** (PR #251) —
+  the shared rust-ci workflow (limnifs/.github#3) gained an `msrv`
+  input; this repo passes 1.75 so a PR leg compiles the workspace on
+  the exact declared floor — an accidental 1.76+ std API now fails the
+  PR. README perf table refreshed from the v0.3.52 tag-run canaries
+  (windowed 13,638 / extract 1,655 / pack 185 MB/s); the old column
+  cited v0.3.18.
+- **Deps: omnizip fleet 0.21.99 → 0.21.112; MSRV 1.75 restored**
+  (PR #252) — carries omnizip's PR #644 (our issue #638): the 1.82+ API
+  uses in omnizip-brotli were rewritten (`std::array::from_fn`,
+  `map_or`) and the declared 1.75 floor is true in code again, with
+  their own MSRV CI leg. Full workspace suite green on 0.21.112
+  (33 suites).
+- **Deps: omnizip fleet 0.21.112 → 0.21.113 (aes 0.8); MSRV 1.75
+  restored** (PR #253) — closes omnizip-rs#715: omnizip-crypto pinned
+  its aes requirement back to ^0.8 (cipher 0.4 / inout 0.1,
+  edition2021). Cold `cargo +1.75 check --workspace --locked` exit 0;
+  the declared 1.75 floor is real again and the CI leg enforces it.
+  Per-package updates only — a full `cargo update` re-floated hashbrown
+  0.17 (edition2024) through indexmap 2.14, which had no reason to
+  move.
+
+### Fixed
+
+- **The 1.75 MSRV restored at the lock level** — the new MSRV leg's
+  cold runs found the full set of edition2024 blockers cargo 1.75
+  cannot even parse, fixed by lock pins: proc-macro-crate 3.2.0 (3.5
+  pulls an edition2024 `toml_edit`), clap 4.5.48, zeroize 1.8.1,
+  indexmap 2.7, rayon 1.10 + rayon-core 1.12.1 (rayon-core 1.13
+  declares rust-version 1.80), ed25519-dalek 2.1.1 (2.2 declares
+  rust-version 1.81), plus one floor change: blake3 1.8.7 → 1.8.2,
+  whose constant_time_eq 0.4.2 requirement is edition2024. Full suite
+  on the downgraded lock: 33 suites green.
+- **Whole-lock audit against crates.io metadata** — every package's
+  edition and `rust_version` checked; the only remaining offenders are
+  `fuser` 0.18 (optional, correctly outside the default-features MSRV
+  contract) and `getrandom` 0.4 (dev-only via tempfile, never built by
+  `cargo check`). The earlier "local 1.75 verification" was invalid —
+  a Homebrew cargo shadowed the rustup proxy and ignored the toolchain
+  override; the CI leg is the only authority.
+- **CI: the MSRV leg parked, then repaired** — parked when
+  omnizip-brotli 0.21.99 turned out to use `is_none_or` (Rust 1.82+)
+  with no declared `rust_version` (no lock pin fixes that without
+  regressing omnizip below the 0.21.99 dict fix), and again when the
+  omnizip-crypto → aes 0.9 → cipher ^0.5 → inout ^0.2.2 chain turned
+  out to be edition2024/rust 1.85 with no edition2021 releases in
+  range (filed + commented upstream as omnizip#715). `rust-version` is
+  a product decision; the reusable input stayed available. Also fixed:
+  a comments-only `with:` mapping is null to YAML, which made GitHub
+  reject the workflow file outright (the whole matrix vanished from the
+  checks); the msrv input itself had been dropped from the parked
+  comment rewrite and was restored.
+
+## [0.3.52] — 2026-09-19
+
+### Added
+
+- **`limni extract --verbose` — rate-limited progress on stderr**
+  (PR #250) — progress rides the write side's global sink: the same
+  `RateLimitedReporter`, the same 250 ms rate limit, the same verbose
+  gating, stderr-only. The RW staging callers stay quiet (internal
+  traffic). README gains the release-binary platform table (all eight
+  targets incl. Windows ARM64, with the round-trip smoke guarantee).
+
+### Fixed
+
+- **Windows extraction carries mtimes and keeps symlink names**
+  (PR #249) — `apply_unix_identity` was a no-op off unix, so Windows
+  extraction stamped no mtime at all; the non-unix arm now sets file
+  modified time via `File::set_modified` (std, portable). Mode/owner
+  stay unix-only (no equivalent) and directories keep `now()`. Both
+  extract sinks skipped symlinks entirely on non-unix — the extracted
+  tree was missing the link NAME; Windows arms now try `symlink_file`
+  then `symlink_dir` and skip only when the OS refuses (Developer Mode
+  / `SeCreateSymbolicLinkPrivilege`), the same best-effort law as
+  xattr application.
+
+## [0.3.50] — 2026-09-18
+
+### Fixed
+
+- **The `fuse` feature is Unix-only** (PR #248) — `cargo test
+  --all-features` on Windows failed on both runners the moment the org
+  matrix ran it: `--all-features` enables `fuse`, which pulls `fuser`,
+  whose build script pkg-config-probes libfuse and panics on Windows.
+  The repo's own Windows check passed because it compiles without the
+  fuse feature. `fuser` moves to `cfg(unix)` dependencies (the v0.3.39
+  xattr precedent), every fuse cfg gate gains the unix conjunct, and
+  the feature is inert off Unix.
+- **`tar_stream` keys tree paths with `/` on every OS** —
+  `collect_tree` keys its map by `path.to_string_lossy()` (OS-native
+  separators), so on Windows the keys were `src\big.bin` against the
+  image-relative `src/big.bin` the fixtures use. The walk yielding
+  native `&Path` separators is correct library behavior; the test sink
+  normalizes.
+
+### Changed
+
+- **Every release target executes its own binary before upload** —
+  `--version` plus a pack → extract → byte-diff round-trip on its
+  native runner. Musl artifacts are static and run on the build host;
+  the darwin x86_64 job runs under Rosetta; Windows runs its exe on
+  both ISA halves.
+
+## [0.3.49] — 2026-09-18
+
+### Changed
+
+- **CI: platform matrix — Windows ARM64 + native arm64 Linux + macOS
+  Intel coverage; concurrency dedup** (PR #247) — release matrix:
+  `aarch64-linux-gnu`/`musl` build natively on `ubuntu-24.04-arm` (the
+  cross-toolchain, linker env, and `cross` detour go away);
+  `aarch64-pc-windows-msvc` joins on the `windows-11-arm` runner; the
+  `x86_64-apple-darwin` job runs a Rosetta smoke on the arm64 runner
+  (the artifact must execute on Apple Silicon). Windows check matrices
+  over both ISA halves so the full release feature set compiles on
+  ARM64 Windows at PR time. `e2e-tests`/`registry`/`wasm` gain
+  concurrency blocks (PR cancel-in-progress; tag traffic never
+  cancels) — no workflow now stacks duplicate runs of the same ref.
+
+## [0.3.48] — 2026-09-18
+
+### Changed
+
+- **Deps: omnizip fleet 0.21.99 — dict hash-family fix** (PR #246) —
+  the dict-path fix for the seed/find hash family mismatch
+  (`seed_prefix` hashed 4-byte while fast finders probe mls-5/6/7 —
+  trained-dictionary matches were invisible at min_match ≥ 5) is a
+  real ratio win for dictionary images, and `parseonly_tmp` compiles
+  again.
+- **Warm start refuted by measurement** — the wiring was fully
+  implemented and then REFUTED by its own A/B measurement on the real
+  5 MB release binary: +4.85% LARGER slabs than v0.3.47. Two proven
+  causes: the warm frame's raw-window fee bounds savings at ≤ window
+  size per chunk (the probe's +11.4% counted multi-copy coverage that
+  plain zstd dedups intra-chunk for free), and position-dependent
+  frame ids destroy logical-duplicate dedup (19 chunks → 9 deduped
+  drops at baseline; warming re-splits them). Not shipped.
+
+## [0.3.47] — 2026-09-18
+
+### Added
+
+- **FUSE serves xattrs — `getxattr`/`listxattr` over the parsed
+  inode** (PR #245) — xattrs round-trip through the image since
+  v0.3.38/41 but `limni mount` answered ENOSYS: `cp -a` / `rsync -X` /
+  `tar --xattrs` off a mounted image dropped every attribute. `Vfs`
+  gains the two logical reads (keys served verbatim, they carry their
+  namespace prefix) and the fuser handlers implement the size protocol
+  (size 0 → reply.size, short buffer → ERANGE, stored-key miss →
+  NO_XATTR — a portable alias was required, ENODATA is `cfg(linux)`-only
+  in fuser 0.18). Kernel ACL/security probes miss cleanly instead of
+  disabling xattr queries for the mount. `setxattr`/`removexattr` stay
+  ENOSYS: the image is immutable.
+
+### Changed
+
+- **Warm-start settled by measurement (upstream draft prepared)** —
+  the probe measured the exact cost of a self-contained warm frame
+  against an upper-bound gain: +11.4% net on the release binary at
+  4-8 KiB windows, >+100% dedup-inflated upper bound on the
+  self-similar text corpus, exactly 0 gain on the random control.
+  Verdict: net-positive; the upstream omnizip-zstd `compress_warm`
+  draft follows, downstream wiring waits for its crates.io release.
+
+## [0.3.46] — 2026-09-17
+
+### Changed
+
+- **Perf: base layers get the decoded-drop cache; one miss per cold
+  read** (PR #244) — `load_slab_chain` wrapped only the image's own
+  store in `CachedSlabStore`; every `--bases` layer resolved through a
+  raw `SlabStore` whose trait `decoded_range_into` falls back to
+  decode-whole-drop-and-copy with zero caching, so a layer chain
+  re-decompressed the same base drop on every windowed read. Bases now
+  share the image's bounded cache budget. The ranged miss paths also
+  called `decoded()` after their own preamble lookup had already
+  missed (one cold non-seekable read counted two misses and took the
+  cache lock twice); `decoded_fetch_insert` is the known-miss path and
+  the deep-window pins tighten to ≤ 1.
+- **Perf: zero-clone FUSE readdir** — every `readdir` call cloned the
+  directory's ENTIRE entry list (a `String` per entry) and scanned it
+  to the kernel's offset; a 100k-entry directory churned gigabytes of
+  allocations per listing. `Vfs` gains `readdir_at`: borrowed iteration
+  over the dir node's name-sorted entries with a caller-owns-the-buffer
+  callback; the FUSE handler streams straight into the reply. Resume
+  semantics are now exact at every cookie.
+- **Perf: bounded parallel drop decode in `extract_file`** — the
+  `parallel_decode` mode decoded ALL of a file's drops concurrently
+  before writing a byte, so a multi-GiB file was multi-GiB RSS (the
+  same bounded-memory violation the CLI paths shed in v0.3.42). Decode
+  now runs in batches of 8 drops, each batch written in order before
+  the next decodes: peak RSS ≤ batch × largest drop regardless of file
+  size, parallelism preserved. Byte-equality across both modes stays
+  pinned.
+
+### Fixed
+
+- **Hardlink targets resolve at finish — tar may emit the Link
+  first** — `add_hardlink` resolved its target through the tree at call
+  time, but the tar format does not require a Link member's target to
+  precede it: a tar carrying `b` (link → `a`) before `a` (regular)
+  failed to pack even though the tree was complete by finish. It now
+  reserves the name with a deferred-link node (conflict detection keeps
+  call-order semantics); `finish` collects targets in tree order,
+  chases each to a regular file's inode (link-to-link chains share the
+  chain's original inode; cycles are refused). A target-first tar packs
+  byte-identically to the eager order.
+- **Unresolved hardlink at materialization is an error, not a panic**
+  — `materialize_dir` returns `Result` and `finish` propagates; an
+  error is the honest shape anyway.
+
+## [0.3.45] — 2026-09-15
+
+### Changed
+
+- **Deps: omnizip fleet 0.21.55 → 0.21.92** (PR #243) — 37 patch
+  releases of upstream codec work, no API drift at our call sites. Both
+  historical decode guards were already removed upstream (the zstd #315
+  decompress-verify, fixed 0.16.79; the brotli dict-distance clamp,
+  fixed 0.16.64) — the #315 canary and the zstd quality-to-level band
+  pin stay as semantic-shift tripwires and pass unchanged. Full
+  workspace suite + conformance green on the new pins; read/create perf
+  canaries gate the release.
+
+## [0.3.44] — 2026-09-08
+
+### Added
+
+- **One windowed-read seam over `SlabSource`** (PR #242) —
+  `decoded_range_into` joins the `SlabSource` trait with a default over
+  `plaintext_for` (decode-and-copy, correct for chains and mmap
+  sources); `CachedSlabStore` overrides with its seekable-frame
+  zero-copy fast path. `read_window_into` in `read.rs` is THE windowed
+  read implementation — `FileReader::read_at_into` now delegates to
+  it. A one-byte window at either end of a multi-drop file decodes at
+  most the covering drop, pinned by cache-miss count.
+
+### Fixed
+
+- **Stream ownership fidelity — uid/gid and sub-second mtime** — the
+  directory writer captures real ownership since v0.3.37, but the
+  stream seam hardcoded uid/gid 0 at every entry site: every
+  `--from-tar` image dropped the tar headers' first-class owner fields
+  and extraction stamped root. `EntryMeta { mtime_ns, perms, uid, gid }`
+  replaces the scattered `(mtime_ns, perms)` pairs on
+  `add_file`/`stage_file`/`add_dir`/`add_symlink`; hardlinks inherit
+  the target inode. `--from-tar` ingests header uid/gid and the pax
+  mtime record — parsed as decimal seconds plus right-padded fraction,
+  string-only, because 1.7e9 s with 9 decimals is not f64-exact.
+
+### Changed
+
+- **Perf: `cat` and the FUSE VFS serve windows through the shared
+  seam** — `cat --offset` streamed `file_chunks` from byte 0 and
+  discarded the prefix: a read at offset 5 GiB decompressed 5 GiB. It
+  now serves `[offset, offset+length)` in bounded 256 KiB windows
+  through `read_window_into`; slices before the window are never
+  decoded, seekable covering drops decode from the window start, and
+  the `--bases` layer chain inherits the whole path through the trait
+  default. The VFS's private window loop is deleted.
+
+## [0.3.43] — 2026-09-07
+
+### Security
+
+- **Tree-name trust boundary at the walk and writer seams** (PR #241) —
+  image directory-entry names are attacker-controlled once they leave
+  the file: `walk_live_tree` joined them into paths unvalidated, so a
+  hostile image with a `..` or `.` entry name escapes the extract
+  root. `validate_tree_name` now refuses them before any join, for
+  every walker consumer (extract, RW staging, tar stream, drop
+  collection); `\` is refused on Windows only, where it is a separator
+  — unix legacy images may legally carry it as a literal filename byte.
+  The writer's `descend` additionally rejects `\` and NUL at pack time
+  (Windows UNC/drive escape, io crash).
+
+### Fixed
+
+- **The slice-map contract is enforced at parse** — every reader
+  assumes a file's `SliceMap` is contiguous from byte 0, but nothing
+  enforced it: a gapped map silently truncated extracts and returned
+  short FUSE reads the kernel treats as EOF, and an overlapping map
+  could panic the window arithmetic. `parse_content_handle` now
+  validates the assembled map (first slice starts at 0, each slice
+  starts where the previous ended) and errors `Corrupt` naming the
+  inode and slice index.
+
+### Changed
+
+- **Perf: mounts mmap slabs instead of materializing them** —
+  `Vfs::from_bytes` read every slab wholesale into a `Vec` at mount, so
+  a 100 GiB image was 100 GiB RSS before the first read. `SlabStore`
+  gains `load_mmap_in(dir, index)` (`load_mmap` delegates; one mmap
+  implementation, two entry points) and the VFS uses it: only accessed
+  pages enter RSS, unix `MADV_WILLNEED` readahead, page cache shared
+  with every other reader of the same slabs. Missing sidecars now fail
+  the mount outright instead of deferring broken reads.
+- **Fuzz lock refresh** — dropped the stale `0.1.0` version pin on the
+  path dep: nightly fuzz had been silently failing to resolve against
+  0.3.x because the run step swallows errors with `|| true`.
+
+## [0.3.42] — 2026-09-07
+
+### Changed
+
+- **Perf + correctness: bounded-memory read paths** (PR #240) — the
+  read path undid the writer's bounded-memory discipline on the way
+  out: `limni cat` concatenated every slice into one `Vec` before
+  applying offset/length, and `extract_file` materialized each file
+  wholesale through `file_plaintext` — multi-GiB slab-backed files
+  meant multi-GiB RSS. Core gains one streaming seam:
+  `file_chunks(inode, store)` yields `Result<Vec<u8>>` per slice (or
+  the inline blob), memory bounded by one chunk; `cat`, `cat-multi`,
+  `extract_file`, and the RW materializer (`FilesystemSink`) all stream
+  chunks. Output is byte-identical to the materialized path — only the
+  peak RSS changed.
+
+### Fixed
+
+- **`--from-tar` skips macOS AppleDouble members** — `._name` entries
+  are Finder/resource noise bsdtar emits by default (GNU-era tooling
+  treats them as transport metadata). Symlink targets and legitimate
+  user-named `._*` files in subdirectories are unaffected; only the
+  basename is matched.
+
+## [0.3.41] — 2026-09-07
+
+### Added
+
+- **Tar pax xattr round-trip — the tar transport carries everything**
+  (PR #239) — tar round-trips carried modes, mtimes, hardlinks, and
+  symlink targets; only xattrs were missing. `limn --from-tar`: an
+  entry's `SCHILY.xattr.*` records ride into the inode (namespace 0),
+  validated in one place — 64 KiB per-inode cap, NUL/newline in keys or
+  values rejected (pax framing cannot represent them; the error names
+  the attribute). `limni tar`: inodes with xattrs are preceded by a
+  `PaxHeaders/<path>` extended-header entry. No new dependencies. The
+  staged inline path had been silently dropping xattrs (constructor
+  sites defaulted to empty).
+
+### Fixed
+
+- **Staged the xattr-signature call-site updates missed in ebd8583** —
+  `write_stream`'s delegation and the hardlinks/unix_fidelity test call
+  sites carried the new `xattrs` argument locally but were left
+  unstaged, so CI compiled the branch with mixed signatures and every
+  limnifs-write-dependent job failed while local builds passed.
+
+## [0.3.40] — 2026-09-07
+
+### Fixed
+
+- **RW lifecycle preserves captured identity** (PR #238) — v0.3.37/38
+  taught the format to capture modes, ownership, mtimes, xattrs, and
+  hardlinks, but the RW lifecycle silently stripped them:
+  `FilesystemSink` (the live-tree materializer behind commit and
+  turnover) wrote plain files, the pending-overlay `fs::write` clobbered
+  modes on update, and `limni add` staged sources with `fs::copy` (mode
+  kept, mtime lost). A turnover on a fidelity-rich image degraded it.
+  `FilesystemSink` becomes fidelity-aware: inline files get identity at
+  write time, serial pre-order makes hardlink targets already-written,
+  and directories record identity for an explicit `finish()` that
+  stamps them last. The pending overlay preserves an updated file's
+  mode; `limni add` stamps the source's mtime after the copy.
+
+### Added
+
+- **Fidelity surfaces** — `limni stat` prints xattr counts (names
+  capped at 8); `inspect --json` gains `xattr_inodes` and
+  `hardlink_groups` so images can be audited for fidelity at a glance.
+  The identity applier moves to `limnifs-core` as the single
+  `apply_unix_identity`, re-used by the CLI extract path and the RW
+  materializer.
+
+## [0.3.39] — 2026-09-06
+
+### Fixed
+
+- **The xattr dependency is unix-target-gated** (PR #237) — v0.3.38
+  published to crates.io cleanly (release-plz path) but its binary
+  assets did not: the `xattr` crate does not compile on Windows (it
+  reaches for `std::os::unix` unconditionally), so the release build
+  failed its `x86_64-pc-windows-msvc` job — the first target to compile
+  the feature. The PR's Windows check runs default features, which is
+  how it escaped. The dep moves under
+  `[target.cfg(unix).dependencies]` in both `limnifs-write` and `limni`;
+  `--features xattr` stays nameable on every platform (the feature
+  exists; the dep and the `cfg(all(unix, feature))` code simply are not
+  in the Windows build graph). The re-release lands as v0.3.39.
+- **CI Windows check compiles the full release feature set** (`http`,
+  `key-wrap`, `signing`, `sparse-index`, `xattr`, `tar`, `limni/xattr`)
+  so any future unix-only dependency fails the PR, not the release.
+
+## [0.3.38] — 2026-09-06
+
+### Added
+
+- **Hardlinks — shared inodes, real `nlink`, link recreation**
+  (PR #236) — the tree format always allowed two directory entries to
+  reference one inode and `Inode` carries `nlink`, but the writer never
+  used either: a 10× hardlinked file got 10 inodes and extract wrote 10
+  copies. The survey captures `(dev, ino)` on unix; the fold maps second
+  occurrences to the first inode — metadata-only, cheaper than even
+  `DropId` dedup (no content is touched). `StreamWriter` gains
+  `add_hardlink(name, target)`; `--from-tar` accepts hardlink entries
+  (previously unsupported) and `limni tar` emits later occurrences as
+  `Link` entries. Extract tracks first occurrence per inode; later
+  names become link tasks run serially after the parallel writes,
+  falling back to a copy when `hard_link` fails (cross-device staging
+  trees) so content always lands.
+- **xattrs end-to-end behind the opt-in `xattr` feature** — the
+  `Inode` record has carried an xattr block since the format's start
+  (`INODE_FLAG_HAS_XATTRS`) — nothing emitted or applied it. Capture
+  lists+reads xattrs per file and directory, name-SORTED for
+  determinism, capped at 64 KiB per inode (metadata DoS guard), with
+  volatile platform namespaces filtered (`com.apple.provenance`,
+  quarantine, lastuseddate, macl, filesec plus `system.*`,
+  `security.*`, `trusted.*`) so images stay free of OS churn; symlinks
+  are skipped (no portable `lsetxattr`). Extract reapplies best-effort
+  — xattrs before permission bits. Feature-less binaries parse such
+  images fine; they just do not reapply. Release binaries gain the
+  feature.
+
+## [0.3.37] — 2026-09-06
+
+### Added
+
+- **Unix metadata fidelity — modes, ownership, mtimes end-to-end**
+  (PR #235) — the `Inode` record carries mode/uid/gid but the writer
+  hardcoded them (0644 files, 0755 dirs, 0777 symlinks, uid=gid=0) and
+  extract never applied anything: a 0755 script lost its exec bit
+  through `limn`, `--from-tar`, `extract`, and `tar`. `SurveyMeta`
+  captures `st_mode`/`uid`/`gid` on unix (cfg-gated per the Windows
+  portability law; non-unix keeps today's exact bytes) and
+  `encode_inode` writes the real uid/gid into the wire slots it used to
+  zero (readers already parse them — old images read back unchanged).
+  `StreamWriter` entry methods take permission bits, and the tar path
+  forwards header modes; `StreamDir`'s default perms are 0755 — the
+  initial zero would have emitted mode-000 root dirs and locked
+  extracted trees. Extract applies mtime then permission bits per file
+  (order matters — chmod first would block the mtime write) and
+  directory identity last, so a read-only dir cannot block its
+  children. Ownership is captured but not applied (tar default
+  posture).
+- **`limni layer --verbose`** — installs the same rate-limited
+  `ProgressSink` as `limn`; README documents tar streaming with
+  metadata fidelity, layers + `--base` chains, and diff + parallel deep
+  check.
+
+## [0.3.36] — 2026-09-05
+
+### Added
+
+- **Overlay chains across `cat`, `cat-multi`, and `tar`** (PR #234) —
+  `--base` was extract-only, so layer images failed in every other read
+  path. The chain construction was inlined in `extract` and about to be
+  copied three more times; it is now one seam: `load_slab_chain` builds
+  an `OwnedSlabChain` (a new owning form in `limnifs-core` alongside
+  the borrowing `ChainedSlabSource`; boxes local-first stores, innermost
+  base first) and `cat`, `cat-multi`, `tar`, and `extract` all lend it
+  as `&dyn SlabSource`. `cat_multi` keeps its LRU drop cache on the
+  local slot; `tar` streams referenced drops lazily through the chain.
+- **`on_symlink_inode` — symlink metadata reaches archive sinks** —
+  `LiveTreeSink::on_symlink` carried only the path and target, so the
+  tar writer stamped every symlink with mtime 0 (Jan 1 1970 in
+  round-tripped archives). The defaulted inode-carrying method lets
+  `limni tar` stamp symlink mode, uid, gid, and mtime.
+
+### Changed
+
+- **Perf: parallel stream packing — staged entries fan out at
+  finish** — `StreamWriter` processed one entry at a time on the calling
+  thread, so `limn --from-tar` packed a many-file tar on a single core.
+  `stage_file` registers a random-access entry and defers it; `finish`
+  flushes the staged set across rayon workers, then merges serially in
+  stage order. The CLI mmaps the archive once and stages each regular
+  entry's slice. A/B on a 272 MiB / 200-file text tar: 0.717s
+  (v0.3.35) → 0.229s (3.1x), images byte-identical.
+- **Perf: parallel deep check — slabs across rayon workers** —
+  `limni check` deep-hashed every drop in nested serial loops. Slabs
+  are independent, so the ordinal range fans out over rayon and
+  per-slab verdicts fold serially in ordinal order — printed output
+  stays byte-identical. A/B on 2246 drops / 9 slabs: 1.552s
+  (v0.3.35, serial) → 0.131s (parallel), 11.8x.
+- **Release binaries ship `tar` + `sparse-index`** — release builds ran
+  feature-less, so the tar streaming and layer fast-path capabilities
+  shipped in v0.3.35/v0.3.36 were unreachable in the project's own
+  binaries. The README feature table gains both rows and notes that
+  default cargo builds stay minimal — the opt-in law is about library
+  installs, which remain sovereign.
+
+## [0.3.35] — 2026-09-05
+
+### Added
+
+- **Tar streaming behind the opt-in `tar` feature** (PR #233) —
+  `limn --from-tar <tar> <out.lim>` packs a tar archive entry-by-entry
+  into a `.lim` image without materialising anything on disk; `limni
+  tar <image>` streams the image back out as a tar to stdout, pulling
+  file bytes slice-by-slice from the slabs (peak buffering: one chunk).
+  Writer side: `StreamWriter` generalises `write_stream` to a whole
+  tree of named readers; `write_stream` now delegates, and its root
+  became a directory, which also makes stream images extractable.
+- **`limni layer`** — `limni layer <base.lim> <dir> -o <out.lim>`
+  surfaces the layered write: chunks already in the base are referenced
+  (no slab bytes), new chunks land in the layer's slabs, and the
+  `.sparse` Bloom sidecar is emitted under `sparse-index` so the next
+  layer skips opening this image's slabs. `write_layer` adopts the
+  base's ZSTD dictionaries instead of retraining from layer samples;
+  the swap gate still decides whether re-emitting the section pays, so
+  the image is never larger. `ChainedSlabSource` gives overlay reads
+  and `extract` gains repeatable `--base <path>`.
+- **`limni diff`** — `--json`, summary counts, and git-style exit 1 on
+  differences (it previously called `std::process::exit(1)`, which
+  killed the in-process test harness; it now returns
+  `CliError::SilentExit(1)`).
+- **`limni inspect --dedup`** — logical vs unique bytes and drop stats
+  from the manifest.
+- **Progress output** — `ProgressSink` seam in `limnifs-write`;
+  `limni --verbose` is a rate-limited reporter.
+- **Warm-start matchfinder investigation documented**
+  (`docs/warm-start-matchfinder.md`) — blocked upstream: omnizip ships
+  the finder-level replay primitive (`prime_until`) and the semantic
+  seeding (`seed_prefix`), but neither is reachable from any public
+  compress entry point. The dictionary remains the cross-chunk
+  redundancy mechanism; revisit when an upstream prefix-context API
+  lands.
+
+### Changed
+
+- **Perf: boundary-identical parallel FastCDC (4.1x on large files)** —
+  `ParallelFastCDC` wraps the scalar roll with a two-phase scan+replay
+  that parallelises the gear-hash walk without moving a single boundary:
+  phase A scans lanes for probe hits, phase B serially replays the
+  exact decision rule, recomputing only the 63-byte prefix region per
+  chunk. Images are bit-identical, so this ships default-on with no
+  format bump and supersedes the parked format-diverging leap-CDC.
+  Boundary identity is pinned across lane counts 1..16. `Chunker` is
+  now dyn-compatible.
+- **Perf: parallel tree survey** — phase A stats the tree across rayon
+  workers (100K+-entry trees were stat-storm bound on one core); phase
+  B is a syscall-free sequential fold reproducing the classic DFS
+  exactly — inode numbering, dir-node order, and error order unchanged.
+  The survey runs on the calling thread BEFORE the streaming pipeline's
+  scope: a pool-dependent producer can starve its own survey and
+  deadlock the pipeline.
+- **Perf: zstd multi-thread frames for whole-file drops ≥ 4 MiB** —
+  job boundaries are a pure function of input length and level, so
+  output is byte-identical across thread counts; the thread count
+  floors at 2 to keep images machine-independent even on one core.
 
 ## [0.3.34] — 2026-09-04
 
