@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use limnifs_core::delta_linkage::parse_delta_linkage;
 use limnifs_core::dictionary_section::parse_dictionary_section;
+use limnifs_core::profile_descriptor::parse_profile_descriptor;
 use limnifs_core::{
     compute_merkle_root, hash_empty_section, hash_section, parse_dms_policy, parse_ec_params,
     parse_feature_flags_section, parse_history, parse_manifest_header, parse_metadata_blob,
@@ -57,6 +59,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// slab index + history + optional sections). Larger manifests fall
 /// back to header-only reporting.
 const VERIFY_READ_BUDGET: usize = 1024 * 1024;
+/// Delta linkage section length as the writer emits it: version (1) +
+/// base root (32) + tree_op_count (4, always 0 — the metadata blob
+/// carries the full new tree).
+const WRITER_DELTA_LEN: usize = 37;
 
 /// `LimniFS` — Layered, Immutable, Merkle-rooted, Network Image filesystem.
 #[derive(Debug, Parser)]
@@ -78,9 +84,13 @@ enum Command {
     /// Parses every required section (header, feature flags, metadata
     /// reference, slab index, history), captures the raw bytes each
     /// parser consumed, and computes the image's `ManifestRoot` per
-    /// spec §5.10. Optional sections (crypto params, EC, DMS, delta
-    /// linkage) are not yet parsed; if extra bytes remain after
-    /// history, the root is reported with a warning.
+    /// spec §5.10. The trailing optional trailer (profile descriptor,
+    /// dictionary section, delta linkage) is skipped; the delta
+    /// linkage section is hashed exactly as the writer hashes it, so
+    /// layered images report the writer's root. EC and DMS sections
+    /// are hashed when their flag-gated bytes are present; crypto
+    /// params are not yet parsed, and any unexplained trailing bytes
+    /// are reported via `extra_bytes_remaining`.
     Verify {
         /// Path to the `.lim` image to inspect.
         image: PathBuf,
@@ -672,7 +682,57 @@ fn read_manifest(image: &Path) -> Result<ManifestView, CliError> {
     let history = parse_history(&mut cursor).map_err(map_err)?;
     let history_end = cursor.position();
 
-    let extra_bytes_remaining = cursor.remaining_len();
+    // Optional trailer, in writer order (see `assemble` in
+    // limnifs-write): profile descriptor → dictionary section →
+    // delta linkage. Only delta linkage has a Merkle slot; hash its
+    // section bytes exactly as the writer does (section start to end
+    // of manifest) so layered images report the root the writer
+    // computed. Each optional section is probed on a fresh cursor
+    // over the remaining tail (a failed parse may leave a cursor
+    // advanced, so probes never share one), and the slot is only
+    // filled when the whole trailer is explained and delta linkage is
+    // its final item — anything else keeps the historical empty-slot
+    // root. The profile/dictionary probes are deliberately lax, so a
+    // spurious mid-trailer success can derail the chain; when the
+    // chain dead-ends, retry delta anchored at the tail — the writer
+    // always emits it last and (tree_op_count 0) exactly 37 bytes.
+    let mut offset = history_end;
+    if offset < buffer.len() {
+        let mut probe = ManifestCursor::new(&buffer[offset..]);
+        if parse_profile_descriptor(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    if offset < buffer.len() {
+        let mut probe = ManifestCursor::new(&buffer[offset..]);
+        if parse_dictionary_section(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    let mut delta_start = None;
+    if offset < buffer.len() {
+        let mut probe = ManifestCursor::new(&buffer[offset..]);
+        if parse_delta_linkage(&mut probe).is_ok() && offset + probe.position() == buffer.len() {
+            delta_start = Some(offset);
+        }
+    }
+    if delta_start.is_none() && offset < buffer.len() && buffer.len() >= WRITER_DELTA_LEN {
+        let tail = buffer.len() - WRITER_DELTA_LEN;
+        let mut probe = ManifestCursor::new(&buffer[tail..]);
+        if parse_delta_linkage(&mut probe).is_ok() && probe.position() == WRITER_DELTA_LEN {
+            delta_start = Some(tail);
+        }
+    }
+    let delta_linkage_hash = match delta_start {
+        Some(start) => hash_section(&buffer[start..]),
+        None => hash_empty_section(),
+    };
+
+    let extra_bytes_remaining = if delta_start.is_some() || offset == buffer.len() {
+        0
+    } else {
+        buffer.len() - history_end
+    };
 
     let hashes = SectionHashes {
         metadata: metadata_reference.metadata_hash,
@@ -691,7 +751,7 @@ fn read_manifest(image: &Path) -> Result<ManifestView, CliError> {
         } else {
             hash_empty_section()
         },
-        delta_linkage: hash_empty_section(),
+        delta_linkage: delta_linkage_hash,
         history: hash_section(&buffer[history_start..history_end]),
     };
     let merkle_root = compute_merkle_root(&hashes);
@@ -4195,6 +4255,47 @@ mod tests {
         )
         .expect("other pem");
         assert!(verify_sig_cmd(&image, &dir.join("other-pub.pem")).is_err());
+    }
+
+    #[test]
+    fn layer_manifest_root_matches_writer_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "limni-layer-root-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(dir.join("base")).expect("mkdir base");
+        std::fs::create_dir_all(dir.join("layer")).expect("mkdir layer");
+        std::fs::write(dir.join("base/base.txt"), b"base content").expect("write base");
+        std::fs::write(dir.join("layer/extra.txt"), b"layer content").expect("write layer");
+
+        let base_path = dir.join("base.lim");
+        let base_artifact = limnifs_write::write_directory_with_config(
+            &dir.join("base"),
+            &limnifs_write::WriteConfig::default_v0_1(),
+        )
+        .expect("write base");
+        write_artifact_files(&base_artifact, &base_path).expect("write base files");
+        let base_view = read_manifest(&base_path).expect("base view");
+        assert_eq!(base_view.merkle_root, base_artifact.merkle_root);
+        assert_eq!(base_view.extra_bytes_remaining, 0);
+
+        let layer_path = dir.join("layer.lim");
+        let layer_artifact = limnifs_write::write_layer(
+            &base_path,
+            &dir.join("layer"),
+            &limnifs_write::WriteConfig::default_v0_1(),
+        )
+        .expect("write layer");
+        write_artifact_files(&layer_artifact, &layer_path).expect("write layer files");
+
+        // The delta_linkage section must feed the Merkle root exactly
+        // as the writer hashed it; hashing the slot as empty (the old
+        // behavior) reports a different root for every layer image.
+        let layer_view = read_manifest(&layer_path).expect("layer view");
+        assert_eq!(layer_view.extra_bytes_remaining, 0);
+        assert_eq!(layer_view.merkle_root, layer_artifact.merkle_root);
     }
 
     use std::io::Write;
