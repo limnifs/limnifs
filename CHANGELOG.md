@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.60] — 2026-12-11
+
+### Security
+
+- **Deps: serde_json 1.0.151 → 1.0.157** (PR #275) — patches
+  RUSTSEC-2026-0649 (`RawValue` deserialized from
+  `Map<String, Value>` could hold non-single-value content),
+  RUSTSEC-2026-0650 (`RawValue` nesting-depth DoS bypass), and
+  RUSTSEC-2026-0659. The cargo-deny advisories gate — red on every
+  branch since these were published — is green again.
+- **deny.toml: documented exception for RUSTSEC-2026-0620** (PR #275)
+  — curve25519-dalek 4.x has no patch (the fix is >=5.1.0, reachable
+  only through the ed25519-dalek 3 / x25519-dalek 3 majors). The
+  advisory is unreachable in our builds: the 4.x AVX-512 backend
+  requires nightly compilation plus runtime CPU selection and we
+  build on stable; x25519-dalek's x-only multiplication is explicitly
+  unaffected. Migration tracked in #274.
+
+### Fixed
+
+- **Layered images report the writer's ManifestRoot** (#261, PR #272)
+  — `limni verify` parsed only through the history section and hashed
+  the `delta_linkage` Merkle slot as empty, so every layered image
+  carried two identities: the root the writer computed and printed,
+  and the root verify recomputed. The trailing optional trailer
+  (profile descriptor, dictionary section, delta linkage) is now
+  probed and the delta-linkage section hashed exactly as the writer
+  hashes it, with a tail-anchored retry because the writer emits the
+  delta section last and at a fixed 37 bytes. Pinned by a
+  writer-root == reader-root test.
+  **Compatibility:** reader-side roots of existing layered images
+  change with this release (they now match the writer). Signatures
+  created over the old empty-slot root of a layered image no longer
+  verify; standalone images are unaffected.
+
+### Changed
+
+- **CI: phase-1/2 exit gates removed** (#264, PR #269) — strictly
+  redundant with the reusable Rust matrix (`--all-features`
+  clippy/build/test/doc on linux + macOS). The cross-reader
+  differential — the only limnifs-py coverage — is kept, renamed
+  `differential-gate.yml`.
+
+### Docs
+
+- **CHANGELOG backfilled for 0.3.35–0.3.59** (#262, PR #273) —
+  reconstructed from the GitHub release notes and the commit history
+  between `release:` commits; the stale `[Unreleased]` entries folded
+  into their shipped versions.
+- **CLAUDE.md added** (PR #273) — commands, crate graph, data flows,
+  wire-format essentials, and repo conventions for AI coding agents.
+- **README crates.io example** updated to the 0.3 line;
+  **RELEASES.md** dead `TODO.impl` link replaced with the Sigstore
+  tracker (#263, PR #273).
+
 ## [0.3.59] — 2026-10-07
 
 ### Added
