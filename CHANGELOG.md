@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.61] — 2026-12-12
+
+### Security
+
+- **Deps: crypto stack migrated to dalek 3** (#274, PR #278) —
+  ed25519-dalek 2.2.0 → 3.0.0 and x25519-dalek 2.0.1 → 3.0.0, picking
+  up curve25519-dalek 5.1.0: the RUSTSEC-2026-0620 fix lands at the
+  source and the documented `deny.toml` advisory exception shipped in
+  0.3.60 is removed — cargo-deny runs with no ignores. The now-unused
+  `rand_core` optional dependency is dropped from the tree entirely.
+  No MSRV change (both new majors are rust-version 1.85).
+
+### Added
+
+- **FLAC corpus differential runs nightly** (#266, PR #277) — a new
+  `flac-corpus.yml` workflow (schedule + dispatch) installs libFLAC,
+  fetches the audio corpus, and forces the `#[ignore]`d FLAC LPC
+  differential, the only omnizip-flac-vs-libFLAC coverage — which
+  previously never ran anywhere. A hard empty-corpus guard prevents
+  the test's silent-skip path from producing green runs, and the
+  corpus is cached on the fetch script's hash. The fetch script also
+  carried a real bug: `DEST` was never exported, so its synthetic WAV
+  fixtures always landed in `/tmp` instead of the corpus directory —
+  fixed, so the fixtures are actually seen by the test.
+
 ## [0.3.60] — 2026-12-11
 
 ### Security
