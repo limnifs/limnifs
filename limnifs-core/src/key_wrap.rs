@@ -159,7 +159,7 @@ pub fn wrap_key(
     recipient_public: &PublicKey,
     plaintext_key: &[u8],
 ) -> Result<WrappedKey, KeyWrapError> {
-    let ephemeral_secret = EphemeralSecret::random_from_rng(rand_core::OsRng);
+    let ephemeral_secret = EphemeralSecret::random();
     let ephemeral_public = PublicKey::from(&ephemeral_secret);
     let shared = ephemeral_secret.diffie_hellman(recipient_public);
 
