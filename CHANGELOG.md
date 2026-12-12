@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.62] — 2026-12-12
+
+### Fixed
+
+- **MSRV regression: sha2 0.11.3 required rustc 1.88** (#286, PR #287) —
+  the 0.3.61 dalek-3 migration resolved `sha2` above the declared 1.85
+  floor. Pinned to `sha2 0.11.0` (declares rust-version 1.85 and
+  satisfies ed25519-dalek's `^0.11`); every other new transitive
+  dependency was audited at 1.85.
+- **`max-ratio` and `max-read` profiles wrote images the stock reader
+  rejects** (#284, PR #285) — `inline_threshold: 8192` exceeded the
+  reader's hard 4096-byte per-inode ceiling, so extracting any tree
+  containing 4097-8192-byte files failed with `inline_data_len ...
+  exceeds ceiling`. Both profiles now use 4096, and
+  `WriteConfig::validate()` rejects any `inline_threshold` above the
+  reader ceiling — closing the writer-knob-vs-reader-floor class for
+  every future profile and TOML config.
+
 ## [0.3.61] — 2026-12-12
 
 ### Security
