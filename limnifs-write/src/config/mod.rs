@@ -619,6 +619,16 @@ impl WriteConfig {
                 ),
             });
         }
+        let inline_ceiling = limnifs_core::inode::DEFAULT_INLINE_DATA_MAX_BYTES as usize;
+        if self.defaults.inline_threshold as usize > inline_ceiling {
+            return Err(ConfigError::InvalidValue {
+                field: "defaults.inline_threshold".into(),
+                reason: format!(
+                    "inline_threshold ({}) must be within 0..={inline_ceiling} (the reader per-inode inline ceiling; anything above produces images the stock reader rejects)",
+                    self.defaults.inline_threshold
+                ),
+            });
+        }
         if self.defaults.max_drop_size != 0 && self.defaults.max_drop_size < 1024 {
             return Err(ConfigError::InvalidValue {
                 field: "defaults.max_drop_size".into(),
@@ -876,6 +886,11 @@ mod tests {
             let profile = WriteConfig::from_profile(name).expect("known profile");
             assert_eq!(profile.source_date_epoch, None, "profile {name}");
             assert!(!profile.normalize_metadata, "profile {name}");
+            assert!(
+                profile.defaults.inline_threshold as usize
+                    <= limnifs_core::inode::DEFAULT_INLINE_DATA_MAX_BYTES,
+                "profile {name} inline_threshold exceeds the reader per-inode ceiling",
+            );
         }
     }
 
