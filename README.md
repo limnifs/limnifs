@@ -108,13 +108,28 @@ gone by construction:
 | sequential extract | 336 MB/s | 368 MB/s | 1.10x |
 | image size | 14.52 MiB | 14.49 MiB | 1.00x |
 
-**Versus DwarFS** (v0.2.x era, DwarFS 0.15.6, 440 MB text corpus):
+**Versus squashfs / tar+zstd / DwarFS** (v0.3.61-era refresh, `python`
+dataset, 2-core ubuntu + macOS arm64 runners, median of 3, `balanced`
+profile; DwarFS from macOS, where Homebrew packages it):
 
-| Operation | LimniFS | DwarFS | Ratio |
-|---|---|---|---|
-| Create | 0.62s (700 MB/s) | 1.00s | 1.6x faster |
-| Extract | 0.59s (8500 files/s) | 1.37s | 2.3x faster |
-| Image size | 8% smaller | baseline | — |
+| Format | Create | Extract | Image size |
+|---|---:|---:|---:|
+| LimniFS (balanced) | 0.68 s | 0.38 s | 32.5 MB |
+| squashfs (zstd) | 0.25 s | 0.18 s | 28.0 MB |
+| tar+zstd | 0.31 s | 0.28 s | 27.2 MB |
+| DwarFS | 22.7 s (macOS) | — | 20.2 MB |
+
+Honest read of the refresh (#271): the v0.2-era claim that LimniFS was
+1.6–2.3× faster and 8% smaller than DwarFS **no longer holds**. The
+`balanced` profile trades image size for the bounded random-read path —
+DwarFS compresses ~38% smaller at ~36× slower create, and stock
+squashfs currently wins the create/extract/size triple on runners this
+small. Where LimniFS is unmatched: content addressing, verify in
+milliseconds (0.00–0.01 s here), layered images, windowed reads, and
+per-content-class codecs. Re-tuning the profile defaults for the size
+axis is tracked in #281. Methodology: `benchmarks/README.md`; the
+read/create gate floors above are measured separately and still gate
+every PR and release.
 
 Codec tuning (profiles, the zstd tier map, per-codec quality knobs)
 is documented in [docs/configuration.md](docs/configuration.md).
