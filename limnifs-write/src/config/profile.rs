@@ -91,7 +91,7 @@ pub fn max_ratio() -> WriteConfig {
             // container's independent frames cost 1-3%).
             max_drop_size: 0,
             seekable_drops: false,
-            inline_threshold: 8192,
+            inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
         chunking: ChunkingConfig {
@@ -360,7 +360,7 @@ pub fn max_read() -> WriteConfig {
             shared_inline: true,
             max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
             seekable_drops: true,
-            inline_threshold: 8192,
+            inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
         chunking: ChunkingConfig {
@@ -537,7 +537,7 @@ pub fn max_read_rw() -> WriteConfig {
             shared_inline: true,
             max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
             seekable_drops: true,
-            inline_threshold: 8192,
+            inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
         chunking: ChunkingConfig {
