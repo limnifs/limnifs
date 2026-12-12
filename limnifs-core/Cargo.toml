@@ -47,7 +47,6 @@ tempfile = "3"
 [features]
 default = []
 http = []
-io-uring = []
 key-wrap = ["dep:hkdf", "dep:sha2", "dep:x25519-dalek"]
 signing = ["dep:ed25519-dalek"]
 
