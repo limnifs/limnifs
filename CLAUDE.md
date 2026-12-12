@@ -178,7 +178,7 @@ not the whole drop. Decoded drops and frames live in bounded SIEVE caches
 
 `http` (HTTP/S3/IPFS locators), `fuse` (Unix read-only mount), `tar` (tar streaming),
 `sparse-index` (layer-build Bloom fast path), `xattr` (extended attributes), `key-wrap`
-(HPKE X25519), `signing` (Ed25519 manifests), Linux-only `io-uring`. Defaults must stay
+(HPKE X25519), `signing` (Ed25519 manifests). Defaults must stay
 air-gapped: no network or system FUSE requirement unless the feature is enabled.
 
 ## Conventions and gotchas
@@ -206,7 +206,7 @@ air-gapped: no network or system FUSE requirement unless the feature is enabled.
   sidecars are loaded with no ceiling (issue #191). A config knob above the reader ceiling
   creates images a stock reader rejects.
 - **Cross-platform cfg**: FUSE is Unix-only (not buildable on Windows), mmap advice is
-  Unix-only, xattr is Unix-only, io-uring is Linux-only. CI has a native Windows check;
+  Unix-only, xattr is Unix-only. CI has a native Windows check;
   keep new code compiling there.
 - **Local-only directories**: `.scratch/` and `TODO.*/` are gitignored. Use `.scratch/`
   inside the workspace for scratch files; never commit these directories.

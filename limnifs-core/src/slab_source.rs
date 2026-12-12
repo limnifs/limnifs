@@ -1,17 +1,13 @@
 //! Slab source trait — abstraction over how slab bytes are accessed.
 //!
 //! Today only [`MmapSlabSource`] is wired (sync, mmap-backed). The
-//! trait exists so a future Linux `IoUringSlabSource` (batched
-//! submission queues) can slot in behind the same interface without
+//! trait exists so alternative sources (remote paged readers, batched
+//! local sources) can slot in behind the same interface without
 //! touching callers.
 //!
 //! The trait is intentionally NOT `async` to keep the dependency
-//! graph clean (no `tokio` / `async-trait`). When the io_uring impl
-//! lands it can present a sync surface backed by `io_uring_submit`
-//! + `io_uring_wait` — that's still synchronous from the caller's
-//! view, just batched internally.
-//!
-//! See `TODO.impl/03-core-reader/03-async-slab-source.md`.
+//! graph clean (no `tokio` / `async-trait`); a batched source can
+//! still present a sync surface that submits and waits internally.
 
 use crate::error::CoreError;
 use crate::slab_store::SlabStore;
