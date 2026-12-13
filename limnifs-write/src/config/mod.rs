@@ -75,6 +75,31 @@ pub const DEFAULT_DICT_MIN_CLASS_SIZE: u32 = 100;
 /// Default maximum dictionary size in bytes.
 pub const DEFAULT_DICT_MAX_SIZE: u32 = 65_536;
 
+/// Per-slab Reed-Solomon erasure coding parameters (#270).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EcConfig {
+    /// Number of data shards per slab (`1..=254`).
+    pub k: u8,
+    /// Number of parity shards per slab (`1..=255-k`).
+    pub m: u8,
+}
+
+/// One custodian share for Shamir k-of-n DMS policy emission (#270).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DmsShareConfig {
+    pub custodian_id: String,
+    pub share_data: Vec<u8>,
+}
+
+/// Shamir k-of-n Dead Man's Switch policy configuration (#270).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DmsConfig {
+    pub k: u8,
+    pub n: u8,
+    pub shares: Vec<DmsShareConfig>,
+    pub reconstruction_hint: Option<String>,
+}
+
 /// Top-level write configuration. All fields are public so the
 /// TOML loader can construct values directly; runtime validation
 /// lives in [`WriteConfig::validate`].
@@ -132,6 +157,18 @@ pub struct WriteConfig {
     /// reproducible builds stay unaffected unless opted in.
     #[serde(default)]
     pub capture_extended_metadata: bool,
+    /// Per-slab Reed-Solomon erasure coding (#270, spec §5.6): when
+    /// `Some`, emits feature flag `0x0001`, the `ec_params` section
+    /// (hashed into the Merkle root), sets `ec_descriptor = 0x01` on
+    /// slab headers, and produces `.ec` parity sidecars in
+    /// `WriteArtifact::ec_parity`.
+    #[serde(default)]
+    pub ec: Option<EcConfig>,
+    /// Dead Man's Switch / Shamir k-of-n policy (#270, spec §5.7):
+    /// when `Some`, emits feature flag `0x0002` and the `dms_policy`
+    /// section (hashed into the Merkle root).
+    #[serde(default)]
+    pub dms: Option<DmsConfig>,
     /// Reproducible-builds timestamp pin, in seconds since the UNIX
     /// epoch (the `SOURCE_DATE_EPOCH` convention). When `Some`, every
     /// inode mtime recorded in the image is exactly this value —
@@ -532,6 +569,8 @@ impl WriteConfig {
             carry_forward: false,
             slab_hints: None,
             capture_extended_metadata: false,
+            ec: None,
+            dms: None,
             source_date_epoch: None,
             normalize_metadata: false,
         }

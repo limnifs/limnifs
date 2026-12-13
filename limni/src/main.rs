@@ -134,6 +134,14 @@ enum Command {
         /// `ManifestRoot` after writing. Produces `<output>.limsig`.
         #[arg(long)]
         sign_key: Option<PathBuf>,
+        /// Per-slab Reed-Solomon erasure coding: number of data shards (k).
+        /// Requires `--ec-m`. Emits `ec_params` + `<slab>.ec` parity sidecars.
+        #[arg(long)]
+        ec_k: Option<u8>,
+        /// Per-slab Reed-Solomon erasure coding: number of parity shards (m).
+        /// Requires `--ec-k`. Tolerates up to `m` corrupt shards per slab.
+        #[arg(long)]
+        ec_m: Option<u8>,
     },
     /// List the contents of a directory inside a `.lim` image.
     ///
@@ -324,6 +332,11 @@ enum Command {
         /// Path to the `.lim` image.
         image: PathBuf,
     },
+    /// Offline Reed-Solomon slab repair using `.ec` parity sidecars.
+    Repair {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+    },
     /// Quick write/read/extract benchmark on a synthetic tree.
     Benchmark,
     /// Generate a random AEAD key (XChaCha20-Poly1305, 32 bytes).
@@ -434,7 +447,18 @@ fn run() -> Result<(), CliError> {
             text_codec,
             chunk_size,
             sign_key,
+            ec_k,
+            ec_m,
         } => {
+            let ec = match (ec_k, ec_m) {
+                (Some(k), Some(m)) => Some(limnifs_write::EcConfig { k, m }),
+                (None, None) => None,
+                _ => {
+                    return Err(CliError::Unsupported {
+                        reason: "--ec-k and --ec-m must be specified together".to_owned(),
+                    });
+                }
+            };
             let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if verbose {
                 limnifs_write::progress::set_sink(std::sync::Arc::new(RateLimitedReporter::new(
@@ -448,6 +472,7 @@ fn run() -> Result<(), CliError> {
                 text_codec,
                 chunk_size,
                 sign_key.as_deref(),
+                ec,
             );
             if verbose {
                 limnifs_write::progress::clear_sink();
@@ -532,6 +557,7 @@ fn run() -> Result<(), CliError> {
         Command::Dedup { image } => dedup_cmd(&image),
         Command::Compact { source, output } => compact(&source, &output),
         Command::Check { image } => check_cmd(&image),
+        Command::Repair { image } => repair_cmd(&image),
         Command::Benchmark => benchmark(),
         Command::Keygen => keygen(),
         Command::SignKeygen { out_dir } => sign_keygen_cmd(out_dir.as_deref()),
@@ -1120,6 +1146,7 @@ fn limn(source: &Path, output: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn limn_with_profile(
     source: &Path,
     output: &Path,
@@ -1127,6 +1154,7 @@ fn limn_with_profile(
     text_codec: Option<String>,
     chunk_size: Option<u32>,
     sign_key: Option<&Path>,
+    ec: Option<limnifs_write::EcConfig>,
 ) -> Result<(), CliError> {
     // Resolve config from profile or use default.
     let mut config = match &profile {
@@ -1143,6 +1171,9 @@ fn limn_with_profile(
     }
     if let Some(size) = chunk_size {
         config = config.with_chunk_size(size);
+    }
+    if let Some(ec_cfg) = ec {
+        config.ec = Some(ec_cfg);
     }
 
     if let Some(ref p) = profile {
@@ -1190,6 +1221,7 @@ fn limn_dispatch_source(
     text_codec: Option<String>,
     chunk_size: Option<u32>,
     sign_key: Option<&Path>,
+    ec: Option<limnifs_write::EcConfig>,
 ) -> Result<(), CliError> {
     let usage = "usage: limni limn <SOURCE> <OUTPUT> | limni limn --from-tar <TAR> <OUTPUT>";
     match paths.as_slice() {
@@ -1199,7 +1231,9 @@ fn limn_dispatch_source(
                     reason: "cannot combine --from-tar with a source directory".to_owned(),
                 });
             }
-            limn_with_profile(source, output, profile, text_codec, chunk_size, sign_key)
+            limn_with_profile(
+                source, output, profile, text_codec, chunk_size, sign_key, ec,
+            )
         }
         [output] => {
             let Some(tar_path) = tar else {
@@ -1316,6 +1350,21 @@ fn write_artifact_files(
             path: sidecar_path.clone(),
             source,
         })?;
+    }
+
+    for parity in &artifact.ec_parity {
+        let name = sidecar_name(&parity.locator)?;
+        let ec_path = parent.join(name);
+        std::fs::write(&ec_path, &parity.bytes).map_err(|source| CliError::ReadFailed {
+            path: ec_path.clone(),
+            source,
+        })?;
+        println!(
+            "{}: wrote {} bytes (EC parity for slab {})",
+            ec_path.display(),
+            parity.bytes.len(),
+            parity.slab_id.ordinal,
+        );
     }
     Ok(())
 }
@@ -2421,9 +2470,15 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
 
     let mut cursor = ManifestCursor::new(&manifest_bytes);
     let header = parse_manifest_header(&mut cursor).map_err(map_err)?;
-    let _ = parse_feature_flags_section(&mut cursor).map_err(map_err)?;
+    let flags = parse_feature_flags_section(&mut cursor).map_err(map_err)?;
     let meta_ref = parse_metadata_reference(&mut cursor).map_err(map_err)?;
     let slab_index = parse_slab_index(&mut cursor).map_err(map_err)?;
+    if flags.is_required(0x0001) || flags.get(0x0001).is_some() {
+        let _ = parse_ec_params(&mut cursor).map_err(map_err)?;
+    }
+    if flags.is_required(0x0002) || flags.get(0x0002).is_some() {
+        let _ = parse_dms_policy(&mut cursor).map_err(map_err)?;
+    }
     let history = parse_history(&mut cursor)
         .map_err(map_err)
         .unwrap_or_default();
@@ -3544,6 +3599,105 @@ fn check_cmd(image: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Offline Reed-Solomon slab repair using `.ec` parity sidecars (#270).
+fn repair_cmd(image: &Path) -> Result<(), CliError> {
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let mut cursor = ManifestCursor::new(&manifest_bytes);
+    let _ = parse_manifest_header(&mut cursor).map_err(&map_err)?;
+    let flags = parse_feature_flags_section(&mut cursor).map_err(&map_err)?;
+    let _ = parse_metadata_reference(&mut cursor).map_err(&map_err)?;
+    let slab_index = parse_slab_index(&mut cursor).map_err(&map_err)?;
+    let has_ec = flags.is_required(limnifs_core::FEATURE_FLAG_EC)
+        || flags.get(limnifs_core::FEATURE_FLAG_EC).is_some();
+    if !has_ec {
+        return Err(CliError::Unsupported {
+            reason: format!(
+                "{}: image has no erasure coding (ec_params absent; pack with --ec-k/--ec-m)",
+                image.display()
+            ),
+        });
+    }
+    let ec_params = parse_ec_params(&mut cursor).map_err(&map_err)?;
+    let parent = image.parent().unwrap_or_else(|| Path::new("."));
+
+    let mut healthy = 0usize;
+    let mut repaired = 0usize;
+    for entry in &slab_index.entries {
+        let locator = entry.locators.first().ok_or_else(|| {
+            map_err(CoreError::Corrupt {
+                reason: format!("slab {} has no locators", entry.slab_id.ordinal),
+            })
+        })?;
+        let slab_name = sidecar_name(&locator.uri)?;
+        let slab_path = parent.join(&slab_name);
+        let ec_path = parent.join(format!("{slab_name}.ec"));
+        let ec_bytes = std::fs::read(&ec_path).map_err(|source| CliError::ReadFailed {
+            path: ec_path.clone(),
+            source,
+        })?;
+        let parity =
+            limnifs_core::ec_repair::SlabParitySet::deserialize(&ec_bytes).map_err(&map_err)?;
+        let raw_slab = std::fs::read(&slab_path).ok();
+        let outcome = limnifs_core::ec_repair::repair_slab_bytes(raw_slab.as_deref(), &parity)
+            .map_err(|e| {
+                map_err(CoreError::Corrupt {
+                    reason: format!("slab {} repair failed: {e}", entry.slab_id.ordinal),
+                })
+            })?;
+        if outcome.reconstructed.is_empty() {
+            healthy += 1;
+        } else {
+            // Atomic temp + rename so an interrupted repair never leaves a half-written slab.
+            let tmp_slab = parent.join(format!("{slab_name}.repair.tmp"));
+            std::fs::write(&tmp_slab, &outcome.slab_bytes).map_err(|source| {
+                CliError::ReadFailed {
+                    path: tmp_slab.clone(),
+                    source,
+                }
+            })?;
+            std::fs::rename(&tmp_slab, &slab_path).map_err(|source| CliError::ReadFailed {
+                path: slab_path.clone(),
+                source,
+            })?;
+            let tmp_ec = parent.join(format!("{slab_name}.ec.repair.tmp"));
+            std::fs::write(&tmp_ec, outcome.parity.serialize()).map_err(|source| {
+                CliError::ReadFailed {
+                    path: tmp_ec.clone(),
+                    source,
+                }
+            })?;
+            std::fs::rename(&tmp_ec, &ec_path).map_err(|source| CliError::ReadFailed {
+                path: ec_path.clone(),
+                source,
+            })?;
+            repaired += 1;
+            println!(
+                "  repaired slab {} (reconstructed {} shard(s): {:?})",
+                entry.slab_id.ordinal,
+                outcome.reconstructed.len(),
+                outcome.reconstructed,
+            );
+        }
+    }
+
+    println!(
+        "repair: {} (RS k={} m={}) — {} healthy, {} repaired",
+        image.display(),
+        ec_params.k,
+        ec_params.m,
+        healthy,
+        repaired,
+    );
+    Ok(())
+}
+
 /// Quick write/read/extract benchmark on a synthetic tree.
 fn benchmark() -> Result<(), CliError> {
     use std::time::Instant;
@@ -3869,7 +4023,7 @@ fn load_image(
 > {
     let mut cursor = ManifestCursor::new(manifest_bytes);
     let _ = parse_manifest_header(&mut cursor).map_err(&map_err)?;
-    let _ = parse_feature_flags_section(&mut cursor).map_err(&map_err)?;
+    let flags = parse_feature_flags_section(&mut cursor).map_err(&map_err)?;
     let meta_ref = parse_metadata_reference(&mut cursor).map_err(&map_err)?;
     let blob_bytes: Vec<u8> = if let Some(inline) = meta_ref.inline_metadata.as_deref() {
         // Parser already decompressed v2 inline bytes.
@@ -3883,6 +4037,12 @@ fn load_image(
     let blob = parse_metadata_blob(&mut blob_cursor).map_err(&map_err)?;
 
     let slab_index = parse_slab_index(&mut cursor).map_err(&map_err)?;
+    if flags.is_required(0x0001) || flags.get(0x0001).is_some() {
+        let _ = parse_ec_params(&mut cursor);
+    }
+    if flags.is_required(0x0002) || flags.get(0x0002).is_some() {
+        let _ = parse_dms_policy(&mut cursor);
+    }
     // History may or may not be present; ignore errors.
     let _ = parse_history(&mut cursor);
     // Optional: dictionary_section (added in v0.2.3). Best-effort
@@ -4143,6 +4303,7 @@ mod tests {
             None,
             None,
             Some(&dir.join("signing.pem")),
+            None,
         )
         .expect("limn with sign-key");
         assert!(image.with_file_name("app.lim.limsig").exists());
