@@ -319,6 +319,72 @@ pub fn is_symlink(mode: u32) -> bool {
     mode & S_IFMT == S_IFLNK
 }
 
+/// A previous snapshot's content for one regular file, keyed for
+/// stat-based carry-forward: when the live file's `(size, mtime_ns,
+/// ctime_ns)` matches, the new snapshot may reference this content
+/// without reading a byte of the file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CarryEntry {
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+    pub content: ContentHandle,
+}
+
+impl CarryEntry {
+    /// True when a live file with this stat tuple can reference the
+    /// previous content instead of being re-read.
+    #[must_use]
+    pub fn matches(&self, size: u64, mtime_ns: u64, ctime_ns: u64) -> bool {
+        self.size == size && self.mtime_ns == mtime_ns && self.ctime_ns == ctime_ns
+    }
+}
+
+/// Carry-forward index for a snapshot: `{path → previous content}` for
+/// every regular file in the live tree. The incremental writer consults
+/// it before touching a file.
+///
+/// # Errors
+///
+/// Propagates [`walk_live_tree`]'s structural corruption errors.
+pub fn carry_map(
+    blob: &MetadataBlob,
+    root_inode: u64,
+) -> Result<BTreeMap<PathBuf, CarryEntry>, CoreError> {
+    let mut sink = CarrySink {
+        map: BTreeMap::new(),
+    };
+    walk_live_tree(blob, root_inode, &mut sink)?;
+    Ok(sink.map)
+}
+
+struct CarrySink {
+    map: BTreeMap<PathBuf, CarryEntry>,
+}
+
+impl LiveTreeSink for CarrySink {
+    fn on_directory(&mut self, _abs_path: &Path) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn on_regular_file(&mut self, abs_path: &Path, inode: &Inode) -> Result<(), CoreError> {
+        self.map.insert(
+            abs_path.to_path_buf(),
+            CarryEntry {
+                size: logical_size(inode),
+                mtime_ns: inode.mtime_ns,
+                ctime_ns: inode.ctime_ns,
+                content: inode.content_handle.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    fn on_symlink(&mut self, _abs_path: &Path, _target: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

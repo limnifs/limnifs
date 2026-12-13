@@ -108,6 +108,15 @@ pub struct WriteConfig {
     /// `max-write` profile where speed >> ratio.
     #[serde(default)]
     pub skip_chunking: bool,
+    /// Stat-tuple carry-forward (#317): when true and a base is
+    /// present, regular files whose `(size, mtime, ctime)` match the
+    /// base snapshot are referenced without being read — an hourly
+    /// snapshot of an unchanged 8 TB tree reads megabytes, not
+    /// terabytes. Default false; Limnium's daemon enables it per
+    /// policy. Requires no format change: carried slices reference
+    /// the base exactly like layer `--base` resolution.
+    #[serde(default)]
+    pub carry_forward: bool,
     /// Reproducible-builds timestamp pin, in seconds since the UNIX
     /// epoch (the `SOURCE_DATE_EPOCH` convention). When `Some`, every
     /// inode mtime recorded in the image is exactly this value —
@@ -505,6 +514,7 @@ impl WriteConfig {
             write_codec: default_write_codec(),
             turnover_threshold: 0,
             skip_chunking: false,
+            carry_forward: false,
             source_date_epoch: None,
             normalize_metadata: false,
         }
@@ -887,8 +897,8 @@ mod tests {
             assert_eq!(profile.source_date_epoch, None, "profile {name}");
             assert!(!profile.normalize_metadata, "profile {name}");
             assert!(
-                profile.defaults.inline_threshold as usize
-                    <= limnifs_core::inode::DEFAULT_INLINE_DATA_MAX_BYTES,
+                u64::from(profile.defaults.inline_threshold)
+                    <= u64::from(limnifs_core::inode::DEFAULT_INLINE_DATA_MAX_BYTES),
                 "profile {name} inline_threshold exceeds the reader per-inode ceiling",
             );
         }

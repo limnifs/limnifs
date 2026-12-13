@@ -358,6 +358,13 @@ pub fn write_layer(
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
     ctx.emit_shared_inline = config.defaults.shared_inline;
     ctx.base_drop_index = Some(base_drop_index);
+    // Carry-forward (#317): consult the base's previous content for
+    // unchanged files. Loaded once, shared by the walk (inline path)
+    // and the compression workers (slice path) through the Arc.
+    if config.carry_forward {
+        let carry = load_base_carry_index(base_image)?;
+        ctx.carry_index = Some(std::sync::Arc::new(carry));
+    }
     ctx.base_root = Some(base_root);
 
     // Rest is identical to write_directory_with_config.
@@ -497,6 +504,38 @@ fn load_base_dictionary_section(
     Ok(parse_dictionary_section(&mut cursor).ok())
 }
 
+/// Load the base snapshot's carry-forward index: `{path → previous
+/// content + stat tuple}` for every regular file. Built from the base
+/// manifest's metadata blob (inline or external sidecar) — no slab is
+/// opened. Enables `WriteConfig::carry_forward` (#317): a live file
+/// whose `(size, mtime, ctime)` matches is referenced, not re-read.
+///
+/// # Errors
+/// Returns [`WriteError::Io`] on unreadable manifests or a malformed
+/// metadata blob.
+fn load_base_carry_index(
+    base_image: &Path,
+) -> Result<std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>, WriteError> {
+    let manifest_bytes = std::fs::read(base_image)?;
+    let mut cursor = ManifestCursor::new(&manifest_bytes);
+    let _ = parse_manifest_header(&mut cursor).map_err(io_core)?;
+    let _ = limnifs_core::parse_feature_flags_section(&mut cursor).map_err(io_core)?;
+    let meta_ref = limnifs_core::parse_metadata_reference(&mut cursor).map_err(io_core)?;
+    let blob_bytes: Vec<u8> = if let Some(inline) = meta_ref.inline_metadata.as_deref() {
+        inline.to_vec()
+    } else {
+        limnifs_core::read_external_metadata(&meta_ref, base_image).map_err(io_core)?
+    };
+    let mut blob_cursor = ManifestCursor::new(&blob_bytes);
+    let blob = limnifs_core::parse_metadata_blob(&mut blob_cursor).map_err(io_core)?;
+    let root = blob.root_inode_number().ok_or_else(|| {
+        io_core(limnifs_core::CoreError::Corrupt {
+            reason: "base image: metadata blob has no root inode".into(),
+        })
+    })?;
+    limnifs_core::query::carry_map(&blob, root).map_err(io_core)
+}
+
 fn load_base_drop_index(
     base_image: &Path,
 ) -> Result<(std::collections::HashSet<[u8; 32]>, [u8; 32]), WriteError> {
@@ -627,6 +666,7 @@ fn write_directory_body(ctx: &mut WriteContext, config: &WriteConfig) -> Result<
         short_circuit_permille: config.tournament.short_circuit_threshold,
     };
     let base_drop_index: Option<&dyn BaseDropSet> = ctx.base_drop_index.as_deref();
+    let carry_index = ctx.carry_index.clone();
     let inline_threshold = ctx.inline_threshold;
     let max_drop_size = config.defaults.max_drop_size as usize;
     let seekable_drops = config.defaults.seekable_drops;
@@ -655,6 +695,7 @@ fn write_directory_body(ctx: &mut WriteContext, config: &WriteConfig) -> Result<
                         .ok()
                         .and_then(|r| r.lookup_by_name(name))
                 },
+                carry_index.as_deref(),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -748,6 +789,7 @@ fn write_directory_streaming(
     const PIPELINE_CAPACITY: usize = 256;
     let (tx, rx) = std::sync::mpsc::sync_channel::<PendingFile>(PIPELINE_CAPACITY);
     ctx.pending_sink = Some(tx);
+    let carry_index = ctx.carry_index.clone();
 
     let (root_inode_number, mut results): (
         u64,
@@ -804,6 +846,7 @@ fn write_directory_streaming(
                                 .ok()
                                 .and_then(|r| r.lookup_by_name(name))
                         },
+                        carry_index.as_deref(),
                     );
                     (i, pf, r)
                 })
@@ -1138,7 +1181,43 @@ fn process_file(
     seekable_drops: bool,
     categorizer_config: &[crate::config::CategorizerConfig],
     codec_name_resolver: &dyn Fn(&str) -> Option<u8>,
+    carry_index: Option<&std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
 ) -> Result<ChunkedFileResult, WriteError> {
+    // Stat-tuple carry-forward (#317): a file whose (size, mtime,
+    // ctime) matches the previous snapshot is referenced from the
+    // base — zero bytes read, zero chunks hashed, zero compression.
+    // Slice-backed files become CODEC_REFERENCED drops with the
+    // previous slice map (the same shape as base-hit chunks); inline
+    // files never reach this function (the walk carries them).
+    if let Some(entry) = carry_index.and_then(|idx| idx.get(&pf.path)) {
+        if entry.matches(pf.file_len, pf.mtime_ns, pf.ctime_ns) {
+            if let limnifs_core::inode::ContentHandle::SliceMap(prev) = &entry.content {
+                let slices = prev
+                    .iter()
+                    .map(|s| PendingSlice {
+                        drop_id: *s.drop_id.as_bytes(),
+                        file_byte_start: s.file_byte_start,
+                        file_byte_end: s.file_byte_end,
+                    })
+                    .collect();
+                let drops: Vec<RawDrop> = prev
+                    .iter()
+                    .map(|s| {
+                        (
+                            *s.drop_id.as_bytes(),
+                            Vec::new(),
+                            Vec::new().into(),
+                            CODEC_REFERENCED,
+                            0,
+                        )
+                    })
+                    .collect();
+                return Ok(ChunkedFileResult { drops, slices });
+            }
+            // Inline content here means the base used a larger inline
+            // threshold than this build: fall through to a normal read.
+        }
+    }
     // For files above MMAP_READ_THRESHOLD, map them rather than reading
     // into a Vec via std::fs::read. Pages load on demand from the
     // kernel page cache. The chunk-path compressors see borrowed slices
@@ -1416,6 +1495,7 @@ struct PendingFile {
     inode_number: u64,
     path: PathBuf,
     mtime_ns: u64,
+    ctime_ns: u64,
     file_len: u64,
     mode: u32,
     uid: u32,
@@ -1440,6 +1520,9 @@ struct SurveyMeta {
     is_char_device: bool,
     len: u64,
     mtime_ns: u64,
+    /// Change time for stat-tuple carry-forward (unix); mirrors
+    /// `mtime_ns` elsewhere so the tuple degrades to size + mtime.
+    ctime_ns: u64,
     #[cfg(unix)]
     mode: u32,
     #[cfg(unix)]
@@ -1615,6 +1698,18 @@ fn survey_meta_of(meta: &std::fs::Metadata) -> SurveyMeta {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0u128, |d| d.as_nanos());
+    let mtime_ns: u64 = mtime_ns.try_into().unwrap_or(0);
+    let ctime_ns: u64 = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            u64::try_from(meta.ctime()).unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            mtime_ns
+        }
+    };
     SurveyMeta {
         is_dir: ft.is_dir(),
         is_file: ft.is_file(),
@@ -1628,7 +1723,8 @@ fn survey_meta_of(meta: &std::fs::Metadata) -> SurveyMeta {
         #[cfg(unix)]
         is_char_device: ft.is_char_device(),
         len: meta.len(),
-        mtime_ns: mtime_ns.try_into().unwrap_or(0),
+        mtime_ns,
+        ctime_ns,
         #[cfg(unix)]
         mode: {
             use std::os::unix::fs::MetadataExt as _;
@@ -1886,6 +1982,13 @@ struct WriteContext {
     /// descending the tree. `None` keeps the collect-then-dispatch
     /// shape (used by the non-streaming entry points).
     pending_sink: Option<std::sync::mpsc::SyncSender<PendingFile>>,
+    /// Previous snapshot's carry-forward index (`WriteConfig::
+    /// carry_forward`): unchanged files are referenced, never read.
+    /// `Arc` because the walk (inline path) and the compression
+    /// workers (slice path) consult it concurrently.
+    carry_index: Option<
+        std::sync::Arc<std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
+    >,
 }
 
 impl WriteContext {
@@ -1923,6 +2026,7 @@ impl WriteContext {
             base_drop_index: None,
             base_root: None,
             pending_sink: None,
+            carry_index: None,
             inline_threshold: INLINE_THRESHOLD,
             metadata_externalize_threshold: METADATA_EXTERNALIZE_THRESHOLD,
             emit_shared_inline: true,
@@ -2140,7 +2244,23 @@ impl WriteContext {
             crate::progress::emit_file(path, file_len);
 
             if file_len <= u64::try_from(self.inline_threshold).unwrap_or(u64::MAX) {
-                let data = std::fs::read(path)?;
+                // Stat-tuple carry-forward: an unchanged inline file
+                // reuses the previous snapshot's bytes — no read.
+                let carried = self
+                    .carry_index
+                    .as_deref()
+                    .and_then(|idx| idx.get(path))
+                    .filter(|entry| entry.matches(file_len, meta.mtime_ns, meta.ctime_ns))
+                    .and_then(|entry| match &entry.content {
+                        limnifs_core::inode::ContentHandle::InlineData(bytes) => {
+                            Some(bytes.clone())
+                        }
+                        _ => None,
+                    });
+                let data = match carried {
+                    Some(bytes) => bytes,
+                    None => std::fs::read(path)?,
+                };
                 #[cfg(feature = "xattr")]
                 if !meta.xattrs.is_empty() {
                     self.inode_xattrs
@@ -2168,6 +2288,7 @@ impl WriteContext {
                     inode_number,
                     path: path.to_path_buf(),
                     mtime_ns: meta.mtime_ns,
+                    ctime_ns: meta.ctime_ns,
                     file_len,
                     mode,
                     uid,
