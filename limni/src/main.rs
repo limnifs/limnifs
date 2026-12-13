@@ -25,14 +25,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use limnifs_core::delta_linkage::parse_delta_linkage;
 use limnifs_core::dictionary_section::parse_dictionary_section;
-use limnifs_core::profile_descriptor::parse_profile_descriptor;
 use limnifs_core::{
-    compute_merkle_root, hash_empty_section, hash_section, parse_dms_policy, parse_ec_params,
-    parse_feature_flags_section, parse_history, parse_manifest_header, parse_metadata_blob,
-    parse_metadata_reference, parse_slab_index, ContentHandle, CoreError, FeatureFlags, HistoryOp,
-    ManifestCursor, ManifestHeader, ManifestRoot, MetadataBlob, MetadataReference, SectionHashes,
+    hash_section, parse_dms_policy, parse_ec_params, parse_feature_flags_section, parse_history,
+    parse_manifest_header, parse_metadata_blob, parse_metadata_reference, parse_slab_index,
+    ContentHandle, CoreError, FeatureFlags, HistoryOp, ManifestCursor, ManifestHeader,
+    ManifestRoot, MetadataBlob, MetadataReference,
 };
 
 /// Install dictionaries parsed from the manifest's `dictionary_section`
@@ -59,10 +57,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// slab index + history + optional sections). Larger manifests fall
 /// back to header-only reporting.
 const VERIFY_READ_BUDGET: usize = 1024 * 1024;
-/// Delta linkage section length as the writer emits it: version (1) +
-/// base root (32) + tree_op_count (4, always 0 — the metadata blob
-/// carries the full new tree).
-const WRITER_DELTA_LEN: usize = 37;
 
 /// `LimniFS` — Layered, Immutable, Merkle-rooted, Network Image filesystem.
 #[derive(Debug, Parser)]
@@ -648,113 +642,29 @@ fn read_manifest(image: &Path) -> Result<ManifestView, CliError> {
         source,
     };
 
-    let header_start = cursor.position();
     let header = parse_manifest_header(&mut cursor).map_err(map_err)?;
-    let header_end = cursor.position();
-
-    let flags_start = cursor.position();
     let flags = parse_feature_flags_section(&mut cursor).map_err(map_err)?;
-    let flags_end = cursor.position();
-
-    let meta_ref_start = cursor.position();
     let metadata_reference = parse_metadata_reference(&mut cursor).map_err(map_err)?;
-    let meta_ref_end = cursor.position();
-
-    let slab_index_start = cursor.position();
     let slab_index = parse_slab_index(&mut cursor).map_err(map_err)?;
-    let slab_index_end = cursor.position();
 
-    let ec_params_start = cursor.position();
-    let has_ec = flags.is_required(0x0001) || flags.get(0x0001).is_some();
-    if has_ec {
+    // Advance past the flag-gated EC/DMS sections so `parse_history`
+    // starts at the right offset (`verify::manifest_root` re-parses
+    // and hashes them itself).
+    if flags.is_required(0x0001) || flags.get(0x0001).is_some() {
         let _ = parse_ec_params(&mut cursor).map_err(map_err)?;
     }
-    let ec_params_end = cursor.position();
-
-    let dms_policy_start = cursor.position();
-    let has_dms = flags.is_required(0x0002) || flags.get(0x0002).is_some();
-    if has_dms {
+    if flags.is_required(0x0002) || flags.get(0x0002).is_some() {
         let _ = parse_dms_policy(&mut cursor).map_err(map_err)?;
     }
-    let dms_policy_end = cursor.position();
 
-    let history_start = cursor.position();
     let history = parse_history(&mut cursor).map_err(map_err)?;
-    let history_end = cursor.position();
 
-    // Optional trailer, in writer order (see `assemble` in
-    // limnifs-write): profile descriptor → dictionary section →
-    // delta linkage. Only delta linkage has a Merkle slot; hash its
-    // section bytes exactly as the writer does (section start to end
-    // of manifest) so layered images report the root the writer
-    // computed. Each optional section is probed on a fresh cursor
-    // over the remaining tail (a failed parse may leave a cursor
-    // advanced, so probes never share one), and the slot is only
-    // filled when the whole trailer is explained and delta linkage is
-    // its final item — anything else keeps the historical empty-slot
-    // root. The profile/dictionary probes are deliberately lax, so a
-    // spurious mid-trailer success can derail the chain; when the
-    // chain dead-ends, retry delta anchored at the tail — the writer
-    // always emits it last and (tree_op_count 0) exactly 37 bytes.
-    let mut offset = history_end;
-    if offset < buffer.len() {
-        let mut probe = ManifestCursor::new(&buffer[offset..]);
-        if parse_profile_descriptor(&mut probe).is_ok() {
-            offset += probe.position();
-        }
-    }
-    if offset < buffer.len() {
-        let mut probe = ManifestCursor::new(&buffer[offset..]);
-        if parse_dictionary_section(&mut probe).is_ok() {
-            offset += probe.position();
-        }
-    }
-    let mut delta_start = None;
-    if offset < buffer.len() {
-        let mut probe = ManifestCursor::new(&buffer[offset..]);
-        if parse_delta_linkage(&mut probe).is_ok() && offset + probe.position() == buffer.len() {
-            delta_start = Some(offset);
-        }
-    }
-    if delta_start.is_none() && offset < buffer.len() && buffer.len() >= WRITER_DELTA_LEN {
-        let tail = buffer.len() - WRITER_DELTA_LEN;
-        let mut probe = ManifestCursor::new(&buffer[tail..]);
-        if parse_delta_linkage(&mut probe).is_ok() && probe.position() == WRITER_DELTA_LEN {
-            delta_start = Some(tail);
-        }
-    }
-    let delta_linkage_hash = match delta_start {
-        Some(start) => hash_section(&buffer[start..]),
-        None => hash_empty_section(),
-    };
-
-    let extra_bytes_remaining = if delta_start.is_some() || offset == buffer.len() {
-        0
-    } else {
-        buffer.len() - history_end
-    };
-
-    let hashes = SectionHashes {
-        metadata: metadata_reference.metadata_hash,
-        format_header: hash_section(&buffer[header_start..header_end]),
-        feature_flags: hash_section(&buffer[flags_start..flags_end]),
-        metadata_reference: hash_section(&buffer[meta_ref_start..meta_ref_end]),
-        slab_index: hash_section(&buffer[slab_index_start..slab_index_end]),
-        crypto_params: hash_empty_section(),
-        ec_params: if has_ec {
-            hash_section(&buffer[ec_params_start..ec_params_end])
-        } else {
-            hash_empty_section()
-        },
-        dms_policy: if has_dms {
-            hash_section(&buffer[dms_policy_start..dms_policy_end])
-        } else {
-            hash_empty_section()
-        },
-        delta_linkage: delta_linkage_hash,
-        history: hash_section(&buffer[history_start..history_end]),
-    };
-    let merkle_root = compute_merkle_root(&hashes);
+    // Root computation — including the optional-trailer probe chain
+    // (profile descriptor → dictionary → delta linkage, with the
+    // tail-anchored delta retry) — is the library's
+    // `verify::manifest_root`, so the CLI and any programmatic
+    // verifier agree bit-for-bit on the reported root.
+    let report = limnifs_core::verify::manifest_root(&buffer).map_err(map_err)?;
 
     Ok(ManifestView {
         header,
@@ -762,8 +672,8 @@ fn read_manifest(image: &Path) -> Result<ManifestView, CliError> {
         metadata_reference,
         slab_index_len: slab_index.len(),
         history_len: history.len(),
-        extra_bytes_remaining,
-        merkle_root,
+        extra_bytes_remaining: report.extra_bytes_remaining,
+        merkle_root: report.root,
     })
 }
 

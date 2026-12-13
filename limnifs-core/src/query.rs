@@ -426,13 +426,18 @@ mod tests {
         }
     }
 
+    /// Unique per-call directory: the clock alone is not enough —
+    /// parallel test threads resolve `now()` to the same nanosecond.
+    fn unique_dir(prefix: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     fn written() -> (limnifs_write::WriteArtifact, MetadataBlob, u64) {
-        let dir = std::env::temp_dir().join(format!(
-            "limnifs-query-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0u128, |d| d.as_nanos())
-        ));
+        let dir = unique_dir("limnifs-query");
         fixture_tree(&dir);
         let artifact = limnifs_write::write_directory(&dir).expect("write");
         let (blob, root) = parse(&artifact);
@@ -443,25 +448,23 @@ mod tests {
     fn path_map_covers_every_live_path() {
         let (_artifact, blob, root) = written();
         let map = path_map(&blob, root).expect("map");
-        for key in [
-            "",
-            "a.txt",
-            "big.bin",
-            "sub",
-            "sub/nested.txt",
-            "hard.txt",
-            "link",
-        ] {
+        let mut keys = vec!["", "a.txt", "big.bin", "sub", "sub/nested.txt"];
+        #[cfg(unix)]
+        keys.extend(["hard.txt", "link"]);
+        for key in keys {
             assert!(map.contains_key(Path::new(key)), "missing {key:?}");
         }
         assert_eq!(map[Path::new("a.txt")].size, 5);
         assert_eq!(map[Path::new("big.bin")].size, 102_400);
-        assert_eq!(
-            map[Path::new("a.txt")].size,
-            map[Path::new("hard.txt")].size
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                map[Path::new("a.txt")].size,
+                map[Path::new("hard.txt")].size
+            );
+            assert!(is_symlink(map[Path::new("link")].mode));
+        }
         assert!(is_directory(map[Path::new("")].mode));
-        assert!(is_symlink(map[Path::new("link")].mode));
         assert!(is_regular_file(map[Path::new("big.bin")].mode));
     }
 
