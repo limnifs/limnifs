@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "WebAssembly reader bindings for LimniFS (.lim images in browser and JS runtimes)"
+# Distributed as the npm package `@limnifs/limni-wasm` (wasm-pack via the
+# tag pipeline), never on crates.io — same policy as limnifs-bench /
+# limnifs-conformance. Publishing here would also break: the crates-io
+# limnifs-core release lags the workspace tree, so publish verification
+# would resolve stale core APIs.
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
