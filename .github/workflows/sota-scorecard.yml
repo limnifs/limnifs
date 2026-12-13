@@ -1,0 +1,102 @@
+name: SOTA scorecard
+
+# The measured-claims companion to docs/sota-scorecard.md: nightly
+# synthetic re-measurement with a hard ratio gate against
+# benchmarks/sota-baselines.toml, plus a weekly informational pass over
+# the real corpora (one dataset per job to bound runner disk).
+#
+# Competitor tools come from apt (squashfs, xz, zstd, erofs-utils);
+# DwarFS is not packaged there, so its rows simply skip. Timings are
+# informational — the ratio gate and the CI perf gates are the hard
+# checks.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # nightly: synthetic datasets + ratio gate
+    - cron: "43 4 * * 1" # weekly: real corpora
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Also run the real corpora"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sota-scorecard
+  cancel-in-progress: false
+
+jobs:
+  synthetics:
+    name: Synthetics + ratio gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sota-scorecard
+      - name: Install competitor tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools xz-utils zstd erofs-utils
+      - name: Build engine and bench
+        run: cargo build --release -p limnifs-bench -p limni --features limni/tar,limni/sparse-index,limni/xattr
+      - name: Run synthetic scorecard
+        run: cargo run --release -p limnifs-bench -- run --quick --iterations 1 --profile max-speed,balanced,max-ratio-fast,max-ratio,competitive
+      - name: Ratio gate
+        run: |
+          results="$(ls -t benchmarks/results/bench_*.json | head -1)"
+          python3 benchmarks/gate_scorecard.py "$results" benchmarks/sota-baselines.toml
+      - name: Archive results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sota-synthetics-${{ github.run_number }}
+          path: benchmarks/results/bench_*
+          retention-days: 90
+      - name: Render summary
+        run: cat "$(ls -t benchmarks/results/bench_*.md | head -1)" >> "$GITHUB_STEP_SUMMARY"
+
+  real-corpora:
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '43 4 * * 1')
+      || (github.event_name == 'workflow_dispatch' && inputs.full == true)
+    name: ${{ matrix.dataset }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # linux is excluded on purpose: a 1.3 GB tree times six
+        # formats and eleven extract dirs exceeds runner disk.
+        dataset: [php, python, gpt2, whisper-tiny, resnet50, taxi-csv]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sota-scorecard
+      - name: Install competitor tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools xz-utils zstd erofs-utils
+      - name: Build engine and bench
+        run: cargo build --release -p limnifs-bench -p limni --features limni/tar,limni/sparse-index,limni/xattr
+      - name: Run ${{ matrix.dataset }}
+        run: cargo run --release -p limnifs-bench -- run --datasets ${{ matrix.dataset }} --iterations 1 --profile max-speed,balanced,max-ratio-fast,max-ratio,competitive
+      - name: Archive results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sota-${{ matrix.dataset }}-${{ github.run_number }}
+          path: benchmarks/results/bench_*
+          retention-days: 90
+      - name: Render summary
+        run: cat "$(ls -t benchmarks/results/bench_*.md | head -1)" >> "$GITHUB_STEP_SUMMARY"
