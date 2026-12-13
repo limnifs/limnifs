@@ -541,6 +541,7 @@ pub struct PagedSlabSet {
     slabs: Vec<PagedSlab>,
     drop_index: HashMap<[u8; 32], usize>,
     dictionaries: HashMap<u8, Vec<u8>>,
+    hints: Option<crate::slab_hints::SlabHints>,
 }
 
 impl PagedSlabSet {
@@ -571,6 +572,7 @@ impl PagedSlabSet {
             slabs,
             drop_index,
             dictionaries: HashMap::new(),
+            hints: None,
         })
     }
 
@@ -611,6 +613,12 @@ impl PagedSlabSet {
         self.dictionaries.len()
     }
 
+    /// Attach the manifest's parsed slab hints (spec §5.11). Backs
+    /// [`crate::slab_source::SlabSource::storage_class`].
+    pub fn set_hints(&mut self, hints: crate::slab_hints::SlabHints) {
+        self.hints = Some(hints);
+    }
+
     /// Fetch and decode the plaintext of `drop_id` from whichever
     /// slab holds it. Mirrors
     /// [`crate::slab_store::SlabStore::plaintext_for`].
@@ -633,6 +641,27 @@ impl crate::slab_source::SlabSource for PagedSlabSet {
 
     fn drop_count(&self) -> usize {
         self.drop_count()
+    }
+
+    fn read_range(
+        &self,
+        slab_id: &limnifs_format::SlabId,
+        off: u64,
+        len: usize,
+    ) -> Option<Result<Vec<u8>, CoreError>> {
+        let ordinal = usize::try_from(slab_id.ordinal).ok()?;
+        let slab = self.slabs.get(ordinal)?;
+        if &slab.header().slab_id != slab_id {
+            return None;
+        }
+        let total = slab.byte_len();
+        let start = off.min(total);
+        let end = off.saturating_add(len as u64).min(total);
+        Some(slab.read_at(start, usize::try_from(end - start).unwrap_or(0)))
+    }
+
+    fn storage_class(&self, slab_id: &limnifs_format::SlabId) -> Option<u8> {
+        self.hints.as_ref()?.storage_class(slab_id)
     }
 }
 

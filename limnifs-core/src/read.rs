@@ -90,6 +90,7 @@ pub struct ImageReader {
     blob: MetadataBlob,
     root_inode_number: u64,
     store: CachedSlabStore,
+    slab_hints: Option<crate::slab_hints::SlabHints>,
 }
 
 impl ImageReader {
@@ -192,11 +193,25 @@ impl ImageReader {
         let root_inode_number = blob.root_inode_number().ok_or_else(|| CoreError::Corrupt {
             reason: "no unique root directory inode".into(),
         })?;
+        // Slab hints (spec §5.11): advisory placement metadata; an
+        // unhinted or unparseable trailer leaves this None.
+        let slab_hints = crate::verify::slab_hints_from_manifest(manifest)
+            .ok()
+            .flatten();
         Ok(Self {
             blob,
             root_inode_number,
             store,
+            slab_hints,
         })
+    }
+
+    /// The manifest's slab-hints section (spec §5.11), when present:
+    /// per-slab storage class / role / expected length / placement
+    /// note for tiered-read orchestration. `None` for unhinted images.
+    #[must_use]
+    pub const fn slab_hints(&self) -> Option<&crate::slab_hints::SlabHints> {
+        self.slab_hints.as_ref()
     }
 
     /// Resolve a slash-separated path (leading `/` optional) to a

@@ -37,15 +37,24 @@ pub struct ManifestReport {
     pub extra_bytes_remaining: usize,
 }
 
-/// Recompute a manifest's `ManifestRoot` from its raw bytes, exactly
-/// as the writer computed it: every required section's bytes are
-/// re-hashed, EC/DMS sections when their flags are present, and the
-/// delta-linkage trailer when the whole optional trailer is explained.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] for any malformed required section.
-pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
+/// Required-section positions and parsed values from one walk of a
+/// manifest, shared by [`manifest_root`] and [`slab_hints_from_manifest`].
+struct ManifestWalk {
+    header_range: (usize, usize),
+    flags_range: (usize, usize),
+    flags: crate::feature_flags::FeatureFlags,
+    meta_ref_range: (usize, usize),
+    metadata_reference: crate::metadata_reference::MetadataReference,
+    slab_index_range: (usize, usize),
+    slab_index: crate::slab_index::SlabIndex,
+    ec_range: (usize, usize),
+    has_ec: bool,
+    dms_range: (usize, usize),
+    has_dms: bool,
+    history_range: (usize, usize),
+}
+
+fn walk_required_sections(buffer: &[u8]) -> Result<ManifestWalk, CoreError> {
     let mut cursor = ManifestCursor::new(buffer);
 
     let header_start = cursor.position();
@@ -61,7 +70,7 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
     let meta_ref_end = cursor.position();
 
     let slab_index_start = cursor.position();
-    parse_slab_index(&mut cursor)?;
+    let slab_index = parse_slab_index(&mut cursor)?;
     let slab_index_end = cursor.position();
 
     let has_ec = flags.is_required(0x0001) || flags.get(0x0001).is_some();
@@ -82,13 +91,80 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
     parse_history(&mut cursor)?;
     let history_end = cursor.position();
 
+    Ok(ManifestWalk {
+        header_range: (header_start, header_end),
+        flags_range: (flags_start, flags_end),
+        flags,
+        meta_ref_range: (meta_ref_start, meta_ref_end),
+        metadata_reference,
+        slab_index_range: (slab_index_start, slab_index_end),
+        slab_index,
+        ec_range: (ec_params_start, ec_params_end),
+        has_ec,
+        dms_range: (dms_policy_start, dms_policy_end),
+        has_dms,
+        history_range: (history_start, history_end),
+    })
+}
+
+/// Try to parse a slab-hints section at `offset` whose every
+/// `slab_id` resolves in `slab_index`. Returns the parsed hints and
+/// the offset just past the section. The cross-check is the
+/// disambiguator: both slab hints and delta linkage start with a
+/// version byte, and the laxer trailer probes can misparse either as
+/// the other, but fabricated slab ids that exist in the index are
+/// cryptographically excluded.
+fn probe_hints_strict(
+    buffer: &[u8],
+    offset: usize,
+    slab_index: &crate::slab_index::SlabIndex,
+) -> Option<(crate::slab_hints::SlabHints, usize)> {
+    if offset >= buffer.len() {
+        return None;
+    }
+    let mut probe = ManifestCursor::new(&buffer[offset..]);
+    let hints = crate::slab_hints::parse_slab_hints(&mut probe).ok()?;
+    if hints
+        .entries
+        .iter()
+        .any(|entry| slab_index.find(&entry.slab_id).is_none())
+    {
+        return None;
+    }
+    let end = offset + probe.position();
+    Some((hints, end))
+}
+
+/// Recompute a manifest's `ManifestRoot` from its raw bytes, exactly
+/// as the writer computed it: every required section's bytes are
+/// re-hashed, EC/DMS sections when their flags are present, and the
+/// delta-linkage trailer when the whole optional trailer is explained.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] for any malformed required section.
+pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
+    let walk = walk_required_sections(buffer)?;
+    let history_end = walk.history_range.1;
+
     // Optional trailer in writer order: profile descriptor →
-    // dictionary section → delta linkage. Only delta linkage has a
-    // Merkle slot. Each section is probed on a fresh cursor (a failed
-    // parse may leave a cursor advanced); when the chain dead-ends,
-    // retry delta anchored at the tail — the writer emits it last and
-    // at a fixed 37 bytes.
+    // dictionary section → slab hints → delta linkage. Only delta
+    // linkage has a Merkle slot; slab hints are placement advice and
+    // are skipped here (spec §5.11 — two manifests differing only in
+    // hints share the same root). Each optional section is probed on
+    // a fresh cursor (a failed parse may leave a cursor advanced);
+    // when the chain dead-ends, retry delta anchored at the tail —
+    // the writer emits it last and at a fixed 37 bytes.
+    //
+    // The hints probe runs FIRST and is strict (every slab_id must
+    // exist in the slab index): the laxer profile/dictionary probes
+    // can misparse hints bytes and advance past them, while a strict
+    // probe can never advance over delta linkage — fabricated slab
+    // ids that exist in the index are cryptographically excluded.
     let mut offset = history_end;
+    if let Some((_, end)) = probe_hints_strict(buffer, offset, &walk.slab_index) {
+        offset = end;
+    }
     if offset < buffer.len() {
         let mut probe = ManifestCursor::new(&buffer[offset..]);
         if crate::profile_descriptor::parse_profile_descriptor(&mut probe).is_ok() {
@@ -100,6 +176,10 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
         if crate::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
             offset += probe.position();
         }
+    }
+    // A hints section following a real profile/dictionary trailer.
+    if let Some((_, end)) = probe_hints_strict(buffer, offset, &walk.slab_index) {
+        offset = end;
     }
     let mut delta_start = None;
     if offset < buffer.len() {
@@ -130,30 +210,76 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
     };
 
     let root = compute_merkle_root(&SectionHashes {
-        metadata: metadata_reference.metadata_hash,
-        format_header: hash_section(&buffer[header_start..header_end]),
-        feature_flags: hash_section(&buffer[flags_start..flags_end]),
-        metadata_reference: hash_section(&buffer[meta_ref_start..meta_ref_end]),
-        slab_index: hash_section(&buffer[slab_index_start..slab_index_end]),
+        metadata: walk.metadata_reference.metadata_hash,
+        format_header: hash_section(&buffer[walk.header_range.0..walk.header_range.1]),
+        feature_flags: hash_section(&buffer[walk.flags_range.0..walk.flags_range.1]),
+        metadata_reference: hash_section(&buffer[walk.meta_ref_range.0..walk.meta_ref_range.1]),
+        slab_index: hash_section(&buffer[walk.slab_index_range.0..walk.slab_index_range.1]),
         crypto_params: hash_empty_section(),
-        ec_params: if has_ec {
-            hash_section(&buffer[ec_params_start..ec_params_end])
+        ec_params: if walk.has_ec {
+            hash_section(&buffer[walk.ec_range.0..walk.ec_range.1])
         } else {
             hash_empty_section()
         },
-        dms_policy: if has_dms {
-            hash_section(&buffer[dms_policy_start..dms_policy_end])
+        dms_policy: if walk.has_dms {
+            hash_section(&buffer[walk.dms_range.0..walk.dms_range.1])
         } else {
             hash_empty_section()
         },
         delta_linkage: delta_linkage_hash,
-        history: hash_section(&buffer[history_start..history_end]),
+        history: hash_section(&buffer[walk.history_range.0..walk.history_range.1]),
     });
 
     Ok(ManifestReport {
         root,
         extra_bytes_remaining,
     })
+}
+
+/// Extract the slab-hints section from a manifest, if present.
+///
+/// The hints probe is strict — every parsed hint's `slab_id` must
+/// exist in the manifest's slab index — which both rules out spurious
+/// parses of other trailer sections and keeps the laxer
+/// profile/dictionary probes from eating the hints bytes (the hints
+/// are tried BEFORE those probes, then again after them, so either
+/// emission arrangement is found). Hints for delta-reachable base
+/// slabs (layers re-emitting base hints) are validated product-side
+/// against the resolved slab set — this helper sees only the local
+/// index, so a layer carrying ONLY base hints returns `None` here;
+/// callers resolving through an overlay chain should prefer walking
+/// the chain. Returns `None` when the section is absent.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] for any malformed required section.
+pub fn slab_hints_from_manifest(
+    buffer: &[u8],
+) -> Result<Option<crate::slab_hints::SlabHints>, CoreError> {
+    let walk = walk_required_sections(buffer)?;
+    let mut offset = walk.history_range.1;
+    // Hints first: the lax profile/dictionary probes can misparse and
+    // advance past the hints section, so the strict probe runs before
+    // them.
+    if let Some((hints, end)) = probe_hints_strict(buffer, offset, &walk.slab_index) {
+        return Ok(Some(hints));
+    }
+    if offset < buffer.len() {
+        let mut probe = ManifestCursor::new(&buffer[offset..]);
+        if crate::profile_descriptor::parse_profile_descriptor(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    if offset < buffer.len() {
+        let mut probe = ManifestCursor::new(&buffer[offset..]);
+        if crate::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    if let Some((hints, _)) = probe_hints_strict(buffer, offset, &walk.slab_index) {
+        return Ok(Some(hints));
+    }
+    Ok(None)
 }
 
 /// Outcome of a content verification pass.
@@ -447,5 +573,115 @@ mod tests {
         }
         assert_eq!(sample_plan(1, 1_000, 20), sample_plan(1, 1_000, 20));
         assert_ne!(sample_plan(1, 1_000, 20), sample_plan(2, 1_000, 20));
+    }
+
+    /// Write with a hints classifier: every slab whose ordinal is odd
+    /// is declared cold + parity-role (an unlikely but legal mix that
+    /// exercises both advisory fields); even ordinals stay unhinted.
+    fn fixture_hinted(name: &str) -> Fixture {
+        let dir = workdir(name);
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).expect("tree");
+        for (i, len) in [50_000usize, 80_000, 40_000].iter().enumerate() {
+            let data: Vec<u8> = (0..*len).map(|k| ((k * 7 + i * 31) % 251) as u8).collect();
+            std::fs::write(tree.join(format!("f{i}.bin")), data).expect("file");
+        }
+        let mut config = limnifs_write::WriteConfig::default_v0_1();
+        // NB: the closure crosses the limnifs-write boundary, so it
+        // must construct the LIB's `SlabHintEntry` — via
+        // limnifs-write's own constructor and constants (a unit-test
+        // binary cannot name its own lib as an extern crate).
+        config.slab_hints = Some(limnifs_write::slab_hints::SlabHintClassifier(
+            std::sync::Arc::new(|slab_id: &limnifs_format::SlabId, len: u64| {
+                use limnifs_write::slab_hints::{hint_entry, STORAGE_CLASS_COLD};
+                let mut entry =
+                    hint_entry(slab_id, len, STORAGE_CLASS_COLD, "glacier-deep:us-west-2");
+                entry.role = limnifs_write::slab_hints::ROLE_PARITY;
+                Some(entry)
+            }),
+        ));
+        let artifact = limnifs_write::write_directory_with_config(&tree, &config).expect("write");
+        let manifest = dir.join("image.lim");
+        std::fs::write(&manifest, &artifact.bytes).expect("manifest");
+        for slab in &artifact.slabs {
+            let fname = slab.locator.rsplit(['/', ':']).next().expect("name");
+            std::fs::write(dir.join(fname), &slab.bytes).expect("slab");
+        }
+        Fixture {
+            dir,
+            manifest,
+            artifact,
+        }
+    }
+
+    #[test]
+    fn hinted_image_root_matches_writer_and_reader_exposes_hints() {
+        let f = fixture_hinted("hinted-root");
+        let bytes = std::fs::read(&f.manifest).expect("read");
+
+        // Root parity holds exactly as for unhinted images: hints are
+        // placement advice with no Merkle slot, and a v1 reader's
+        // tail-anchored delta probe reproduces the writer's root.
+        let report = manifest_root(&bytes).expect("root");
+        assert_eq!(report.root, f.artifact.merkle_root);
+        assert_eq!(report.extra_bytes_remaining, 0);
+
+        // The library helper returns the parsed hints, cross-checked
+        // against the slab index.
+        let hints = slab_hints_from_manifest(&bytes)
+            .expect("walk")
+            .expect("hints present");
+        assert_eq!(hints.len(), f.artifact.slabs.len());
+        for entry in &hints.entries {
+            assert_eq!(entry.storage_class, crate::slab_hints::STORAGE_CLASS_COLD);
+            assert_eq!(entry.role, crate::slab_hints::ROLE_PARITY);
+            assert!(entry.is_restore_required());
+        }
+
+        // ImageReader opens hinted images and exposes the section.
+        let reader = crate::read::ImageReader::open(&f.manifest, Default::default()).expect("open");
+        let reader_hints = reader.slab_hints().expect("reader hints");
+        assert_eq!(reader_hints, &hints);
+    }
+
+    #[test]
+    fn read_range_and_storage_class_over_mmap_store() {
+        let f = fixture_hinted("hinted-range");
+        let (_, _, index) = parse(&f);
+        let mut store = SlabStore::load_mmap(&f.manifest, &index).expect("store");
+        store.set_hints(
+            slab_hints_from_manifest(&std::fs::read(&f.manifest).expect("read"))
+                .expect("walk")
+                .expect("hints"),
+        );
+
+        for slab in &f.artifact.slabs {
+            // Exact window mid-slab.
+            let bytes = &slab.bytes;
+            let mid = bytes.len() / 3;
+            let win = store
+                .read_range(&slab.id, mid as u64, 100)
+                .expect("supported")
+                .expect("read");
+            assert_eq!(win, &bytes[mid..mid + 100]);
+            // Overrun clamps to the slab end.
+            let tail = store
+                .read_range(&slab.id, (bytes.len() - 10) as u64, 1_000)
+                .expect("supported")
+                .expect("read");
+            assert_eq!(tail, &bytes[bytes.len() - 10..]);
+            // Past the end is empty.
+            let empty = store
+                .read_range(&slab.id, bytes.len() as u64 + 5, 10)
+                .expect("supported")
+                .expect("read");
+            assert!(empty.is_empty());
+
+            // storage_class resolves from the hints.
+            assert_eq!(
+                store.storage_class(&slab.id),
+                Some(crate::slab_hints::STORAGE_CLASS_COLD)
+            );
+        }
     }
 }

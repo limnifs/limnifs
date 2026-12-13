@@ -72,6 +72,33 @@ pub trait SlabSource: Send + Sync {
     /// Number of unique drops indexed across all slabs.
     #[must_use]
     fn drop_count(&self) -> usize;
+
+    /// Raw slab bytes `[off, off + len)` of the slab container named
+    /// by `slab_id` — the range-read surface for slow or archival
+    /// sources (HTTP Range, S3 GetObject with Range, restored
+    /// Glacier objects). Sources that cannot address slabs by id
+    /// return `None` (the capability is absent, not an error);
+    /// `off` past the slab end yields an empty `Vec`; the window is
+    /// clamped to the slab's end.
+    ///
+    /// The default returns `None` (no slab-keyed addressing).
+    fn read_range(
+        &self,
+        slab_id: &limnifs_format::SlabId,
+        off: u64,
+        len: usize,
+    ) -> Option<Result<Vec<u8>, CoreError>> {
+        let _ = (slab_id, off, len);
+        None
+    }
+
+    /// The slab-hints storage class (`slab_hints` module constants)
+    /// for `slab_id`, when the source knows the manifest's hints.
+    /// `None` = unhinted or unknown (treat as hot/local).
+    fn storage_class(&self, slab_id: &limnifs_format::SlabId) -> Option<u8> {
+        let _ = slab_id;
+        None
+    }
 }
 
 /// Synchronous mmap-backed slab source. Wraps a [`SlabStore`] and
