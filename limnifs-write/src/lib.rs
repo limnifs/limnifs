@@ -96,21 +96,27 @@ const SLAB_HEADER_LEN: usize = 56;
 pub const METADATA_EXTERNALIZE_THRESHOLD: usize =
     limnifs_core::metadata_reference::DEFAULT_INLINE_METADATA_MAX_BYTES as usize - 24 * 1024;
 
-/// Metadata-blob size above which the writer steps Brotli quality
-/// down to `METADATA_LARGE_BLOB_QUALITY`. Below this, q5's cost is
-/// negligible; above it, q5 starts to dominate create time on big
-/// inode trees (e.g. the 50 K-file tiny-files dataset).
-pub const METADATA_LARGE_BLOB_THRESHOLD: usize = 256 * 1024;
+/// Input size above which the whole-file Brotli baseline steps down
+/// to [`WHOLE_FILE_BASELINE_MAX_QUALITY`]. Brotli q10/q11 run the
+/// zopfli HQ parser, whose cost is superlinear on match-dense input: a
+/// 21 MiB synthetic CSV ran for 20+ minutes under `max-ratio`. The
+/// baseline is only a comparison floor for the specialized codec, so a
+/// bounded pass loses no codec selection. Size-based, never
+/// wall-clock-based — images stay byte-reproducible.
+pub const WHOLE_FILE_BASELINE_STEPDOWN_SIZE: usize = 8 * 1024 * 1024;
 
-/// Brotli quality for small metadata blobs (≤ `METADATA_LARGE_BLOB_THRESHOLD`).
-/// Best ratio; cost is in the noise on small inputs.
-pub const METADATA_SMALL_BLOB_QUALITY: i32 = 5;
+/// Brotli quality cap for the whole-file baseline above the stepdown
+/// size (q10 and q11 are the zopfli tiers).
+pub const WHOLE_FILE_BASELINE_MAX_QUALITY: u8 = 9;
 
-/// Brotli quality for large metadata blobs. q2 is much faster than q5
-/// on multi-MiB inputs; ratio on highly compressible inode data is
-/// within 5–10% of q5 (often identical) because metadata is dominated
-/// by long runs of repeated patterns.
-pub const METADATA_LARGE_BLOB_QUALITY: i32 = 2;
+/// Brotli quality for the whole-file baseline at `data_len` bytes.
+fn whole_file_baseline_quality(quality: u8, data_len: usize) -> u8 {
+    if data_len > WHOLE_FILE_BASELINE_STEPDOWN_SIZE {
+        quality.min(WHOLE_FILE_BASELINE_MAX_QUALITY)
+    } else {
+        quality
+    }
+}
 
 /// One slab produced by the writer. The slab ordinal in `id` matches
 /// the slab's position in `WriteArtifact::slabs`.
@@ -820,6 +826,7 @@ fn write_directory_body(ctx: &mut WriteContext, config: &WriteConfig) -> Result<
     ctx.metadata_codec = config
         .metadata_codec_id()
         .unwrap_or(limnifs_core::codec::CODEC_BROTLI);
+    ctx.metadata_tunables = config.metadata_tunables();
 
     ctx.chunker = chunker_from_config(config)?;
 
@@ -936,6 +943,7 @@ fn write_directory_streaming(
     ctx.metadata_codec = config
         .metadata_codec_id()
         .unwrap_or(limnifs_core::codec::CODEC_BROTLI);
+    ctx.metadata_tunables = config.metadata_tunables();
     ctx.metadata_policy = MetadataPolicy::resolve(config)?;
 
     ctx.chunker = chunker_from_config(config)?;
@@ -1184,11 +1192,13 @@ fn process_whole_file_drop(
     // registry converts panics to Err), fall back to ZSTD, then to
     // STORE. A broken encoder must degrade the drop's ratio, never
     // the write itself.
+    let mut baseline_tunables = tunables.clone();
+    baseline_tunables.quality = whole_file_baseline_quality(tunables.quality, data.len());
     let (mut best_codec, mut best_compressed): (u8, std::sync::Arc<[u8]>) =
         match limnifs_core::codec::compress_with_tunables(
             limnifs_core::codec::CODEC_BROTLI,
             data,
-            tunables,
+            &baseline_tunables,
         ) {
             Ok(c) => (limnifs_core::codec::CODEC_BROTLI, c.into()),
             Err(_) => match limnifs_core::codec::compress_with_tunables(
@@ -2124,6 +2134,11 @@ struct WriteContext {
     /// Metadata blob codec (defaults to Brotli; can be overridden via
     /// `WriteConfig::defaults::metadata_codec`). Used by `assemble`.
     metadata_codec: u8,
+    /// Tunables for the metadata blob: the profile's declared
+    /// `WriteConfig::defaults::metadata_quality` drives whichever
+    /// codec compresses it (`WriteConfig::metadata_tunables`). Honored
+    /// as declared — the profile picks the speed/ratio point.
+    metadata_tunables: limnifs_core::codec::CodecTunables,
     /// Whether categorizers were disabled by the profile.
     categorizers_disabled: bool,
     /// Whether this is a RW image.
@@ -2233,6 +2248,7 @@ impl WriteContext {
             base_dictionaries: None,
             profile_name: None,
             metadata_codec: limnifs_core::codec::CODEC_BROTLI,
+            metadata_tunables: limnifs_core::codec::CodecTunables::default(),
             categorizers_disabled: false,
             rw_mode: false,
             auto_turnover: false,
@@ -2831,29 +2847,22 @@ impl WriteContext {
         }
 
         Self::trace_phase("metadata_encode", t);
-        // Compress the metadata blob. Metadata is highly compressible
+        // Compress the metadata blob at the profile's declared
+        // `metadata_quality`. Metadata is highly compressible
         // (sequential inode numbers, repeated modes, natural-language
-        // file names) — even low Brotli quality yields 4–8× on source
-        // trees. Pick quality by size: small blobs cost nothing to
-        // compress at q5; large blobs (e.g. 50 K-inode trees) would
-        // dominate create time at q5, so step down to q2.
+        // file names); a ratio profile asks for q11 and gets it, a
+        // speed profile asks for q1 and gets it.
         let uncompressed_len =
             u32::try_from(metadata_blob.len()).expect("metadata blob length fits u32");
         let t = std::time::Instant::now();
         let metadata_hash = hash_section(&metadata_blob);
         let metadata_codec = self.metadata_codec;
-        let metadata_quality = if metadata_blob.len() > METADATA_LARGE_BLOB_THRESHOLD {
-            METADATA_LARGE_BLOB_QUALITY
-        } else {
-            METADATA_SMALL_BLOB_QUALITY
-        };
-        let compressed_blob = if metadata_codec == limnifs_core::codec::CODEC_BROTLI {
-            limnifs_core::codec::compress_brotli_with_quality(&metadata_blob, metadata_quality)
-                .unwrap_or_else(|_| metadata_blob.clone())
-        } else {
-            limnifs_core::codec::compress(metadata_codec, &metadata_blob)
-                .unwrap_or_else(|_| metadata_blob.clone())
-        };
+        let compressed_blob = limnifs_core::codec::compress_with_tunables(
+            metadata_codec,
+            &metadata_blob,
+            &self.metadata_tunables,
+        )
+        .unwrap_or_else(|_| metadata_blob.clone());
         Self::trace_phase("metadata_compress", t);
         let (on_wire_codec, on_wire_blob) = if compressed_blob.len() < metadata_blob.len() {
             (metadata_codec, compressed_blob)
@@ -3975,6 +3984,75 @@ mod tests {
             order,
             vec![0, 1],
             "dictionary section must be class-id ordered regardless of map iteration order"
+        );
+    }
+
+    #[test]
+    fn whole_file_baseline_quality_steps_down_only_above_the_cap() {
+        // At or below the stepdown the profile's quality is used as-is.
+        assert_eq!(
+            whole_file_baseline_quality(11, WHOLE_FILE_BASELINE_STEPDOWN_SIZE),
+            11
+        );
+        // Above it, q10/q11 (the zopfli tiers) cap at 9.
+        assert_eq!(
+            whole_file_baseline_quality(11, WHOLE_FILE_BASELINE_STEPDOWN_SIZE + 1),
+            WHOLE_FILE_BASELINE_MAX_QUALITY
+        );
+        // Anything already at or under the cap passes through.
+        assert_eq!(whole_file_baseline_quality(7, usize::MAX), 7);
+    }
+
+    #[test]
+    fn metadata_quality_drives_the_metadata_tunables() {
+        // The declared quality must reach the metadata encoder mapped
+        // straight through — never size-stepped. Output sizes may
+        // differ either way (encoder framing can cost a few bytes at
+        // high quality on small blobs), so the assertions are on the
+        // tunables mapping and on the encoder actually being fed the
+        // declared quality.
+        let mut cfg = crate::config::profile::balanced();
+        cfg.defaults.metadata_quality = 1;
+        let low = cfg.metadata_tunables();
+        let mut cfg = crate::config::profile::balanced();
+        cfg.defaults.metadata_quality = 11;
+        let high = cfg.metadata_tunables();
+
+        assert_eq!(low.quality, 1, "declared quality must flow to brotli");
+        assert_eq!(low.zstd_quality, 1, "declared quality must flow to zstd");
+        assert_eq!(high.quality, 11);
+        assert_eq!(high.zstd_quality, 11);
+        assert_eq!(high.xz_level, 9, "xz preset caps at 9");
+
+        // The knob must change the encoder input, not just the struct.
+        // Inode-table-shaped data: varied names and wide-ranging
+        // numeric fields, so parser tiers actually disagree.
+        let mut blob = Vec::new();
+        for i in 0..4000u32 {
+            blob.extend_from_slice(
+                format!(
+                    "entry-name-{i:05}.txt {} {}\n",
+                    i.wrapping_mul(2654435761) >> 13,
+                    i % 9973
+                )
+                .as_bytes(),
+            );
+        }
+        let z_low = limnifs_core::codec::compress_with_tunables(
+            limnifs_core::codec::CODEC_ZSTD,
+            &blob,
+            &low,
+        )
+        .expect("zstd level 1");
+        let z_high = limnifs_core::codec::compress_with_tunables(
+            limnifs_core::codec::CODEC_ZSTD,
+            &blob,
+            &high,
+        )
+        .expect("zstd level 11");
+        assert_ne!(
+            z_low, z_high,
+            "zstd metadata quality must reach the encoder"
         );
     }
 }

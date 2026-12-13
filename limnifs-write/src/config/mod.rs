@@ -828,6 +828,18 @@ impl WriteConfig {
         }
     }
 
+    /// Codec tunables for the metadata blob: the profile's declared
+    /// `defaults.metadata_quality` drives whichever codec compresses
+    /// it — Brotli quality, ZSTD level, XZ preset (capped at 9).
+    pub fn metadata_tunables(&self) -> limnifs_core::codec::CodecTunables {
+        let quality = self.defaults.metadata_quality;
+        let mut tunables = self.to_core_tunables();
+        tunables.quality = quality;
+        tunables.zstd_quality = quality;
+        tunables.xz_level = quality.min(9);
+        tunables
+    }
+
     /// Resolve the default metadata codec id.
     /// # Errors
     /// Returns [`ConfigError`] if the codec name is unknown.
