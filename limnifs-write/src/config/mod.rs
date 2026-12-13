@@ -940,6 +940,7 @@ mod tests {
         assert!(!config.normalize_metadata);
         for name in [
             "max-ratio",
+            "max-ratio-fast",
             "max-speed",
             "balanced",
             "competitive",

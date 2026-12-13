@@ -167,6 +167,58 @@ pub fn train_zstd_with_trainer(
     })
 }
 
+/// Train a ZSTD dictionary with **held-out 80/20 validation** (#283).
+///
+/// The classic dictionary-trainer trap is fitting a tiny dictionary
+/// (200–300 B) that scores well on the exact samples it trained on but
+/// fails to generalize to unseen drops — wasting both training time and
+/// a full-corpus second compression pass. Splitting `samples`
+/// deterministically (every 5th sample → 20% holdout, 80% train) and
+/// gating on positive net savings on the held-out set rejects overfit
+/// dictionaries up front before touching the rest of the image.
+#[must_use]
+pub fn train_zstd_validated(
+    id: u8,
+    samples: &[&[u8]],
+    target_size: usize,
+    trainer: TrainerKind,
+) -> Option<TrainedDictionary> {
+    if samples.len() < 10 || target_size == 0 {
+        return None;
+    }
+    let mut train: Vec<&[u8]> = Vec::with_capacity(samples.len());
+    let mut holdout: Vec<&[u8]> = Vec::with_capacity(samples.len() / 5 + 1);
+    for (idx, &sample) in samples.iter().enumerate() {
+        if idx % 5 == 0 {
+            holdout.push(sample);
+        } else {
+            train.push(sample);
+        }
+    }
+    let dict = train_zstd_with_trainer(id, &train, target_size, trainer)?;
+    // Validate on the held-out 20%: sum plain ZSTD vs dict-aided ZSTD
+    // bytes across holdout drops. Require projected full-sample savings
+    // to exceed the dictionary's own wire overhead (11-byte header +
+    // content) so overfit or negligible dictionaries are dropped early.
+    let mut plain_bytes: u64 = 0;
+    let mut dict_bytes: u64 = 0;
+    for &sample in &holdout {
+        let plain = limnifs_core::codec::compress(limnifs_core::codec::CODEC_ZSTD, sample)
+            .map_or(sample.len(), |v| v.len());
+        let with_dict = dict.compress(sample).map_or(plain, |v| v.len());
+        plain_bytes += plain as u64;
+        dict_bytes += with_dict.min(plain) as u64;
+    }
+    let holdout_saved = plain_bytes.saturating_sub(dict_bytes);
+    // Scale 20% holdout savings by 5× to compare against dict overhead.
+    let projected_saved = holdout_saved.saturating_mul(5);
+    let dict_overhead = (dict.content.len() + 16) as u64;
+    if projected_saved <= dict_overhead {
+        return None;
+    }
+    Some(dict)
+}
+
 /// Allocate dictionary ids 0x00..=0xFE for a set of trained dicts.
 /// The 0xFF slot is reserved as `NO_DICT` sentinel.
 ///
@@ -234,6 +286,52 @@ mod tests {
             .decompress(&compressed, plaintext.len() as u32)
             .expect("decompress");
         assert_eq!(recovered.as_slice(), &plaintext[..]);
+    }
+
+    #[test]
+    fn validated_trainer_rejects_incompressible_and_tiny_corpora() {
+        // Fewer than 10 samples -> rejected immediately (cannot split 80/20).
+        let tiny = synthetic_text_samples(5);
+        let tiny_refs: Vec<&[u8]> = tiny.iter().map(Vec::as_slice).collect();
+        assert!(train_zstd_validated(0, &tiny_refs, 4096, TrainerKind::Frequency).is_none());
+
+        // High-entropy random samples -> dictionary cannot beat plain
+        // ZSTD on held-out 20%, so validated trainer rejects it early.
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let random_samples: Vec<Vec<u8>> = (0..40)
+            .map(|_| {
+                (0..256)
+                    .map(|_| {
+                        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        (x >> 56) as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        let rand_refs: Vec<&[u8]> = random_samples.iter().map(Vec::as_slice).collect();
+        assert!(
+            train_zstd_validated(0, &rand_refs, 4096, TrainerKind::Frequency).is_none(),
+            "held-out validation must reject overfit/non-beneficial dictionaries"
+        );
+    }
+
+    #[test]
+    fn validated_trainer_accepts_homogeneous_json_records() {
+        let records: Vec<Vec<u8>> = (0..120)
+            .map(|i| {
+                format!(
+                    r#"{{"service":"limnifs-vault-daemon","region":"us-west-2","storage_class":"glacier-deep","event_type":"snapshot_committed","seq":{i},"host":"macbook-pro-{m}"}}"#,
+                    m = i % 7
+                )
+                .into_bytes()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let dict = train_zstd_validated(0, &refs, 1024, TrainerKind::Frequency);
+        assert!(
+            dict.is_some(),
+            "homogeneous JSON records must pass 80/20 held-out validation"
+        );
     }
 
     #[test]
