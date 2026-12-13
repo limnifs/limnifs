@@ -351,19 +351,31 @@ enum Command {
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
-    /// Verify a `.lim` image's Ed25519 signature against a trusted
-    /// public key.
-    ///
-    /// Recomputes the image's `ManifestRoot`, reads the `.limsig`
-    /// sidecar written by `limni limn --sign-key`, and checks the
-    /// signature with the GIVEN key (not the embedded one — the
-    /// trust anchor is yours). Offline; no network, no sigstore.
+    /// Verify a `.lim` image's signature — either Ed25519 keypair mode
+    /// (`--pubkey`) or offline Sigstore keyless bundle mode (`--bundle`
+    /// + `--fulcio-pubkey` + `--identity` + `--issuer`, with optional
+    /// `--rekor-pubkey`).
     VerifySig {
         /// Path to the `.lim` image.
         image: PathBuf,
-        /// Path to the trusted public key (SPKI PEM).
+        /// Path to the trusted Ed25519 public key (SPKI PEM) for keypair mode.
         #[arg(long)]
-        pubkey: PathBuf,
+        pubkey: Option<PathBuf>,
+        /// Path to a `.limbundle` keyless Sigstore bundle (#268).
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Trusted Fulcio-style CA Ed25519 public key (SPKI PEM) for `--bundle`.
+        #[arg(long)]
+        fulcio_pubkey: Option<PathBuf>,
+        /// Optional trusted Rekor log Ed25519 public key (SPKI PEM) for `--bundle`.
+        #[arg(long)]
+        rekor_pubkey: Option<PathBuf>,
+        /// Expected certificate subject identity for `--bundle`.
+        #[arg(long)]
+        identity: Option<String>,
+        /// Expected OIDC token issuer URL for `--bundle`.
+        #[arg(long)]
+        issuer: Option<String>,
     },
     /// Encrypt a file using XChaCha20-Poly1305.
     Seal {
@@ -561,7 +573,42 @@ fn run() -> Result<(), CliError> {
         Command::Benchmark => benchmark(),
         Command::Keygen => keygen(),
         Command::SignKeygen { out_dir } => sign_keygen_cmd(out_dir.as_deref()),
-        Command::VerifySig { image, pubkey } => verify_sig_cmd(&image, &pubkey),
+        Command::VerifySig {
+            image,
+            pubkey,
+            bundle,
+            fulcio_pubkey,
+            rekor_pubkey,
+            identity,
+            issuer,
+        } => {
+            if let Some(bundle_path) = bundle {
+                let fulcio = fulcio_pubkey.ok_or_else(|| CliError::Unsupported {
+                    reason: "--bundle requires --fulcio-pubkey".to_owned(),
+                })?;
+                let id = identity.ok_or_else(|| CliError::Unsupported {
+                    reason: "--bundle requires --identity".to_owned(),
+                })?;
+                let iss = issuer.ok_or_else(|| CliError::Unsupported {
+                    reason: "--bundle requires --issuer".to_owned(),
+                })?;
+                verify_bundle_cmd(
+                    &image,
+                    &bundle_path,
+                    &fulcio,
+                    rekor_pubkey.as_deref(),
+                    &id,
+                    &iss,
+                )
+            } else if let Some(pk) = pubkey {
+                verify_sig_cmd(&image, &pk)
+            } else {
+                Err(CliError::Unsupported {
+                    reason: "verify-sig requires either --pubkey <PEM> or --bundle <BUNDLE>"
+                        .to_owned(),
+                })
+            }
+        }
         Command::Seal { input, output, key } => seal_cmd(&input, &output, &key),
         Command::Open { input, output, key } => open_cmd(&input, &output, &key),
         Command::ShamirSplit {
@@ -1068,6 +1115,83 @@ fn verify_sig_cmd(image: &Path, pubkey: &Path) -> Result<(), CliError> {
     check_signature(image, pubkey)?;
     println!("signature OK: {}", image.display());
     println!("  verified against trusted key: {}", pubkey.display());
+    Ok(())
+}
+
+fn verify_bundle_cmd(
+    image: &Path,
+    bundle_path: &Path,
+    fulcio_pubkey: &Path,
+    rekor_pubkey: Option<&Path>,
+    expected_identity: &str,
+    expected_issuer: &str,
+) -> Result<(), CliError> {
+    let view = read_manifest(image)?;
+    let bundle_bytes = std::fs::read(bundle_path).map_err(|source| CliError::ReadFailed {
+        path: bundle_path.to_path_buf(),
+        source,
+    })?;
+    let bundle =
+        limnifs_core::sigstore::SigstoreBundle::deserialize(&bundle_bytes).map_err(|e| {
+            CliError::FormatFailed {
+                path: bundle_path.to_path_buf(),
+                source: CoreError::Corrupt {
+                    reason: e.to_string(),
+                },
+            }
+        })?;
+    let read_spki = |p: &Path| -> Result<[u8; 32], CliError> {
+        let pem = std::fs::read_to_string(p).map_err(|source| CliError::ReadFailed {
+            path: p.to_path_buf(),
+            source,
+        })?;
+        limnifs_core::signing::decode_public_spki_pem(&pem).map_err(|e| CliError::FormatFailed {
+            path: p.to_path_buf(),
+            source: CoreError::Corrupt {
+                reason: e.to_string(),
+            },
+        })
+    };
+    let fulcio_root_key = read_spki(fulcio_pubkey)?;
+    let rekor_log_key = match rekor_pubkey {
+        Some(p) => Some(read_spki(p)?),
+        None => None,
+    };
+    let trust = limnifs_core::sigstore::TrustRoot {
+        fulcio_root_key,
+        rekor_log_key,
+    };
+    let policy = limnifs_core::sigstore::VerificationPolicy {
+        expected_identity: expected_identity.to_owned(),
+        expected_issuer: expected_issuer.to_owned(),
+        require_rekor: rekor_pubkey.is_some(),
+    };
+    let verified = limnifs_core::sigstore::verify_bundle(
+        &bundle,
+        view.merkle_root.as_bytes(),
+        &trust,
+        &policy,
+    )
+    .map_err(|e| CliError::FormatFailed {
+        path: bundle_path.to_path_buf(),
+        source: CoreError::Corrupt {
+            reason: e.to_string(),
+        },
+    })?;
+    println!("keyless bundle OK: {}", image.display());
+    println!("  identity: {}", verified.identity);
+    println!("  issuer:   {}", verified.issuer);
+    println!(
+        "  rekor:    {}",
+        if verified.rekor_verified {
+            format!(
+                "verified (integrated_time={})",
+                verified.integrated_time.unwrap_or(0)
+            )
+        } else {
+            "not required (cert-only offline check)".to_owned()
+        }
+    );
     Ok(())
 }
 

@@ -6,11 +6,10 @@
 //! key, signs the manifest root, and the verifier checks with the
 //! corresponding public key. No network, no third party.
 //!
-//! Keyless Fulcio + Rekor mode (sigstore's signature workflow) is
-//! deferred to v2 — it requires OAuth, certificate transparency log
-//! embedding, and a bundled cert chain in the signature bundle. The
-//! signing API surface here is forward-compatible: the
-//! [`SignatureBundle`] struct carries fields for both modes.
+//! Keyless Fulcio + Rekor bundle verification lives in the sibling
+//! [`crate::sigstore`] module: short-lived CA-signed identity
+//! certificates plus RFC 6962 transparency-log Merkle inclusion proofs,
+//! verified completely offline against a pinned `TrustRoot`.
 //!
 //! ## What is signed
 //!
@@ -336,7 +335,7 @@ pub struct SignatureBundle {
 pub enum SignMode {
     /// Plain keypair signature. Offline-verifiable.
     Keypair,
-    /// Keyless Fulcio + Rekor bundle (v2 — not yet implemented).
+    /// Keyless Fulcio + Rekor bundle (see [`crate::sigstore`]).
     Keyless,
 }
 
