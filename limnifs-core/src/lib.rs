@@ -89,6 +89,7 @@ pub mod slab_index;
 pub mod slab_reader;
 pub mod slab_source;
 pub mod slab_store;
+pub mod verify;
 
 pub use cursor::ManifestCursor;
 pub use directory_node::{parse_directory_node, DirEntry, DirectoryNode, DIRECTORY_NODE_VERSION};
