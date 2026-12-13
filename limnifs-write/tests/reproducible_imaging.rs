@@ -14,10 +14,11 @@
 //!   canonicalizes permission bits (0o755 dirs / executables /
 //!   0o777 symlinks, 0o644 other files; type and exec bit preserved).
 //!
-//! Environment discipline: exactly one test function below touches
-//! `SOURCE_DATE_EPOCH`; every other test sets the config field
-//! explicitly, which takes precedence over the environment, so the
-//! tests cannot race each other inside this binary.
+//! Environment discipline: `SOURCE_DATE_EPOCH` is process-global and
+//! an unpack with the config field unset falls through to it, so the
+//! tests in this binary serialize on `env_guard()` — otherwise a
+//! sibling packing while the env test holds `not-a-number` fails with
+//! `InvalidSourceDateEpoch` (seen on the ubuntu-24.04-arm CI leg).
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,13 @@ const EPOCH_A: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
 const EPOCH_B: u64 = 1_717_200_000; // 2024-04-01T00:00:00Z
 const PIN: u64 = 1_700_000_000; // the recorded pin
 const PIN_NS: u64 = PIN * 1_000_000_000;
+
+/// Serializes every test in this binary: `SOURCE_DATE_EPOCH` is
+/// process-global, and an unpinned pack reads it.
+fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn make_workdir(name: &str) -> PathBuf {
     let nonce = std::time::SystemTime::now()
@@ -133,6 +141,7 @@ fn reproducible_config() -> WriteConfig {
 
 #[test]
 fn deterministic_mode_is_byte_identical_across_stagings() {
+    let _env = env_guard();
     let base = make_workdir("stagings");
     let tree_a = base.join("checkout-a");
     let tree_b = base.join("checkout-b");
@@ -182,6 +191,7 @@ fn deterministic_mode_is_byte_identical_across_stagings() {
 #[test]
 fn normalize_metadata_canonicalizes_identity() {
     use limnifs_core::inode::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+    let _env = env_guard();
 
     let base = make_workdir("canon");
     let tree = base.join("tree");
@@ -236,11 +246,10 @@ fn normalize_metadata_canonicalizes_identity() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// The only test in this binary that touches `SOURCE_DATE_EPOCH`;
-/// the others pin the config field explicitly (which wins over the
-/// environment), so nothing here races.
+/// The only test in this binary that mutates `SOURCE_DATE_EPOCH`.
 #[test]
 fn source_date_epoch_env_precedence_and_default_mode() {
+    let _env = env_guard();
     let base = make_workdir("env");
     let tree = base.join("tree");
     stage_tree(&tree, true);
@@ -342,6 +351,7 @@ fn source_date_epoch_ceiling_is_a_named_error_and_boundary_pins() {
     // far beyond any plausible SOURCE_DATE_EPOCH, but the boundary
     // must be honest, not saturated).
     const MAX_SECS: u64 = u64::MAX / 1_000_000_000;
+    let _env = env_guard();
     let base = make_workdir("ceiling");
     let tree = base.join("tree");
     stage_tree(&tree, true);
@@ -382,6 +392,7 @@ fn source_date_epoch_ceiling_is_a_named_error_and_boundary_pins() {
 /// layer entries recorded under the pin carry it, not host mtimes.
 #[test]
 fn write_layer_honors_source_date_epoch() {
+    let _env = env_guard();
     let base = make_workdir("layer");
     let base_dir = base.join("base");
     std::fs::create_dir_all(&base_dir).expect("base dir");
