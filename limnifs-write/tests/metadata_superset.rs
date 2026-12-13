@@ -7,9 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use limnifs_core::metadata_ext::{
-    assess_tree_fidelity, is_reserved_meta_xattr, ExtendedMetadata, Platform,
-};
+use limnifs_core::metadata_ext::{assess_tree_fidelity, ExtendedMetadata, Platform};
 use limnifs_core::read::{ImageReader, ReadConfig};
 use limnifs_core::vault::{adopt_manifest, VaultIndex};
 use limnifs_core::{
@@ -83,7 +81,10 @@ fn extended_metadata_captures_round_trips_and_survives_vault_adoption() {
             ext.birthtime_ns.is_some(),
             "macOS/Windows must record birthtime in limnifs.meta.birthtime"
         );
-        assert!(doc_inode.xattrs.iter().any(is_reserved_meta_xattr));
+        assert!(doc_inode
+            .xattrs
+            .iter()
+            .any(limnifs_core::metadata_ext::is_reserved_meta_xattr));
     }
 
     // Fidelity report on the current OS is lossless for captured
