@@ -30,6 +30,12 @@ pub struct WasmEntry {
     pub kind: &'static str,
 }
 
+/// Normalize a platform path to forward slashes (the JS/wasm convention
+/// — `path_map` keys carry the host separator, `\` on Windows).
+fn normalize_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 /// An in-memory `.lim` image reader exposed to JavaScript via
 /// `wasm-bindgen`.
 #[wasm_bindgen]
@@ -108,7 +114,7 @@ impl WasmImage {
         Ok(map
             .into_iter()
             .map(|(path, e)| WasmEntry {
-                path: path.to_string_lossy().into_owned(),
+                path: normalize_path(&path),
                 inode: e.inode_number,
                 mode: e.mode,
                 size: e.size,
@@ -166,7 +172,7 @@ impl WasmImage {
             .get(Path::new(trimmed))
             .ok_or_else(|| format!("path not found: {path}"))?;
         Ok(WasmEntry {
-            path: trimmed.to_owned(),
+            path: normalize_path(Path::new(trimmed)),
             inode: e.inode_number,
             mode: e.mode,
             size: e.size,
