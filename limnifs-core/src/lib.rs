@@ -86,6 +86,8 @@ pub mod seekable;
 pub mod shamir;
 #[cfg(feature = "signing")]
 pub mod signing;
+#[cfg(feature = "signing")]
+pub mod sigstore;
 pub mod slab;
 pub mod slab_cache;
 pub mod slab_hints;
