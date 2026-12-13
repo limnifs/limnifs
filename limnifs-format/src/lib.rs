@@ -131,7 +131,7 @@ impl fmt::Debug for DropId {
 ///
 /// Per §2.2: the ordinal ensures distinct slabs that hash to the same
 /// value within one image remain distinguishable. Total width is 40 bytes.
-#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SlabId {
     pub ordinal: u64,
     pub hash: [u8; BLAKE3_LEN],

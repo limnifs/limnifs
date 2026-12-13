@@ -162,6 +162,19 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
     // probe can never advance over delta linkage — fabricated slab
     // ids that exist in the index are cryptographically excluded.
     let mut offset = history_end;
+    let has_vault_ref = walk
+        .flags
+        .get(crate::vault::FEATURE_FLAG_VAULT_REF)
+        .is_some();
+    // Flag-gated VaultRef (spec §5.12): exact 65-byte section. Check
+    // BEFORE the lax profile/dictionary probes when it accounts for
+    // the entire remaining tail so those probes cannot eat into it.
+    if has_vault_ref && buffer.len().saturating_sub(offset) == crate::vault::VAULT_REF_SECTION_LEN {
+        let mut probe = ManifestCursor::new(&buffer[offset..]);
+        if crate::vault::parse_vault_ref(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
     if let Some((_, end)) = probe_hints_strict(buffer, offset, &walk.slab_index) {
         offset = end;
     }
@@ -181,6 +194,13 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
     if let Some((_, end)) = probe_hints_strict(buffer, offset, &walk.slab_index) {
         offset = end;
     }
+    // VaultRef following profile/dictionary/hints in a thin manifest.
+    if has_vault_ref && offset < buffer.len() {
+        let mut probe = ManifestCursor::new(&buffer[offset..]);
+        if crate::vault::parse_vault_ref(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
     let mut delta_start = None;
     if offset < buffer.len() {
         let mut probe = ManifestCursor::new(&buffer[offset..]);
@@ -190,7 +210,7 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
             delta_start = Some(offset);
         }
     }
-    if delta_start.is_none() && buffer.len() >= WRITER_DELTA_LINKAGE_LEN {
+    if delta_start.is_none() && offset < buffer.len() && buffer.len() >= WRITER_DELTA_LINKAGE_LEN {
         let tail = buffer.len() - WRITER_DELTA_LINKAGE_LEN;
         let mut probe = ManifestCursor::new(&buffer[tail..]);
         if crate::delta_linkage::parse_delta_linkage(&mut probe).is_ok()

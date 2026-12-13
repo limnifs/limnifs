@@ -407,6 +407,159 @@ impl BaseDropSet for std::collections::HashSet<[u8; 32]> {
     }
 }
 
+/// Bridge any [`limnifs_core::drop_registry::DropRegistry`] (a flat
+/// vault index, a `SlabStore`, etc.) into the writer's dedup skip
+/// path. Drops already present in the registry are emitted as
+/// `CODEC_REFERENCED` sentinels — never compressed or written again.
+pub struct RegistryDropSet(pub std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry>);
+
+impl BaseDropSet for RegistryDropSet {
+    fn base_contains(&self, drop_id: &[u8; 32]) -> bool {
+        self.0.contains(drop_id)
+    }
+}
+
+/// Outcome of committing one flat-vault snapshot via
+/// [`commit_vault_snapshot`].
+#[derive(Clone, Debug)]
+pub struct VaultSnapshot {
+    /// Thin manifest bytes (empty `slab_index`, flag `0x0004`,
+    /// `VaultRef` trailer).
+    pub thin_manifest: Vec<u8>,
+    pub merkle_root: ManifestRoot,
+    pub vault_ref: limnifs_core::vault::VaultRef,
+    /// Number of brand-new slabs written into the vault directory.
+    pub new_slabs: usize,
+    /// Number of brand-new drops registered in the vault index.
+    pub new_drops: usize,
+}
+
+/// Write a directory against a [`limnifs_core::drop_registry::DropRegistry`]:
+/// drops already resident in `registry` are skipped (never compressed
+/// or packed into new slabs). When `config.carry_forward` is true and
+/// `prev_manifest` is given, unchanged files are carried by stat tuple
+/// without reading a byte.
+///
+/// The returned `WriteArtifact` still has its fresh-slab list so
+/// callers that manage their own slab placement can inspect or upload
+/// the new slabs before calling [`limnifs_core::vault::rewrite_as_thin`].
+/// For local vaults, prefer [`commit_vault_snapshot`].
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem or manifest-parse failures.
+pub fn write_against_registry(
+    root: &Path,
+    registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry>,
+    prev_manifest: Option<(&[u8], &Path)>,
+    config: &WriteConfig,
+) -> Result<WriteArtifact, WriteError> {
+    let mut ctx = WriteContext::new();
+    ctx.chunker = chunker_from_config(config)?;
+    ctx.metadata_policy = MetadataPolicy::resolve(config)?;
+    ctx.categorizers_disabled = config.categorizers.is_empty();
+    ctx.rw_mode = matches!(config.mode, crate::config::ImageMode::ReadWrite(_));
+    ctx.auto_turnover = config.turnover_threshold > 0;
+    ctx.collect_dict_samples = config.dictionaries.enabled;
+    ctx.inline_threshold = config.defaults.inline_threshold as usize;
+    ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
+    ctx.emit_shared_inline = config.defaults.shared_inline;
+    ctx.slab_hints = config.slab_hints.clone();
+    ctx.base_drop_index = Some(std::sync::Arc::new(RegistryDropSet(registry)));
+    if config.carry_forward {
+        if let Some((prev_bytes, base_anchor)) = prev_manifest {
+            let carry = carry_index_from_manifest(prev_bytes, base_anchor)?;
+            ctx.carry_index = Some(std::sync::Arc::new(carry));
+        }
+    }
+
+    let root_inode_number = ctx.walk(root)?;
+    ctx.root_inode_number = root_inode_number;
+    write_directory_body(&mut ctx, config)?;
+    Ok(ctx.assemble())
+}
+
+/// One-call flat-vault snapshot commit: deduplicates against
+/// `vault.index` (zero-copy borrow via temporary move into `Arc`),
+/// optionally stat-carries from `prev_manifest`, writes only NEW
+/// slabs into `vault.dir()`, appends them to the WAL, and returns the
+/// thin manifest referencing the updated vault root.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem, WAL, or format errors.
+pub fn commit_vault_snapshot(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+) -> Result<VaultSnapshot, WriteError> {
+    let anchor = vault.dir().join(limnifs_core::vault::VAULT_INDEX_FILE);
+    // Temporarily move VaultIndex into an Arc (zero copy — never
+    // clones the drop HashMap) so parallel workers can query it.
+    let owned = std::mem::take(&mut vault.index);
+    let shared: std::sync::Arc<limnifs_core::vault::VaultIndex> = std::sync::Arc::new(owned);
+    let registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry> =
+        std::sync::Arc::clone(&shared) as _;
+    let write_res = write_against_registry(
+        root,
+        registry,
+        prev_manifest.map(|b| (b, anchor.as_path())),
+        config,
+    );
+    // Restore VaultIndex before propagating any error so the caller's
+    // VaultStore is never left empty.
+    vault.index = std::sync::Arc::try_unwrap(shared)
+        .ok()
+        .expect("all registry clones dropped after write_against_registry");
+    let artifact = write_res?;
+
+    let hints = limnifs_core::verify::slab_hints_from_manifest(&artifact.bytes)
+        .ok()
+        .flatten();
+    let mut new_slabs = 0usize;
+    let mut new_drops = 0usize;
+    for slab in &artifact.slabs {
+        let fname = slab.locator.rsplit(['/', ':']).next().unwrap_or("slab.bin");
+        let slab_path = vault.dir().join(fname);
+        if !slab_path.exists() {
+            std::fs::write(&slab_path, &slab.bytes)?;
+        }
+        let storage_class = hints.as_ref().and_then(|h| h.storage_class(&slab.id));
+        let record = limnifs_core::vault::VaultSlabRecord {
+            locators: vec![slab.locator.clone()],
+            storage_class,
+        };
+        let before = vault.index.slab_count();
+        new_drops += vault.register_slab(slab.id, record, &slab.drop_ids)?;
+        if vault.index.slab_count() > before {
+            new_slabs += 1;
+        }
+    }
+    if let Some(ref sidecar) = artifact.metadata_sidecar {
+        let fname = sidecar
+            .locator
+            .rsplit(['/', ':'])
+            .next()
+            .unwrap_or("metadata.bin");
+        let meta_path = vault.dir().join(fname);
+        if !meta_path.exists() {
+            std::fs::write(&meta_path, &sidecar.bytes)?;
+        }
+    }
+
+    let vault_ref = vault.index.vault_ref();
+    let (thin_manifest, merkle_root) =
+        limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &vault_ref).map_err(io_core)?;
+    Ok(VaultSnapshot {
+        thin_manifest,
+        merkle_root,
+        vault_ref,
+        new_slabs,
+        new_drops,
+    })
+}
+
 /// Bloom-fronted base index with exact, lazily-loaded fallback
 /// (`sparse-index` feature). Reads the `<image>.sparse` sidecar
 /// emitted by [`emit_sparse_sidecar`]; the base's slabs are only
@@ -526,14 +679,21 @@ fn load_base_carry_index(
     base_image: &Path,
 ) -> Result<std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>, WriteError> {
     let manifest_bytes = std::fs::read(base_image)?;
-    let mut cursor = ManifestCursor::new(&manifest_bytes);
+    carry_index_from_manifest(&manifest_bytes, base_image)
+}
+
+fn carry_index_from_manifest(
+    manifest_bytes: &[u8],
+    anchor: &Path,
+) -> Result<std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>, WriteError> {
+    let mut cursor = ManifestCursor::new(manifest_bytes);
     let _ = parse_manifest_header(&mut cursor).map_err(io_core)?;
     let _ = limnifs_core::parse_feature_flags_section(&mut cursor).map_err(io_core)?;
     let meta_ref = limnifs_core::parse_metadata_reference(&mut cursor).map_err(io_core)?;
     let blob_bytes: Vec<u8> = if let Some(inline) = meta_ref.inline_metadata.as_deref() {
         inline.to_vec()
     } else {
-        limnifs_core::read_external_metadata(&meta_ref, base_image).map_err(io_core)?
+        limnifs_core::read_external_metadata(&meta_ref, anchor).map_err(io_core)?
     };
     let mut blob_cursor = ManifestCursor::new(&blob_bytes);
     let blob = limnifs_core::parse_metadata_blob(&mut blob_cursor).map_err(io_core)?;
