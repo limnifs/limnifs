@@ -39,7 +39,8 @@ pub mod turnover;
 
 pub use config::{
     profile, CategorizerConfig, ChunkingConfig, CodecRegistry, CodecTunables, Defaults,
-    DictionaryConfig, EncryptionConfig, TournamentConfig, WriteConfig,
+    DictionaryConfig, DmsConfig, DmsShareConfig, EcConfig, EncryptionConfig, TournamentConfig,
+    WriteConfig,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -133,6 +134,15 @@ pub struct MetadataSidecar {
     pub locator: String,
 }
 
+/// Per-slab Reed-Solomon parity sidecar (`<slab>.ec`), present when
+/// `WriteConfig::ec` is enabled.
+#[derive(Clone, Debug)]
+pub struct EcParitySidecar {
+    pub slab_id: SlabId,
+    pub locator: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Result of writing a directory tree.
 #[derive(Clone, Debug)]
 pub struct WriteArtifact {
@@ -141,6 +151,10 @@ pub struct WriteArtifact {
     /// All slabs produced by the writer, in slab-ordinal order. Empty
     /// when the source tree had no files > [`INLINE_THRESHOLD`].
     pub slabs: Vec<SlabArtifact>,
+    /// Per-slab Reed-Solomon parity sidecars (empty unless
+    /// `WriteConfig::ec` is set). Callers write each sidecar to
+    /// `locator` next to the manifest file.
+    pub ec_parity: Vec<EcParitySidecar>,
     /// External metadata sidecar, present when the metadata blob
     /// exceeds [`METADATA_EXTERNALIZE_THRESHOLD`]. `None` means the
     /// metadata is inlined in the manifest.
@@ -363,6 +377,8 @@ pub fn write_layer(
     // re-emits the base's hint entries, so hints for delta-reachable
     // base slabs survive layering.
     ctx.slab_hints = config.slab_hints.clone();
+    ctx.ec = config.ec;
+    ctx.dms = config.dms.clone();
     let base_bytes = std::fs::read(base_image)?;
     ctx.base_slab_hints = limnifs_core::verify::slab_hints_from_manifest(&base_bytes)
         .map_err(io_core)?
@@ -465,6 +481,8 @@ pub fn write_against_registry(
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
     ctx.emit_shared_inline = config.defaults.shared_inline;
     ctx.slab_hints = config.slab_hints.clone();
+    ctx.ec = config.ec;
+    ctx.dms = config.dms.clone();
     ctx.base_drop_index = Some(std::sync::Arc::new(RegistryDropSet(registry)));
     if config.carry_forward {
         if let Some((prev_bytes, base_anchor)) = prev_manifest {
@@ -888,6 +906,8 @@ pub fn write_directory_with_config(
     ctx.auto_turnover = config.turnover_threshold > 0;
     ctx.collect_dict_samples = config.dictionaries.enabled;
     ctx.slab_hints = config.slab_hints.clone();
+    ctx.ec = config.ec;
+    ctx.dms = config.dms.clone();
 
     write_directory_streaming(&mut ctx, root, config)?;
     Ok(ctx.assemble())
@@ -2176,6 +2196,10 @@ struct WriteContext {
     /// Hints re-emitted from the base image during a layer write, so
     /// hints for delta-reachable base slabs survive layering.
     base_slab_hints: Vec<limnifs_core::SlabHintEntry>,
+    /// Per-slab Reed-Solomon erasure coding config (`WriteConfig::ec`).
+    ec: Option<crate::config::EcConfig>,
+    /// Shamir k-of-n DMS policy config (`WriteConfig::dms`).
+    dms: Option<crate::config::DmsConfig>,
 }
 
 impl WriteContext {
@@ -2216,6 +2240,8 @@ impl WriteContext {
             carry_index: None,
             slab_hints: None,
             base_slab_hints: Vec::new(),
+            ec: None,
+            dms: None,
             inline_threshold: INLINE_THRESHOLD,
             metadata_externalize_threshold: METADATA_EXTERNALIZE_THRESHOLD,
             emit_shared_inline: true,
@@ -2722,8 +2748,34 @@ impl WriteContext {
         // exceeded. A single drop larger than the budget gets its own
         // slab (we cannot split a drop).
         let t = std::time::Instant::now();
-        let slabs = pack_slabs(&self.drops);
+        let ec_descriptor: u8 = if self.ec.is_some() { 0x01 } else { 0x00 };
+        let slabs = pack_slabs(&self.drops, ec_descriptor);
         Self::trace_phase("pack_slabs", t);
+
+        // Per-slab Reed-Solomon parity sidecars (computed in parallel
+        // over the packed slabs when `WriteConfig::ec` is enabled).
+        let ec_parity: Vec<EcParitySidecar> = if let Some(ec) = self.ec {
+            use rayon::prelude::*;
+            slabs
+                .par_iter()
+                .filter_map(|slab| {
+                    let set = limnifs_core::ec_repair::SlabParitySet::encode(
+                        slab.id,
+                        &slab.bytes,
+                        ec.k,
+                        ec.m,
+                    )
+                    .ok()?;
+                    Some(EcParitySidecar {
+                        slab_id: slab.id,
+                        locator: format!("{}.ec", slab.locator),
+                        bytes: set.serialize(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Slab hints (spec §5.11): classify freshly packed slabs and
         // merge with hints carried from the base (layer writes). Must
@@ -2845,12 +2897,24 @@ impl WriteContext {
 
         let flags_start = manifest.len();
         manifest.push(FEATURE_FLAGS_SECTION_VERSION);
+        let mut flag_entries: Vec<(u16, u8)> = Vec::new();
+        if self.ec.is_some() {
+            flag_entries.push((limnifs_core::FEATURE_FLAG_EC, 0x00));
+        }
+        if self.dms.is_some() {
+            flag_entries.push((limnifs_core::FEATURE_FLAG_DMS, 0x00));
+        }
         if emit_slab_hints {
-            manifest.extend_from_slice(&1u32.to_le_bytes());
-            manifest.extend_from_slice(&limnifs_core::FEATURE_FLAG_SLAB_HINTS.to_le_bytes());
-            manifest.push(0x00); // optional: v1 readers ignore it (§18.2)
-        } else {
-            manifest.extend_from_slice(&0u32.to_le_bytes());
+            flag_entries.push((limnifs_core::FEATURE_FLAG_SLAB_HINTS, 0x00));
+        }
+        manifest.extend_from_slice(
+            &u32::try_from(flag_entries.len())
+                .expect("flag count fits u32")
+                .to_le_bytes(),
+        );
+        for (flag_id, req) in &flag_entries {
+            manifest.extend_from_slice(&flag_id.to_le_bytes());
+            manifest.push(*req);
         }
         let flags_end = manifest.len();
 
@@ -2892,6 +2956,40 @@ impl WriteContext {
             manifest.extend_from_slice(loc_bytes);
         }
         let slab_index_end = manifest.len();
+
+        // Optional EC params section (spec §5.6, flag 0x0001). Hashed
+        // into `SectionHashes::ec_params` to match reader parity (#270).
+        let ec_params_hash = if let Some(ec) = self.ec {
+            let start = manifest.len();
+            let params = limnifs_core::EcParams::default_params(ec.k, ec.m);
+            limnifs_core::encode_ec_params(&params, &mut manifest);
+            hash_section(&manifest[start..])
+        } else {
+            hash_empty_section()
+        };
+
+        // Optional DMS policy section (spec §5.7, flag 0x0002). Hashed
+        // into `SectionHashes::dms_policy` to match reader parity (#270).
+        let dms_policy_hash = if let Some(ref dms) = self.dms {
+            let start = manifest.len();
+            let policy = limnifs_core::DmsPolicy {
+                k: dms.k,
+                n: dms.n,
+                shares: dms
+                    .shares
+                    .iter()
+                    .map(|s| limnifs_core::ShareRecord {
+                        custodian_id: s.custodian_id.clone(),
+                        share_data: s.share_data.clone(),
+                    })
+                    .collect(),
+                reconstruction_hint: dms.reconstruction_hint.clone(),
+            };
+            limnifs_core::encode_dms_policy(&policy, &mut manifest);
+            hash_section(&manifest[start..])
+        } else {
+            hash_empty_section()
+        };
 
         let history_start = manifest.len();
         manifest.push(HISTORY_SECTION_VERSION);
@@ -2993,8 +3091,8 @@ impl WriteContext {
             metadata_reference: hash_section(&manifest[meta_ref_start..meta_ref_end]),
             slab_index: hash_section(&manifest[slab_index_start..slab_index_end]),
             crypto_params: hash_empty_section(),
-            ec_params: hash_empty_section(),
-            dms_policy: hash_empty_section(),
+            ec_params: ec_params_hash,
+            dms_policy: dms_policy_hash,
             delta_linkage: delta_linkage_hash,
             history: hash_section(&manifest[history_start..history_end]),
             // The Merkle construction doesn't currently include a
@@ -3015,6 +3113,7 @@ impl WriteContext {
             bytes: manifest,
             merkle_root,
             slabs,
+            ec_parity,
             metadata_sidecar,
             inode_count,
             file_count: self.file_count,
@@ -3154,7 +3253,7 @@ fn encode_dir_node(entries: &[(String, u64, u8)]) -> DirNode {
 /// A single drop larger than `MAX_SLAB_TOTAL_BYTES - SLAB_HEADER_LEN`
 /// still produces one slab — we cannot split a drop, and the spec
 /// permits the reader to raise its ceiling for that case.
-fn pack_slabs(drops: &[PendingDrop]) -> Vec<SlabArtifact> {
+fn pack_slabs(drops: &[PendingDrop], ec_descriptor: u8) -> Vec<SlabArtifact> {
     // Filter out CODEC_REFERENCED sentinel drops — they exist in the
     // writer's in-memory state for inode/slice bookkeeping but are
     // resolved via the overlay chain at read time, never stored in
@@ -3201,7 +3300,7 @@ fn pack_slabs(drops: &[PendingDrop]) -> Vec<SlabArtifact> {
         .enumerate()
         .map(|(ordinal, group)| {
             let ordinal_u64 = u64::try_from(ordinal).expect("slab count fits u64");
-            encode_slab(ordinal_u64, group)
+            encode_slab(ordinal_u64, group, ec_descriptor)
         })
         .collect()
 }
@@ -3209,7 +3308,7 @@ fn pack_slabs(drops: &[PendingDrop]) -> Vec<SlabArtifact> {
 /// Encode a single slab from a non-empty slice of drops. Per-slab
 /// `offset_in_window` is computed fresh; there is no global offset
 /// state on `PendingDrop`.
-fn encode_slab(ordinal: u64, drops: &[&PendingDrop]) -> SlabArtifact {
+fn encode_slab(ordinal: u64, drops: &[&PendingDrop], ec_descriptor: u8) -> SlabArtifact {
     // Each drop record is a fixed 49-byte entry: id(32) +
     // plaintext_len(4) + representation(3) + solid_window_index(1)
     // + offset_in_window(4) + window_len(4) + dict_id(1). Pre-sizing
@@ -3255,7 +3354,7 @@ fn encode_slab(ordinal: u64, drops: &[&PendingDrop]) -> SlabArtifact {
             .unwrap_or(u64::MAX)
             .to_le_bytes(),
     );
-    slab_bytes.push(0x00);
+    slab_bytes.push(ec_descriptor);
     slab_bytes.push(0x00);
     slab_bytes.extend_from_slice(&slab_content);
 

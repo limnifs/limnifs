@@ -11,6 +11,9 @@ use limnifs_format::SlabId;
 /// Current layout version of this section.
 pub const EC_PARAMS_SECTION_VERSION: u8 = 1;
 
+/// Feature-flag id declaring `ec_params` (spec §14).
+pub const FEATURE_FLAG_EC: u16 = 0x0001;
+
 /// Default GF(2^8) generator polynomial (the canonical AES polynomial).
 pub const DEFAULT_EC_POLYNOMIAL: u16 = 0x011D;
 
@@ -136,6 +139,28 @@ pub fn parse_ec_params(cursor: &mut ManifestCursor<'_>) -> Result<EcParams, Core
         polynomial,
         overrides,
     })
+}
+
+/// Encode an [`EcParams`] section in wire order (`bit-level/43-ec-params.md`).
+///
+/// # Panics
+///
+/// Panics if `overrides.len()` exceeds `u32::MAX`.
+pub fn encode_ec_params(params: &EcParams, out: &mut Vec<u8>) {
+    out.push(EC_PARAMS_SECTION_VERSION);
+    out.push(params.k);
+    out.push(params.m);
+    out.extend_from_slice(&params.polynomial.to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(params.overrides.len())
+            .expect("override count fits u32")
+            .to_le_bytes(),
+    );
+    for ov in &params.overrides {
+        out.extend_from_slice(&ov.slab_id.to_bytes());
+        out.push(ov.k);
+        out.push(ov.m);
+    }
 }
 
 fn validate_shard_counts(k: u8, m: u8, label: &str) -> Result<(), CoreError> {

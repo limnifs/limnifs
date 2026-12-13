@@ -11,6 +11,9 @@ use crate::error::CoreError;
 /// Current layout version of this section.
 pub const DMS_POLICY_SECTION_VERSION: u8 = 1;
 
+/// Feature-flag id declaring `dms_policy` (spec §14).
+pub const FEATURE_FLAG_DMS: u16 = 0x0002;
+
 /// Scheme selector: Shamir k-of-n secret sharing (the only scheme
 /// supported in v0.1).
 pub const DMS_SCHEME_SHAMIR: u8 = 0x00;
@@ -130,6 +133,50 @@ pub fn parse_dms_policy_with_ceilings(
         shares,
         reconstruction_hint,
     })
+}
+
+/// Encode a [`DmsPolicy`] section in wire order (`bit-level/44-dms-policy.md`).
+///
+/// # Panics
+///
+/// Panics if share or string byte lengths exceed `u32::MAX`.
+pub fn encode_dms_policy(policy: &DmsPolicy, out: &mut Vec<u8>) {
+    out.push(DMS_POLICY_SECTION_VERSION);
+    out.push(DMS_SCHEME_SHAMIR);
+    out.push(policy.k);
+    out.push(policy.n);
+    out.extend_from_slice(
+        &u32::try_from(policy.shares.len())
+            .expect("share count fits u32")
+            .to_le_bytes(),
+    );
+    for share in &policy.shares {
+        let cid = share.custodian_id.as_bytes();
+        out.extend_from_slice(
+            &u32::try_from(cid.len())
+                .expect("custodian_id len fits u32")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(cid);
+        out.extend_from_slice(
+            &u32::try_from(share.share_data.len())
+                .expect("share_data len fits u32")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&share.share_data);
+    }
+    match &policy.reconstruction_hint {
+        None => out.extend_from_slice(&0u32.to_le_bytes()),
+        Some(hint) => {
+            let h = hint.as_bytes();
+            out.extend_from_slice(
+                &u32::try_from(h.len())
+                    .expect("hint len fits u32")
+                    .to_le_bytes(),
+            );
+            out.extend_from_slice(h);
+        }
+    }
 }
 
 fn parse_share_record(

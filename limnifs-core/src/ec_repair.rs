@@ -147,6 +147,270 @@ pub fn repair_shards(degraded: &DegradedSlab<'_>) -> Result<RepairResult, Repair
     })
 }
 
+/// Wire magic for a `.ec` slab parity bundle sidecar (`LMEC`, v1).
+pub const SLAB_PARITY_MAGIC: &[u8; 4] = b"LMEC";
+/// Current `.ec` slab parity bundle version.
+pub const SLAB_PARITY_VERSION: u8 = 1;
+
+/// Per-slab Reed-Solomon parity bundle: holds the `m` parity shards
+/// plus BLAKE3 hashes for all `k + m` shards so offline repair can
+/// pinpoint bitrot inside any data or parity shard without relying on
+/// OS-level erasure signals.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlabParitySet {
+    pub slab_id: limnifs_format::SlabId,
+    pub k: u8,
+    pub m: u8,
+    /// Original unpadded byte length of the slab file.
+    pub orig_len: u64,
+    /// Uniform byte length of every data and parity shard.
+    pub shard_len: usize,
+    /// BLAKE3 hash of each shard (`0..k` data shards, `k..k+m` parity).
+    pub shard_hashes: Vec<[u8; 32]>,
+    /// The `m` parity shard payloads (each `shard_len` bytes).
+    pub parity_shards: Vec<Vec<u8>>,
+}
+
+impl SlabParitySet {
+    /// Encode `slab_bytes` into `k` zero-padded data shards + `m`
+    /// Reed-Solomon parity shards and record all `k + m` shard hashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepairError`] if `(k, m)` is invalid for Reed-Solomon.
+    pub fn encode(
+        slab_id: limnifs_format::SlabId,
+        slab_bytes: &[u8],
+        k: u8,
+        m: u8,
+    ) -> Result<Self, RepairError> {
+        let ku = usize::from(k);
+        let mu = usize::from(m);
+        if ku == 0 {
+            return Err(RepairError::Rs(RsError::InvalidDataShardCount { k: ku }));
+        }
+        if mu == 0 {
+            return Err(RepairError::Rs(RsError::InvalidParityShardCount { m: mu }));
+        }
+        if ku + mu > 255 {
+            return Err(RepairError::Rs(RsError::TooManyShards { k: ku, m: mu }));
+        }
+        let shard_len = slab_bytes.len().div_ceil(ku).max(1);
+        let mut data_owned: Vec<Vec<u8>> = Vec::with_capacity(ku);
+        for i in 0..ku {
+            let start = (i * shard_len).min(slab_bytes.len());
+            let end = ((i + 1) * shard_len).min(slab_bytes.len());
+            let mut shard = vec![0u8; shard_len];
+            shard[..end - start].copy_from_slice(&slab_bytes[start..end]);
+            data_owned.push(shard);
+        }
+        let data_refs: Vec<&[u8]> = data_owned.iter().map(Vec::as_slice).collect();
+        let all = reed_solomon::encode(&data_refs, ku, mu)?;
+        let shard_hashes: Vec<[u8; 32]> = all.iter().map(|s| *blake3::hash(s).as_bytes()).collect();
+        let parity_shards: Vec<Vec<u8>> = all.into_iter().skip(ku).collect();
+        Ok(Self {
+            slab_id,
+            k,
+            m,
+            orig_len: u64::try_from(slab_bytes.len()).unwrap_or(u64::MAX),
+            shard_len,
+            shard_hashes,
+            parity_shards,
+        })
+    }
+
+    /// Serialize into a self-verifying `.ec` sidecar byte image.
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            64 + self.shard_hashes.len() * 32 + self.parity_shards.len() * self.shard_len,
+        );
+        out.extend_from_slice(SLAB_PARITY_MAGIC);
+        out.push(SLAB_PARITY_VERSION);
+        out.extend_from_slice(&self.slab_id.to_bytes());
+        out.push(self.k);
+        out.push(self.m);
+        out.extend_from_slice(&self.orig_len.to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(self.shard_len)
+                .expect("shard len fits u32")
+                .to_le_bytes(),
+        );
+        for h in &self.shard_hashes {
+            out.extend_from_slice(h);
+        }
+        for p in &self.parity_shards {
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    /// Deserialize a `.ec` sidecar byte image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::CoreError`] on bad magic, version, or truncation.
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, crate::error::CoreError> {
+        use crate::error::CoreError;
+        const FIXED: usize = 4 + 1 + 40 + 1 + 1 + 8 + 4;
+        if bytes.len() < FIXED || &bytes[..4] != SLAB_PARITY_MAGIC {
+            return Err(CoreError::Corrupt {
+                reason: "ec sidecar: bad magic or truncated header".into(),
+            });
+        }
+        if bytes[4] != SLAB_PARITY_VERSION {
+            return Err(CoreError::UnsupportedFeature {
+                feature: format!("ec sidecar version {}", bytes[4]),
+            });
+        }
+        let mut id_raw = [0u8; 40];
+        id_raw.copy_from_slice(&bytes[5..45]);
+        let slab_id = limnifs_format::SlabId::from_bytes(&id_raw);
+        let k = bytes[45];
+        let m = bytes[46];
+        let ku = usize::from(k);
+        let mu = usize::from(m);
+        if ku == 0 || mu == 0 || ku + mu > 255 {
+            return Err(CoreError::Corrupt {
+                reason: format!("ec sidecar: invalid (k={k}, m={m})"),
+            });
+        }
+        let orig_len = u64::from_le_bytes(bytes[47..55].try_into().expect("8 bytes"));
+        let shard_len = u32::from_le_bytes(bytes[55..59].try_into().expect("4 bytes")) as usize;
+        let hashes_bytes = (ku + mu)
+            .checked_mul(32)
+            .ok_or_else(|| CoreError::Corrupt {
+                reason: "ec sidecar: shard hash table overflow".into(),
+            })?;
+        let parity_bytes = mu
+            .checked_mul(shard_len)
+            .ok_or_else(|| CoreError::Corrupt {
+                reason: "ec sidecar: parity table overflow".into(),
+            })?;
+        let need = FIXED
+            .checked_add(hashes_bytes)
+            .and_then(|v| v.checked_add(parity_bytes))
+            .ok_or_else(|| CoreError::Corrupt {
+                reason: "ec sidecar: total size overflow".into(),
+            })?;
+        if bytes.len() < need {
+            return Err(CoreError::TooShort {
+                have: bytes.len(),
+                need,
+            });
+        }
+        let mut pos = FIXED;
+        let mut shard_hashes = Vec::with_capacity(ku + mu);
+        for _ in 0..(ku + mu) {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&bytes[pos..pos + 32]);
+            shard_hashes.push(h);
+            pos += 32;
+        }
+        let mut parity_shards = Vec::with_capacity(mu);
+        for _ in 0..mu {
+            parity_shards.push(bytes[pos..pos + shard_len].to_vec());
+            pos += shard_len;
+        }
+        Ok(Self {
+            slab_id,
+            k,
+            m,
+            orig_len,
+            shard_len,
+            shard_hashes,
+            parity_shards,
+        })
+    }
+}
+
+/// Outcome of verifying and (if needed) repairing a slab container
+/// against its [`SlabParitySet`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlabRepairOutcome {
+    /// Byte-exact healthy slab container.
+    pub slab_bytes: Vec<u8>,
+    /// Updated parity bundle (with any corrupted parity shards repaired).
+    pub parity: SlabParitySet,
+    /// Indices of shards (`0..k` data, `k..k+m` parity) that were
+    /// corrupt or missing and got reconstructed. Empty = slab was healthy.
+    pub reconstructed: Vec<usize>,
+}
+
+/// Verify `slab_bytes` (or `None` if the slab file is missing) against
+/// `parity` and reconstruct up to `m` corrupt/missing shards via
+/// Reed-Solomon.
+///
+/// # Errors
+///
+/// Returns [`RepairError`] if more than `m` shards are corrupt/missing.
+pub fn repair_slab_bytes(
+    slab_bytes: Option<&[u8]>,
+    parity: &SlabParitySet,
+) -> Result<SlabRepairOutcome, RepairError> {
+    let ku = usize::from(parity.k);
+    let mu = usize::from(parity.m);
+    let sl = parity.shard_len;
+
+    // Slice the (possibly degraded/truncated) slab into k candidate
+    // data shards and check each against its stored BLAKE3 hash.
+    let mut owned_data: Vec<Option<Vec<u8>>> = Vec::with_capacity(ku);
+    for i in 0..ku {
+        let candidate = slab_bytes.and_then(|raw| {
+            let start = i * sl;
+            if start >= raw.len() {
+                return None;
+            }
+            let end = ((i + 1) * sl).min(raw.len());
+            let mut buf = vec![0u8; sl];
+            buf[..end - start].copy_from_slice(&raw[start..end]);
+            // Verify against the recorded shard hash (catches bitrot
+            // AND truncation).
+            if blake3::hash(&buf).as_bytes() == &parity.shard_hashes[i] {
+                Some(buf)
+            } else {
+                None
+            }
+        });
+        owned_data.push(candidate);
+    }
+
+    let mut parity_opts: Vec<Option<&[u8]>> = Vec::with_capacity(mu);
+    for j in 0..mu {
+        let p = &parity.parity_shards[j];
+        if p.len() == sl && blake3::hash(p).as_bytes() == &parity.shard_hashes[ku + j] {
+            parity_opts.push(Some(p.as_slice()));
+        } else {
+            parity_opts.push(None);
+        }
+    }
+
+    let data_opts: Vec<Option<&[u8]>> = owned_data.iter().map(|o| o.as_deref()).collect();
+    let degraded = DegradedSlab {
+        data_shards: data_opts,
+        parity_shards: parity_opts,
+        k: ku,
+        m: mu,
+    };
+    let repaired = repair_shards(&degraded)?;
+
+    let orig_len = usize::try_from(parity.orig_len).unwrap_or(ku * sl);
+    let mut rebuilt = Vec::with_capacity(ku * sl);
+    for shard in &repaired.data_shards {
+        rebuilt.extend_from_slice(shard);
+    }
+    rebuilt.truncate(orig_len);
+
+    let mut updated_parity = parity.clone();
+    updated_parity.parity_shards = repaired.parity_shards;
+
+    Ok(SlabRepairOutcome {
+        slab_bytes: rebuilt,
+        parity: updated_parity,
+        reconstructed: repaired.reconstructed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +666,43 @@ mod tests {
             let repaired_hash = blake3::hash(shard);
             assert_eq!(orig_hash, repaired_hash, "data shard {i} DropId mismatch");
         }
+    }
+
+    #[test]
+    fn slab_parity_encode_serialize_and_repair_two_corrupt_shards() {
+        let sid = limnifs_format::SlabId::new(3, [0xAB; 32]);
+        let original: Vec<u8> = (0..13_579usize)
+            .map(|i| ((i * 37 + 11) % 251) as u8)
+            .collect();
+        let parity = SlabParitySet::encode(sid, &original, 4, 2).expect("encode");
+        let wire = parity.serialize();
+        let decoded = SlabParitySet::deserialize(&wire).expect("deserialize");
+        assert_eq!(decoded, parity);
+
+        // Healthy slab: zero shards reconstructed.
+        let healthy = repair_slab_bytes(Some(&original), &decoded).expect("healthy");
+        assert!(healthy.reconstructed.is_empty());
+        assert_eq!(healthy.slab_bytes, original);
+
+        // Flip bytes in TWO distinct data shards (0 and 2) -> both reconstructed.
+        let mut corrupt = original.clone();
+        corrupt[5] ^= 0xFF;
+        corrupt[decoded.shard_len * 2 + 17] ^= 0xAA;
+        let repaired = repair_slab_bytes(Some(&corrupt), &decoded).expect("repair 2");
+        assert_eq!(repaired.reconstructed, vec![0, 2]);
+        assert_eq!(repaired.slab_bytes, original);
+
+        // Truncate the tail shard (shard 3) -> reconstructed byte-exact.
+        let truncated = &original[..decoded.shard_len * 3 + 10];
+        let repaired_trunc = repair_slab_bytes(Some(truncated), &decoded).expect("repair trunc");
+        assert_eq!(repaired_trunc.reconstructed, vec![3]);
+        assert_eq!(repaired_trunc.slab_bytes, original);
+
+        // Corrupt 3 data shards (> m=2) -> unrecoverable error.
+        let mut too_bad = original.clone();
+        too_bad[0] ^= 1;
+        too_bad[decoded.shard_len] ^= 1;
+        too_bad[decoded.shard_len * 2] ^= 1;
+        assert!(repair_slab_bytes(Some(&too_bad), &decoded).is_err());
     }
 }
