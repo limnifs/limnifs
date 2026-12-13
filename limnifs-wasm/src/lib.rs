@@ -62,6 +62,10 @@ impl WasmImage {
     /// # Errors
     ///
     /// Returns an error string on truncated input or excessive counts.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: every slice conversion is bounded to 4 bytes.
     pub fn unpack_slabs(packed: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         if packed.is_empty() {
             return Ok(Vec::new());
@@ -184,6 +188,10 @@ impl WasmImage {
 impl WasmImage {
     /// Open an image with zero or one slab buffer (pass an empty slice
     /// for inline-only images).
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error on malformed manifest or slab bytes.
     #[wasm_bindgen(js_name = openSingle)]
     pub fn open_single(manifest: &[u8], slab: &[u8]) -> Result<Self, JsValue> {
         let slabs = if slab.is_empty() {
@@ -196,6 +204,10 @@ impl WasmImage {
 
     /// Open a multi-slab image from a length-prefixed slab bundle:
     /// `[u32 LE count]([u32 LE len][slab_bytes])*`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error on malformed bundle, manifest, or slabs.
     #[wasm_bindgen(js_name = openPacked)]
     pub fn open_packed(manifest: &[u8], packed_slabs: &[u8]) -> Result<Self, JsValue> {
         let slabs = Self::unpack_slabs(packed_slabs).map_err(|e| JsValue::from_str(&e))?;
@@ -209,6 +221,10 @@ impl WasmImage {
     }
 
     /// JSON array of all live paths and their stat attributes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error if the metadata blob is corrupt.
     #[wasm_bindgen(js_name = listJson)]
     pub fn list_json(&self) -> Result<String, JsValue> {
         let entries = self.entries().map_err(|e| JsValue::from_str(&e))?;
@@ -216,6 +232,10 @@ impl WasmImage {
     }
 
     /// JSON stat record for a single path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error if the path does not exist or metadata is corrupt.
     #[wasm_bindgen(js_name = statJson)]
     pub fn stat_json(&self, path: &str) -> Result<String, JsValue> {
         let entry = self.stat_entry(path).map_err(|e| JsValue::from_str(&e))?;
@@ -223,6 +243,10 @@ impl WasmImage {
     }
 
     /// Read a regular file's full plaintext bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error if the path is missing, non-regular, or corrupt.
     #[wasm_bindgen(js_name = readFile)]
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, JsValue> {
         self.read_file_bytes(path)
@@ -231,6 +255,10 @@ impl WasmImage {
 
     /// Read a byte range `[offset, offset + len)` from a regular file
     /// (decodes only covering frames for seekable drops).
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error if the path is missing, non-regular, or corrupt.
     #[wasm_bindgen(js_name = readRange)]
     pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, JsValue> {
         self.read_range_bytes(path, offset, len)
@@ -240,6 +268,10 @@ impl WasmImage {
 
 /// Verify a `.lim` manifest standalone and return its `ManifestRoot`
 /// (`b3:...`) without loading any slab bytes.
+///
+/// # Errors
+///
+/// Returns a JS string error if the manifest is malformed.
 #[wasm_bindgen(js_name = verifyManifest)]
 pub fn verify_manifest(manifest: &[u8]) -> Result<String, JsValue> {
     let report = verify::manifest_root(manifest).map_err(|e| JsValue::from_str(&e.to_string()))?;
