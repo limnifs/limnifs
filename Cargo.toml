@@ -1,5 +1,5 @@
 [workspace]
-members = ["limnifs-format", "limnifs-core", "limnifs-conformance", "limnifs-write", "limni", "limnifs-bench", "limnifs-ocb3"]
+members = ["limnifs-format", "limnifs-core", "limnifs-conformance", "limnifs-write", "limni", "limnifs-bench", "limnifs-ocb3", "limnifs-wasm"]
 exclude = ["fuzz"]
 resolver = "2"
 

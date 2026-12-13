@@ -24,13 +24,15 @@ use std::path::Path;
 use crate::error::CoreError;
 use crate::slab_reader::{parse_slab, SlabView};
 
-/// Storage mode for a single slab's bytes.
+/// Storage mode for a single slab's bytes. `Mapped` (mmap) is only
+/// available on filesystem-capable targets; wasm builds use `Memory`.
 #[derive(Debug)]
 pub enum SlabSource {
     /// Slab bytes held in an owned `Vec<u8>`.
     Memory(Vec<u8>),
     /// Slab bytes memory-mapped from a file. The kernel pages pages
     /// on demand; unaccessed regions consume no RSS.
+    #[cfg(not(target_arch = "wasm32"))]
     Mapped(memmap2::Mmap),
 }
 
@@ -40,6 +42,7 @@ impl SlabSource {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Memory(v) => v.as_slice(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Mapped(m) => m.as_ref(),
         }
     }
@@ -259,58 +262,68 @@ impl SlabStore {
             })?;
             let slab_path = dir.join(slab_name);
 
-            let file = std::fs::File::open(&slab_path).map_err(|e| CoreError::Corrupt {
-                reason: format!(
-                    "slab_index entry {ordinal}: cannot open slab file {}: {e}",
-                    slab_path.display()
-                ),
-            })?;
-
-            // SAFETY: mmap is safe here because:
-            // 1. The file is opened read-only — no external mutation
-            //    can corrupt the mapped bytes.
-            // 2. LimniFS slab files are immutable after write — the
-            //    writer never modifies a slab once sealed.
-            // 3. We map the entire file; no sub-range calculation
-            //    that could be wrong.
-            // 4. The mapped bytes are only read (no mutation through
-            //    the mapping).
-            #[allow(unsafe_code)]
-            let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| CoreError::Corrupt {
-                reason: format!(
-                    "slab_index entry {ordinal}: mmap failed on {}: {e}",
-                    slab_path.display()
-                ),
-            })?;
-
-            // Hint the kernel to prefetch the slab pages. On first
-            // access the page cache is cold; without this hint, each
-            // page faults individually. MADV_WILLNEED triggers
-            // readahead so pages are resident by the time we access
-            // them. POSIX only — windows has no madvise; the hint is
-            // advisory, never load-bearing.
-            //
-            // SAFETY: mmap is a valid read-only mapping of the slab
-            // file. madvise with MADV_WILLNEED is a hint, not a
-            // mutation; it cannot corrupt the mapping. The pointer
-            // and length are derived from the Mmap which is valid.
-            #[cfg(unix)]
-            #[allow(unsafe_code)]
+            // Non-mmap targets (wasm): read the slab into memory via
+            // the same eager path as [`SlabStore::load`].
+            #[cfg(target_arch = "wasm32")]
             {
-                let ptr = mmap.as_ref().as_ptr() as *mut libc::c_void;
-                let len = mmap.as_ref().len();
-                // SAFETY: ptr and len describe the valid read-only
-                // mmap region above. madvise with MADV_WILLNEED is a
-                // prefetch hint — no mutation, no UB.
-                unsafe {
-                    let _ = libc::madvise(ptr, len, libc::MADV_WILLNEED);
-                }
+                let bytes = std::fs::read(&slab_path).map_err(|e| CoreError::Corrupt {
+                    reason: format!(
+                        "slab_index entry {ordinal}: cannot read slab file {}: {e}",
+                        slab_path.display()
+                    ),
+                })?;
+                let (slab_parsed, entries) = index_slab(&bytes, ordinal)?;
+                parsed.push(slab_parsed);
+                drop_index.extend(entries);
+                slabs.push(SlabSource::Memory(bytes));
+                continue;
             }
 
-            let (slab_parsed, entries) = index_slab(&mmap[..], ordinal)?;
-            parsed.push(slab_parsed);
-            drop_index.extend(entries);
-            slabs.push(SlabSource::Mapped(mmap));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let file = std::fs::File::open(&slab_path).map_err(|e| CoreError::Corrupt {
+                    reason: format!(
+                        "slab_index entry {ordinal}: cannot open slab file {}: {e}",
+                        slab_path.display()
+                    ),
+                })?;
+
+                // SAFETY: mmap is safe here because:
+                // 1. The file is opened read-only — no external mutation
+                //    can corrupt the mapped bytes.
+                // 2. LimniFS slab files are immutable after write — the
+                //    writer never modifies a slab once sealed.
+                // 3. We map the entire file; no sub-range calculation
+                //    that could be wrong.
+                // 4. The mapped bytes are only read (no mutation through
+                //    the mapping).
+                #[allow(unsafe_code)]
+                let mmap =
+                    unsafe { memmap2::Mmap::map(&file) }.map_err(|e| CoreError::Corrupt {
+                        reason: format!(
+                            "slab_index entry {ordinal}: mmap failed on {}: {e}",
+                            slab_path.display()
+                        ),
+                    })?;
+
+                #[cfg(unix)]
+                #[allow(unsafe_code)]
+                {
+                    let ptr = mmap.as_ref().as_ptr() as *mut libc::c_void;
+                    let len = mmap.as_ref().len();
+                    // SAFETY: ptr and len describe the valid read-only
+                    // mmap region above. madvise with MADV_WILLNEED is a
+                    // prefetch hint — no mutation, no UB.
+                    unsafe {
+                        let _ = libc::madvise(ptr, len, libc::MADV_WILLNEED);
+                    }
+                }
+
+                let (slab_parsed, entries) = index_slab(&mmap[..], ordinal)?;
+                parsed.push(slab_parsed);
+                drop_index.extend(entries);
+                slabs.push(SlabSource::Mapped(mmap));
+            }
         }
 
         Ok(Self {

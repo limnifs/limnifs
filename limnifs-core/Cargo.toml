@@ -13,10 +13,8 @@ limnifs-ocb3.workspace = true
 aes-gcm.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
-memmap2.workspace = true
 ed25519-dalek = { workspace = true, optional = true }
 hkdf = { workspace = true, optional = true }
-libc = "0.2"
 omnizip-blosc = "0.21.117"
 omnizip-brotli = "0.21.117"
 omnizip-bzip2 = "0.21.117"
@@ -38,6 +36,13 @@ omnizip-zstd = "0.21.117"
 rayon.workspace = true
 sha2 = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+memmap2.workspace = true
+libc = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 getrandom = { workspace = true }
