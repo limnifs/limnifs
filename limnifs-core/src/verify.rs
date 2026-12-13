@@ -282,11 +282,12 @@ mod tests {
     use super::*;
 
     fn workdir(name: &str) -> std::path::PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        // The clock alone is not enough — parallel test threads
+        // resolve `now()` to the same nanosecond.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "limnifs-verify-{name}-{}-{nonce}",
+            "limnifs-verify-{name}-{}-{seq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&p);

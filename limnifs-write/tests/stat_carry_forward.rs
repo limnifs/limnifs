@@ -14,13 +14,11 @@ use limnifs_core::{
 use limnifs_write::{write_directory, write_layer, WriteArtifact, WriteConfig};
 
 fn make_workdir(name: &str) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let p = std::env::temp_dir().join(format!(
-        "limnifs-carry-{name}-{}-{nonce}",
-        std::process::id()
-    ));
+    // The clock alone is not enough — parallel test threads resolve
+    // `now()` to the same nanosecond.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("limnifs-carry-{name}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).expect("mkdir");
     p
