@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.63] — 2026-12-13
+
+### Added
+
+- **Manifest query module + stored-bytes accounting** (#321, PR #323, #328) —
+  `limnifs_core::query` (`path_map`, `file_drops`, `drop_overlap`, `ReverseIndex`,
+  `size_summary`, `carry_map`, and `stored_size_summary` with per-codec and
+  per-tier breakdowns over parsed slab record tables, zero decompression).
+- **Stat-tuple carry-forward** (#317, PR #324) — opt-in
+  `WriteConfig::carry_forward`: unchanged regular files whose `(size, mtime, ctime)`
+  match the base snapshot are referenced without reading a byte; the ctime leg
+  catches same-size/same-mtime tampers.
+- **Library verification API** (#318, PR #325) — `limnifs_core::verify`:
+  `manifest_root` (shared by `limni verify` for bit-for-bit parity),
+  `verify_drop` / `verify_drops` / `verify_store`, and deterministic sampled
+  audits (`sample_plan` / `verify_sampled` via Floyd's algorithm).
+- **Slab storage-class hints (§5.11) + `SlabSource` range API** (#319, PR #326,
+  limnifs/spec#31) — optional trailer section (flag `0x0003`, no Merkle slot,
+  v1-reader compatible) carrying storage class (hot/warm/cold; cold = restore-required),
+  role (data/parity/manifest), expected length, and placement note; `SlabSource::read_range`
+  and `storage_class`; `LocatorPositionedReader` bridging any `Locator` into
+  paged range reads.
+- **Flat-vault primitives (§5.12)** (#316, PR #327, limnifs/spec#32) —
+  deletable 4-way bucket cuckoo filter (`cuckoo`, ~4.35 bits/drop compact @ 1M drops),
+  `DropRegistry` trait, `VaultIndex` + crash-safe `VaultStore` (atomic checkpoint +
+  checksummed WAL with torn-tail recovery), thin manifests (`VaultRef` trailer,
+  flag `0x0004`), O(1) lazy `VaultSlabSource`, `VaultReverseIndex` + refcount
+  `prune_plan` (zero slab reads), in-place `adopt_manifest`/`adopt_chain`, and
+  `limnifs_write::commit_vault_snapshot`.
+- **Inode metadata superset (§4.4) + fidelity reports** (#320, PR #328,
+  limnifs/spec#33) — `limnifs_core::metadata_ext`: birthtime, macOS/BSD `st_flags`,
+  Windows `FILE_ATTRIBUTE_*` / security descriptors, platform-tagged ACLs, and
+  NTFS ADS under reserved `system`/`limnifs.meta.*` xattrs (100% v1-reader
+  compatible); opt-in `WriteConfig::capture_extended_metadata`; extractor guard
+  skipping `limnifs.meta.*`; `assess_inode_fidelity` / `assess_tree_fidelity`.
+- **Production EC & DMS writer + offline `limni repair`** (#270, PR #329) —
+  `WriteConfig::{ec, dms}`, `ec_params`/`dms_policy` wire encoders, Merkle slot
+  hashing (closing writer/reader parity), `SlabParitySet` (`LMEC` v1 with
+  per-shard BLAKE3 hashes), `repair_slab_bytes`, `limni limn --ec-k/--ec-m`,
+  and atomic offline `limni repair`.
+- **fmt2 research spikes + go/no-go report** (#322, PR #330) —
+  `limnifs-bench spikes` + `docs/fmt2-spike-results.md` (VectorCDC RAM,
+  absolute-offset LZ, OpenZL-style CSV delta+transpose transform graph, neural
+  cold-text baseline).
+
 ## [0.3.62] — 2026-12-12
 
 ### Fixed
