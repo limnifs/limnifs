@@ -48,8 +48,9 @@ impl SlabSource {
 /// Owned parse of one slab's record table. The slab BYTES stay in
 /// `SlabSource` (owned or mmap'd); this holds only the derived
 /// structure so per-read work is a lookup, not a re-parse.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ParsedSlab {
+    slab_id: limnifs_format::SlabId,
     records: Vec<crate::drop_record::DropRecord>,
     solid_window_start: usize,
 }
@@ -73,6 +74,9 @@ pub struct SlabStore {
     /// `DropRecord::dict_id != NO_DICT` consult this map at
     /// decompression time.
     dictionaries: HashMap<u8, Vec<u8>>,
+    /// Slab-hints entries (spec §5.11), when the caller parsed them
+    /// from the manifest. Backs `storage_class()`; advisory only.
+    hints: Option<crate::slab_hints::SlabHints>,
 }
 
 /// Parse one slab and derive its owned index entries: the record
@@ -88,6 +92,7 @@ fn index_slab(
     }
     Ok((
         ParsedSlab {
+            slab_id: view.header().slab_id,
             records: view.drop_records().to_vec(),
             solid_window_start: view.solid_window_offset(),
         },
@@ -204,6 +209,7 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            hints: None,
         })
     }
 
@@ -312,6 +318,7 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            hints: None,
         })
     }
 
@@ -332,6 +339,7 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            hints: None,
         })
     }
 
@@ -354,6 +362,7 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            hints: None,
         })
     }
 
@@ -501,6 +510,12 @@ impl SlabStore {
         self.dictionaries = dictionaries;
     }
 
+    /// Attach the manifest's parsed slab hints (spec §5.11). Backs
+    /// [`SlabSource::storage_class`] for tiered-read orchestration.
+    pub fn set_hints(&mut self, hints: crate::slab_hints::SlabHints) {
+        self.hints = Some(hints);
+    }
+
     /// Number of registered dictionaries.
     #[must_use]
     pub fn dictionary_count(&self) -> usize {
@@ -550,6 +565,26 @@ impl crate::slab_source::SlabSource for SlabStore {
     }
     fn drop_count(&self) -> usize {
         self.drop_count()
+    }
+    fn read_range(
+        &self,
+        slab_id: &limnifs_format::SlabId,
+        off: u64,
+        len: usize,
+    ) -> Option<Result<Vec<u8>, CoreError>> {
+        let ordinal = usize::try_from(slab_id.ordinal).ok()?;
+        let parsed = self.parsed.get(ordinal)?;
+        if &parsed.slab_id != slab_id {
+            return None;
+        }
+        let bytes = self.slabs.get(ordinal)?.as_bytes();
+        let total = bytes.len() as u64;
+        let start = off.min(total) as usize;
+        let end = (off.saturating_add(len as u64)).min(total) as usize;
+        Some(Ok(bytes[start..end].to_vec()))
+    }
+    fn storage_class(&self, slab_id: &limnifs_format::SlabId) -> Option<u8> {
+        self.hints.as_ref()?.storage_class(slab_id)
     }
 }
 

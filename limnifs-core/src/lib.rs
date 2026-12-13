@@ -85,6 +85,7 @@ pub mod shamir;
 pub mod signing;
 pub mod slab;
 pub mod slab_cache;
+pub mod slab_hints;
 pub mod slab_index;
 pub mod slab_reader;
 pub mod slab_source;
@@ -144,6 +145,12 @@ pub use paged_slab::{
 pub use slab::{
     parse_slab_header, parse_slab_header_with_ceiling, SlabHeader, CRYPTO_HINT_EXTENDED,
     DEFAULT_SLAB_MAX_BYTES, EC_DESCRIPTOR_EXTENDED, SLAB_FORMAT_VERSION, SLAB_HEADER_LEN,
+};
+pub use slab_hints::{
+    encode_slab_hints, parse_slab_hints, SlabHintEntry, SlabHints, ENTRY_FIXED_LEN,
+    FEATURE_FLAG_SLAB_HINTS, PREFIX_LEN as SLAB_HINTS_PREFIX_LEN, ROLE_DATA, ROLE_MANIFEST,
+    ROLE_PARITY, SLAB_HINTS_SECTION_VERSION, STORAGE_CLASS_COLD, STORAGE_CLASS_HOT,
+    STORAGE_CLASS_WARM,
 };
 pub use slab_index::{
     parse_slab_index, parse_slab_index_with_ceiling, SlabIndex, SlabIndexEntry,

@@ -117,6 +117,15 @@ pub struct WriteConfig {
     /// the base exactly like layer `--base` resolution.
     #[serde(default)]
     pub carry_forward: bool,
+    /// Slab-hints classifier (spec §5.11): when `Some`, the writer
+    /// calls it once per packed slab and emits the annotated entries
+    /// as the manifest's slab-hints trailer section (feature flag
+    /// `0x0003`, optional). Storage classes drive tiered placement
+    /// (`hot`/`warm`/`cold`; cold = restore-required) and `role =
+    /// parity` marks erasure-coded companion slabs. Not deserializable
+    /// — callbacks ride the programmatic API only.
+    #[serde(skip)]
+    pub slab_hints: Option<crate::slab_hints::SlabHintClassifier>,
     /// Reproducible-builds timestamp pin, in seconds since the UNIX
     /// epoch (the `SOURCE_DATE_EPOCH` convention). When `Some`, every
     /// inode mtime recorded in the image is exactly this value —
@@ -515,6 +524,7 @@ impl WriteConfig {
             turnover_threshold: 0,
             skip_chunking: false,
             carry_forward: false,
+            slab_hints: None,
             source_date_epoch: None,
             normalize_metadata: false,
         }

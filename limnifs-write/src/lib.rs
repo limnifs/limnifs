@@ -31,6 +31,7 @@ use file_categorizer::FileCategorizer;
 pub mod flatten;
 pub mod progress;
 pub mod rw;
+pub mod slab_hints;
 #[cfg(feature = "sparse-index")]
 pub mod sparse_index;
 pub mod stream;
@@ -358,6 +359,14 @@ pub fn write_layer(
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
     ctx.emit_shared_inline = config.defaults.shared_inline;
     ctx.base_drop_index = Some(base_drop_index);
+    // Slab hints (spec §5.11): the layer classifies its own slabs and
+    // re-emits the base's hint entries, so hints for delta-reachable
+    // base slabs survive layering.
+    ctx.slab_hints = config.slab_hints.clone();
+    let base_bytes = std::fs::read(base_image)?;
+    ctx.base_slab_hints = limnifs_core::verify::slab_hints_from_manifest(&base_bytes)
+        .map_err(io_core)?
+        .map_or_else(Vec::new, |hints| hints.entries);
     // Carry-forward (#317): consult the base's previous content for
     // unchanged files. Loaded once, shared by the walk (inline path)
     // and the compression workers (slice path) through the Arc.
@@ -718,6 +727,7 @@ pub fn write_directory_with_config(
     ctx.rw_mode = matches!(config.mode, crate::config::ImageMode::ReadWrite(_));
     ctx.auto_turnover = config.turnover_threshold > 0;
     ctx.collect_dict_samples = config.dictionaries.enabled;
+    ctx.slab_hints = config.slab_hints.clone();
 
     write_directory_streaming(&mut ctx, root, config)?;
     Ok(ctx.assemble())
@@ -1989,6 +1999,14 @@ struct WriteContext {
     carry_index: Option<
         std::sync::Arc<std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
     >,
+    /// Slab-hints classifier (`WriteConfig::slab_hints`): called once
+    /// per packed slab, in ordinal order; `Some(entry)` per slab the
+    /// caller wants annotated. Emitted as the manifest's slab-hints
+    /// trailer section (spec §5.11) with feature flag `0x0003`.
+    slab_hints: Option<crate::slab_hints::SlabHintClassifier>,
+    /// Hints re-emitted from the base image during a layer write, so
+    /// hints for delta-reachable base slabs survive layering.
+    base_slab_hints: Vec<limnifs_core::SlabHintEntry>,
 }
 
 impl WriteContext {
@@ -2027,6 +2045,8 @@ impl WriteContext {
             base_root: None,
             pending_sink: None,
             carry_index: None,
+            slab_hints: None,
+            base_slab_hints: Vec::new(),
             inline_threshold: INLINE_THRESHOLD,
             metadata_externalize_threshold: METADATA_EXTERNALIZE_THRESHOLD,
             emit_shared_inline: true,
@@ -2542,6 +2562,20 @@ impl WriteContext {
         let slabs = pack_slabs(&self.drops);
         Self::trace_phase("pack_slabs", t);
 
+        // Slab hints (spec §5.11): classify freshly packed slabs and
+        // merge with hints carried from the base (layer writes). Must
+        // run before the flags section is emitted, since annotated
+        // images declare flag 0x0003.
+        let slab_hint_entries = match (&self.slab_hints, self.base_slab_hints.is_empty()) {
+            (Some(classifier), _) => {
+                let fresh = crate::slab_hints::build_hint_entries(classifier.0.as_ref(), &slabs);
+                crate::slab_hints::merge_with_base(fresh, self.base_slab_hints.clone())
+            }
+            (None, false) => self.base_slab_hints.clone(),
+            (None, true) => Vec::new(),
+        };
+        let emit_slab_hints = !slab_hint_entries.is_empty();
+
         // Build the shared inline table: deduplicate inline data that
         // appears in more than one inode. For N files with identical
         // small content, store once and reference by index.
@@ -2648,7 +2682,13 @@ impl WriteContext {
 
         let flags_start = manifest.len();
         manifest.push(FEATURE_FLAGS_SECTION_VERSION);
-        manifest.extend_from_slice(&0u32.to_le_bytes());
+        if emit_slab_hints {
+            manifest.extend_from_slice(&1u32.to_le_bytes());
+            manifest.extend_from_slice(&limnifs_core::FEATURE_FLAG_SLAB_HINTS.to_le_bytes());
+            manifest.push(0x00); // optional: v1 readers ignore it (§18.2)
+        } else {
+            manifest.extend_from_slice(&0u32.to_le_bytes());
+        }
         let flags_end = manifest.len();
 
         // metadata_reference v2: hash + uncompressed_len + codec +
@@ -2749,6 +2789,19 @@ impl WriteContext {
 
         let dictionary_end = manifest.len();
 
+        // SlabHints section (optional — emitted when the caller
+        // supplied a slab-hints classifier or the layer carries base
+        // hints). Placement advice only: NO Merkle slot, and delta
+        // linkage stays the manifest tail so v1 readers (tail-anchored
+        // delta probe) reproduce this root exactly.
+        if emit_slab_hints {
+            let hints = limnifs_core::SlabHints {
+                entries: slab_hint_entries.clone(),
+            };
+            limnifs_core::encode_slab_hints(&hints, &mut manifest);
+        }
+        let slab_hints_end = manifest.len();
+
         // DeltaLinkage section (optional — emitted only by `write_layer`).
         // Carries `base_root` so readers can resolve referenced drops via
         // the overlay chain. The section's hash feeds the
@@ -2768,7 +2821,7 @@ impl WriteContext {
         } else {
             hash_empty_section()
         };
-        let _ = dictionary_end;
+        let _ = (dictionary_end, slab_hints_end);
 
         let hashes = SectionHashes {
             metadata: metadata_hash,

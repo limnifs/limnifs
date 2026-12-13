@@ -15,6 +15,9 @@
 //! | `ipfs:` | _future_ | IPFS CAR (Phase 3) |
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::error::CoreError;
 
 /// Error from a [`Locator`] operation.
 #[derive(Debug)]
@@ -211,6 +214,42 @@ impl Locator for MultiLocator {
     }
 }
 
+/// A [`PositionedReader`] over any [`Locator`] URI — the glue that
+/// turns a remote slab locator (`https:`, `s3:`, `gs:`, `az:`) into
+/// the paged-slab read path. Every `read_at` routes to
+/// [`Locator::fetch_range`], so a range-capable backend (HTTP Range,
+/// S3 GetObject `range=`) transfers exactly the requested bytes; a
+/// backend without native ranges falls back to its full-fetch
+/// default.
+pub struct LocatorPositionedReader {
+    locator: Arc<dyn Locator>,
+    uri: String,
+}
+
+impl LocatorPositionedReader {
+    /// Bind `uri` to `locator`.
+    #[must_use]
+    pub fn new(locator: Arc<dyn Locator>, uri: impl Into<String>) -> Self {
+        Self {
+            locator,
+            uri: uri.into(),
+        }
+    }
+}
+
+impl crate::paged_slab::PositionedReader for LocatorPositionedReader {
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
+        let length = u64::try_from(len).map_err(|_| CoreError::Corrupt {
+            reason: format!("read length {len} exceeds u64"),
+        })?;
+        self.locator
+            .fetch_range(&self.uri, offset, length)
+            .map_err(|e| CoreError::Corrupt {
+                reason: format!("range fetch {}: {e}", self.uri),
+            })
+    }
+}
+
 fn scheme_of(uri: &str) -> &str {
     match uri.find(':') {
         Some(pos) => &uri[..pos],
@@ -235,6 +274,108 @@ mod tests {
         let data = locator.fetch("file:data.bin").expect("fetch");
         assert_eq!(data, b"hello locator");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A locator mock that counts every `fetch_range` — the probe for
+    /// "the paged path routes through range fetches" (spec #319).
+    struct CountingLocator {
+        data: Vec<u8>,
+        calls: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl Locator for CountingLocator {
+        fn fetch(&self, _uri: &str) -> Result<Vec<u8>, LocatorError> {
+            Ok(self.data.clone())
+        }
+        fn fetch_range(
+            &self,
+            _uri: &str,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, LocatorError> {
+            self.calls.lock().expect("lock").push((offset, length));
+            let total = self.data.len() as u64;
+            let start = offset.min(total) as usize;
+            let end = offset.saturating_add(length).min(total) as usize;
+            Ok(self.data[start..end].to_vec())
+        }
+        fn scheme(&self) -> &'static str {
+            "https"
+        }
+    }
+
+    #[test]
+    fn paged_slab_reads_route_through_locator_fetch_range() {
+        use crate::paged_slab::{PagedBytes, PagedSlabSet, PositionedReader, PAGED_PAGE_SIZE};
+        use crate::slab_source::SlabSource as _;
+        use std::sync::Arc as StdArc;
+
+        // Multi-page slab (> 1 MiB) holding two drops: reading the
+        // first drop must only fetch its pages, never the second
+        // drop's tail — proving the paged path uses range requests
+        // rather than downloading the whole slab.
+        let drop0: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let drop1: Vec<u8> = (0..1_200_000u32).map(|i| (i * 13 % 251) as u8).collect();
+        let id0 = crate::merkle::hash_section(&drop0);
+        let id1 = crate::merkle::hash_section(&drop1);
+
+        let mut records = Vec::new();
+        let mut solid = Vec::new();
+        for (id, body) in [(&id0, &drop0), (&id1, &drop1)] {
+            let off = u32::try_from(solid.len()).unwrap();
+            let len = u32::try_from(body.len()).unwrap();
+            records.extend_from_slice(id);
+            records.extend_from_slice(&len.to_le_bytes());
+            records.extend_from_slice(&[0x00, 0x00, 0x00]); // store, plain, no EC
+            records.push(0x00); // solid_window_index
+            records.extend_from_slice(&off.to_le_bytes());
+            records.extend_from_slice(&len.to_le_bytes());
+            records.push(crate::drop_record::NO_DICT);
+            records.push(0x00); // flags
+            solid.extend_from_slice(body);
+        }
+        let total_len = crate::slab::SLAB_HEADER_LEN + records.len() + solid.len();
+        let mut slab = Vec::with_capacity(total_len);
+        slab.extend_from_slice(b"LIM1");
+        slab.extend_from_slice(&1u16.to_le_bytes());
+        slab.extend_from_slice(&0u64.to_le_bytes());
+        slab.extend_from_slice(&[7u8; 32]);
+        slab.extend_from_slice(&u64::try_from(total_len).unwrap().to_le_bytes());
+        slab.push(0x00);
+        slab.push(0x00);
+        slab.extend_from_slice(&records);
+        slab.extend_from_slice(&solid);
+
+        let locator = StdArc::new(CountingLocator {
+            data: slab.clone(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let reader: StdArc<dyn PositionedReader> = StdArc::new(LocatorPositionedReader::new(
+            locator.clone(),
+            "https://slab/0",
+        ));
+        let set = PagedSlabSet::open(vec![
+            StdArc::new(PagedBytes::new(reader)) as StdArc<dyn PositionedReader>
+        ])
+        .expect("open");
+
+        let plaintext = set.plaintext_for(&id0).expect("found").expect("decode");
+        assert_eq!(plaintext, drop0);
+
+        let served = locator.calls.lock().expect("lock").clone();
+        assert!(!served.is_empty(), "range fetches must back the reads");
+        let total_requested: u64 = served.iter().map(|(_, l)| l).sum();
+        assert!(
+            total_requested <= PAGED_PAGE_SIZE,
+            "reading a 10 KiB drop in page 0 must fetch at most one page ({total_requested} vs {PAGED_PAGE_SIZE}; full slab is {total_len})"
+        );
+
+        // read_range over the paged set returns exact windows.
+        let win = set
+            .read_range(&limnifs_format::SlabId::new(0, [7u8; 32]), 60, 32)
+            .expect("supported")
+            .expect("read");
+        assert_eq!(win, &slab[60..92]);
     }
 
     #[test]

@@ -156,6 +156,7 @@ pub fn max_ratio() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -218,6 +219,7 @@ pub fn max_speed() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -279,6 +281,7 @@ pub fn balanced() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -337,6 +340,7 @@ pub fn competitive() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -406,6 +410,7 @@ pub fn max_read() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -463,6 +468,7 @@ pub fn max_write() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: true,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -509,6 +515,7 @@ pub fn max_write_rw() -> WriteConfig {
         turnover_threshold: 500,
         skip_chunking: true,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
         encryption: EncryptionConfig {
@@ -571,6 +578,7 @@ pub fn max_read_rw() -> WriteConfig {
         turnover_threshold: 1000,
         skip_chunking: false,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
         encryption: EncryptionConfig {
@@ -632,6 +640,7 @@ pub fn balanced_rw() -> WriteConfig {
         turnover_threshold: 1000,
         skip_chunking: false,
         carry_forward: false,
+        slab_hints: None,
         source_date_epoch: None,
         normalize_metadata: false,
         encryption: EncryptionConfig {
