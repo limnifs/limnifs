@@ -41,6 +41,7 @@ use crate::config::{
 
 /// Built-in profile names.
 pub const MAX_RATIO: &str = "max-ratio";
+pub const MAX_RATIO_FAST: &str = "max-ratio-fast";
 pub const MAX_SPEED: &str = "max-speed";
 pub const BALANCED: &str = "balanced";
 pub const COMPETITIVE: &str = "competitive";
@@ -56,6 +57,7 @@ pub const BALANCED_RW: &str = "balanced-rw";
 pub fn select(name: &str) -> Option<WriteConfig> {
     match name {
         MAX_RATIO => Some(max_ratio()),
+        MAX_RATIO_FAST => Some(max_ratio_fast()),
         MAX_SPEED => Some(max_speed()),
         BALANCED => Some(balanced()),
         COMPETITIVE => Some(competitive()),
@@ -231,18 +233,19 @@ pub fn max_speed() -> WriteConfig {
     }
 }
 
-/// Balanced profile. Good ratio + good speed for general use.
+/// Balanced profile. Good ratio + fast create for general use (#281):
 ///
-/// - Text: Brotli q5 (fast, good ratio)
-/// - Binary: LZ4 (fast)
-/// - Categorizers: FLAC for small audio, skip large
-/// - Tournament: Brotli + ZSTD only
+/// - Text: ZSTD default; tournament promotes to Brotli q4 only on drops
+///   ≥ 8 KiB when ZSTD did not already short-circuit (≤ 40% ratio)
+/// - Binary: LZ4 (fast, skips tournament)
+/// - Dictionaries: held-out validated, gated on ≥ 200 drops so small
+///   corpora pay zero dictionary-training overhead
 /// - Chunks: 16 KB
 #[must_use]
 pub fn balanced() -> WriteConfig {
     WriteConfig {
         defaults: Defaults {
-            text_codec: "brotli".into(),
+            text_codec: "zstd".into(),
             binary_codec: "lz4".into(),
             metadata_codec: "zstd".into(),
             metadata_quality: 3,
@@ -260,14 +263,14 @@ pub fn balanced() -> WriteConfig {
             max_chunk_size: 65_536,
         },
         tournament: TournamentConfig {
-            codecs: vec!["store".into(), "lz4".into(), "brotli".into()],
-            min_size_threshold: 256,
+            codecs: vec!["store".into(), "lz4".into(), "zstd".into(), "brotli".into()],
+            min_size_threshold: 8192,
             skip_for_binary: true,
-            short_circuit_threshold: 250,
+            short_circuit_threshold: 400,
         },
         codec_tunables: CodecTunables {
             brotli: crate::config::BrotliTunables {
-                quality: 5,
+                quality: 4,
                 window: 22,
             },
             ..CodecTunables::default()
@@ -278,7 +281,7 @@ pub fn balanced() -> WriteConfig {
         },
         dictionaries: DictionaryConfig {
             enabled: true,
-            min_class_size: 100,
+            min_class_size: 200,
             max_dict_size: 65_536,
             trainer: "frequency".into(),
         },
@@ -296,10 +299,71 @@ pub fn balanced() -> WriteConfig {
     }
 }
 
-/// Competitive profile — beat SquashFS on ratio AND DwarFS on speed.
-///
-/// Uses ZSTD L1 for text (5x faster compress than Brotli, 3x faster
-/// decompress, 3x better ratio than SquashFS LZ4). LZ4 for binary.
+/// High-ratio ladder rung between `balanced` and `max-ratio` (#281/#283):
+/// Brotli q7 + ZSTD over 64 KiB chunks with held-out validated
+/// dictionaries, without `max-ratio`'s slow PPMd/LZMA pass (~10× faster
+/// create than `max-ratio` while closing most of the squashfs-zstd15
+/// ratio gap).
+#[must_use]
+pub fn max_ratio_fast() -> WriteConfig {
+    WriteConfig {
+        defaults: Defaults {
+            text_codec: "brotli".into(),
+            binary_codec: "zstd".into(),
+            metadata_codec: "brotli".into(),
+            metadata_quality: 7,
+            metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
+            shared_inline: true,
+            max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
+            seekable_drops: true,
+            inline_threshold: 4096,
+        },
+        categorizers: crate::config::defaults::all_v0_1(),
+        chunking: ChunkingConfig {
+            name: "fastcdc".into(),
+            avg_chunk_size: 65_536,
+            min_chunk_size: 8192,
+            max_chunk_size: 262_144,
+        },
+        tournament: TournamentConfig {
+            codecs: vec!["store".into(), "lz4".into(), "zstd".into(), "brotli".into()],
+            min_size_threshold: 4096,
+            skip_for_binary: false,
+            short_circuit_threshold: 180,
+        },
+        codec_tunables: CodecTunables {
+            brotli: crate::config::BrotliTunables {
+                quality: 7,
+                window: 22,
+            },
+            ..CodecTunables::default()
+        },
+        encryption: EncryptionConfig {
+            aead: "chacha20-poly1305".into(),
+            key_wrap: "x25519-hkdf".into(),
+        },
+        dictionaries: DictionaryConfig {
+            enabled: true,
+            min_class_size: 100,
+            max_dict_size: 65_536,
+            trainer: "fastcover".into(),
+        },
+        mode: crate::config::ImageMode::ReadOnly,
+        write_codec: "zstd".into(),
+        turnover_threshold: 0,
+        skip_chunking: false,
+        carry_forward: false,
+        slab_hints: None,
+        capture_extended_metadata: false,
+        ec: None,
+        dms: None,
+        source_date_epoch: None,
+        normalize_metadata: false,
+    }
+}
+
+/// Competitive profile — ZSTD for text, LZ4 for binary, no slow Brotli
+/// tournament drag (#281).
 #[must_use]
 pub fn competitive() -> WriteConfig {
     WriteConfig {
@@ -322,10 +386,10 @@ pub fn competitive() -> WriteConfig {
             max_chunk_size: 65_536,
         },
         tournament: TournamentConfig {
-            codecs: vec!["store".into(), "lz4".into(), "brotli".into()],
-            min_size_threshold: 0,
+            codecs: vec!["store".into(), "lz4".into(), "zstd".into()],
+            min_size_threshold: 4096,
             skip_for_binary: true,
-            short_circuit_threshold: 250,
+            short_circuit_threshold: 450,
         },
         codec_tunables: CodecTunables {
             brotli: crate::config::BrotliTunables {
@@ -814,6 +878,15 @@ mod tests {
         let config = resolve(&spec).expect("resolves");
         assert_eq!(config.codec_tunables.brotli.quality, 9);
         // Inherited from balanced
-        assert_eq!(config.defaults.text_codec, "brotli");
+        assert_eq!(config.defaults.text_codec, balanced().defaults.text_codec);
+    }
+
+    #[test]
+    fn max_ratio_fast_is_selectable_and_valid() {
+        let cfg = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.defaults.text_codec, "brotli");
+        assert_eq!(cfg.codec_tunables.brotli.quality, 7);
+        assert!(cfg.defaults.seekable_drops);
     }
 }

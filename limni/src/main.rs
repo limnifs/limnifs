@@ -115,8 +115,8 @@ enum Command {
         /// disk). Requires a build with the `tar` feature.
         #[arg(long, value_name = "TAR")]
         from_tar: Option<PathBuf>,
-        /// Compression profile to use. Built-in: max-ratio, max-speed,
-        /// balanced, competitive, max-read, max-write, max-write-rw,
+        /// Compression profile to use. Built-in: max-ratio, max-ratio-fast,
+        /// max-speed, balanced, competitive, max-read, max-write, max-write-rw,
         /// max-read-rw, balanced-rw. Default: balanced.
         #[arg(long)]
         profile: Option<String>,

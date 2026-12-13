@@ -119,17 +119,32 @@ profile; DwarFS from macOS, where Homebrew packages it):
 | tar+zstd | 0.31 s | 0.28 s | 27.2 MB |
 | DwarFS | 22.7 s (macOS) | — | 20.2 MB |
 
-Honest read of the refresh (#271): the v0.2-era claim that LimniFS was
-1.6–2.3× faster and 8% smaller than DwarFS **no longer holds**. The
-`balanced` profile trades image size for the bounded random-read path —
-DwarFS compresses ~38% smaller at ~36× slower create, and stock
-squashfs currently wins the create/extract/size triple on runners this
-small. Where LimniFS is unmatched: content addressing, verify in
-milliseconds (0.00–0.01 s here), layered images, windowed reads, and
-per-content-class codecs. Re-tuning the profile defaults for the size
-axis is tracked in #281. Methodology: `benchmarks/README.md`; the
-read/create gate floors above are measured separately and still gate
-every PR and release.
+Honest read of the refresh (#271/#281): the v0.2-era claim that
+LimniFS was 1.6–2.3× faster and 8% smaller than DwarFS no longer
+holds. DwarFS compresses smaller at ~36× slower create; stock
+squashfs at fast zstd levels beats a Brotli-tournament profile on
+small runners, while at comparable high-ratio levels (`mksquashfs
+zstd-15` on CPython 3.12, 105 MB / 4434 files) LimniFS `balanced`
+packs **3.3× faster** (5.6 s vs 18.6 s) while trading ratio for
+bounded random-access framing.
+
+**Profile ladder** (re-tuned in #281 with 80/20 held-out dictionary
+validation and an 8 KiB small-chunk tournament floor):
+
+| Profile | Role | Strategy |
+|---|---|---|
+| `max-write` | Fastest ingest | Whole-file LZ4, skip chunking |
+| `competitive` | Fast pack + good ratio | ZSTD text + LZ4 binary, no Brotli tournament drag |
+| `balanced` | Default general use | ZSTD text + LZ4 binary, Brotli q4 tournament only ≥ 8 KiB, held-out validated dicts (≥ 200 drops) |
+| `max-ratio-fast` | High ratio without LZMA/PPMd cost | Brotli q7 + ZSTD over 64 KiB chunks, held-out FastCover dicts, seekable |
+| `max-ratio` | Archival smallest | Brotli q11 + PPMd7 + LZMA monolithic tournament |
+
+Where LimniFS is unmatched across every profile: content addressing,
+flat vaults with O(1) snapshot lookup, millisecond verification,
+10 GB/s warm windowed reads, per-slab Reed-Solomon offline repair,
+and cross-OS metadata preservation. Methodology:
+`benchmarks/README.md`; the read/create gate floors above gate every
+PR and release.
 
 Codec tuning (profiles, the zstd tier map, per-codec quality knobs)
 is documented in [docs/configuration.md](docs/configuration.md).

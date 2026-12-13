@@ -2605,7 +2605,7 @@ impl WriteContext {
         let trainer = crate::dictionary::TrainerKind::from_config_str(&dictionaries.trainer);
         if text_samples.len() >= min_class {
             if let Some(dict) =
-                crate::dictionary::train_zstd_with_trainer(0, &text_samples, target, trainer)
+                crate::dictionary::train_zstd_validated(0, &text_samples, target, trainer)
             {
                 self.trained_dicts_by_class
                     .insert(crate::classifier::Class::Text, dict);
@@ -2618,7 +2618,7 @@ impl WriteContext {
             .collect();
         if binary_samples.len() >= min_class {
             if let Some(dict) =
-                crate::dictionary::train_zstd_with_trainer(1, &binary_samples, target, trainer)
+                crate::dictionary::train_zstd_validated(1, &binary_samples, target, trainer)
             {
                 self.trained_dicts_by_class
                     .insert(crate::classifier::Class::Binary, dict);
