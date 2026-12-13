@@ -116,7 +116,6 @@ fn category_title(c: Category) -> &'static str {
 // Markdown renderer.
 // ---------------------------------------------------------------------------
 
-const EXTERNAL_FORMATS: &[&str] = &["dwarfs", "squashfs", "tar+zstd"];
 const OPERATIONS: &[&str] = &[
     "create",
     "extract",
@@ -152,9 +151,9 @@ fn derive_formats(results: &[BenchmarkSummary]) -> Vec<String> {
     );
 
     let mut out = limnifs_profiles;
-    for f in EXTERNAL_FORMATS {
-        if results.iter().any(|r| r.format == *f) {
-            out.push((*f).to_string());
+    for fmt in crate::runners::EXTERNAL_FORMATS {
+        if results.iter().any(|r| r.format == fmt.tag) {
+            out.push(fmt.tag.to_string());
         }
     }
     out
