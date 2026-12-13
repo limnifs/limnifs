@@ -21,7 +21,7 @@ fn cli_limn_ec_corrupt_repair_verify_and_extract() {
     let out = work.join("out");
     std::fs::create_dir_all(&src).expect("src");
     let payload: Vec<u8> = (0..180_000usize)
-        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .map(|i| u8::try_from((i * 29 + 7) % 251).expect("mod 251 fits u8"))
         .collect();
     std::fs::write(src.join("data.bin"), &payload).expect("write payload");
     std::fs::write(src.join("note.txt"), b"hello ec").expect("write note");
