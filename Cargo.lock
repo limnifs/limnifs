@@ -599,6 +599,7 @@ dependencies = [
 name = "limnifs-bench"
 version = "0.3.62"
 dependencies = [
+ "blake3",
  "clap",
  "libc",
  "limnifs-core",
