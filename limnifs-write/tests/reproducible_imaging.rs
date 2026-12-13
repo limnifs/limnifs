@@ -37,7 +37,8 @@ const PIN_NS: u64 = PIN * 1_000_000_000;
 /// process-global, and an unpinned pack reads it.
 fn env_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn make_workdir(name: &str) -> PathBuf {
