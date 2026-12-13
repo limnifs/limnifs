@@ -22,6 +22,7 @@ mod readperf;
 mod report;
 mod resource;
 mod runners;
+mod spikes;
 
 use std::path::PathBuf;
 
@@ -56,6 +57,10 @@ enum Command {
         #[arg(long, default_value = "/usr/bin")]
         dir: PathBuf,
     },
+    /// fmt2 research spikes (#322): VectorCDC (RAM), absolute-offset
+    /// LZ, OpenZL-style transform graphs, neural cold-text baseline.
+    /// Informational; every spike round-trips before reporting.
+    Spikes,
     Download {
         #[arg(long)]
         all: bool,
@@ -104,6 +109,12 @@ fn main() {
                 }
                 None => eprintln!("bcj-bench: nothing to measure"),
             }
+        }
+        Command::Spikes => {
+            spikes::run_spike_vectorcdc();
+            spikes::run_spike_abslz();
+            spikes::run_spike_xform();
+            spikes::run_spike_neural_baseline();
         }
         Command::Readcompare => {
             let scratch = paths.cache_dir.join("readcompare");
