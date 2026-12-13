@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.64] — 2026-12-13
+
+### Added
+
+- **Held-out dictionary validation + profile ladder** (#281, PR #332) —
+  `train_zstd_validated` trains zstd dictionaries against a deterministic
+  every-5th-sample holdout and rejects dictionaries whose projected held-out
+  savings do not cover their own overhead (guards against the FastCover
+  overfit trap); `max-ratio-fast` profile (Brotli q7, 64 KiB chunks, validated
+  FastCover, seekable, tournament floor 4096) joins the ladder; `balanced`
+  re-tuned (ZSTD text codec, Brotli q4, 8 KiB tournament floor,
+  `min_class_size` 200).
+- **LMSK v2 seekable containers: per-frame BLAKE3 commitments** (PR #333,
+  limnifs/spec#34) — 40-byte v2 footer entries carry each frame's plaintext
+  BLAKE3; `verify_frame` audits one 256 KiB frame from one ranged read without
+  touching siblings, `verify_sampled_frames` runs deterministic frame-level
+  sampling; v1 containers remain readable. `slab_cache` now verifies frame
+  hashes on every decode.
+- **Codec `0x25` `csv-xform` typed CSV transform** (PR #334) — OpenZL-style
+  columnar transform: canonical i64 columns are delta-encoded with 8-lane byte
+  transposition into ZSTD; remaining columns length-prefixed; CXF1
+  self-describing container, byte-exact round-trip; the csv-text categorizer
+  routes numeric `.csv`/`.tsv` and the whole-file tournament now competes it
+  (telemetry CSV ~80× smaller than flat ZSTD).
+- **`limnifs-wasm` reader crate** (#267, PR #335) — wasm32-unknown-unknown
+  bindings for JS runtimes: `openSingle`/`openPacked`/`merkleRoot`/
+  `listJson`/`statJson`/`readFile`/`readRange`/`verifyManifest` with zero
+  filesystem I/O (`ImageReader::from_memory`); memmap2/libc cfg-gated behind
+  non-wasm targets. Distributed as the npm package `@limnifs/limni-wasm`
+  (`publish = false` on crates.io, PR #337).
+- **Sigstore keyless bundles, offline verification** (#268, PR #336) —
+  `limnifs_core::sigstore` (behind `signing`): Fulcio-model CA certificate
+  verification, RFC 6962 Rekor inclusion proofs, `LMSB` v1 bundle wire format,
+  `TrustRoot` pinning with verification policy; `limni verify-sig --bundle`
+  verifies keyless signatures fully offline (air-gap safe); RELEASES.md
+  signing docs rewritten.
+
+### Fixed
+
+- Release pipeline: `limnifs-wasm` excluded from crates.io publishing
+  (PR #337) — the new crate had broken release-plz publish verification
+  because the published `limnifs-core` 0.3.63 predated its APIs; the crate is
+  npm-only like the bench/conformance harnesses.
+
 ## [0.3.63] — 2026-12-13
 
 ### Added
