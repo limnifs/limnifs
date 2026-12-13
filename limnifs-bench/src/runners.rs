@@ -196,192 +196,223 @@ pub fn limnifs_verify(image: &Path, iterations: usize, profile_name: &str) -> Ve
     results
 }
 
-/// Benchmark `DwarFS` create (mkdwarfs), if available.
-pub fn dwarfs_create(source: &Path, work: &Path, iterations: usize) -> Vec<OperationResult> {
-    run_external(
-        "mkdwarfs",
-        &["-l6", "--no-history"],
-        source,
-        work,
-        "dwarfs",
-        "create",
-        "test.dwarfs",
-        iterations,
-    )
+/// How an external tool is driven in the comparative suite.
+#[derive(Clone, Copy)]
+pub enum ExternalFamily {
+    Dwarfs,
+    /// SquashFS with zstd at the given compression level.
+    Squashfs {
+        level: u8,
+    },
+    /// EROFS with lz4hc — the strongest algorithm this build ships.
+    Erofs,
+    /// tar streamed through a compressor program.
+    Tar {
+        compressor: &'static str,
+        decompressor: &'static str,
+    },
 }
 
-pub fn dwarfs_extract(
-    image: &Path,
+/// One non-LimniFS image format in the comparative suite. A competitor
+/// is one row here: create, extract, single-file ops and the report
+/// order all derive from this table.
+#[derive(Clone, Copy)]
+pub struct ExternalFormat {
+    pub tag: &'static str,
+    /// Every tool must be on PATH, else the row is skipped.
+    pub tools: &'static [&'static str],
+    pub image_name: &'static str,
+    pub family: ExternalFamily,
+}
+
+/// The fast tiers first, then the ratio tiers a serious competitor
+/// would actually ship.
+pub const EXTERNAL_FORMATS: &[ExternalFormat] = &[
+    ExternalFormat {
+        tag: "erofs",
+        tools: &["mkfs.erofs", "fsck.erofs"],
+        image_name: "test.erofs",
+        family: ExternalFamily::Erofs,
+    },
+    ExternalFormat {
+        tag: "squashfs",
+        tools: &["mksquashfs", "unsquashfs"],
+        image_name: "squashfs.squashfs",
+        family: ExternalFamily::Squashfs { level: 1 },
+    },
+    ExternalFormat {
+        tag: "tar+zstd",
+        tools: &["tar", "zstd"],
+        image_name: "test.tar.zst",
+        family: ExternalFamily::Tar {
+            compressor: "zstd -1",
+            decompressor: "zstd -d",
+        },
+    },
+    ExternalFormat {
+        tag: "dwarfs",
+        tools: &["mkdwarfs", "dwarfsextract"],
+        image_name: "test.dwarfs",
+        family: ExternalFamily::Dwarfs,
+    },
+    ExternalFormat {
+        tag: "squashfs-zstd15",
+        tools: &["mksquashfs", "unsquashfs"],
+        image_name: "squashfs-zstd15.squashfs",
+        family: ExternalFamily::Squashfs { level: 15 },
+    },
+    ExternalFormat {
+        tag: "tar+xz",
+        tools: &["tar", "xz"],
+        image_name: "test.tar.xz",
+        family: ExternalFamily::Tar {
+            compressor: "xz -6",
+            decompressor: "xz -d",
+        },
+    },
+];
+
+pub fn find_external(tag: &str) -> Option<&'static ExternalFormat> {
+    EXTERNAL_FORMATS.iter().find(|f| f.tag == tag)
+}
+
+/// True when every tool the format needs is on PATH.
+pub fn external_available(fmt: &ExternalFormat) -> bool {
+    fmt.tools.iter().all(|t| which(t).is_some())
+}
+
+fn create_command(family: ExternalFamily, source: &Path, image: &Path) -> Command {
+    match family {
+        ExternalFamily::Dwarfs => {
+            let mut c = Command::new("mkdwarfs");
+            c.arg("-i").arg(source).arg("-o").arg(image);
+            c.args(["-l6", "--no-history"]);
+            c
+        }
+        ExternalFamily::Squashfs { level } => {
+            let mut c = Command::new("mksquashfs");
+            c.arg(source).arg(image);
+            c.args(["-noappend", "-comp", "zstd", "-Xcompression-level"]);
+            c.arg(level.to_string()).arg("-no-progress");
+            c
+        }
+        ExternalFamily::Erofs => {
+            let mut c = Command::new("mkfs.erofs");
+            c.args(["--quiet", "-z", "lz4hc", "-T", "1577836800"]);
+            c.arg(image).arg(source);
+            c
+        }
+        ExternalFamily::Tar { compressor, .. } => {
+            let mut c = Command::new("tar");
+            c.arg("-cf").arg(image);
+            c.arg(format!("--use-compress-program={compressor}"));
+            c.arg("-C");
+            c.arg(source.parent().unwrap_or(Path::new(".")));
+            c.arg(source.file_name().unwrap_or_default());
+            c
+        }
+    }
+}
+
+fn extract_command(family: ExternalFamily, image: &Path, dest: &Path) -> Command {
+    match family {
+        ExternalFamily::Dwarfs => {
+            let mut c = Command::new("dwarfsextract");
+            c.arg("-i").arg(image).arg("-o").arg(dest);
+            c
+        }
+        ExternalFamily::Squashfs { .. } => {
+            let mut c = Command::new("unsquashfs");
+            c.arg("-d").arg(dest).args(["-no-progress"]).arg(image);
+            c
+        }
+        ExternalFamily::Erofs => {
+            let mut c = Command::new("fsck.erofs");
+            c.args(["-d", "0", "--overwrite"]);
+            c.arg(format!("--extract={}", dest.display()));
+            c.arg(image);
+            c
+        }
+        ExternalFamily::Tar { decompressor, .. } => {
+            let mut c = Command::new("tar");
+            c.arg("-xf").arg(image);
+            c.arg(format!("--use-compress-program={decompressor}"));
+            c.arg("-C").arg(dest);
+            c
+        }
+    }
+}
+
+/// Time one subprocess, attributing child CPU and peak RSS. On success
+/// the output size is the image's length, or `input_size` when there is
+/// no image (extract).
+fn timed_command(
+    format: &str,
+    op: &str,
+    input_size: u64,
+    image: Option<&Path>,
+    command: &mut Command,
+) -> OperationResult {
+    let before = ResourceSnapshot::children();
+    let start = Instant::now();
+    let status = command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let elapsed = start.elapsed();
+    let after = ResourceSnapshot::children();
+    let out = image
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(input_size, |m| m.len());
+    let mut r = match status {
+        Ok(s) if s.success() => OperationResult::success(format, op, elapsed, out),
+        _ => OperationResult::failure(format, op, elapsed),
+    };
+    r.cpu_user_secs = (after.user_secs - before.user_secs).max(0.0);
+    r.cpu_system_secs = (after.system_secs - before.system_secs).max(0.0);
+    r.peak_rss_bytes = after.rss_bytes.max(before.rss_bytes);
+    r
+}
+
+pub fn external_create(
+    fmt: &ExternalFormat,
+    source: &Path,
+    work: &Path,
+    iterations: usize,
+) -> Vec<OperationResult> {
+    if !external_available(fmt) {
+        return Vec::new();
+    }
+    let image = work.join(fmt.image_name);
+    (0..iterations)
+        .map(|_| {
+            let _ = std::fs::remove_file(&image);
+            let mut command = create_command(fmt.family, source, &image);
+            timed_command(fmt.tag, "create", 0, Some(&image), &mut command)
+        })
+        .collect()
+}
+
+pub fn external_extract(
+    fmt: &ExternalFormat,
     work: &Path,
     iterations: usize,
     input_size: u64,
 ) -> Vec<OperationResult> {
-    use crate::resource::ResourceSnapshot;
-
-    let dest = work.join("extract_dwarfs");
-    let mut results = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let _ = std::fs::remove_dir_all(&dest);
-        let before = ResourceSnapshot::children();
-        let start = Instant::now();
-        let status = Command::new("dwarfsextract")
-            .arg("-i")
-            .arg(image)
-            .arg("-o")
-            .arg(&dest)
-            .status();
-        let elapsed = start.elapsed();
-        let after = ResourceSnapshot::children();
-        match status {
-            Ok(s) if s.success() => {
-                let mut r = OperationResult::success("dwarfs", "extract", elapsed, input_size);
-                r.cpu_user_secs = (after.user_secs - before.user_secs).max(0.0);
-                r.cpu_system_secs = (after.system_secs - before.system_secs).max(0.0);
-                r.peak_rss_bytes = after.rss_bytes.max(before.rss_bytes);
-                results.push(r);
-            }
-            _ => results.push(OperationResult::failure("dwarfs", "extract", elapsed)),
-        }
+    if !external_available(fmt) {
+        return Vec::new();
     }
-    results
-}
-
-/// `SquashFS`
-pub fn squashfs_create(source: &Path, work: &Path, iterations: usize) -> Vec<OperationResult> {
-    use crate::resource::ResourceSnapshot;
-    let mut results = Vec::with_capacity(iterations);
-    let image = work.join("squashfs.squashfs");
-    for _ in 0..iterations {
-        let _ = std::fs::remove_file(&image);
-        let before = ResourceSnapshot::children();
-        let start = Instant::now();
-        let status = Command::new("mksquashfs")
-            .arg(source)
-            .arg(&image)
-            .args([
-                "-noappend",
-                "-comp",
-                "zstd",
-                "-Xcompression-level",
-                "1",
-                "-no-progress",
-            ])
-            .status();
-        let elapsed = start.elapsed();
-        let after = ResourceSnapshot::children();
-        match status {
-            Ok(s) if s.success() => {
-                let size = std::fs::metadata(&image).map(|m| m.len()).unwrap_or(0);
-                let mut r = OperationResult::success("squashfs", "create", elapsed, size);
-                r.cpu_user_secs = (after.user_secs - before.user_secs).max(0.0);
-                r.cpu_system_secs = (after.system_secs - before.system_secs).max(0.0);
-                r.peak_rss_bytes = after.rss_bytes.max(before.rss_bytes);
-                results.push(r);
-            }
-            _ => results.push(OperationResult::failure("squashfs", "create", elapsed)),
-        }
-    }
-    results
-}
-
-pub fn squashfs_extract(
-    image: &Path,
-    work: &Path,
-    iterations: usize,
-    input_size: u64,
-) -> Vec<OperationResult> {
-    use crate::resource::ResourceSnapshot;
-
-    let dest = work.join("extract_sqfs");
-    let mut results = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let _ = std::fs::remove_dir_all(&dest);
-        let before = ResourceSnapshot::children();
-        let start = Instant::now();
-        let status = Command::new("unsquashfs")
-            .arg("-d")
-            .arg(&dest)
-            .args(["-no-progress"])
-            .arg(image)
-            .status();
-        let elapsed = start.elapsed();
-        let after = ResourceSnapshot::children();
-        match status {
-            Ok(s) if s.success() => {
-                let mut r = OperationResult::success("squashfs", "extract", elapsed, input_size);
-                r.cpu_user_secs = (after.user_secs - before.user_secs).max(0.0);
-                r.cpu_system_secs = (after.system_secs - before.system_secs).max(0.0);
-                r.peak_rss_bytes = after.rss_bytes.max(before.rss_bytes);
-                results.push(r);
-            }
-            _ => results.push(OperationResult::failure("squashfs", "extract", elapsed)),
-        }
-    }
-    results
-}
-
-/// tar + zstd
-pub fn tar_zstd_create(source: &Path, work: &Path, iterations: usize) -> Vec<OperationResult> {
-    use crate::resource::ResourceSnapshot;
-    let mut results = Vec::with_capacity(iterations);
-    let archive = work.join("test.tar.zst");
-    for _ in 0..iterations {
-        let _ = std::fs::remove_file(&archive);
-        let before = ResourceSnapshot::children();
-        let start = Instant::now();
-        let status = Command::new("tar")
-            .args(["-cf"])
-            .arg(&archive)
-            .args(["--use-compress-program=zstd -1"])
-            .args(["-C"])
-            .arg(source.parent().unwrap_or(Path::new(".")))
-            .arg(source.file_name().unwrap_or_default())
-            .status();
-        let elapsed = start.elapsed();
-        let after = ResourceSnapshot::children();
-        match status {
-            Ok(s) if s.success() => {
-                let size = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
-                let mut r = OperationResult::success("tar+zstd", "create", elapsed, size);
-                r.cpu_user_secs = (after.user_secs - before.user_secs).max(0.0);
-                r.cpu_system_secs = (after.system_secs - before.system_secs).max(0.0);
-                r.peak_rss_bytes = after.rss_bytes.max(before.rss_bytes);
-                results.push(r);
-            }
-            _ => results.push(OperationResult::failure("tar+zstd", "create", elapsed)),
-        }
-    }
-    results
-}
-
-pub fn tar_zstd_extract(
-    archive: &Path,
-    work: &Path,
-    iterations: usize,
-    input_size: u64,
-) -> Vec<OperationResult> {
-    let dest = work.join("extract_tar");
-    let mut results = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let _ = std::fs::remove_dir_all(&dest);
-        let _ = std::fs::create_dir_all(&dest);
-        let start = Instant::now();
-        let status = Command::new("tar")
-            .args(["-xf"])
-            .arg(archive)
-            .args(["--use-compress-program=zstd -d"])
-            .args(["-C"])
-            .arg(&dest)
-            .status();
-        let elapsed = start.elapsed();
-        match status {
-            Ok(s) if s.success() => results.push(OperationResult::success(
-                "tar+zstd", "extract", elapsed, input_size,
-            )),
-            _ => results.push(OperationResult::failure("tar+zstd", "extract", elapsed)),
-        }
-    }
-    results
+    let image = work.join(fmt.image_name);
+    let dest = work.join(format!("extract_{}", fmt.tag));
+    (0..iterations)
+        .map(|_| {
+            let _ = std::fs::remove_dir_all(&dest);
+            // tar needs the directory; dwarfsextract chdir's into it.
+            let _ = std::fs::create_dir_all(&dest);
+            let mut command = extract_command(fmt.family, &image, &dest);
+            timed_command(fmt.tag, "extract", input_size, None, &mut command)
+        })
+        .collect()
 }
 
 // Helpers
@@ -556,37 +587,51 @@ pub fn extract_one(
                         .stderr(std::process::Stdio::null())
                         .status()
                 }
-                "dwarfs" => {
-                    let _ = std::fs::remove_file(&dest);
-                    Command::new("dwarfsextract")
-                        .args(["-i"])
-                        .arg(image)
-                        .args(["-f"])
-                        .arg(target_path.trim_start_matches('/'))
-                        .args(["-o"])
-                        .arg(&dest)
-                        .status()
+                external => {
+                    let Some(fmt) = find_external(external) else {
+                        continue;
+                    };
+                    let rel = target_path.trim_start_matches('/');
+                    match fmt.family {
+                        ExternalFamily::Dwarfs => {
+                            let _ = std::fs::remove_file(&dest);
+                            Command::new("dwarfsextract")
+                                .args(["-i", "-f"])
+                                .arg(image)
+                                .arg(rel)
+                                .args(["-o"])
+                                .arg(&dest)
+                                .status()
+                        }
+                        ExternalFamily::Squashfs { .. } => {
+                            let _ = std::fs::remove_dir_all(&dest);
+                            let _ = std::fs::create_dir_all(&dest);
+                            Command::new("unsquashfs")
+                                .args(["-f", "-d"])
+                                .arg(&dest)
+                                .arg(image)
+                                .arg(rel)
+                                .status()
+                        }
+                        ExternalFamily::Erofs => {
+                            let _ = std::fs::remove_dir_all(&dest);
+                            Command::new("fsck.erofs")
+                                .args(["-d", "0", "--overwrite"])
+                                .arg(format!("--extract={}", dest.display()))
+                                .arg(format!("--path={rel}"))
+                                .arg(image)
+                                .status()
+                        }
+                        ExternalFamily::Tar { decompressor, .. } => Command::new("tar")
+                            .args(["-xf"])
+                            .arg(image)
+                            .arg(format!("--use-compress-program={decompressor}"))
+                            .args(["-C"])
+                            .arg(work)
+                            .arg(rel)
+                            .status(),
+                    }
                 }
-                "squashfs" => {
-                    let _ = std::fs::remove_dir_all(&dest);
-                    let _ = std::fs::create_dir_all(&dest);
-                    Command::new("unsquashfs")
-                        .args(["-f", "-d"])
-                        .arg(&dest)
-                        .arg(image)
-                        .arg(target_path.trim_start_matches('/'))
-                        .stdout(std::process::Stdio::null())
-                        .status()
-                }
-                "tar+zstd" => Command::new("tar")
-                    .args(["-xf"])
-                    .arg(image)
-                    .args(["-C"])
-                    .arg(work)
-                    .arg(target_path.trim_start_matches('/'))
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status(),
                 _ => continue,
             };
             let elapsed = start.elapsed();
@@ -640,17 +685,24 @@ pub fn locate_one(
                         .stdout(std::process::Stdio::null())
                         .status()
                 }
-                "tar+zstd" => Command::new("tar")
-                    .args(["-tvf"])
-                    .arg(image)
-                    .arg(target_path.trim_start_matches('/'))
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status(),
-                "dwarfs" | "squashfs" => {
-                    // No clean CLI for path-only resolution; require FUSE.
-                    // Skip — return a synthetic failure.
-                    Ok(std::process::ExitStatus::default())
+                external => {
+                    let Some(fmt) = find_external(external) else {
+                        continue;
+                    };
+                    match fmt.family {
+                        ExternalFamily::Tar { decompressor, .. } => Command::new("tar")
+                            .args(["-tvf"])
+                            .arg(image)
+                            .arg(format!("--use-compress-program={decompressor}"))
+                            .arg(target_path.trim_start_matches('/'))
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status(),
+                        // No path-only CLI without FUSE; record a failure.
+                        ExternalFamily::Dwarfs
+                        | ExternalFamily::Squashfs { .. }
+                        | ExternalFamily::Erofs => Ok(std::process::ExitStatus::default()),
+                    }
                 }
                 _ => continue,
             };

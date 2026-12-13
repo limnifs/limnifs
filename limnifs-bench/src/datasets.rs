@@ -67,9 +67,9 @@ pub const DATASETS: &[Dataset] = &[
     Dataset {
         name: "resnet50",
         category: Category::AiModel,
-        url: Some("https://huggingface.co/microsoft/resnet-50/resolve/main/onnx/model.onnx"),
+        url: Some("https://huggingface.co/Xenova/resnet-50/resolve/main/onnx/model.onnx"),
         approx_size_mb: 102,
-        description: "Microsoft ResNet-50 image classification model (ONNX format)",
+        description: "ResNet-50 image classification model (ONNX format)",
     },
     // --- Synthetic ---
     Dataset {
@@ -104,10 +104,10 @@ pub const DATASETS: &[Dataset] = &[
     Dataset {
         name: "taxi-csv",
         category: Category::Source,
-        url: Some("https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.csv"),
-        approx_size_mb: 100,
-        description: "NYC Taxi & Limousine Commission trip data (CSV, repetitive column headers \
-                      + structured numeric data — FSST preprocessor baseline)",
+        url: Some("https://huggingface.co/datasets/koorukuroo/yellow_tripdata/resolve/main/yellow_tripdata_2025-01.csv"),
+        approx_size_mb: 360,
+        description: "NYC Taxi & Limousine Commission yellow trip data, 2025-01 (CSV, repetitive \
+                      column headers + structured numeric data — FSST preprocessor baseline)",
     },
     Dataset {
         name: "csv-synthetic",
@@ -156,11 +156,16 @@ pub fn ensure(dataset: &Dataset, cache_dir: &Path) -> std::io::Result<PathBuf> {
         Category::Source => {
             let url = dataset.url.unwrap();
             println!("  Downloading {} from {}…", dataset.name, url);
-            let tarball = cache_dir.join(format!("{}.tar", dataset.name));
-            download(url, &tarball)?;
-            println!("  Extracting…");
-            extract_tarball(&tarball, &ds_dir)?;
-            let _ = std::fs::remove_file(&tarball);
+            if is_tarball_url(url) {
+                let tarball = cache_dir.join(format!("{}.tar", dataset.name));
+                download(url, &tarball)?;
+                println!("  Extracting…");
+                extract_tarball(&tarball, &ds_dir)?;
+                let _ = std::fs::remove_file(&tarball);
+            } else {
+                let filename = url.rsplit('/').next().unwrap_or("data");
+                download(url, &ds_dir.join(filename))?;
+            }
         }
         Category::AiModel => {
             let url = dataset.url.unwrap();
@@ -185,9 +190,19 @@ pub fn ensure(dataset: &Dataset, cache_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(ds_dir)
 }
 
+/// Archive URLs are extracted into the dataset directory; anything
+/// else is a single data file stored under its own name.
+fn is_tarball_url(url: &str) -> bool {
+    [".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar"]
+        .iter()
+        .any(|suffix| url.ends_with(suffix))
+}
+
 fn download(url: &str, dest: &Path) -> std::io::Result<()> {
+    // `-f`: an HTTP error must fail the download, never be cached as
+    // the dataset body.
     let status = Command::new("curl")
-        .args(["-L", "-o"])
+        .args(["-fL", "-o"])
         .arg(dest)
         .arg(url)
         .status()?;

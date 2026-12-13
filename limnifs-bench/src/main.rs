@@ -238,6 +238,28 @@ fn run_benchmarks(
     let mut all_summaries: Vec<metrics::BenchmarkSummary> = Vec::new();
     let sep = "=".repeat(70);
 
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let output_dir = workspace.join("benchmarks").join("results");
+    std::fs::create_dir_all(&output_dir).expect("create results dir");
+    // Rewrites the same pair of files; called after every dataset so a
+    // stalled or killed run keeps everything measured so far.
+    let write_report = |results: &[metrics::BenchmarkSummary]| {
+        let report = report::FullReport {
+            date: format!("epoch:{now}"),
+            platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            iterations: iters,
+            results: results.to_vec(),
+        };
+        let json_path = output_dir.join(format!("bench_{now}.json"));
+        let md_path = output_dir.join(format!("bench_{now}.md"));
+        std::fs::write(&json_path, report.to_json()).expect("write json");
+        std::fs::write(&md_path, report.to_markdown()).expect("write md");
+        (json_path, md_path)
+    };
+
     for ds in &selected {
         println!("\n{sep}");
         let cat = category_str(ds.category);
@@ -323,94 +345,30 @@ fn run_benchmarks(
             }
         }
 
-        // DwarFS
-        if which("mkdwarfs") {
-            print!("  [DwarFS] create… ");
-            let results = runners::dwarfs_create(&source_dir, &ds_work, iters);
-            if let Some(s) =
-                metrics::BenchmarkSummary::from_results(ds.name, ds.category, &results, input_size)
-            {
-                println!("{:.3}s, {:.1} MB", s.median_seconds, s.output_size_mb);
-                all_summaries.push(s);
-
-                let dwarfs_image = ds_work.join("test.dwarfs");
-                if dwarfs_image.exists() && which("dwarfsextract") {
-                    print!("  [DwarFS] extract… ");
-                    let results =
-                        runners::dwarfs_extract(&dwarfs_image, &ds_work, iters, input_size);
-                    if let Some(s) = metrics::BenchmarkSummary::from_results(
-                        ds.name,
-                        ds.category,
-                        &results,
-                        input_size,
-                    ) {
-                        println!("{:.3}s", s.median_seconds);
-                        all_summaries.push(s);
-                    }
-                }
-            } else {
-                println!("FAILED");
+        // External formats — one create/extract pass per table row.
+        for fmt in runners::EXTERNAL_FORMATS {
+            if !runners::external_available(fmt) {
+                println!("  [{}] not installed — skipping", fmt.tag);
+                continue;
             }
-        } else {
-            println!("  [DwarFS] not installed — skipping");
-        }
-
-        // SquashFS
-        if which("mksquashfs") {
-            print!("  [SquashFS] create… ");
-            let results = runners::squashfs_create(&source_dir, &ds_work, iters);
+            print!("  [{}] create… ", fmt.tag);
+            let results = runners::external_create(fmt, &source_dir, &ds_work, iters);
             if let Some(s) =
                 metrics::BenchmarkSummary::from_results(ds.name, ds.category, &results, input_size)
             {
                 println!("{:.3}s, {:.1} MB", s.median_seconds, s.output_size_mb);
                 all_summaries.push(s);
 
-                let sqfs_image = ds_work.join("squashfs.squashfs");
-                if sqfs_image.exists() && which("unsquashfs") {
-                    print!("  [SquashFS] extract… ");
-                    let results =
-                        runners::squashfs_extract(&sqfs_image, &ds_work, iters, input_size);
-                    if let Some(s) = metrics::BenchmarkSummary::from_results(
-                        ds.name,
-                        ds.category,
-                        &results,
-                        input_size,
-                    ) {
-                        println!("{:.3}s", s.median_seconds);
-                        all_summaries.push(s);
-                    }
-                }
-            } else {
-                println!("FAILED");
-            }
-        } else {
-            println!("  [SquashFS] not installed — skipping");
-        }
-
-        // tar + zstd
-        if which("tar") {
-            print!("  [tar+zstd] create… ");
-            let results = runners::tar_zstd_create(&source_dir, &ds_work, iters);
-            if let Some(s) =
-                metrics::BenchmarkSummary::from_results(ds.name, ds.category, &results, input_size)
-            {
-                println!("{:.3}s, {:.1} MB", s.median_seconds, s.output_size_mb);
-                all_summaries.push(s);
-
-                let tar_archive = ds_work.join("test.tar.zst");
-                if tar_archive.exists() {
-                    print!("  [tar+zstd] extract… ");
-                    let results =
-                        runners::tar_zstd_extract(&tar_archive, &ds_work, iters, input_size);
-                    if let Some(s) = metrics::BenchmarkSummary::from_results(
-                        ds.name,
-                        ds.category,
-                        &results,
-                        input_size,
-                    ) {
-                        println!("{:.3}s", s.median_seconds);
-                        all_summaries.push(s);
-                    }
+                print!("  [{}] extract… ", fmt.tag);
+                let results = runners::external_extract(fmt, &ds_work, iters, input_size);
+                if let Some(s) = metrics::BenchmarkSummary::from_results(
+                    ds.name,
+                    ds.category,
+                    &results,
+                    input_size,
+                ) {
+                    println!("{:.3}s", s.median_seconds);
+                    all_summaries.push(s);
                 }
             } else {
                 println!("FAILED");
@@ -432,20 +390,11 @@ fn run_benchmarks(
             let mut images: std::collections::HashMap<&str, std::path::PathBuf> =
                 std::collections::HashMap::new();
             let limnifs_img = ds_work.join(format!("limnifs-{primary_profile}.lim"));
-            let dwarfs_img = ds_work.join("test.dwarfs");
-            let squashfs_img = ds_work.join("squashfs.squashfs");
-            let tar_img = ds_work.join("test.tar.zst");
-            if limnifs_img.exists() {
-                images.insert("limnifs", limnifs_img.clone());
-            }
-            if dwarfs_img.exists() {
-                images.insert("dwarfs", dwarfs_img);
-            }
-            if squashfs_img.exists() {
-                images.insert("squashfs", squashfs_img);
-            }
-            if tar_img.exists() {
-                images.insert("tar+zstd", tar_img);
+            for fmt in runners::EXTERNAL_FORMATS {
+                let img = ds_work.join(fmt.image_name);
+                if img.exists() {
+                    images.insert(fmt.tag, img);
+                }
             }
 
             let formats_present: Vec<&str> = images.keys().copied().collect();
@@ -478,13 +427,17 @@ fn run_benchmarks(
                 }
             }
 
-            // locate_one: only limnifs and tar+zstd (need stat-like CLI).
+            // locate_one: only formats with a stat-like CLI (tar).
             let mut locate_formats: Vec<&str> = Vec::new();
             if images.contains_key("limnifs") {
                 locate_formats.push("limnifs");
             }
-            if images.contains_key("tar+zstd") {
-                locate_formats.push("tar+zstd");
+            for fmt in runners::EXTERNAL_FORMATS {
+                if matches!(fmt.family, runners::ExternalFamily::Tar { .. })
+                    && images.contains_key(fmt.tag)
+                {
+                    locate_formats.push(fmt.tag);
+                }
             }
             if !locate_formats.is_empty() {
                 print!("  [limnifs,tar] locate_one ({target_str})… ");
@@ -544,28 +497,11 @@ fn run_benchmarks(
         } else {
             println!("  [single-file ops] no target file ≥ 1 KiB found — skipping");
         }
+
+        write_report(&all_summaries);
     }
 
-    // Generate report
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    let report = report::FullReport {
-        date: format!("epoch:{now}"),
-        platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-        iterations: iters,
-        results: all_summaries,
-    };
-
-    let output_dir = workspace.join("benchmarks").join("results");
-    std::fs::create_dir_all(&output_dir).expect("create results dir");
-
-    let json_path = output_dir.join(format!("bench_{now}.json"));
-    let md_path = output_dir.join(format!("bench_{now}.md"));
-    std::fs::write(&json_path, report.to_json()).expect("write json");
-    std::fs::write(&md_path, report.to_markdown()).expect("write md");
+    let (json_path, md_path) = write_report(&all_summaries);
 
     println!("\n{sep}");
     println!("BENCHMARK COMPLETE");
