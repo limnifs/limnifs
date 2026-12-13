@@ -1224,7 +1224,12 @@ fn process_whole_file_drop(
     // tried because it can win big on FITS even when general-purpose
     // ratios look acceptable.
     let general_ratio = best_compressed.len() as f64 / data.len() as f64;
-    if general_ratio > 0.15 || cat.codec_id == limnifs_core::codec::CODEC_RICEPP {
+    if general_ratio > 0.15
+        || matches!(
+            cat.codec_id,
+            limnifs_core::codec::CODEC_RICEPP | limnifs_core::codec::CODEC_CSV_XFORM
+        )
+    {
         // For FSST+Brotli, pass the already-computed Brotli baseline so
         // the codec doesn't re-compress the plaintext with Brotli just
         // for the comparison check.

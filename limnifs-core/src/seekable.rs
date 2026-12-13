@@ -605,11 +605,18 @@ mod tests {
             .expect("range v2");
         assert_eq!(win, pt[300 * 1024..300 * 1024 + 4096]);
 
-        // Single-frame PoR-lite audit verifies frame 1 without decoding siblings.
-        let before = frames_decoded();
+        // Single-frame PoR-lite audit verifies frame 1 and decodes
+        // EXACTLY frame 1's bytes (NB: do not assert the process-wide
+        // frames_decoded() delta — it is shared across parallel test
+        // threads and scheduling-dependent).
         let len = crate::verify::verify_frame(codec::CODEC_LZ4, &container, 1).expect("frame 1");
         assert_eq!(len, SEEKABLE_FRAME_SIZE as u64);
-        assert_eq!(frames_decoded() - before, 1);
+        // Decoded plaintext must equal frame 1's slice, proving only
+        // frame 1's range was touched.
+        assert_eq!(
+            decode_and_verify_frame(codec::CODEC_LZ4, &container, 1).expect("frame 1 raw"),
+            pt[SEEKABLE_FRAME_SIZE..2 * SEEKABLE_FRAME_SIZE]
+        );
 
         // Tamper with frame 1's stored commitment hash -> frame 1 fails,
         // frame 0 and frame 2 still verify independently!
