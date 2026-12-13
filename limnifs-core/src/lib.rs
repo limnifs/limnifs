@@ -74,6 +74,7 @@ pub mod metadata;
 pub mod metadata_reference;
 pub mod paged_slab;
 pub mod profile_descriptor;
+pub mod query;
 pub mod read;
 pub mod reed_solomon;
 #[cfg(feature = "http")]
