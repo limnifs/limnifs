@@ -284,9 +284,17 @@ mod tests {
 
     fn pack_slabs(slabs: &[Vec<u8>]) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&(slabs.len() as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(slabs.len())
+                .expect("slab count fits u32")
+                .to_le_bytes(),
+        );
         for s in slabs {
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(
+                &u32::try_from(s.len())
+                    .expect("slab length fits u32")
+                    .to_le_bytes(),
+            );
             out.extend_from_slice(s);
         }
         out
@@ -298,7 +306,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).expect("mkdir");
         let big: Vec<u8> = (0..120_000usize)
-            .map(|i| ((i * 19 + 5) % 251) as u8)
+            .map(|i| u8::try_from((i * 19 + 5) % 251).expect("mod 251 fits u8"))
             .collect();
         std::fs::write(dir.join("hello.txt"), b"hello from wasm").expect("write small");
         std::fs::write(dir.join("sub/big.bin"), &big).expect("write big");
