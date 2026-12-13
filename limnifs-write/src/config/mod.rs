@@ -126,6 +126,12 @@ pub struct WriteConfig {
     /// — callbacks ride the programmatic API only.
     #[serde(skip)]
     pub slab_hints: Option<crate::slab_hints::SlabHintClassifier>,
+    /// Capture platform-native extended metadata (#320: birthtime,
+    /// macOS/BSD `st_flags`, Windows `FILE_ATTRIBUTE_*`) into reserved
+    /// `system` / `limnifs.meta.*` inode xattrs. Default `false` so
+    /// reproducible builds stay unaffected unless opted in.
+    #[serde(default)]
+    pub capture_extended_metadata: bool,
     /// Reproducible-builds timestamp pin, in seconds since the UNIX
     /// epoch (the `SOURCE_DATE_EPOCH` convention). When `Some`, every
     /// inode mtime recorded in the image is exactly this value —
@@ -525,6 +531,7 @@ impl WriteConfig {
             skip_chunking: false,
             carry_forward: false,
             slab_hints: None,
+            capture_extended_metadata: false,
             source_date_epoch: None,
             normalize_metadata: false,
         }

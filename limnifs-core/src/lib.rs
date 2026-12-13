@@ -73,6 +73,7 @@ pub mod live_tree;
 pub mod locator;
 pub mod merkle;
 pub mod metadata;
+pub mod metadata_ext;
 pub mod metadata_reference;
 pub mod paged_slab;
 pub mod profile_descriptor;

@@ -777,7 +777,7 @@ fn compute_merkle_root_from_sections(manifest: &[u8]) -> ManifestRoot {
 }
 
 /// Survey-form xattrs -> wire form. Namespace 0 (user-visible).
-#[cfg(feature = "xattr")]
+#[cfg(all(unix, feature = "xattr"))]
 fn to_core_xattrs(raw: &[(String, Vec<u8>)]) -> Vec<limnifs_core::inode::XAttr> {
     raw.iter()
         .map(|(key, value)| limnifs_core::inode::XAttr {
@@ -1706,10 +1706,10 @@ struct SurveyMeta {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    /// Extended attributes (feature `xattr`, unix only), name-sorted
-    /// and capped; volatile platform namespaces filtered.
-    #[cfg(feature = "xattr")]
-    xattrs: Vec<(String, Vec<u8>)>,
+    /// Extended attributes (host xattrs when feature `xattr` is on,
+    /// plus reserved `system` / `limnifs.meta.*` entries when
+    /// `capture_extended_metadata` is enabled).
+    xattrs: Vec<limnifs_core::inode::XAttr>,
 }
 
 impl SurveyMeta {
@@ -1773,6 +1773,9 @@ pub(crate) struct MetadataPolicy {
     /// When set, uid/gid normalize to 0 and permission bits to the
     /// canonical forms (see [`canonical_mode`]). No-op off unix.
     normalize_identity: bool,
+    /// When set, capture platform-native extended metadata (birthtime,
+    /// BSD flags, Windows attributes) into `system`/`limnifs.meta.*`.
+    capture_extended_metadata: bool,
 }
 
 impl MetadataPolicy {
@@ -1799,6 +1802,7 @@ impl MetadataPolicy {
         Ok(Self {
             pin_mtime_ns,
             normalize_identity: config.normalize_metadata,
+            capture_extended_metadata: config.capture_extended_metadata,
         })
     }
 
@@ -1920,7 +1924,6 @@ fn survey_meta_of(meta: &std::fs::Metadata) -> SurveyMeta {
             use std::os::unix::fs::MetadataExt as _;
             meta.ino()
         },
-        #[cfg(feature = "xattr")]
         xattrs: Vec::new(),
     }
 }
@@ -1974,7 +1977,13 @@ fn survey_node(path: &Path, policy: &MetadataPolicy) -> Result<SurveyNode, Write
     #[cfg(all(unix, feature = "xattr"))]
     {
         if !sm.is_symlink {
-            sm.xattrs = collect_xattrs(path);
+            sm.xattrs = to_core_xattrs(&collect_xattrs(path));
+        }
+    }
+    if policy.capture_extended_metadata && !sm.is_symlink {
+        let ext = limnifs_core::metadata_ext::capture_from_path(path);
+        if !ext.is_empty() {
+            ext.merge_into_xattrs(&mut sm.xattrs);
         }
     }
     if sm.is_symlink {
@@ -2388,10 +2397,8 @@ impl WriteContext {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let dir_node = encode_dir_node(&entries);
             self.dir_nodes.push(dir_node);
-            #[cfg(feature = "xattr")]
             if !meta.xattrs.is_empty() {
-                self.inode_xattrs
-                    .insert(inode_number, to_core_xattrs(&meta.xattrs));
+                self.inode_xattrs.insert(inode_number, meta.xattrs.clone());
             }
             let (mode, uid, gid) = meta.identity();
             self.inodes.push(PendingInode {
@@ -2441,10 +2448,8 @@ impl WriteContext {
                     Some(bytes) => bytes,
                     None => std::fs::read(path)?,
                 };
-                #[cfg(feature = "xattr")]
                 if !meta.xattrs.is_empty() {
-                    self.inode_xattrs
-                        .insert(inode_number, to_core_xattrs(&meta.xattrs));
+                    self.inode_xattrs.insert(inode_number, meta.xattrs.clone());
                 }
                 let (mode, uid, gid) = meta.identity();
                 self.inodes.push(PendingInode {
@@ -2458,10 +2463,8 @@ impl WriteContext {
                 });
             } else {
                 // Defer to parallel processing — collect the file info.
-                #[cfg(feature = "xattr")]
                 if !meta.xattrs.is_empty() {
-                    self.inode_xattrs
-                        .insert(inode_number, to_core_xattrs(&meta.xattrs));
+                    self.inode_xattrs.insert(inode_number, meta.xattrs.clone());
                 }
                 let (mode, uid, gid) = meta.identity();
                 let pf = PendingFile {
