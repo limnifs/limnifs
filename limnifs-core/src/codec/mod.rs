@@ -39,6 +39,7 @@ mod shuffle_lz4;
 mod shuffle_zstd;
 mod snappy;
 mod store;
+mod transform_csv;
 mod xz;
 mod zpaq;
 mod zstd;
@@ -120,6 +121,9 @@ pub const CODEC_BCJ_X86_ZSTD: u8 = 0x21;
 pub const CODEC_BCJ_ARM64_LZ4: u8 = 0x23;
 /// Codec id 0x24: BCJ-ARM64 filter + ZSTD.
 pub const CODEC_BCJ_ARM64_ZSTD: u8 = 0x24;
+/// Codec id 0x25: typed CSV/TSV columnar transform graph (`csv-xform`,
+/// spec `registries/11-codec.md` — delta + byte-transpose + ZSTD).
+pub const CODEC_CSV_XFORM: u8 = 0x25;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -462,6 +466,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(bcj_composites::bcj_x86_zstd()));
         registry.register(Box::new(bcj_composites::bcj_arm64_lz4()));
         registry.register(Box::new(bcj_composites::bcj_arm64_zstd()));
+        // Typed CSV columnar transform graph (spec `0x25`, #322 GO spike).
+        registry.register(Box::new(transform_csv::CsvXformCodec));
         registry
     }
 }

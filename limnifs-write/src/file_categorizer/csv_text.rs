@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use super::{Categorization, FileCategorizer};
-use limnifs_core::codec::CODEC_FSST_BROTLI;
+use limnifs_core::codec::{CODEC_CSV_XFORM, CODEC_FSST_BROTLI};
 
 /// Flip to `false` if FSST starts hurting a workload. Currently
 /// always on because `omnizip-fsst` 0.4 is shipped and the composite
@@ -49,12 +49,76 @@ impl FileCategorizer for CsvTextCategorizer {
         if !looks_like_csv_text(path, data) {
             return None;
         }
+        // Prefer the typed CSV columnar transform codec (0x25) for
+        // .csv/.tsv files that have canonical integer columns; fall
+        // back to FSST+Brotli for string-only CSV/JSON.
+        if looks_like_numeric_csv(path, data) {
+            return Some(Categorization {
+                codec_id: CODEC_CSV_XFORM,
+                codec_params: Vec::new(),
+                category: "csv-text/numeric-xform",
+            });
+        }
         Some(Categorization {
             codec_id: CODEC_FSST_BROTLI,
             codec_params: Vec::new(),
             category: "csv-text/composite",
         })
     }
+}
+
+/// Fast prefix check: `.csv`/`.tsv` with at least one canonical `i64`
+/// column across the first few data rows (the full codec still checks
+/// every row and falls back cleanly on any non-uniform tail).
+fn looks_like_numeric_csv(path: &Path, data: &[u8]) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !matches!(ext.to_ascii_lowercase().as_str(), "csv" | "tsv") {
+        return false;
+    }
+    let prefix = &data[..data.len().min(4096)];
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return false;
+    };
+    let delim = if header.contains(',') {
+        ','
+    } else if header.contains('\t') {
+        '\t'
+    } else {
+        return false;
+    };
+    let cols = header.split(delim).count();
+    if cols == 0 || cols > 256 {
+        return false;
+    }
+    let mut col_is_int = vec![true; cols];
+    let mut sampled_rows = 0usize;
+    // Skip the very last line of a truncated prefix to avoid false rejects.
+    let mut rows: Vec<&str> = lines.take(16).collect();
+    if data.len() > 4096 && rows.len() > 1 {
+        rows.pop();
+    }
+    for row in rows {
+        let cells: Vec<&str> = row.split(delim).collect();
+        if cells.len() != cols {
+            return false;
+        }
+        for (c, cell) in cells.iter().enumerate() {
+            if col_is_int[c] {
+                match cell.parse::<i64>() {
+                    Ok(v) if v.to_string() == *cell => {}
+                    _ => col_is_int[c] = false,
+                }
+            }
+        }
+        sampled_rows += 1;
+    }
+    sampled_rows >= 4 && col_is_int.into_iter().any(|b| b)
 }
 
 /// Heuristic: does this file look like CSV/JSON/TSV?
