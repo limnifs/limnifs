@@ -399,6 +399,21 @@ impl SlabStore {
         self.slabs.get(ordinal).map(SlabSource::as_bytes)
     }
 
+    /// Parsed [`crate::drop_record::DropRecord`] and owning [`limnifs_format::SlabId`]
+    /// for `drop_id`, without decompressing any payload. Used by
+    /// `query::stored_size_summary` for exact stored-byte, per-codec,
+    /// and per-tier accounting.
+    #[must_use]
+    pub fn drop_record(
+        &self,
+        drop_id: &[u8; 32],
+    ) -> Option<(&crate::drop_record::DropRecord, limnifs_format::SlabId)> {
+        let &(ordinal, ridx) = self.drop_index.get(drop_id)?;
+        let parsed = self.parsed.get(ordinal)?;
+        let record = parsed.records.get(ridx)?;
+        Some((record, parsed.slab_id))
+    }
+
     /// Fetch the plaintext of `drop_id` into an owned `Vec<u8>`.
     ///
     /// For streaming (no intermediate allocation), use

@@ -301,6 +301,141 @@ impl LiveTreeSink for SummarySink {
     }
 }
 
+/// Exact stored-bytes accounting for a live tree joined against a
+/// [`crate::slab_store::SlabStore`] and optional [`crate::slab_hints::SlabHints`]:
+/// logical vs unique-plaintext vs compressed stored bytes, with
+/// per-codec and per-storage-tier breakdowns. Touches only parsed
+/// slab record tables — never decompresses any drop payload.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StoredSizeSummary {
+    pub tree: SizeSummary,
+    /// Sum of inline file bytes stored in the metadata blob (before
+    /// metadata-blob compression).
+    pub inline_bytes: u64,
+    /// Sum of unique drop plaintext lengths + inline bytes.
+    pub unique_plaintext_bytes: u64,
+    /// Sum of unique drop compressed lengths in slabs + inline bytes.
+    pub stored_bytes: u64,
+    /// Logical bytes saved by deduplication (same drop referenced by
+    /// multiple files or slices).
+    pub dedup_saved_bytes: u64,
+    /// Stored bytes grouped by wire codec id (`DropRecord::representation.codec`).
+    pub per_codec_stored: BTreeMap<u8, u64>,
+    /// Stored bytes grouped by storage class (`slab_hints` constants;
+    /// unhinted slabs default to [`crate::slab_hints::STORAGE_CLASS_HOT`]).
+    pub per_tier_stored: BTreeMap<u8, u64>,
+    /// Drops referenced by the tree that were absent from `store`
+    /// (e.g., a layer evaluated without its base chain).
+    pub unresolved_drops: u64,
+}
+
+/// Compute exact stored-bytes accounting for `blob` rooted at
+/// `root_inode` against `store` and optional `hints`.
+///
+/// # Errors
+///
+/// Propagates [`walk_live_tree`]'s structural corruption errors.
+pub fn stored_size_summary(
+    blob: &MetadataBlob,
+    root_inode: u64,
+    store: &crate::slab_store::SlabStore,
+    hints: Option<&crate::slab_hints::SlabHints>,
+) -> Result<StoredSizeSummary, CoreError> {
+    let mut sink = StoredSink {
+        tree: SizeSummary::default(),
+        inline_bytes: 0,
+        seen_inline_inodes: HashSet::new(),
+        drops: BTreeSet::new(),
+    };
+    walk_live_tree(blob, root_inode, &mut sink)?;
+    sink.tree.unique_drops = sink.drops.len() as u64;
+
+    let mut unique_drop_plaintext: u64 = 0;
+    let mut stored_drop_bytes: u64 = 0;
+    let mut per_codec_stored: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut per_tier_stored: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut unresolved_drops: u64 = 0;
+
+    for drop_id in &sink.drops {
+        match store.drop_record(drop_id.as_bytes()) {
+            Some((record, slab_id)) => {
+                let comp = u64::from(record.len_in_window);
+                unique_drop_plaintext += u64::from(record.plaintext_len);
+                stored_drop_bytes += comp;
+                *per_codec_stored
+                    .entry(record.representation.codec)
+                    .or_insert(0) += comp;
+                let tier = hints
+                    .and_then(|h| h.storage_class(&slab_id))
+                    .unwrap_or(crate::slab_hints::STORAGE_CLASS_HOT);
+                *per_tier_stored.entry(tier).or_insert(0) += comp;
+            }
+            None => {
+                unresolved_drops += 1;
+            }
+        }
+    }
+
+    let unique_plaintext_bytes = unique_drop_plaintext + sink.inline_bytes;
+    let stored_bytes = stored_drop_bytes + sink.inline_bytes;
+    let dedup_saved_bytes = sink
+        .tree
+        .logical_bytes
+        .saturating_sub(unique_plaintext_bytes);
+
+    Ok(StoredSizeSummary {
+        tree: sink.tree,
+        inline_bytes: sink.inline_bytes,
+        unique_plaintext_bytes,
+        stored_bytes,
+        dedup_saved_bytes,
+        per_codec_stored,
+        per_tier_stored,
+        unresolved_drops,
+    })
+}
+
+struct StoredSink {
+    tree: SizeSummary,
+    inline_bytes: u64,
+    seen_inline_inodes: HashSet<u64>,
+    drops: BTreeSet<DropId>,
+}
+
+impl LiveTreeSink for StoredSink {
+    fn on_directory(&mut self, _abs_path: &Path) -> Result<(), CoreError> {
+        self.tree.directories += 1;
+        Ok(())
+    }
+
+    fn on_regular_file(&mut self, _abs_path: &Path, inode: &Inode) -> Result<(), CoreError> {
+        self.tree.regular_files += 1;
+        let sz = logical_size(inode);
+        self.tree.logical_bytes += sz;
+        match &inode.content_handle {
+            ContentHandle::InlineData(_) | ContentHandle::SharedInline(_) => {
+                self.tree.inline_files += 1;
+                if self.seen_inline_inodes.insert(inode.number) {
+                    self.inline_bytes += sz;
+                }
+            }
+            ContentHandle::SliceMap(_) => {
+                self.drops.extend(file_drops(inode));
+            }
+            ContentHandle::Directory(_)
+            | ContentHandle::Device(_)
+            | ContentHandle::Pipe(_)
+            | ContentHandle::Symlink(_) => {}
+        }
+        Ok(())
+    }
+
+    fn on_symlink(&mut self, _abs_path: &Path, _target: &str) -> Result<(), CoreError> {
+        self.tree.symlinks += 1;
+        Ok(())
+    }
+}
+
 /// True for regular-file modes.
 #[must_use]
 pub fn is_regular_file(mode: u32) -> bool {
@@ -525,5 +660,60 @@ mod tests {
             assert_eq!(summary.symlinks, 1);
             assert_eq!(summary.inline_files, 3);
         }
+    }
+
+    #[test]
+    fn stored_size_summary_accounts_compressed_dedup_codec_and_tier() {
+        let dir = unique_dir("limnifs-query-stored");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // Two identical compressible 100 KiB files -> dedup saves 100 KiB
+        // and compression shrinks the single drop well below 100 KiB.
+        let payload = vec![b'A'; 100_000];
+        std::fs::write(dir.join("dup1.bin"), &payload).expect("dup1");
+        std::fs::write(dir.join("dup2.bin"), &payload).expect("dup2");
+        std::fs::write(dir.join("small.txt"), b"tiny").expect("small");
+
+        let artifact = limnifs_write::write_directory(&dir).expect("write");
+        let (blob, root) = parse(&artifact);
+        let store = crate::slab_store::SlabStore::from_bytes(
+            artifact.slabs.iter().map(|s| s.bytes.clone()).collect(),
+        )
+        .expect("store");
+        let hints = crate::slab_hints::SlabHints {
+            entries: artifact
+                .slabs
+                .iter()
+                .map(|s| crate::slab_hints::SlabHintEntry {
+                    slab_id: s.id,
+                    storage_class: crate::slab_hints::STORAGE_CLASS_COLD,
+                    role: crate::slab_hints::ROLE_DATA,
+                    slab_len: s.bytes.len() as u64,
+                    hint: "glacier:us-west-2".into(),
+                })
+                .collect(),
+        };
+
+        let stored = stored_size_summary(&blob, root, &store, Some(&hints)).expect("stored");
+        assert_eq!(stored.unresolved_drops, 0);
+        assert_eq!(stored.tree.logical_bytes, 200_004);
+        assert_eq!(stored.inline_bytes, 4);
+        assert_eq!(stored.unique_plaintext_bytes, 100_004);
+        assert_eq!(stored.dedup_saved_bytes, 100_000);
+        assert!(
+            stored.stored_bytes < 5_000,
+            "compressible drop must store far smaller than plaintext (got {})",
+            stored.stored_bytes
+        );
+        let codec_sum: u64 = stored.per_codec_stored.values().sum();
+        let tier_sum: u64 = stored.per_tier_stored.values().sum();
+        assert_eq!(codec_sum + stored.inline_bytes, stored.stored_bytes);
+        assert_eq!(tier_sum + stored.inline_bytes, stored.stored_bytes);
+        assert_eq!(
+            stored
+                .per_tier_stored
+                .get(&crate::slab_hints::STORAGE_CLASS_COLD)
+                .copied(),
+            Some(tier_sum)
+        );
     }
 }

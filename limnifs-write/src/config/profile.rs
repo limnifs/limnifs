@@ -157,6 +157,7 @@ pub fn max_ratio() -> WriteConfig {
         skip_chunking: false,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -220,6 +221,7 @@ pub fn max_speed() -> WriteConfig {
         skip_chunking: false,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -282,6 +284,7 @@ pub fn balanced() -> WriteConfig {
         skip_chunking: false,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -341,6 +344,7 @@ pub fn competitive() -> WriteConfig {
         skip_chunking: false,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -411,6 +415,7 @@ pub fn max_read() -> WriteConfig {
         skip_chunking: false,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -469,6 +474,7 @@ pub fn max_write() -> WriteConfig {
         skip_chunking: true,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
     }
@@ -516,6 +522,7 @@ pub fn max_write_rw() -> WriteConfig {
         skip_chunking: true,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
         encryption: EncryptionConfig {
@@ -579,6 +586,7 @@ pub fn max_read_rw() -> WriteConfig {
         skip_chunking: false,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
         encryption: EncryptionConfig {
@@ -641,6 +649,7 @@ pub fn balanced_rw() -> WriteConfig {
         skip_chunking: false,
         carry_forward: false,
         slab_hints: None,
+        capture_extended_metadata: false,
         source_date_epoch: None,
         normalize_metadata: false,
         encryption: EncryptionConfig {

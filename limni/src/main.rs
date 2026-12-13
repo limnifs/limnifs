@@ -3087,6 +3087,12 @@ use limnifs_core::live_tree::apply_unix_identity;
 #[cfg(all(unix, feature = "xattr"))]
 fn apply_xattrs(path: &Path, xattrs: &[limnifs_core::inode::XAttr]) {
     for x in xattrs {
+        // Reserved `system` / `limnifs.meta.*` entries carry structured
+        // superset metadata (birthtime, BSD flags, Windows attrs, ACLs)
+        // and MUST never be written as literal host xattrs (spec §4.4).
+        if limnifs_core::metadata_ext::is_reserved_meta_xattr(x) {
+            continue;
+        }
         let _ = xattr::set(path, &x.key, &x.value);
     }
 }
