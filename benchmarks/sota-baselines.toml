@@ -1,0 +1,59 @@
+# Nightly SOTA gate baselines.
+#
+# LimniFS ratios (%) from the 2026-12-14 scorecard run
+# (benchmarks/sota/2026-12-14-macos-arm64.json, main @ a7a9fea).
+# Synthetic datasets only: their content is generator-deterministic.
+#
+# The gate (benchmarks/gate_scorecard.py) fails when a measured
+# ratio exceeds its baseline by more than `tolerance` percent
+# relative.
+tolerance_percent = 5
+
+[datasets.csv-synthetic]
+balanced = 34.653
+competitive = 36.534
+max-ratio = 0.036
+max-ratio-fast = 15.183
+max-speed = 44.373
+
+[datasets.fits-synthetic]
+balanced = 90.725
+competitive = 90.936
+max-ratio = 32.088
+max-ratio-fast = 80.335
+max-speed = 93.199
+
+[datasets.random]
+balanced = 100.692
+competitive = 101.047
+max-ratio = 100.177
+max-ratio-fast = 100.177
+max-speed = 103.047
+
+[datasets.repetitive]
+balanced = 0.022
+competitive = 0.022
+max-ratio = 0.01
+max-ratio-fast = 0.053
+max-speed = 0.087
+
+[datasets.tiny-files]
+balanced = 46.08
+competitive = 46.08
+max-ratio = 41.568
+max-ratio-fast = 83.88
+max-speed = 136.679
+
+[datasets.wav-synthetic]
+balanced = 100.135
+competitive = 100.135
+max-ratio = 1.15
+max-ratio-fast = 100.036
+max-speed = 85.0
+
+[datasets.zeros]
+balanced = 0.005
+competitive = 0.005
+max-ratio = 0.002
+max-ratio-fast = 0.003
+max-speed = 0.064
