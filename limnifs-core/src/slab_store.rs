@@ -572,12 +572,11 @@ impl crate::slab_source::SlabSource for SlabStore {
         off: u64,
         len: usize,
     ) -> Option<Result<Vec<u8>, CoreError>> {
-        let ordinal = usize::try_from(slab_id.ordinal).ok()?;
-        let parsed = self.parsed.get(ordinal)?;
-        if &parsed.slab_id != slab_id {
-            return None;
-        }
-        let bytes = self.slabs.get(ordinal)?.as_bytes();
+        let idx = usize::try_from(slab_id.ordinal)
+            .ok()
+            .filter(|&i| self.parsed.get(i).is_some_and(|p| &p.slab_id == slab_id))
+            .or_else(|| self.parsed.iter().position(|p| &p.slab_id == slab_id))?;
+        let bytes = self.slabs.get(idx)?.as_bytes();
         let total = bytes.len() as u64;
         let start = off.min(total) as usize;
         let end = (off.saturating_add(len as u64)).min(total) as usize;
@@ -585,6 +584,29 @@ impl crate::slab_source::SlabSource for SlabStore {
     }
     fn storage_class(&self, slab_id: &limnifs_format::SlabId) -> Option<u8> {
         self.hints.as_ref()?.storage_class(slab_id)
+    }
+}
+
+impl crate::drop_registry::DropRegistry for SlabStore {
+    fn contains(&self, drop_id: &[u8; 32]) -> bool {
+        self.drop_index.contains_key(drop_id)
+    }
+
+    fn slab_of(&self, drop_id: &[u8; 32]) -> Option<limnifs_format::SlabId> {
+        let &(ordinal, _) = self.drop_index.get(drop_id)?;
+        self.parsed.get(ordinal).map(|p| p.slab_id)
+    }
+
+    fn drop_count(&self) -> usize {
+        self.drop_index.len()
+    }
+
+    fn for_each_drop(&self, f: &mut dyn FnMut(&[u8; 32], limnifs_format::SlabId)) {
+        for (drop_id, &(ordinal, _)) in &self.drop_index {
+            if let Some(parsed) = self.parsed.get(ordinal) {
+                f(drop_id, parsed.slab_id);
+            }
+        }
     }
 }
 
