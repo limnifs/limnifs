@@ -6,11 +6,12 @@
 //! calls these functions directly so a cold-tier audit reads only the
 //! sampled drops — never the whole vault.
 //!
-//! Frame-level commitments (per-frame BLAKE3 in the seekable footer)
-//! are deliberately not here yet: the LMSK v1 footer's consistency
-//! check (`frames + table + tail == container`) leaves no extension
-//! room, so they arrive with a spec-coordinated LMSK v2. Until then
-//! the audit unit is the drop.
+//! Frame-level commitments (per-frame BLAKE3 in the LMSK v2 seekable
+//! footer, spec `bit-level/48`) enable sub-drop PoR-lite spot-check
+//! audits via [`verify_frame`] and [`verify_sampled_frames`]: a cold
+//! audit verifies a single 256 KiB frame without downloading the rest
+//! of a multi-megabyte drop. v1 seekable containers continue to verify
+//! at the drop level.
 
 use limnifs_format::{DropId, ManifestRoot};
 
@@ -421,6 +422,84 @@ pub fn verify_sampled(
     let plan = sample_plan(seed, ids.len(), count);
     let sample: Vec<DropId> = plan.iter().map(|&i| ids[i]).collect();
     verify_drops(source, &sample)
+}
+
+/// Outcome of a sub-drop LMSK v2 per-frame audit.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FrameAuditReport {
+    /// Frames whose decoded plaintext matched their footer BLAKE3
+    /// commitment.
+    pub verified: usize,
+    /// Indices of frames that failed decode or commitment verification.
+    pub failed_frames: Vec<usize>,
+    /// Plaintext bytes verified across the sampled frames.
+    pub plaintext_bytes: u64,
+}
+
+impl FrameAuditReport {
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.failed_frames.is_empty()
+    }
+}
+
+/// Verify a single frame of an LMSK v2 seekable container without
+/// decoding any sibling frame (PoR-lite sub-drop audit unit).
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] when the container is not LMSK v2 (no
+/// per-frame commitments), `frame_index` is out of range, decoding
+/// fails, or `BLAKE3(decoded) != footer.frame_hashes[frame_index]`.
+pub fn verify_frame(codec_id: u8, container: &[u8], frame_index: usize) -> Result<u64, CoreError> {
+    let footer = crate::seekable::parse_seek_footer(container)?;
+    if footer.version < crate::seekable::SEEKABLE_VERSION_V2 {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container version {} carries no per-frame BLAKE3 commitments (need LMSK v2)",
+                footer.version
+            ),
+        });
+    }
+    let decoded = crate::seekable::decode_and_verify_frame(codec_id, container, frame_index)?;
+    Ok(decoded.len() as u64)
+}
+
+/// Deterministically sample and verify `count` frames from an LMSK v2
+/// seekable container (using [`sample_plan`]): same seed checks the
+/// exact same frames, never decoding unsampled sibling frames.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] if the container footer is malformed or is
+/// not LMSK v2.
+pub fn verify_sampled_frames(
+    codec_id: u8,
+    container: &[u8],
+    seed: u64,
+    count: usize,
+) -> Result<FrameAuditReport, CoreError> {
+    let footer = crate::seekable::parse_seek_footer(container)?;
+    if footer.version < crate::seekable::SEEKABLE_VERSION_V2 {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container version {} carries no per-frame BLAKE3 commitments (need LMSK v2)",
+                footer.version
+            ),
+        });
+    }
+    let plan = sample_plan(seed, footer.frame_count(), count);
+    let mut report = FrameAuditReport::default();
+    for frame_idx in plan {
+        match crate::seekable::decode_and_verify_frame(codec_id, container, frame_idx) {
+            Ok(decoded) => {
+                report.verified += 1;
+                report.plaintext_bytes += decoded.len() as u64;
+            }
+            Err(_) => report.failed_frames.push(frame_idx),
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

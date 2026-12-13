@@ -58,8 +58,18 @@ pub fn frame_key(drop_id: &[u8; 32], frame_index: u32) -> [u8; 32] {
 /// Magic trailing every seekable container footer.
 pub const SEEKABLE_MAGIC: [u8; 4] = *b"LMSK";
 
-/// Container layout version.
+/// Container layout version (8-byte footer entries, no per-frame hash).
 pub const SEEKABLE_VERSION: u16 = 1;
+
+/// Container layout version 2: 40-byte footer entries carrying a
+/// per-frame `BLAKE3(plaintext)` commitment (spec `bit-level/48`,
+/// LMSK v2) so a single ranged frame decode is independently
+/// verifiable — the sub-drop audit unit for PoR-lite checks.
+pub const SEEKABLE_VERSION_V2: u16 = 2;
+
+/// Per-frame entry width in bytes (v1: 8, v2: 40).
+pub const FOOTER_ENTRY_LEN_V1: usize = 8;
+pub const FOOTER_ENTRY_LEN_V2: usize = 40;
 
 /// Fixed footer tail: magic (4) + version (2) + frame_count (4).
 /// The count lives in the tail (fixed distance from the container's
@@ -160,6 +170,60 @@ pub fn encode_seekable(
     Ok(out)
 }
 
+/// Encode `plaintext` as an **LMSK v2** seekable container with
+/// per-frame `BLAKE3(frame_plaintext)` commitments in the footer
+/// (40 bytes per frame entry, spec `bit-level/48`). Readers verify
+/// every decoded frame's hash automatically — catching single-frame
+/// bitrot on a ranged GET or PoR-lite spot check without downloading
+/// the rest of the drop.
+///
+/// # Errors
+///
+/// Propagates codec compression errors.
+pub fn encode_seekable_v2(
+    codec_id: u8,
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+) -> Result<Vec<u8>, CoreError> {
+    let chunks: Vec<&[u8]> = if plaintext.is_empty() {
+        vec![&[][..]]
+    } else {
+        plaintext.chunks(SEEKABLE_FRAME_SIZE).collect()
+    };
+    let frame_count = chunks.len();
+    let mut body = Vec::with_capacity(plaintext.len() / 2 + frame_count * FOOTER_ENTRY_LEN_V2);
+    let mut comp_lens = Vec::with_capacity(frame_count);
+    let mut hashes = Vec::with_capacity(frame_count);
+    for frame in &chunks {
+        let compressed = codec::compress_with_tunables(codec_id, frame, tunables)?;
+        comp_lens.push(
+            u32::try_from(compressed.len()).map_err(|_| CoreError::Corrupt {
+                reason: "seekable frame compressed length exceeds u32".into(),
+            })?,
+        );
+        hashes.push(crate::merkle::hash_section(frame));
+        body.extend_from_slice(&compressed);
+    }
+    let mut out = body;
+    for ((frame, comp_len), hash) in chunks.iter().zip(&comp_lens).zip(&hashes) {
+        out.extend_from_slice(
+            &u32::try_from(frame.len())
+                .expect("frame plaintext fits u32")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(hash);
+    }
+    out.extend_from_slice(&SEEKABLE_MAGIC);
+    out.extend_from_slice(&SEEKABLE_VERSION_V2.to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(frame_count)
+            .expect("frame count fits u32")
+            .to_le_bytes(),
+    );
+    Ok(out)
+}
+
 /// Parsed container footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeekFooter {
@@ -167,6 +231,10 @@ pub struct SeekFooter {
     pub uncomp_lens: Vec<u32>,
     /// Compressed length of each frame, in order.
     pub comp_lens: Vec<u32>,
+    /// Per-frame BLAKE3 commitments (v2 only; empty for v1).
+    pub frame_hashes: Vec<[u8; 32]>,
+    /// Container layout version (1 or 2).
+    pub version: u16,
     /// Cumulative uncompressed offset at the START of frame `i`
     /// (`starts[i]`), plus the total as the final entry. Precomputed
     /// once at parse time so the hot windowed-read path (footer is
@@ -210,6 +278,80 @@ impl SeekFooter {
     pub fn compressed_offset_of(&self, i: usize) -> usize {
         self.comp_lens[..i].iter().map(|&l| l as usize).sum()
     }
+
+    /// Number of frames in this container.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.uncomp_lens.len()
+    }
+
+    /// Expected `BLAKE3(plaintext)` commitment for frame `i` (v2
+    /// containers only; `None` for v1).
+    #[must_use]
+    pub fn frame_hash(&self, i: usize) -> Option<&[u8; 32]> {
+        self.frame_hashes.get(i)
+    }
+
+    /// Check `decoded` against frame `i`'s BLAKE3 commitment when this
+    /// is an LMSK v2 container. No-op for v1.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Corrupt`] on frame hash mismatch.
+    pub fn verify_frame_plaintext(&self, i: usize, decoded: &[u8]) -> Result<(), CoreError> {
+        if let Some(expected) = self.frame_hashes.get(i) {
+            let actual = crate::merkle::hash_section(decoded);
+            if &actual != expected {
+                return Err(CoreError::Corrupt {
+                    reason: format!("seekable container v2: frame {i} BLAKE3 commitment mismatch"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Public wrapper for parsing a seekable container's footer (v1 or v2)
+/// — used by sub-drop PoR-lite audits (`verify::verify_frame`).
+///
+/// # Errors
+///
+/// Returns [`CoreError::Corrupt`] on invalid magic, version, or table
+/// consistency failure.
+pub fn parse_seek_footer(container: &[u8]) -> Result<SeekFooter, CoreError> {
+    parse_footer(container)
+}
+
+/// Decode and commitment-verify a single frame `frame_index` from a
+/// seekable container without touching any other frame. For v2
+/// containers, verifies `BLAKE3(plaintext) == footer.frame_hashes[frame_index]`.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] when `frame_index` is out of range, decoding
+/// fails, or the v2 frame hash mismatches.
+pub fn decode_and_verify_frame(
+    codec_id: u8,
+    container: &[u8],
+    frame_index: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let footer = parse_footer(container)?;
+    if frame_index >= footer.uncomp_lens.len() {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable frame {frame_index} out of range (frame_count {})",
+                footer.uncomp_lens.len()
+            ),
+        });
+    }
+    let comp_pos = footer.compressed_offset_of(frame_index);
+    let comp_len = footer.comp_lens[frame_index] as usize;
+    let uncomp_len = footer.uncomp_lens[frame_index];
+    let frame = &container[comp_pos..comp_pos + comp_len];
+    FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
+    let decoded = codec::decompress(codec_id, frame, uncomp_len)?;
+    footer.verify_frame_plaintext(frame_index, &decoded)?;
+    Ok(decoded)
 }
 
 /// Parse the footer at the end of `container`.
@@ -234,13 +376,21 @@ pub(crate) fn parse_footer(container: &[u8]) -> Result<SeekFooter, CoreError> {
         return Err(corrupt("footer magic is not LMSK".into()));
     }
     let version = u16::from_le_bytes([tail[4], tail[5]]);
-    if version != SEEKABLE_VERSION {
-        return Err(corrupt(format!(
-            "footer version {version} (supported: {SEEKABLE_VERSION})"
-        )));
-    }
+    let entry_len = match version {
+        SEEKABLE_VERSION => FOOTER_ENTRY_LEN_V1,
+        SEEKABLE_VERSION_V2 => FOOTER_ENTRY_LEN_V2,
+        other => {
+            return Err(corrupt(format!(
+                "footer version {other} (supported: {SEEKABLE_VERSION}, {SEEKABLE_VERSION_V2})"
+            )))
+        }
+    };
     let frame_count = u32::from_le_bytes([tail[6], tail[7], tail[8], tail[9]]) as usize;
-    let Some(table_start) = (container.len() - FOOTER_TAIL_LEN).checked_sub(frame_count * 8) else {
+    let Some(table_start) = (container.len() - FOOTER_TAIL_LEN).checked_sub(
+        frame_count
+            .checked_mul(entry_len)
+            .ok_or_else(|| corrupt("frame_count overflows entry table size".into()))?,
+    ) else {
         return Err(corrupt(format!(
             "frame_count {frame_count} overruns container length {}",
             container.len()
@@ -248,8 +398,13 @@ pub(crate) fn parse_footer(container: &[u8]) -> Result<SeekFooter, CoreError> {
     };
     let mut uncomp_lens = Vec::with_capacity(frame_count);
     let mut comp_lens = Vec::with_capacity(frame_count);
+    let mut frame_hashes = Vec::with_capacity(if version >= SEEKABLE_VERSION_V2 {
+        frame_count
+    } else {
+        0
+    });
     for i in 0..frame_count {
-        let e = table_start + i * 8;
+        let e = table_start + i * entry_len;
         uncomp_lens.push(u32::from_le_bytes([
             container[e],
             container[e + 1],
@@ -262,6 +417,11 @@ pub(crate) fn parse_footer(container: &[u8]) -> Result<SeekFooter, CoreError> {
             container[e + 6],
             container[e + 7],
         ]));
+        if entry_len == FOOTER_ENTRY_LEN_V2 {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&container[e + 8..e + 40]);
+            frame_hashes.push(h);
+        }
     }
     let mut starts = Vec::with_capacity(uncomp_lens.len() + 1);
     let mut acc = 0u64;
@@ -274,10 +434,12 @@ pub(crate) fn parse_footer(container: &[u8]) -> Result<SeekFooter, CoreError> {
     let footer = SeekFooter {
         uncomp_lens,
         comp_lens,
+        frame_hashes,
+        version,
         starts,
         total_uncomp,
     };
-    let expected_len = frame_count * 8 + FOOTER_TAIL_LEN;
+    let expected_len = frame_count * entry_len + FOOTER_TAIL_LEN;
     let body_len = table_start;
     if footer.total_comp() != body_len as u64 {
         return Err(corrupt(format!(
@@ -318,7 +480,9 @@ pub fn decode_seekable(
     for (i, &comp_len) in footer.comp_lens.iter().enumerate() {
         let frame = &container[pos..pos + comp_len as usize];
         FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
-        out.extend_from_slice(&codec::decompress(codec_id, frame, footer.uncomp_lens[i])?);
+        let decoded = codec::decompress(codec_id, frame, footer.uncomp_lens[i])?;
+        footer.verify_frame_plaintext(i, &decoded)?;
+        out.extend_from_slice(&decoded);
         pos += comp_len as usize;
     }
     Ok(out)
@@ -362,6 +526,7 @@ pub fn decode_seekable_range(
         let frame = &container[comp_pos..comp_pos + comp_len];
         FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
         let decoded = codec::decompress(codec_id, frame, uncomp_len)?;
+        footer.verify_frame_plaintext(i, &decoded)?;
         let slice_from = off.saturating_sub(cum) as usize;
         let slice_to = ((off + len as u64) - cum).min(u64::from(uncomp_len)) as usize;
         out.extend_from_slice(&decoded[slice_from..slice_to]);
@@ -421,6 +586,63 @@ mod tests {
                 .expect("range");
             assert_eq!(got, pt[off..off + len], "off={off} len={len}");
         }
+    }
+
+    #[test]
+    fn lmsk_v2_round_trips_and_detects_single_frame_bitrot() {
+        let pt = payload(700 * 1024); // 3 frames at 256 KiB
+        let container = encode_seekable_v2(codec::CODEC_LZ4, &pt, &tunables()).expect("encode v2");
+        let footer = parse_seek_footer(&container).expect("footer v2");
+        assert_eq!(footer.version, SEEKABLE_VERSION_V2);
+        assert_eq!(footer.frame_count(), 3);
+        assert_eq!(footer.frame_hashes.len(), 3);
+
+        // Full decode & ranged decode match plaintext.
+        let full =
+            decode_seekable(codec::CODEC_LZ4, &container, pt.len() as u32).expect("decode full");
+        assert_eq!(full, pt);
+        let win = decode_seekable_range(codec::CODEC_LZ4, &container, 300 * 1024, 4096)
+            .expect("range v2");
+        assert_eq!(win, pt[300 * 1024..300 * 1024 + 4096]);
+
+        // Single-frame PoR-lite audit verifies frame 1 without decoding siblings.
+        let before = frames_decoded();
+        let len = crate::verify::verify_frame(codec::CODEC_LZ4, &container, 1).expect("frame 1");
+        assert_eq!(len, SEEKABLE_FRAME_SIZE as u64);
+        assert_eq!(frames_decoded() - before, 1);
+
+        // Tamper with frame 1's stored commitment hash -> frame 1 fails,
+        // frame 0 and frame 2 still verify independently!
+        let mut tampered = container.clone();
+        let table_start = tampered.len() - FOOTER_TAIL_LEN - 3 * FOOTER_ENTRY_LEN_V2;
+        tampered[table_start + FOOTER_ENTRY_LEN_V2 + 8] ^= 0xFF;
+
+        assert!(
+            crate::verify::verify_frame(codec::CODEC_LZ4, &tampered, 0).is_ok(),
+            "untampered frame 0 must still verify"
+        );
+        assert!(
+            crate::verify::verify_frame(codec::CODEC_LZ4, &tampered, 1).is_err(),
+            "tampered frame 1 commitment must fail"
+        );
+        assert!(
+            decode_seekable_range(codec::CODEC_LZ4, &tampered, 300 * 1024, 4096).is_err(),
+            "ranged read touching tampered frame 1 must fail"
+        );
+        assert!(
+            decode_seekable_range(codec::CODEC_LZ4, &tampered, 0, 4096).is_ok(),
+            "ranged read in untampered frame 0 succeeds"
+        );
+
+        let audit = crate::verify::verify_sampled_frames(codec::CODEC_LZ4, &tampered, 7, 3)
+            .expect("sampled audit");
+        assert!(!audit.is_ok());
+        assert_eq!(audit.failed_frames, vec![1]);
+        assert_eq!(audit.verified, 2);
+
+        // v1 container is explicitly rejected by verify_frame (no commitments).
+        let v1 = encode_seekable(codec::CODEC_LZ4, &pt, &tunables()).expect("encode v1");
+        assert!(crate::verify::verify_frame(codec::CODEC_LZ4, &v1, 0).is_err());
     }
 
     #[test]

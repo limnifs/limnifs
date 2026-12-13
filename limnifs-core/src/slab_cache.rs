@@ -463,13 +463,18 @@ impl CachedSlabStore {
                 } else {
                     drop(frames);
                     crate::seekable::count_frame_decode();
-                    let decoded: std::sync::Arc<[u8]> = crate::codec::decompress(
+                    let decoded_vec = match crate::codec::decompress(
                         record.representation.codec,
                         frame_bytes,
                         uncomp_len,
-                    )
-                    .ok()?
-                    .into();
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if let Err(e) = footer.verify_frame_plaintext(i, &decoded_vec) {
+                        return Some(Err(e));
+                    }
+                    let decoded: std::sync::Arc<[u8]> = decoded_vec.into();
                     let mut frames = self.frames.lock().expect("frame cache poisoned");
                     frames.insert(key, std::sync::Arc::clone(&decoded));
                     decoded
@@ -555,13 +560,18 @@ impl CachedSlabStore {
                     // other frames proceed.
                     drop(frames);
                     crate::seekable::count_frame_decode();
-                    let decoded: std::sync::Arc<[u8]> = crate::codec::decompress(
+                    let decoded_vec = match crate::codec::decompress(
                         record.representation.codec,
                         frame_bytes,
                         uncomp_len,
-                    )
-                    .ok()?
-                    .into();
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if let Err(e) = footer.verify_frame_plaintext(i, &decoded_vec) {
+                        return Some(Err(e));
+                    }
+                    let decoded: std::sync::Arc<[u8]> = decoded_vec.into();
                     let mut frames = self.frames.lock().expect("frame cache poisoned");
                     frames.insert(key, std::sync::Arc::clone(&decoded));
                     decoded
