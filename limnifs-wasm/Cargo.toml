@@ -1,0 +1,24 @@
+[package]
+name = "limnifs-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebAssembly reader bindings for LimniFS (.lim images in browser and JS runtimes)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+limnifs-core.workspace = true
+limnifs-format.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+
+[dev-dependencies]
+limnifs-write = { path = "../limnifs-write" }
+
+[lints]
+workspace = true

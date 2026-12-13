@@ -150,31 +150,34 @@ impl ImageReader {
                 if path.exists() {
                     let idx =
                         usize::try_from(entry.slab_id.ordinal).expect("slab ordinal fits usize");
-                    let file = std::fs::File::open(&path).map_err(|e| CoreError::Corrupt {
-                        reason: format!("open slab {}: {e}", path.display()),
-                    })?;
-                    // SAFETY: mirror of `SlabStore::load_mmap` — the
-                    // slab is opened read-only and LimniFS images
-                    // are immutable once written; the mapping is
-                    // only read.
-                    #[allow(unsafe_code)]
-                    let mmap =
-                        unsafe { memmap2::Mmap::map(&file) }.map_err(|e| CoreError::Corrupt {
-                            reason: format!("mmap slab {}: {e}", path.display()),
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let bytes = std::fs::read(&path).map_err(|e| CoreError::Corrupt {
+                            reason: format!("read slab {}: {e}", path.display()),
                         })?;
-                    // Reader slabs serve windowed (8 KiB) access:
-                    // tell the kernel to skip readahead (MADV_RANDOM)
-                    // so cold windows fault exactly their pages
-                    // instead of dragging in sequential neighbors.
-                    // Whole-image extraction uses the WILLNEED hint in
-                    // `SlabStore::load_mmap` instead. Advisory only —
-                    // memmap2's safe `advise` handles the FFI.
-                    // Advisory: ignore errors. Unix-only — memmap2's
-                    // advise is not compiled on Windows.
-                    #[cfg(unix)]
-                    let _ = mmap.advise(memmap2::Advice::Random);
-                    sources[idx] = Some(crate::slab_store::SlabSource::Mapped(mmap));
-                    break;
+                        sources[idx] = Some(crate::slab_store::SlabSource::Memory(bytes));
+                        break;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let file = std::fs::File::open(&path).map_err(|e| CoreError::Corrupt {
+                            reason: format!("open slab {}: {e}", path.display()),
+                        })?;
+                        // SAFETY: mirror of `SlabStore::load_mmap` — the
+                        // slab is opened read-only and LimniFS images
+                        // are immutable once written; the mapping is
+                        // only read.
+                        #[allow(unsafe_code)]
+                        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| {
+                            CoreError::Corrupt {
+                                reason: format!("mmap slab {}: {e}", path.display()),
+                            }
+                        })?;
+                        #[cfg(unix)]
+                        let _ = mmap.advise(memmap2::Advice::Random);
+                        sources[idx] = Some(crate::slab_store::SlabSource::Mapped(mmap));
+                        break;
+                    }
                 }
             }
         }
@@ -204,6 +207,64 @@ impl ImageReader {
             store,
             slab_hints,
         })
+    }
+
+    /// Build purely in memory from manifest bytes + slab byte vectors
+    /// (in slab-ordinal order) with zero filesystem I/O — works on
+    /// `wasm32-unknown-unknown` as well as native targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the manifest has external metadata or
+    /// any section/slab fails validation.
+    pub fn from_memory(
+        manifest: &[u8],
+        slabs: Vec<Vec<u8>>,
+        config: ReadConfig,
+    ) -> Result<Self, CoreError> {
+        let mut cursor = ManifestCursor::new(manifest);
+        parse_manifest_header(&mut cursor)?;
+        parse_feature_flags_section(&mut cursor)?;
+        let meta_ref = parse_metadata_reference(&mut cursor)?;
+        let blob_wire = meta_ref
+            .inline_metadata
+            .as_deref()
+            .ok_or_else(|| CoreError::Corrupt {
+                reason: "ImageReader::from_memory requires inline metadata".into(),
+            })?;
+        let blob = parse_metadata_blob(&mut ManifestCursor::new(blob_wire))?;
+        let _ = parse_slab_index(&mut cursor)?;
+        let store = SlabStore::from_bytes(slabs)?;
+        let store = CachedSlabStore::with_frame_budget(
+            store,
+            config.cache_entries,
+            config.cache_bytes,
+            config.frame_cache_bytes,
+        );
+        let root_inode_number = blob.root_inode_number().ok_or_else(|| CoreError::Corrupt {
+            reason: "no unique root directory inode".into(),
+        })?;
+        let slab_hints = crate::verify::slab_hints_from_manifest(manifest)
+            .ok()
+            .flatten();
+        Ok(Self {
+            blob,
+            root_inode_number,
+            store,
+            slab_hints,
+        })
+    }
+
+    /// Borrow the parsed [`MetadataBlob`] (e.g. for `query::path_map`).
+    #[must_use]
+    pub const fn metadata_blob(&self) -> &MetadataBlob {
+        &self.blob
+    }
+
+    /// Root directory inode number.
+    #[must_use]
+    pub const fn root_inode_number(&self) -> u64 {
+        self.root_inode_number
     }
 
     /// The manifest's slab-hints section (spec §5.11), when present:
