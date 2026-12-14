@@ -75,6 +75,19 @@ pub const MMAP_READ_THRESHOLD: usize = 1024 * 1024;
 /// codec is still used per-chunk when possible.
 pub const WHOLE_FILE_MAX_SIZE: usize = 64 * 1024 * 1024;
 
+/// Files larger than this take row-aligned csv-xform segmentation
+/// ([`SEGMENTED_CSV_TARGET`]-byte drops split at newline boundaries)
+/// instead of a single whole-file drop: a windowed read decodes one
+/// ~1 MiB segment rather than the entire file, the typed transform
+/// becomes available in every profile (not just `max_drop_size: 0`),
+/// and cross-snapshot dedup gains per-segment granularity. Below this
+/// size the whole-file drop is the whole file, so segmentation buys
+/// nothing.
+pub const SEGMENTED_CSV_MIN_FILE: usize = 2 * 1024 * 1024;
+
+/// Target uncompressed size of one segmented csv-xform drop.
+pub const SEGMENTED_CSV_TARGET: usize = 4 * 1024 * 1024;
+
 /// Maximum total length of a single slab file (header + content).
 /// Matches the reader's `DEFAULT_SLAB_MAX_BYTES` (spec §3.1) minus a
 /// safety margin so a slab that is full but not yet flushed cannot
@@ -1211,11 +1224,13 @@ fn process_whole_file_drop(
             },
         };
 
-    // Short-circuit: if Brotli already achieves < 5% ratio, the input
-    // is highly compressible and ZSTD is unlikely to beat it by enough
-    // to justify the extra pass. Skip ZSTD on this fast path.
+    // Short-circuit: once Brotli is under 0.5% the input is so
+    // compressible that ZSTD is unlikely to beat it by enough to
+    // justify the extra pass. The floor used to be 5%, which skipped
+    // ZSTD on a 25 MiB PCM sine where Brotli q4 landed at 1.67% and
+    // ZSTD reaches 0.03% — a 60× miss.
     let brotli_ratio = best_compressed.len() as f64 / data.len() as f64;
-    if brotli_ratio > 0.05 {
+    if brotli_ratio > 0.005 {
         if let Ok(zstd_c) = limnifs_core::codec::compress_with_tunables(
             limnifs_core::codec::CODEC_ZSTD,
             data,
@@ -1275,6 +1290,88 @@ fn process_whole_file_drop(
             file_byte_end: file_len,
         }],
     })
+}
+
+/// Row-aligned csv-xform segmentation for large CSVs: split at newline
+/// boundaries into ~[`SEGMENTED_CSV_TARGET`]-byte ranges, each its own
+/// CXF1 drop, slices covering consecutive file ranges. Segments keep
+/// the typed transform in every profile with a bounded decode unit.
+/// A segment the codec rejects (under the codec's minimum rows, no canonical
+/// integer column) degrades to the profile's ZSTD, then STORE — a
+/// dropped ratio, never a failed write.
+#[allow(clippy::too_many_lines)]
+fn segmented_csv_drops(
+    data: &[u8],
+    cat: file_categorizer::Categorization,
+    tunables: &limnifs_core::codec::CodecTunables,
+    _seekable_drops: bool,
+) -> Result<ChunkedFileResult, WriteError> {
+    // Row-boundary split first (sequential, cheap), then compress the
+    // segments in parallel. map + collect preserves file order, so the
+    // output is byte-identical to a sequential pass.
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(data.len() / SEGMENTED_CSV_TARGET + 1);
+    let mut start = 0usize;
+    while start < data.len() {
+        let mut end = (start + SEGMENTED_CSV_TARGET).min(data.len());
+        if end < data.len() {
+            match data[start..end].iter().rposition(|&b| b == b'\n') {
+                Some(pos) => end = start + pos + 1,
+                // One giant line: take the rest of the file as one
+                // segment rather than splitting mid-row.
+                None => end = data.len(),
+            }
+        }
+        // If what remains after this boundary holds fewer rows than a
+        // segment needs, absorb it — the tail segment would otherwise
+        // fall out of the typed transform entirely.
+        let tail = &data[end..];
+        let tail_rows = tail.iter().filter(|&&b| b == b'\n').count();
+        let min_rows = limnifs_core::codec::transform_csv::MIN_ROWS;
+        if end < data.len() && tail_rows.saturating_add(1) < min_rows {
+            end = data.len();
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+
+    let offset = |n: usize| {
+        u64::try_from(n).map_err(|_| {
+            WriteError::Io(std::io::Error::other("csv-xform: file offset exceeds u64"))
+        })
+    };
+    use rayon::prelude::*;
+    let encoded: Vec<(usize, usize, [u8; 32], u8, std::sync::Arc<[u8]>)> = ranges
+        .par_iter()
+        .map(|&(start, end)| {
+            let seg = &data[start..end];
+            let drop_id = hash_section(seg);
+            let (codec_id, compressed): (u8, std::sync::Arc<[u8]>) =
+                match limnifs_core::codec::compress_with_tunables(cat.codec_id, seg, tunables) {
+                    Ok(c) if c.len() < seg.len() => (cat.codec_id, c.into()),
+                    _ => match limnifs_core::codec::compress_with_tunables(
+                        limnifs_core::codec::CODEC_ZSTD,
+                        seg,
+                        tunables,
+                    ) {
+                        Ok(c) if c.len() < seg.len() => (limnifs_core::codec::CODEC_ZSTD, c.into()),
+                        _ => (limnifs_core::codec::CODEC_STORE, seg.to_vec().into()),
+                    },
+                };
+            (start, end, drop_id, codec_id, compressed)
+        })
+        .collect();
+
+    let mut drops: Vec<RawDrop> = Vec::with_capacity(encoded.len());
+    let mut slices: Vec<PendingSlice> = Vec::with_capacity(encoded.len());
+    for (start, end, drop_id, codec_id, compressed) in encoded {
+        drops.push((drop_id, data[start..end].to_vec(), compressed, codec_id, 0));
+        slices.push(PendingSlice {
+            drop_id,
+            file_byte_start: offset(start)?,
+            file_byte_end: offset(end)?,
+        });
+    }
+    Ok(ChunkedFileResult { drops, slices })
 }
 
 /// Process a single file's contents (CPU-heavy work that runs in a
@@ -1510,10 +1607,23 @@ fn process_file(
                     codec_id,
                     limnifs_core::codec::CODEC_FLAC | limnifs_core::codec::CODEC_RICEPP
                 );
-                if within_cap && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE) {
+                // Whole-file codecs bypass the drop cap: they were
+                // designed for single-drop containers, and capping them
+                // silently discards the categorizer's claim (PCM chunks
+                // then classify as incompressible and land in STORE).
+                if (within_cap || needs_whole_file)
+                    && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
+                {
                     let mut cat = cat;
                     cat.codec_id = codec_id;
                     return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
+                }
+                if codec_id == limnifs_core::codec::CODEC_CSV_XFORM
+                    && file_len > SEGMENTED_CSV_MIN_FILE
+                {
+                    let mut cat = cat;
+                    cat.codec_id = codec_id;
+                    return segmented_csv_drops(&data, cat, tunables, seekable_drops);
                 }
             }
         }
@@ -1524,9 +1634,20 @@ fn process_file(
             );
             // max_drop_size bounds the decompressed unit: files over
             // the cap fall through to chunking + tournament (0 = off).
+            // Whole-file codecs bypass the cap (see the config branch).
             let within_cap = max_drop_size == 0 || file_len <= max_drop_size;
-            if within_cap && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE) {
+            if (within_cap || needs_whole_file)
+                && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
+            {
                 return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
+            }
+            // csv-xform does not need the cap lifted to serve large
+            // files: segmentation keeps the decode unit ~1 MiB in
+            // every profile.
+            if cat.codec_id == limnifs_core::codec::CODEC_CSV_XFORM
+                && file_len > SEGMENTED_CSV_MIN_FILE
+            {
+                return segmented_csv_drops(&data, cat, tunables, seekable_drops);
             }
         }
     }
@@ -4054,5 +4175,150 @@ mod tests {
             z_low, z_high,
             "zstd metadata quality must reach the encoder"
         );
+    }
+
+    #[test]
+    fn large_csv_takes_row_aligned_csv_xform_segments() {
+        // A CSV above SEGMENTED_CSV_MIN_FILE must route to csv-xform
+        // drops even in a profile whose max_drop_size would otherwise
+        // cap it, the segments must round-trip byte-exact, and a
+        // mid-file window must decode through the segmented slices.
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-segcsv-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("csvtree");
+        std::fs::create_dir_all(&dir).expect("csv tree");
+
+        let mut csv = String::from("id,qty,note\n");
+        let mut i = 0u64;
+        while csv.len() < SEGMENTED_CSV_MIN_FILE + 512 * 1024 {
+            csv.push_str(&format!("{},{},row {i} note\n", i, i % 997));
+            i += 1;
+        }
+        std::fs::write(dir.join("big.csv"), csv.as_bytes()).expect("write csv");
+
+        let segmented = write_directory_with_config(&dir, &crate::config::profile::balanced())
+            .expect("pack segmented");
+        let mut chunked_cfg = crate::config::profile::balanced();
+        chunked_cfg.categorizers = Vec::new();
+        let chunked = write_directory_with_config(&dir, &chunked_cfg).expect("pack chunked");
+        let seg_bytes: usize = segmented.slabs.iter().map(|s| s.bytes.len()).sum();
+        let chunk_bytes: usize = chunked.slabs.iter().map(|s| s.bytes.len()).sum();
+        assert!(
+            seg_bytes * 2 < chunk_bytes,
+            "segmented slabs ({seg_bytes} B) must halve the chunked tournament ({chunk_bytes} B)"
+        );
+
+        let slabs: Vec<Vec<u8>> = segmented.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &segmented.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/big.csv").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), csv.as_bytes(), "byte-exact round trip");
+
+        let mid = u64::try_from(csv.len() / 2).expect("offset fits u64");
+        let mut window = vec![0u8; 4096];
+        let n = file.read_at(mid, &mut window).expect("read_at");
+        let start = usize::try_from(mid).expect("offset fits usize");
+        assert_eq!(&window[..n], &csv.as_bytes()[start..start + n]);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// A minimal RIFF/WAVE file with `seconds` seconds of a pure sine
+    /// at 44.1 kHz, 16-bit mono (the categorizer's FLAC target).
+    fn sine_wav(seconds: usize) -> Vec<u8> {
+        let sample_rate = 44_100u32;
+        let total_samples = seconds * sample_rate as usize;
+        let mut out = Vec::with_capacity(44 + total_samples * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(
+            &u32::try_from(36 + total_samples * 2)
+                .expect("fits u32")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&[1u8, 0]);
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&[2u8, 0]);
+        out.extend_from_slice(&[16u8, 0]);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(
+            &u32::try_from(total_samples * 2)
+                .expect("fits u32")
+                .to_le_bytes(),
+        );
+        for i in 0..total_samples {
+            let t = i as f64 / f64::from(sample_rate);
+            let v = (0.8 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 32_767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn whole_file_codecs_bypass_the_drop_cap() {
+        // A 6 MiB WAV is over `DEFAULT_MAX_DROP_SIZE` (4 MiB). The
+        // categorizer claims it for FLAC; the whole-file path must run
+        // even in a capped profile. Before the bypass the file fell to
+        // per-chunk classification, where periodic PCM reads as
+        // incompressible and every chunk landed in STORE (ratio 100%).
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-wavcap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("wavtree");
+        std::fs::create_dir_all(&dir).expect("wav tree");
+        // 50 s ≈ 4.4 MB: just over the 4 MiB cap, so the fixture stays
+        // small enough for a fast test.
+        let wav = sine_wav(50);
+        let cap = usize::try_from(crate::config::DEFAULT_MAX_DROP_SIZE).expect("u32 fits usize");
+        assert!(wav.len() > cap, "fixture must exceed the drop cap");
+        std::fs::write(dir.join("tone.wav"), &wav).expect("write wav");
+
+        let cfg = crate::config::profile::balanced();
+        let artifact = write_directory_with_config(&dir, &cfg).expect("pack");
+        let total: usize = artifact.slabs.iter().map(|s| s.bytes.len()).sum();
+        let wav_len = wav.len();
+        assert!(
+            total * 2 < wav_len,
+            "slabs ({total} B) must halve the {wav_len} B input — STORE chunks mean the whole-file route was skipped"
+        );
+        assert_eq!(artifact.drop_count, 1, "one whole-file drop, not chunks");
+
+        let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &artifact.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/tone.wav").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), wav.as_slice(), "byte-exact round trip");
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
