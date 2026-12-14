@@ -7,6 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.65] — 2026-12-14
+
+The SOTA-scorecard release: every change below is measured against
+`docs/sota-scorecard.md` (fourteen corpora, five profiles, six
+competitors), with a nightly ratio gate keeping the numbers honest.
+
+### Added
+
+- **Row-aligned csv-xform segmentation** (PR #343) — CSVs over 2 MiB
+  split at newline boundaries into ~4 MiB CXF1 drops with per-segment
+  parallel compression (order-preserving, byte-identical to a
+  sequential pass). The typed CSV transform now reaches large files in
+  every profile with a bounded windowed decode unit. `balanced`:
+  csv-synthetic 34.65% → 0.04%, taxi-csv 33.77% → 19.82%.
+- **csv-xform honors the profile's ZSTD band** (PR #343) — a ratio
+  profile gets long-window matching inside the columnar payload.
+- **ZSTD decode-back self-check for `Better`/`Best`** (PR #343) —
+  omnizip-zstd 0.21.117 emits corrupt frames at `Better` on some
+  payloads (omnizip/omnizip-rs#778; 3 of 90 taxi segments, single- and
+  multi-thread alike). Compression at those bands is slow enough that a
+  verification decompress is noise; a corrupt frame now surfaces as an
+  error so degradation ladders run instead of storing bitrot.
+- **xz in the ratio-tier tournaments** (PR #344) — `max-ratio` and
+  `max-ratio-fast` compete LZMA; `max-ratio` chunks at 128 KiB and runs
+  xz last (PPMd/BZip2 after it win chunks). `max-ratio`: php 13.03% →
+  11.97%, linux 17.60% → 16.63%, whisper-tiny 48.89% → 45.59%.
+- **SOTA scorecard + nightly ratio gate** (PRs #342, #347) —
+  `docs/sota-scorecard.md` with the raw runs under `benchmarks/sota/`,
+  `.github/workflows/sota-scorecard.yml`, and
+  `benchmarks/sota-baselines.toml` gated by
+  `benchmarks/gate_scorecard.py` (5% relative + 0.05 pp absolute;
+  missing measurements fail).
+
+### Changed
+
+- **Whole-file codecs bypass the drop cap** (PR #343) — FLAC and RICEPP
+  claims were discarded over `max_drop_size` in every capped profile,
+  so PCM WAV fell to chunk classification and landed in STORE.
+  `balanced`: wav-synthetic 100.13% → 0.12%, fits-synthetic 90.72% →
+  33.6%.
+- **`defaults.metadata_quality` is honored as declared** (PR #340) — it
+  was validated and parsed, then never read: quality came from blob
+  size alone, silently stepping ratio profiles down on large trees.
+- **ZSTD metadata floor for the speed profiles** (PR #345) —
+  `max-speed`, `max-write`, `max-write-rw` compress metadata with ZSTD
+  q3 instead of LZ4-q1. tiny-files at `max-speed`: 136.68% → 46.08%.
+- **Bounded whole-file Brotli baseline** (PR #340) — above 8 MiB the
+  comparison baseline steps down to q9; q11's zopfli parse ran a 21 MiB
+  CSV for 22+ minutes without returning. Size-based, so images stay
+  byte-reproducible.
+- **Whole-file ZSTD short-circuit floor 5% → 0.5%** (PR #343).
+- Removed three dead `pub` constants from `limnifs_write`
+  (`METADATA_LARGE_BLOB_THRESHOLD`, `METADATA_SMALL_BLOB_QUALITY`,
+  `METADATA_LARGE_BLOB_QUALITY`) with the behavior they described;
+  `limnifs_core::codec::transform_csv` is now public with `MIN_ROWS`.
+
+### Performance
+
+- **Indexed live-tree walk** (PR #346) — `walk_live_tree` built its
+  inode and directory lookups on linear scans, and `dir_node_by_hash`
+  re-hashed every candidate node per call: quadratic twice over. Linux
+  1.3 GB extract 32.5 s → 8.9 s (38 → 153 MB/s; unsquashfs 133 on the
+  same image), output byte-identical.
+
+### Fixed
+
+- Benchmark harness (PR #341): DwarFS extract never succeeded
+  (`dwarfsextract` needs its destination created), single-file dataset
+  URLs were run through tar extraction, and `curl` could cache an HTTP
+  error as the dataset body. Two dead dataset sources replaced.
+
+### Known trade-offs
+
+- `max-ratio` on taxi-csv moves 12.04% → 15.13% by design: 360 bounded
+  decode units instead of one 359 MB drop.
+- Typed-transform datasets extract slower (taxi 249 → 64 MB/s):
+  csv-xform reconstructs every cell on decode.
+- Model weights and source trees still trail `tar+xz-6` where its
+  single 8 MiB-window stream sees cross-chunk redundancy — long-range
+  work, not a tournament gap.
+
 ## [0.3.64] — 2026-12-13
 
 ### Added
