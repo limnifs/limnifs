@@ -21,6 +21,7 @@
 //! `SliceRef::drop_byte_len`. A future writer that emits sub-drop
 //! slices now produces correctly-extracted plaintext.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::inode::ContentHandle;
@@ -86,13 +87,37 @@ pub fn walk_live_tree(
     root_inode_number: u64,
     sink: &mut dyn LiveTreeSink,
 ) -> Result<(), CoreError> {
-    let root = blob
-        .inode_by_number(root_inode_number)
+    // Index once: the walk does one inode lookup and one directory
+    // lookup per tree entry, and the blob's accessors are linear scans
+    // — `dir_node_by_hash` re-hashes every candidate node's entries —
+    // which made the walk quadratic (the 85 K-entry linux tree spent
+    // ~30 s in it; the parallel write phase needed ~2 s).
+    let mut inode_index: HashMap<u64, usize> = HashMap::with_capacity(blob.inodes.len());
+    for (i, inode) in blob.inodes.iter().enumerate() {
+        inode_index.entry(inode.number).or_insert(i);
+    }
+    let mut dir_index: HashMap<[u8; 32], usize> = HashMap::with_capacity(blob.dir_nodes.len());
+    for (i, node) in blob.dir_nodes.iter().enumerate() {
+        dir_index
+            .entry(crate::metadata::dir_node_hash(&node.entries))
+            .or_insert(i);
+    }
+    let root = inode_index
+        .get(&root_inode_number)
+        .and_then(|&i| blob.inodes.get(i))
         .ok_or_else(|| CoreError::Corrupt {
             reason: format!("walk_live_tree: root inode {root_inode_number} missing"),
         })?;
     let mut visited: Vec<u64> = Vec::new();
-    walk_dir(blob, root, Path::new(""), sink, &mut visited)
+    walk_dir(
+        blob,
+        root,
+        Path::new(""),
+        sink,
+        &mut visited,
+        &inode_index,
+        &dir_index,
+    )
 }
 
 /// A tree entry name is one filesystem component. Once a name
@@ -137,6 +162,8 @@ fn walk_dir(
     dir_path: &Path,
     sink: &mut dyn LiveTreeSink,
     visited: &mut Vec<u64>,
+    inode_index: &HashMap<u64, usize>,
+    dir_index: &HashMap<[u8; 32], usize>,
 ) -> Result<(), CoreError> {
     let hash = match &dir_inode.content_handle {
         ContentHandle::Directory(h) => *h,
@@ -148,8 +175,9 @@ fn walk_dir(
     visited.push(dir_inode.number);
     sink.on_directory_inode(dir_path, dir_inode)?;
 
-    let node = blob
-        .dir_node_by_hash(&hash)
+    let node = dir_index
+        .get(&hash)
+        .and_then(|&i| blob.dir_nodes.get(i))
         .ok_or_else(|| CoreError::Corrupt {
             reason: format!(
                 "walk_live_tree: directory node for hash {} missing",
@@ -171,14 +199,23 @@ fn walk_dir(
         } else {
             dir_path.join(&entry.name)
         };
-        let child = blob
-            .inode_by_number(entry.inode_number)
+        let child = inode_index
+            .get(&entry.inode_number)
+            .and_then(|&i| blob.inodes.get(i))
             .ok_or_else(|| CoreError::Corrupt {
                 reason: format!("walk_live_tree: inode {} missing", entry.inode_number),
             })?;
         match &child.content_handle {
             ContentHandle::Directory(_) => {
-                walk_dir(blob, child, &child_path, sink, visited)?;
+                walk_dir(
+                    blob,
+                    child,
+                    &child_path,
+                    sink,
+                    visited,
+                    inode_index,
+                    dir_index,
+                )?;
             }
             ContentHandle::InlineData(_) | ContentHandle::SliceMap(_) => {
                 sink.on_regular_file(&child_path, child)?;
@@ -863,6 +900,68 @@ mod tests {
                 "name {name:?}: wrong error {err:?}"
             );
         }
+    }
+
+    /// Records every tree entry name the walk reaches.
+    #[derive(Default)]
+    struct NameCollector {
+        names: Vec<String>,
+    }
+
+    impl LiveTreeSink for NameCollector {
+        fn on_directory(&mut self, abs_path: &Path) -> Result<(), CoreError> {
+            self.names.push(format!("{}/", abs_path.display()));
+            Ok(())
+        }
+
+        fn on_regular_file(&mut self, abs_path: &Path, _inode: &Inode) -> Result<(), CoreError> {
+            self.names.push(abs_path.display().to_string());
+            Ok(())
+        }
+
+        fn on_symlink(&mut self, abs_path: &Path, _target: &str) -> Result<(), CoreError> {
+            self.names.push(abs_path.display().to_string());
+            Ok(())
+        }
+
+        fn on_other(&mut self, abs_path: &Path, _inode: &Inode) -> Result<(), CoreError> {
+            self.names.push(abs_path.display().to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn walk_lookups_are_by_key_not_table_position() {
+        // The walk indexes inode-by-number and dir-node-by-hash once
+        // (the linear accessors made it quadratic: ~30 s on the 85
+        // K-entry linux tree). Table order must be irrelevant, and a
+        // duplicated dir node must resolve deterministically.
+        let plaintext = b"payload".to_vec();
+        let file_inode = make_regular_inline_inode(900, 0o100_644, &plaintext);
+        let entries = vec![("blob.txt".to_string(), 900u64, 0x01u8)];
+        let dir_node_bytes = make_dir_node_bytes(&entries);
+        let dir_hash = hash_section(&dir_node_bytes);
+        let root_inode = make_directory_inode(3, dir_hash);
+
+        // Deliberately unordered: the file inode precedes its root,
+        // and the directory node is emitted twice.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&file_inode);
+        bytes.extend_from_slice(&root_inode);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&dir_node_bytes);
+        bytes.extend_from_slice(&dir_node_bytes);
+        let mut cursor = crate::cursor::ManifestCursor::new(&bytes);
+        let blob = crate::metadata::parse_metadata_blob(&mut cursor).expect("parse");
+
+        let mut sink = NameCollector::default();
+        walk_live_tree(&blob, 3, &mut sink).expect("walk");
+        assert_eq!(
+            sink.names,
+            vec!["/".to_string(), "blob.txt".to_string()],
+            "root then its entry, resolved by number and hash"
+        );
     }
 
     /// v0.3.51: extraction carries file mtimes off unix and keeps
