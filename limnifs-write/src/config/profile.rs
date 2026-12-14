@@ -96,9 +96,14 @@ pub fn max_ratio() -> WriteConfig {
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
+        // 128 KiB average: with per-chunk xz this measured 9.73% on the
+        // php corpus versus 10.24% at 64 KiB — and faster (fewer
+        // tournament passes). Dedup granularity at the archive tier
+        // leans on thin manifests + vault pruning rather than chunk
+        // reuse.
         chunking: ChunkingConfig {
             name: "fastcdc".into(),
-            avg_chunk_size: 65_536,
+            avg_chunk_size: 131_072,
             min_chunk_size: 8192,
             max_chunk_size: 262_144,
         },
@@ -111,6 +116,7 @@ pub fn max_ratio() -> WriteConfig {
                 "brotli".into(),
                 "ppmd".into(),
                 "bzip2".into(),
+                "xz".into(),
             ],
             min_size_threshold: 256,
             skip_for_binary: false,
@@ -326,7 +332,13 @@ pub fn max_ratio_fast() -> WriteConfig {
             max_chunk_size: 262_144,
         },
         tournament: TournamentConfig {
-            codecs: vec!["store".into(), "lz4".into(), "zstd".into(), "brotli".into()],
+            codecs: vec![
+                "store".into(),
+                "lz4".into(),
+                "zstd".into(),
+                "brotli".into(),
+                "xz".into(),
+            ],
             min_size_threshold: 4096,
             skip_for_binary: false,
             short_circuit_threshold: 180,
@@ -888,5 +900,26 @@ mod tests {
         assert_eq!(cfg.defaults.text_codec, "brotli");
         assert_eq!(cfg.codec_tunables.brotli.quality, 7);
         assert!(cfg.defaults.seekable_drops);
+    }
+
+    #[test]
+    fn ratio_profiles_compete_xz() {
+        // The 2026-12-14 scorecard: xz absent from the tournament was
+        // the single largest source-tree ratio gap (-4..-7 pp vs
+        // tar+xz-6 and dwarfs). PPMd/BZip2 run AFTER xz in max-ratio —
+        // they beat it on many code chunks (php: 9.73% full tournament
+        // vs 11.26% with a short-circuit before them).
+        let mr = select(MAX_RATIO).expect("max-ratio exists");
+        assert!(
+            mr.tournament.codecs.iter().any(|c| c == "xz"),
+            "max-ratio must compete xz"
+        );
+        assert_eq!(
+            mr.tournament.codecs.last(),
+            Some(&"xz".to_string()),
+            "xz runs last: ppmd/bzip2 after it measurably win chunks"
+        );
+        let mrf = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
+        assert!(mrf.tournament.codecs.iter().any(|c| c == "xz"));
     }
 }
