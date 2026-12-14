@@ -388,7 +388,7 @@ mod tests {
     ///   cargo test -p limnifs-core --lib -- --ignored never_emit_corrupt
     /// ```
     #[test]
-    #[ignore = "needs LIMNIFS_TAXI_CSV (segment 75 of the TLC 2025-01 CSV triggers the omnizip-zstd Better bug)"]
+    #[ignore = "needs LIMNIFS_TAXI_CSV (segment 75 of the TLC 2025-01 CSV triggers the omnizip-zstd Better bug)"] // TODO.impl/05-codec-tournament/omnizip-778-better-corpus-pin.md
     fn csv_segments_never_emit_corrupt_frames_at_high_quality() {
         let Ok(path) = std::env::var("LIMNIFS_TAXI_CSV") else {
             panic!("set LIMNIFS_TAXI_CSV to the TLC yellow_tripdata CSV");
