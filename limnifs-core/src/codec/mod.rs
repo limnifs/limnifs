@@ -20,6 +20,8 @@
 //!
 //! **100% pure Rust.** No C libraries. Air-gapped safe.
 
+pub mod ao_lz;
+pub mod ao_range;
 mod bcj_composites;
 mod bitshuffle_lz4;
 mod brotli;

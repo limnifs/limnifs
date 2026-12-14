@@ -102,3 +102,33 @@ decode 1,202 MB/s.
 | Absolute-offset LZ | park | needs range-coder budget + measured 256 KiB-amplification pain |
 | Transform graphs | **GO** | typed CSV/TSV transform codec prototype (opt-in) |
 | Neural cold-text | cold-tier GO | candle prototype behind `nn` feature with kill criteria |
+
+## ao-lz: fine random access via independent 16 KiB LZ units (PARKED, 2026-12-15)
+
+Design: fixed 16 KiB units, each independently decodable; greedy
+hash-chain LZ77 (matches confined to the unit, 4-byte min, 16 KiB
+window) with a flag-group token stream entropy-coded by a from-scratch
+adaptive order-0 range coder (canonical LZMA-style carryless
+formulation). Container `AOL1` (magic, unit size, per-unit compressed
+lengths); the unit covering offset x is x/unit_size — no offset table.
+Reference implementation: `limnifs-core::codec::{ao_range, ao_lz}` —
+correct, deterministic, round-trip-tested.
+
+Gate: within 5% of zstd-Fast 256 KiB frames (the shipped seekable
+container's entropy stage) at 16× finer granularity. Measured:
+
+| input | zstd-256K frames | ao-lz-16K | delta |
+|---|---:|---:|---:|
+| snprintf.c (28 KB C) | 33.71% | 41.49% | +23.1% |
+| basic_functions.c (64 KB C) | 28.59% | 37.07% | +29.7% |
+| csv-synthetic (8 MB slice) | 14.32% | 29.02% | +102.7% |
+| wav-synthetic (8 MB slice) | 1.69% | 31.27% | +1748.7% |
+
+Verdict: **PARKED**. Closing the gap requires optimal parsing,
+context-modeled literal/match coding and match-model statistics —
+LZMA/zstd-class engineering with an uncertain endpoint against mature
+competitors. The 2025 research this spike targeted (absolute-offset LZ
+with a substitution-monoid decode, arXiv 2609.16731) achieves its
+1.63% overhead with exactly that machinery; revisit only with budget
+for a full entropy-stage build. Codec id `0x26` stays reserved but
+unregistered.
