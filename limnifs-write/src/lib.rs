@@ -4289,9 +4289,9 @@ mod tests {
         std::fs::create_dir_all(&temp).expect("create temp dir");
         let dir = temp.join("wavtree");
         std::fs::create_dir_all(&dir).expect("wav tree");
-        // 25 s ≈ 4.4 MB: just over the 4 MiB cap, so the fixture stays
+        // 50 s ≈ 4.4 MB: just over the 4 MiB cap, so the fixture stays
         // small enough for a fast test.
-        let wav = sine_wav(25);
+        let wav = sine_wav(50);
         let cap = usize::try_from(crate::config::DEFAULT_MAX_DROP_SIZE).expect("u32 fits usize");
         assert!(wav.len() > cap, "fixture must exceed the drop cap");
         std::fs::write(dir.join("tone.wav"), &wav).expect("write wav");
