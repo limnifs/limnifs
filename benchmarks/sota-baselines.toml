@@ -1,59 +1,59 @@
 # Nightly SOTA gate baselines.
 #
-# LimniFS ratios (%) from the 2026-12-14 scorecard run
-# (benchmarks/sota/2026-12-14-macos-arm64.json, main @ a7a9fea).
+# LimniFS ratios (%) from the 2026-12-14b scorecard run
+# (benchmarks/sota/2026-12-14b-macos-arm64.json, main @ 74a463c).
 # Synthetic datasets only: their content is generator-deterministic.
 #
 # The gate (benchmarks/gate_scorecard.py) fails when a measured
 # ratio exceeds its baseline by more than `tolerance` percent
-# relative.
+# relative (plus an absolute 0.05 pp epsilon).
 tolerance_percent = 5
 
 [datasets.csv-synthetic]
-balanced = 34.653
-competitive = 36.534
-max-ratio = 0.036
-max-ratio-fast = 15.183
-max-speed = 44.373
+balanced = 0.074
+competitive = 0.074
+max-ratio = 0.018
+max-ratio-fast = 0.074
+max-speed = 44.236
 
 [datasets.fits-synthetic]
-balanced = 90.725
-competitive = 90.936
+balanced = 32.088
+competitive = 32.088
 max-ratio = 32.088
-max-ratio-fast = 80.335
-max-speed = 93.199
+max-ratio-fast = 32.088
+max-speed = 92.957
 
 [datasets.random]
 balanced = 100.692
 competitive = 101.047
-max-ratio = 100.177
+max-ratio = 100.127
 max-ratio-fast = 100.177
-max-speed = 103.047
+max-speed = 102.786
 
 [datasets.repetitive]
 balanced = 0.022
 competitive = 0.022
 max-ratio = 0.01
 max-ratio-fast = 0.053
-max-speed = 0.087
+max-speed = 0.028
 
 [datasets.tiny-files]
 balanced = 46.08
 competitive = 46.08
 max-ratio = 41.568
 max-ratio-fast = 83.88
-max-speed = 136.679
+max-speed = 46.08
 
 [datasets.wav-synthetic]
-balanced = 100.135
-competitive = 100.135
-max-ratio = 1.15
-max-ratio-fast = 100.036
-max-speed = 85.0
+balanced = 1.707
+competitive = 1.707
+max-ratio = 0.117
+max-ratio-fast = 1.707
+max-speed = 84.916
 
 [datasets.zeros]
 balanced = 0.005
 competitive = 0.005
 max-ratio = 0.002
 max-ratio-fast = 0.003
-max-speed = 0.064
+max-speed = 0.014
