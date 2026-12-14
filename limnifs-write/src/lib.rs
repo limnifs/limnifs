@@ -1224,11 +1224,13 @@ fn process_whole_file_drop(
             },
         };
 
-    // Short-circuit: if Brotli already achieves < 5% ratio, the input
-    // is highly compressible and ZSTD is unlikely to beat it by enough
-    // to justify the extra pass. Skip ZSTD on this fast path.
+    // Short-circuit: once Brotli is under 0.5% the input is so
+    // compressible that ZSTD is unlikely to beat it by enough to
+    // justify the extra pass. The floor used to be 5%, which skipped
+    // ZSTD on a 25 MiB PCM sine where Brotli q4 landed at 1.67% and
+    // ZSTD reaches 0.03% — a 60× miss.
     let brotli_ratio = best_compressed.len() as f64 / data.len() as f64;
-    if brotli_ratio > 0.05 {
+    if brotli_ratio > 0.005 {
         if let Ok(zstd_c) = limnifs_core::codec::compress_with_tunables(
             limnifs_core::codec::CODEC_ZSTD,
             data,
@@ -1605,7 +1607,13 @@ fn process_file(
                     codec_id,
                     limnifs_core::codec::CODEC_FLAC | limnifs_core::codec::CODEC_RICEPP
                 );
-                if within_cap && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE) {
+                // Whole-file codecs bypass the drop cap: they were
+                // designed for single-drop containers, and capping them
+                // silently discards the categorizer's claim (PCM chunks
+                // then classify as incompressible and land in STORE).
+                if (within_cap || needs_whole_file)
+                    && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
+                {
                     let mut cat = cat;
                     cat.codec_id = codec_id;
                     return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
@@ -1626,8 +1634,11 @@ fn process_file(
             );
             // max_drop_size bounds the decompressed unit: files over
             // the cap fall through to chunking + tournament (0 = off).
+            // Whole-file codecs bypass the cap (see the config branch).
             let within_cap = max_drop_size == 0 || file_len <= max_drop_size;
-            if within_cap && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE) {
+            if (within_cap || needs_whole_file)
+                && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
+            {
                 return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
             }
             // csv-xform does not need the cap lifted to serve large
@@ -4222,6 +4233,91 @@ mod tests {
         let n = file.read_at(mid, &mut window).expect("read_at");
         let start = usize::try_from(mid).expect("offset fits usize");
         assert_eq!(&window[..n], &csv.as_bytes()[start..start + n]);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// A minimal RIFF/WAVE file with `seconds` seconds of a pure sine
+    /// at 44.1 kHz, 16-bit mono (the categorizer's FLAC target).
+    fn sine_wav(seconds: usize) -> Vec<u8> {
+        let sample_rate = 44_100u32;
+        let total_samples = seconds * sample_rate as usize;
+        let mut out = Vec::with_capacity(44 + total_samples * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(
+            &u32::try_from(36 + total_samples * 2)
+                .expect("fits u32")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&[1u8, 0]);
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&[2u8, 0]);
+        out.extend_from_slice(&[16u8, 0]);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(
+            &u32::try_from(total_samples * 2)
+                .expect("fits u32")
+                .to_le_bytes(),
+        );
+        for i in 0..total_samples {
+            let t = i as f64 / f64::from(sample_rate);
+            let v = (0.8 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 32_767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn whole_file_codecs_bypass_the_drop_cap() {
+        // A 6 MiB WAV is over `DEFAULT_MAX_DROP_SIZE` (4 MiB). The
+        // categorizer claims it for FLAC; the whole-file path must run
+        // even in a capped profile. Before the bypass the file fell to
+        // per-chunk classification, where periodic PCM reads as
+        // incompressible and every chunk landed in STORE (ratio 100%).
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-wavcap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("wavtree");
+        std::fs::create_dir_all(&dir).expect("wav tree");
+        // 25 s ≈ 4.4 MB: just over the 4 MiB cap, so the fixture stays
+        // small enough for a fast test.
+        let wav = sine_wav(25);
+        let cap = usize::try_from(crate::config::DEFAULT_MAX_DROP_SIZE).expect("u32 fits usize");
+        assert!(wav.len() > cap, "fixture must exceed the drop cap");
+        std::fs::write(dir.join("tone.wav"), &wav).expect("write wav");
+
+        let cfg = crate::config::profile::balanced();
+        let artifact = write_directory_with_config(&dir, &cfg).expect("pack");
+        let total: usize = artifact.slabs.iter().map(|s| s.bytes.len()).sum();
+        let wav_len = wav.len();
+        assert!(
+            total * 2 < wav_len,
+            "slabs ({total} B) must halve the {wav_len} B input — STORE chunks mean the whole-file route was skipped"
+        );
+        assert_eq!(artifact.drop_count, 1, "one whole-file drop, not chunks");
+
+        let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &artifact.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/tone.wav").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), wav.as_slice(), "byte-exact round trip");
 
         let _ = std::fs::remove_dir_all(&temp);
     }
