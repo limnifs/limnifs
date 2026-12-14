@@ -187,8 +187,12 @@ pub fn max_speed() -> WriteConfig {
         defaults: Defaults {
             text_codec: "lz4".into(),
             binary_codec: "lz4".into(),
-            metadata_codec: "lz4".into(),
-            metadata_quality: 1,
+            // Metadata floor: the blob compresses once, so ZSTD-Fastest
+            // costs microseconds over LZ4 and never leaves small trees
+            // storing their whole inode table raw (tiny-files at
+            // max-speed measured 136.7% on LZ4-q1 metadata).
+            metadata_codec: "zstd".into(),
+            metadata_quality: 3,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,
             max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
@@ -522,8 +526,12 @@ pub fn max_write() -> WriteConfig {
         defaults: Defaults {
             text_codec: "lz4".into(),
             binary_codec: "lz4".into(),
-            metadata_codec: "lz4".into(),
-            metadata_quality: 1,
+            // Metadata floor: the blob compresses once, so ZSTD-Fastest
+            // costs microseconds over LZ4 and never leaves small trees
+            // storing their whole inode table raw (tiny-files at
+            // max-speed measured 136.7% on LZ4-q1 metadata).
+            metadata_codec: "zstd".into(),
+            metadata_quality: 3,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,
             max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
@@ -582,8 +590,12 @@ pub fn max_write_rw() -> WriteConfig {
         defaults: Defaults {
             text_codec: "lz4".into(),
             binary_codec: "lz4".into(),
-            metadata_codec: "lz4".into(),
-            metadata_quality: 1,
+            // Metadata floor: the blob compresses once, so ZSTD-Fastest
+            // costs microseconds over LZ4 and never leaves small trees
+            // storing their whole inode table raw (tiny-files at
+            // max-speed measured 136.7% on LZ4-q1 metadata).
+            metadata_codec: "zstd".into(),
+            metadata_quality: 3,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,
             max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
