@@ -22,7 +22,9 @@ const FLAG_CRLF: u8 = 0x01;
 const FLAG_TRAILING_NL: u8 = 0x02;
 const COL_STRING: u8 = 0x00;
 const COL_I64_DELTA_TRANSPOSE: u8 = 0x01;
-const MIN_ROWS: usize = 8;
+/// Fewest data rows a container may hold; writers that segment CSVs
+/// must not produce a smaller tail segment.
+pub const MIN_ROWS: usize = 8;
 const MAX_COLS: usize = 256;
 
 /// Typed CSV/TSV columnar transform graph codec (`0x25`).
@@ -42,176 +44,19 @@ impl Codec for CsvXformCodec {
     }
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let text = std::str::from_utf8(plaintext).map_err(|_| CoreError::Corrupt {
-            reason: "csv-xform: input is not UTF-8".into(),
-        })?;
-        // Detect line ending and trailing newline so decode reproduces
-        // the exact original bytes.
-        let crlf = text.contains("\r\n");
-        let eol = if crlf { "\r\n" } else { "\n" };
-        // Mixed line endings cannot be reproduced with one flag — reject.
-        if crlf && text.replace("\r\n", "").contains('\n') {
-            return Err(CoreError::Corrupt {
-                reason: "csv-xform: mixed LF/CRLF line endings".into(),
-            });
-        }
-        let (body, trailing_nl) = match text.strip_suffix(eol) {
-            Some(stripped) => (stripped, true),
-            None => (text, false),
-        };
-        let mut lines = body.split(eol);
-        let Some(header) = lines.next() else {
-            return Err(CoreError::Corrupt {
-                reason: "csv-xform: empty input".into(),
-            });
-        };
-        // Pick delimiter by header presence (comma preferred over tab).
-        let delim = if header.contains(',') {
-            b','
-        } else if header.contains('\t') {
-            b'\t'
-        } else {
-            return Err(CoreError::Corrupt {
-                reason: "csv-xform: no comma or tab delimiter in header".into(),
-            });
-        };
-        let delim_char = delim as char;
-        let col_count = header.split(delim_char).count();
-        if col_count == 0 || col_count > MAX_COLS {
-            return Err(CoreError::Corrupt {
-                reason: format!("csv-xform: unsupported column count {col_count}"),
-            });
-        }
-
-        let mut columns: Vec<Vec<&str>> = (0..col_count).map(|_| Vec::new()).collect();
-        let mut row_count = 0usize;
-        for line in lines {
-            let mut n = 0usize;
-            for cell in line.split(delim_char) {
-                if n >= col_count {
-                    return Err(CoreError::Corrupt {
-                        reason: "csv-xform: ragged row (too many columns)".into(),
-                    });
-                }
-                columns[n].push(cell);
-                n += 1;
-            }
-            if n != col_count {
-                return Err(CoreError::Corrupt {
-                    reason: "csv-xform: ragged row (too few columns)".into(),
-                });
-            }
-            row_count += 1;
-        }
-        if row_count < MIN_ROWS {
-            return Err(CoreError::Corrupt {
-                reason: format!("csv-xform: fewer than {MIN_ROWS} rows"),
-            });
-        }
-
-        // Classify each column: canonical i64 (round-trips through
-        // `to_string()` byte-for-byte) vs raw string column.
-        let mut col_kinds = vec![COL_STRING; col_count];
-        let mut parsed_i64: Vec<Option<Vec<i64>>> = Vec::with_capacity(col_count);
-        let mut numeric_cols = 0usize;
-        for (c, cells) in columns.iter().enumerate() {
-            let mut vals = Vec::with_capacity(row_count);
-            let mut all_canonical = true;
-            for &cell in cells {
-                match cell.parse::<i64>() {
-                    Ok(v) if v.to_string() == cell => vals.push(v),
-                    _ => {
-                        all_canonical = false;
-                        break;
-                    }
-                }
-            }
-            if all_canonical {
-                col_kinds[c] = COL_I64_DELTA_TRANSPOSE;
-                parsed_i64.push(Some(vals));
-                numeric_cols += 1;
-            } else {
-                parsed_i64.push(None);
-            }
-        }
-        if numeric_cols == 0 {
-            return Err(CoreError::Corrupt {
-                reason: "csv-xform: no canonical integer columns (use general text codec)".into(),
-            });
-        }
-
-        // Assemble self-describing columnar payload.
-        let mut payload = Vec::with_capacity(plaintext.len() / 2 + 64);
-        let mut flags = 0u8;
-        if crlf {
-            flags |= FLAG_CRLF;
-        }
-        if trailing_nl {
-            flags |= FLAG_TRAILING_NL;
-        }
-        payload.push(flags);
-        payload.push(delim);
-        payload.extend_from_slice(
-            &u32::try_from(header.len())
-                .map_err(|_| CoreError::Corrupt {
-                    reason: "csv-xform: header too large".into(),
-                })?
-                .to_le_bytes(),
-        );
-        payload.extend_from_slice(header.as_bytes());
-        payload.extend_from_slice(
-            &u16::try_from(col_count)
-                .expect("col_count <= MAX_COLS")
-                .to_le_bytes(),
-        );
-        payload.extend_from_slice(
-            &u32::try_from(row_count)
-                .map_err(|_| CoreError::Corrupt {
-                    reason: "csv-xform: row_count exceeds u32".into(),
-                })?
-                .to_le_bytes(),
-        );
-        payload.extend_from_slice(&col_kinds);
-
-        for c in 0..col_count {
-            if let Some(ref vals) = parsed_i64[c] {
-                let mut deltas = Vec::with_capacity(row_count);
-                let mut prev = 0i64;
-                for &v in vals {
-                    deltas.push(v.wrapping_sub(prev));
-                    prev = v;
-                }
-                for lane in 0..8 {
-                    for &d in &deltas {
-                        payload.push(d.to_le_bytes()[lane]);
-                    }
-                }
-            } else {
-                for &cell in &columns[c] {
-                    let b = cell.as_bytes();
-                    payload.extend_from_slice(
-                        &u32::try_from(b.len())
-                            .map_err(|_| CoreError::Corrupt {
-                                reason: "csv-xform: cell length exceeds u32".into(),
-                            })?
-                            .to_le_bytes(),
-                    );
-                    payload.extend_from_slice(b);
-                }
-            }
-        }
-
-        let payload_len = u32::try_from(payload.len()).map_err(|_| CoreError::Corrupt {
-            reason: "csv-xform: payload exceeds u32".into(),
-        })?;
-        let zstd_bytes = crate::codec::compress(CODEC_ZSTD, &payload)?;
-        let mut out = Vec::with_capacity(8 + zstd_bytes.len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&payload_len.to_le_bytes());
-        out.extend_from_slice(&zstd_bytes);
-        Ok(out)
+        compress_inner(plaintext, 0)
     }
 
+    fn compress_with_tunables(
+        &self,
+        plaintext: &[u8],
+        tunables: &crate::codec::CodecTunables,
+    ) -> Result<Vec<u8>, CoreError> {
+        // The profile's ZSTD band drives the payload compression:
+        // a ratio profile asks for long-window matching inside the
+        // columnar payload, a speed profile keeps the fast band.
+        compress_inner(plaintext, tunables.zstd_quality)
+    }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         if compressed.len() < 8 || &compressed[..4] != MAGIC {
             return Err(CoreError::Corrupt {
@@ -334,6 +179,179 @@ impl Codec for CsvXformCodec {
     }
 }
 
+/// Encode `plaintext` as a CXF1 container with the payload ZSTD at the
+/// given tunables-band quality (0 = the Fastest default band).
+fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreError> {
+    let text = std::str::from_utf8(plaintext).map_err(|_| CoreError::Corrupt {
+        reason: "csv-xform: input is not UTF-8".into(),
+    })?;
+    // Detect line ending and trailing newline so decode reproduces
+    // the exact original bytes.
+    let crlf = text.contains("\r\n");
+    let eol = if crlf { "\r\n" } else { "\n" };
+    // Mixed line endings cannot be reproduced with one flag — reject.
+    if crlf && text.replace("\r\n", "").contains('\n') {
+        return Err(CoreError::Corrupt {
+            reason: "csv-xform: mixed LF/CRLF line endings".into(),
+        });
+    }
+    let (body, trailing_nl) = match text.strip_suffix(eol) {
+        Some(stripped) => (stripped, true),
+        None => (text, false),
+    };
+    let mut lines = body.split(eol);
+    let Some(header) = lines.next() else {
+        return Err(CoreError::Corrupt {
+            reason: "csv-xform: empty input".into(),
+        });
+    };
+    // Pick delimiter by header presence (comma preferred over tab).
+    let delim = if header.contains(',') {
+        b','
+    } else if header.contains('\t') {
+        b'\t'
+    } else {
+        return Err(CoreError::Corrupt {
+            reason: "csv-xform: no comma or tab delimiter in header".into(),
+        });
+    };
+    let delim_char = delim as char;
+    let col_count = header.split(delim_char).count();
+    if col_count == 0 || col_count > MAX_COLS {
+        return Err(CoreError::Corrupt {
+            reason: format!("csv-xform: unsupported column count {col_count}"),
+        });
+    }
+
+    let mut columns: Vec<Vec<&str>> = (0..col_count).map(|_| Vec::new()).collect();
+    let mut row_count = 0usize;
+    for line in lines {
+        let mut n = 0usize;
+        for cell in line.split(delim_char) {
+            if n >= col_count {
+                return Err(CoreError::Corrupt {
+                    reason: "csv-xform: ragged row (too many columns)".into(),
+                });
+            }
+            columns[n].push(cell);
+            n += 1;
+        }
+        if n != col_count {
+            return Err(CoreError::Corrupt {
+                reason: "csv-xform: ragged row (too few columns)".into(),
+            });
+        }
+        row_count += 1;
+    }
+    if row_count < MIN_ROWS {
+        return Err(CoreError::Corrupt {
+            reason: format!("csv-xform: fewer than {MIN_ROWS} rows"),
+        });
+    }
+
+    // Classify each column: canonical i64 (round-trips through
+    // `to_string()` byte-for-byte) vs raw string column.
+    let mut col_kinds = vec![COL_STRING; col_count];
+    let mut parsed_i64: Vec<Option<Vec<i64>>> = Vec::with_capacity(col_count);
+    let mut numeric_cols = 0usize;
+    for (c, cells) in columns.iter().enumerate() {
+        let mut vals = Vec::with_capacity(row_count);
+        let mut all_canonical = true;
+        for &cell in cells {
+            match cell.parse::<i64>() {
+                Ok(v) if v.to_string() == cell => vals.push(v),
+                _ => {
+                    all_canonical = false;
+                    break;
+                }
+            }
+        }
+        if all_canonical {
+            col_kinds[c] = COL_I64_DELTA_TRANSPOSE;
+            parsed_i64.push(Some(vals));
+            numeric_cols += 1;
+        } else {
+            parsed_i64.push(None);
+        }
+    }
+    if numeric_cols == 0 {
+        return Err(CoreError::Corrupt {
+            reason: "csv-xform: no canonical integer columns (use general text codec)".into(),
+        });
+    }
+
+    // Assemble self-describing columnar payload.
+    let mut payload = Vec::with_capacity(plaintext.len() / 2 + 64);
+    let mut flags = 0u8;
+    if crlf {
+        flags |= FLAG_CRLF;
+    }
+    if trailing_nl {
+        flags |= FLAG_TRAILING_NL;
+    }
+    payload.push(flags);
+    payload.push(delim);
+    payload.extend_from_slice(
+        &u32::try_from(header.len())
+            .map_err(|_| CoreError::Corrupt {
+                reason: "csv-xform: header too large".into(),
+            })?
+            .to_le_bytes(),
+    );
+    payload.extend_from_slice(header.as_bytes());
+    payload.extend_from_slice(
+        &u16::try_from(col_count)
+            .expect("col_count <= MAX_COLS")
+            .to_le_bytes(),
+    );
+    payload.extend_from_slice(
+        &u32::try_from(row_count)
+            .map_err(|_| CoreError::Corrupt {
+                reason: "csv-xform: row_count exceeds u32".into(),
+            })?
+            .to_le_bytes(),
+    );
+    payload.extend_from_slice(&col_kinds);
+
+    for c in 0..col_count {
+        if let Some(ref vals) = parsed_i64[c] {
+            let mut deltas = Vec::with_capacity(row_count);
+            let mut prev = 0i64;
+            for &v in vals {
+                deltas.push(v.wrapping_sub(prev));
+                prev = v;
+            }
+            for lane in 0..8 {
+                for &d in &deltas {
+                    payload.push(d.to_le_bytes()[lane]);
+                }
+            }
+        } else {
+            for &cell in &columns[c] {
+                let b = cell.as_bytes();
+                payload.extend_from_slice(
+                    &u32::try_from(b.len())
+                        .map_err(|_| CoreError::Corrupt {
+                            reason: "csv-xform: cell length exceeds u32".into(),
+                        })?
+                        .to_le_bytes(),
+                );
+                payload.extend_from_slice(b);
+            }
+        }
+    }
+
+    let payload_len = u32::try_from(payload.len()).map_err(|_| CoreError::Corrupt {
+        reason: "csv-xform: payload exceeds u32".into(),
+    })?;
+    let zstd_bytes = super::zstd::compress_at_quality(&payload, zstd_quality)?;
+    let mut out = Vec::with_capacity(8 + zstd_bytes.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&zstd_bytes);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +375,52 @@ mod tests {
             }
         }
         s.into_bytes()
+    }
+
+    /// Regression guard for omnizip-zstd `Better` corrupting columnar
+    /// payloads ("match distance exceeds output length" on decode,
+    /// single-thread and MT alike). The invariant: a segment either
+    /// encodes cleanly or the decode-back self-check rejects it —
+    /// never a silently corrupt frame. Needs a real corpus:
+    ///
+    /// ```text
+    /// LIMNIFS_TAXI_CSV=/path/to/yellow_tripdata_2025-01.csv \
+    ///   cargo test -p limnifs-core --lib -- --ignored never_emit_corrupt
+    /// ```
+    #[test]
+    #[ignore = "needs LIMNIFS_TAXI_CSV (segment 75 of the TLC 2025-01 CSV triggers the omnizip-zstd Better bug)"]
+    fn csv_segments_never_emit_corrupt_frames_at_high_quality() {
+        let Ok(path) = std::env::var("LIMNIFS_TAXI_CSV") else {
+            panic!("set LIMNIFS_TAXI_CSV to the TLC yellow_tripdata CSV");
+        };
+        let data = std::fs::read(path).expect("read corpus");
+        let target = 4 * 1024 * 1024;
+        let mut tunables = crate::codec::CodecTunables::default();
+        tunables.zstd_quality = 19;
+        let mut segments = 0usize;
+        let mut guard_rejects = 0usize;
+        let mut start = 0usize;
+        while start < data.len() {
+            let mut end = (start + target).min(data.len());
+            if end < data.len() {
+                if let Some(pos) = data[start..end].iter().rposition(|&b| b == b'\n') {
+                    end = start + pos + 1;
+                }
+            }
+            let seg = &data[start..end];
+            let expected = u32::try_from(seg.len()).expect("segment fits u32");
+            match crate::codec::compress_with_tunables(CODEC_CSV_XFORM, seg, &tunables) {
+                Ok(encoded) => {
+                    let decoded = crate::codec::decompress(CODEC_CSV_XFORM, &encoded, expected)
+                        .expect("the self-check must never emit a corrupt frame");
+                    assert_eq!(decoded.as_slice(), seg, "byte-exact round trip");
+                }
+                Err(_) => guard_rejects += 1,
+            }
+            segments += 1;
+            start = end;
+        }
+        println!("{segments} segments, {guard_rejects} guard rejects");
     }
 
     #[test]

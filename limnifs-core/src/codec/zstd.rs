@@ -55,6 +55,18 @@ pub struct ZstdCodec;
 /// this only fires for whole-file drops and seekable containers.
 const MT_WHOLE_FILE_THRESHOLD: usize = 4 * 1024 * 1024;
 
+/// Levels whose output passes a decode-back self-check. Compression at
+/// these bands is so slow that a verification decompress is noise, and
+/// omnizip has twice shipped level-specific corruption (omnizip#315 at
+/// L6; omnizip-zstd `Better` on columnar payloads since 0.21.117 —
+/// "match distance exceeds output length" on decode, single- and
+/// multi-thread alike). A corrupt frame must surface as an error so
+/// callers' degradation ladders run, never as silent bitrot.
+const SELF_CHECK_LEVELS: &[omnizip_zstd::ZstdLevel] = &[
+    omnizip_zstd::ZstdLevel::Better,
+    omnizip_zstd::ZstdLevel::Best,
+];
+
 fn compress_verified(
     plaintext: &[u8],
     level: omnizip_zstd::ZstdLevel,
@@ -70,9 +82,32 @@ fn compress_verified(
     } else {
         omnizip_zstd::compress(plaintext, level)
     };
-    out.map_err(|e| CoreError::Corrupt {
+    let out = out.map_err(|e| CoreError::Corrupt {
         reason: format!("zstd compress (level {level}) failed: {e}"),
-    })
+    })?;
+    if SELF_CHECK_LEVELS.contains(&level) {
+        let expected = match u32::try_from(plaintext.len()) {
+            Ok(len) => len,
+            // Inputs beyond u32 never enter the chunk pipeline; skip.
+            Err(_) => return Ok(out),
+        };
+        let codec = omnizip_zstd::ZstdCodec;
+        let back = omnizip_codecs::Codec::decompress(&codec, &out, expected).map_err(|e| {
+            CoreError::Corrupt {
+                reason: format!("zstd {level} frame failed decode-back self-check: {e}"),
+            }
+        })?;
+        if back != plaintext {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "zstd {level} frame decoded to different bytes ({} B vs {} B) — self-check failed",
+                    back.len(),
+                    plaintext.len()
+                ),
+            });
+        }
+    }
+    Ok(out)
 }
 
 impl Codec for ZstdCodec {
@@ -155,13 +190,18 @@ pub(crate) fn compress(plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
 }
 
 /// Compress at an explicit level. Used by callers that want a
-/// different speed/ratio tradeoff than the default L6.
-#[allow(dead_code)]
+/// different speed/ratio tradeoff than the default Fastest.
 pub(crate) fn compress_at_level(
     plaintext: &[u8],
     level: omnizip_zstd::ZstdLevel,
 ) -> Result<Vec<u8>, CoreError> {
     compress_verified(plaintext, level)
+}
+
+/// Compress at a tunables-band quality (0 = Fastest default, else
+/// [`level_for_quality`]).
+pub(crate) fn compress_at_quality(plaintext: &[u8], quality: u8) -> Result<Vec<u8>, CoreError> {
+    compress_verified(plaintext, level_for_quality(quality))
 }
 
 #[cfg(test)]

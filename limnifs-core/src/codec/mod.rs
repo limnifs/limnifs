@@ -39,7 +39,7 @@ mod shuffle_lz4;
 mod shuffle_zstd;
 mod snappy;
 mod store;
-mod transform_csv;
+pub mod transform_csv;
 mod xz;
 mod zpaq;
 mod zstd;

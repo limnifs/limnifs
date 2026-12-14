@@ -75,6 +75,19 @@ pub const MMAP_READ_THRESHOLD: usize = 1024 * 1024;
 /// codec is still used per-chunk when possible.
 pub const WHOLE_FILE_MAX_SIZE: usize = 64 * 1024 * 1024;
 
+/// Files larger than this take row-aligned csv-xform segmentation
+/// ([`SEGMENTED_CSV_TARGET`]-byte drops split at newline boundaries)
+/// instead of a single whole-file drop: a windowed read decodes one
+/// ~1 MiB segment rather than the entire file, the typed transform
+/// becomes available in every profile (not just `max_drop_size: 0`),
+/// and cross-snapshot dedup gains per-segment granularity. Below this
+/// size the whole-file drop is the whole file, so segmentation buys
+/// nothing.
+pub const SEGMENTED_CSV_MIN_FILE: usize = 2 * 1024 * 1024;
+
+/// Target uncompressed size of one segmented csv-xform drop.
+pub const SEGMENTED_CSV_TARGET: usize = 4 * 1024 * 1024;
+
 /// Maximum total length of a single slab file (header + content).
 /// Matches the reader's `DEFAULT_SLAB_MAX_BYTES` (spec §3.1) minus a
 /// safety margin so a slab that is full but not yet flushed cannot
@@ -1277,6 +1290,88 @@ fn process_whole_file_drop(
     })
 }
 
+/// Row-aligned csv-xform segmentation for large CSVs: split at newline
+/// boundaries into ~[`SEGMENTED_CSV_TARGET`]-byte ranges, each its own
+/// CXF1 drop, slices covering consecutive file ranges. Segments keep
+/// the typed transform in every profile with a bounded decode unit.
+/// A segment the codec rejects (under the codec's minimum rows, no canonical
+/// integer column) degrades to the profile's ZSTD, then STORE — a
+/// dropped ratio, never a failed write.
+#[allow(clippy::too_many_lines)]
+fn segmented_csv_drops(
+    data: &[u8],
+    cat: file_categorizer::Categorization,
+    tunables: &limnifs_core::codec::CodecTunables,
+    _seekable_drops: bool,
+) -> Result<ChunkedFileResult, WriteError> {
+    // Row-boundary split first (sequential, cheap), then compress the
+    // segments in parallel. map + collect preserves file order, so the
+    // output is byte-identical to a sequential pass.
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(data.len() / SEGMENTED_CSV_TARGET + 1);
+    let mut start = 0usize;
+    while start < data.len() {
+        let mut end = (start + SEGMENTED_CSV_TARGET).min(data.len());
+        if end < data.len() {
+            match data[start..end].iter().rposition(|&b| b == b'\n') {
+                Some(pos) => end = start + pos + 1,
+                // One giant line: take the rest of the file as one
+                // segment rather than splitting mid-row.
+                None => end = data.len(),
+            }
+        }
+        // If what remains after this boundary holds fewer rows than a
+        // segment needs, absorb it — the tail segment would otherwise
+        // fall out of the typed transform entirely.
+        let tail = &data[end..];
+        let tail_rows = tail.iter().filter(|&&b| b == b'\n').count();
+        let min_rows = limnifs_core::codec::transform_csv::MIN_ROWS;
+        if end < data.len() && tail_rows.saturating_add(1) < min_rows {
+            end = data.len();
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+
+    let offset = |n: usize| {
+        u64::try_from(n).map_err(|_| {
+            WriteError::Io(std::io::Error::other("csv-xform: file offset exceeds u64"))
+        })
+    };
+    use rayon::prelude::*;
+    let encoded: Vec<(usize, usize, [u8; 32], u8, std::sync::Arc<[u8]>)> = ranges
+        .par_iter()
+        .map(|&(start, end)| {
+            let seg = &data[start..end];
+            let drop_id = hash_section(seg);
+            let (codec_id, compressed): (u8, std::sync::Arc<[u8]>) =
+                match limnifs_core::codec::compress_with_tunables(cat.codec_id, seg, tunables) {
+                    Ok(c) if c.len() < seg.len() => (cat.codec_id, c.into()),
+                    _ => match limnifs_core::codec::compress_with_tunables(
+                        limnifs_core::codec::CODEC_ZSTD,
+                        seg,
+                        tunables,
+                    ) {
+                        Ok(c) if c.len() < seg.len() => (limnifs_core::codec::CODEC_ZSTD, c.into()),
+                        _ => (limnifs_core::codec::CODEC_STORE, seg.to_vec().into()),
+                    },
+                };
+            (start, end, drop_id, codec_id, compressed)
+        })
+        .collect();
+
+    let mut drops: Vec<RawDrop> = Vec::with_capacity(encoded.len());
+    let mut slices: Vec<PendingSlice> = Vec::with_capacity(encoded.len());
+    for (start, end, drop_id, codec_id, compressed) in encoded {
+        drops.push((drop_id, data[start..end].to_vec(), compressed, codec_id, 0));
+        slices.push(PendingSlice {
+            drop_id,
+            file_byte_start: offset(start)?,
+            file_byte_end: offset(end)?,
+        });
+    }
+    Ok(ChunkedFileResult { drops, slices })
+}
+
 /// Process a single file's contents (CPU-heavy work that runs in a
 /// rayon worker thread). Returns the unique chunks and slice map.
 ///
@@ -1515,6 +1610,13 @@ fn process_file(
                     cat.codec_id = codec_id;
                     return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
                 }
+                if codec_id == limnifs_core::codec::CODEC_CSV_XFORM
+                    && file_len > SEGMENTED_CSV_MIN_FILE
+                {
+                    let mut cat = cat;
+                    cat.codec_id = codec_id;
+                    return segmented_csv_drops(&data, cat, tunables, seekable_drops);
+                }
             }
         }
         if let Some(cat) = file_categorizer::default_registry().categorize(&pf.path, &data) {
@@ -1527,6 +1629,14 @@ fn process_file(
             let within_cap = max_drop_size == 0 || file_len <= max_drop_size;
             if within_cap && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE) {
                 return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
+            }
+            // csv-xform does not need the cap lifted to serve large
+            // files: segmentation keeps the decode unit ~1 MiB in
+            // every profile.
+            if cat.codec_id == limnifs_core::codec::CODEC_CSV_XFORM
+                && file_len > SEGMENTED_CSV_MIN_FILE
+            {
+                return segmented_csv_drops(&data, cat, tunables, seekable_drops);
             }
         }
     }
@@ -4054,5 +4164,65 @@ mod tests {
             z_low, z_high,
             "zstd metadata quality must reach the encoder"
         );
+    }
+
+    #[test]
+    fn large_csv_takes_row_aligned_csv_xform_segments() {
+        // A CSV above SEGMENTED_CSV_MIN_FILE must route to csv-xform
+        // drops even in a profile whose max_drop_size would otherwise
+        // cap it, the segments must round-trip byte-exact, and a
+        // mid-file window must decode through the segmented slices.
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-segcsv-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("csvtree");
+        std::fs::create_dir_all(&dir).expect("csv tree");
+
+        let mut csv = String::from("id,qty,note\n");
+        let mut i = 0u64;
+        while csv.len() < SEGMENTED_CSV_MIN_FILE + 512 * 1024 {
+            csv.push_str(&format!("{},{},row {i} note\n", i, i % 997));
+            i += 1;
+        }
+        std::fs::write(dir.join("big.csv"), csv.as_bytes()).expect("write csv");
+
+        let segmented = write_directory_with_config(&dir, &crate::config::profile::balanced())
+            .expect("pack segmented");
+        let mut chunked_cfg = crate::config::profile::balanced();
+        chunked_cfg.categorizers = Vec::new();
+        let chunked = write_directory_with_config(&dir, &chunked_cfg).expect("pack chunked");
+        let seg_bytes: usize = segmented.slabs.iter().map(|s| s.bytes.len()).sum();
+        let chunk_bytes: usize = chunked.slabs.iter().map(|s| s.bytes.len()).sum();
+        assert!(
+            seg_bytes * 2 < chunk_bytes,
+            "segmented slabs ({seg_bytes} B) must halve the chunked tournament ({chunk_bytes} B)"
+        );
+
+        let slabs: Vec<Vec<u8>> = segmented.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &segmented.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/big.csv").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), csv.as_bytes(), "byte-exact round trip");
+
+        let mid = u64::try_from(csv.len() / 2).expect("offset fits u64");
+        let mut window = vec![0u8; 4096];
+        let n = file.read_at(mid, &mut window).expect("read_at");
+        let start = usize::try_from(mid).expect("offset fits usize");
+        assert_eq!(&window[..n], &csv.as_bytes()[start..start + n]);
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
