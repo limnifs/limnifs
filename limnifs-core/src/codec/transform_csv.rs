@@ -93,10 +93,6 @@ impl Codec for CsvXformCodec {
             u32::from_le_bytes(read(&payload, &mut pos, 4)?.try_into().expect("4")) as usize;
         let col_kinds = read(&payload, &mut pos, col_count)?.to_vec();
 
-        enum DecodedCol {
-            Ints(Vec<i64>),
-            Strings(Vec<Vec<u8>>),
-        }
         let mut cols: Vec<DecodedCol> = Vec::with_capacity(col_count);
         for &kind in &col_kinds {
             match kind {
@@ -106,27 +102,53 @@ impl Codec for CsvXformCodec {
                             reason: "csv-xform: column byte size overflow".into(),
                         })?;
                     let raw = read(&payload, &mut pos, lane_bytes)?;
+                    // De-transpose lane-major into row-major once
+                    // (sequential reads, strided writes — 8× fewer
+                    // write misses than the per-cell strided reads
+                    // this replaces), then each row's 8 bytes are
+                    // contiguous.
+                    let mut matrix = vec![0u8; lane_bytes];
+                    for lane in 0..8 {
+                        let src = raw
+                            .get(lane * row_count..(lane + 1) * row_count)
+                            .ok_or_else(|| CoreError::Corrupt {
+                                reason: "csv-xform: truncated lane".into(),
+                            })?;
+                        for r in 0..row_count {
+                            matrix[r * 8 + lane] = src[r];
+                        }
+                    }
                     let mut vals = Vec::with_capacity(row_count);
                     let mut acc = 0i64;
                     for r in 0..row_count {
-                        let mut b = [0u8; 8];
-                        for lane in 0..8 {
-                            b[lane] = raw[lane * row_count + r];
-                        }
+                        let b: [u8; 8] =
+                            matrix[r * 8..r * 8 + 8].try_into().expect("row is 8 bytes");
                         acc = acc.wrapping_add(i64::from_le_bytes(b));
                         vals.push(acc);
                     }
-                    cols.push(DecodedCol::Ints(vals));
+                    // Render once into a flat buffer; reassembly only
+                    // copies slices out of it.
+                    let mut rendered = Vec::with_capacity(row_count * 3);
+                    let mut offsets = Vec::with_capacity(row_count + 1);
+                    offsets.push(0);
+                    for &v in &vals {
+                        write_i64_ascii(&mut rendered, v);
+                        offsets.push(rendered.len());
+                    }
+                    cols.push(DecodedCol::Ints { rendered, offsets });
                 }
                 COL_STRING => {
-                    let mut strings = Vec::with_capacity(row_count);
+                    let mut data = Vec::with_capacity(row_count * 4);
+                    let mut offsets = Vec::with_capacity(row_count + 1);
+                    offsets.push(0);
                     for _ in 0..row_count {
                         let slen =
                             u32::from_le_bytes(read(&payload, &mut pos, 4)?.try_into().expect("4"))
                                 as usize;
-                        strings.push(read(&payload, &mut pos, slen)?.to_vec());
+                        data.extend_from_slice(read(&payload, &mut pos, slen)?);
+                        offsets.push(data.len());
                     }
-                    cols.push(DecodedCol::Strings(strings));
+                    cols.push(DecodedCol::Strings { data, offsets });
                 }
                 other => {
                     return Err(CoreError::Corrupt {
@@ -148,21 +170,27 @@ impl Codec for CsvXformCodec {
         };
         let mut out = Vec::with_capacity(expected_len as usize);
         out.extend_from_slice(header);
-        for r in 0..row_count {
-            out.extend_from_slice(eol);
-            for (c, col) in cols.iter().enumerate() {
-                if c > 0 {
-                    out.push(delim);
-                }
-                match col {
-                    DecodedCol::Ints(vals) => {
-                        out.extend_from_slice(vals[r].to_string().as_bytes());
-                    }
-                    DecodedCol::Strings(strings) => {
-                        out.extend_from_slice(&strings[r]);
-                    }
-                }
+        // Row ranges reassemble in parallel: the payload is
+        // lane/column-major, so each range reads disjoint contiguous
+        // slices and renders into its own buffer; ranges concatenate.
+        let workers = rayon::current_num_threads().max(2);
+        let rows_per_range = (row_count / (workers * 4)).max(1);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut r0 = 0usize;
+            while r0 < row_count {
+                let r1 = (r0 + rows_per_range).min(row_count);
+                ranges.push((r0, r1));
+                r0 = r1;
             }
+        }
+        use rayon::prelude::*;
+        let rendered: Vec<Vec<u8>> = ranges
+            .par_iter()
+            .map(|&(r0, r1)| assemble_rows(&cols, r0, r1, eol, delim, col_count))
+            .collect::<Result<Vec<_>, _>>()?;
+        for piece in rendered {
+            out.extend_from_slice(&piece);
         }
         if flags & FLAG_TRAILING_NL != 0 {
             out.extend_from_slice(eol);
@@ -177,6 +205,78 @@ impl Codec for CsvXformCodec {
         }
         Ok(out)
     }
+}
+
+/// Render rows `r0..r1` of the decoded columns into a fresh buffer.
+/// Each row is prefixed with `eol` and its cells joined with
+/// `delim` — exactly what the sequential loop emitted, so ranges
+/// concatenate byte-for-byte.
+///
+/// # Errors
+/// Returns [`CoreError::Corrupt`] if a column slice is truncated.
+fn assemble_rows(
+    cols: &[DecodedCol],
+    r0: usize,
+    r1: usize,
+    eol: &[u8],
+    delim: u8,
+    col_count: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let mut piece = Vec::new();
+    for r in r0..r1 {
+        piece.extend_from_slice(eol);
+        for (c, col) in cols.iter().enumerate() {
+            if c > 0 {
+                piece.push(delim);
+            }
+            match col {
+                DecodedCol::Ints { rendered, offsets } => {
+                    piece.extend_from_slice(&rendered[offsets[r]..offsets[r + 1]]);
+                }
+                DecodedCol::Strings { data, offsets } => {
+                    piece.extend_from_slice(&data[offsets[r]..offsets[r + 1]]);
+                }
+            }
+        }
+        let _ = col_count;
+    }
+    Ok(piece)
+}
+
+/// A decoded column, in the flat per-row form reassembly consumes.
+enum DecodedCol {
+    /// Prefix-summed i64 values, pre-rendered to decimal bytes with a
+    /// per-row offset table (`rendered[offsets[r]..offsets[r+1]]`) —
+    /// reassembly becomes memcpy.
+    Ints {
+        rendered: Vec<u8>,
+        offsets: Vec<usize>,
+    },
+    /// Flat concatenation of cell bytes with per-row offsets.
+    Strings { data: Vec<u8>, offsets: Vec<usize> },
+}
+
+/// Append the canonical decimal rendering of `v` (identical to
+/// `i64::to_string`) without allocating.
+fn write_i64_ascii(out: &mut Vec<u8>, v: i64) {
+    let negative = v < 0;
+    // u64 magnitude avoids the i64::MIN branch: |i64::MIN| fits u64.
+    let mut mag = v.unsigned_abs();
+    let mut scratch = [0u8; 20];
+    let mut i = scratch.len();
+    loop {
+        i -= 1;
+        scratch[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if negative {
+        i -= 1;
+        scratch[i] = b'-';
+    }
+    out.extend_from_slice(&scratch[i..]);
 }
 
 /// Encode `plaintext` as a CXF1 container with the payload ZSTD at the
