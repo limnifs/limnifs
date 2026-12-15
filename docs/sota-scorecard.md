@@ -254,3 +254,44 @@ ratio tournaments, ZSTD metadata floor, indexed live-tree walk). Raw run:
 manifest and `slab-*` files only and omitted the external metadata sidecar; every number in this
 document comes from `limnifs-bench`, which counts manifest + slabs + sidecar.
 
+
+## Re-measurement — 2026-12-15 (post-#353–#358)
+
+The transform/budget wave: `num-xform` codec `0x27` for FITS, the csv-xform
+decode fast path, and the archive-tier create budget (#355). Same machine and
+harness command; the host was shared with parallel cargo builds during
+measurement, so the create timings below are ranges across runs (±30%).
+
+### Rows that moved
+
+| Measure | 2026-12-14 | 2026-12-15 | Note |
+|---|---:|---:|---|
+| fits-synthetic, `max-ratio` | 32.09% | **25.34%** | num-xform NXF1 byte/nibble-plane transform — beats tar+xz-6 (29.47%) by 4.1 pp: **WIN** |
+| taxi-csv extract, `balanced` | 64 MB/s | **395 MiB/s** | csv-xform flat-column decode + batched parallel extract |
+| php, `max-ratio` ratio | 11.97% | **12.0%** | tournament `{zstd-19, xz}`, xz preset 4 (+0.2 pp end-to-end) |
+| php, `max-ratio` create | 67.8 s (2.3 MB/s) | **31.9–36.3 s (~4.4 MB/s)** | #355 budget, ~2× |
+| linux, `max-ratio` ratio | 16.63% | **16.7%** | +0.2 pp end-to-end |
+| linux, `max-ratio` create | 620.3 s (2.5 MB/s) | **335–389 s (~3.6–4.2 MB/s)** | ~1.6–1.85× |
+| gpt2, `max-ratio` | 91.31% / — | 91.3% / 3.7 s | tournament cut measured 0.00 pp on gpt2 |
+
+### Findings
+
+- **fits-synthetic is a WIN.** num-xform's measured 25.34% sits ~0.3 pp above
+  the corpus's information floor (the generator XORs 4 noise bits into each
+  16-bit sample — exactly 25% of raw bits); RICEPP stays in competition and
+  the best structural codec wins per file.
+- **Archive-tier create ~2× faster at +0.5/+0.7 pp** (within the 1 pp budget):
+  the max-ratio tournament is `{zstd-19, xz}`; lz4, lz4-hc, brotli, ppmd7 and
+  bzip2 were probe-measured never-winners on php/linux/gpt2 text chunks. Two
+  serial bottlenecks were also found and fixed: ppmd7's 256 MB arena
+  allocation per call (dominant kernel sys-time source; filed
+  omnizip/omnizip-rs#784) and the producer thread serially reading every
+  inline-sized file (parallel prefetch; pipeline 28.2 → 18.2 s on php).
+  bzip2's BWT is a comparison sort (~8–10× reference; #785) and the lzma
+  encoder has no dict_size setter (#786).
+- **The ≥10 MB/s create floor (#355) is not yet met** on either corpus — the
+  remaining per-chunk cost is in omnizip encoder internals (zstd-19 context
+  reuse, xz dictionary sizing). The issue is open with the analysis.
+- **Long-range ratio gaps** (gpt2/resnet50/linux/php vs solid-window xz)
+  remain unmeasured-candidate: the #352 probe (solid-window ceiling) is
+  pending.
