@@ -21,7 +21,7 @@
 use std::path::Path;
 
 use super::{Categorization, FileCategorizer};
-use limnifs_core::codec::CODEC_RICEPP;
+use limnifs_core::codec::CODEC_NUM_XFORM;
 
 /// Flip to `false` if ricepp routing causes regressions. Currently
 /// always on because `omnizip-ricepp` 0.4 ships a working encoder
@@ -62,6 +62,14 @@ impl FitsParams {
 
 pub struct FitsCategorizer;
 
+/// Encoded `FitsParams` for a FITS-shaped buffer — the config-rule
+/// path (`[[categorizers]] codec = "num-xform"`) carries no extracted
+/// params, so the writer calls this before compressing.
+#[must_use]
+pub fn params_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    parse_fits(data).map(|p| p.encode().to_vec())
+}
+
 impl FileCategorizer for FitsCategorizer {
     fn name(&self) -> &'static str {
         "fits"
@@ -81,7 +89,10 @@ impl FileCategorizer for FitsCategorizer {
         }
         let params = parse_fits(data)?;
         Some(Categorization {
-            codec_id: CODEC_RICEPP,
+            // num-xform (byte planes, #353) is the primary claim; the
+            // writer keeps RICEPP in competition for the same file and
+            // stores whichever structural codec is smaller.
+            codec_id: CODEC_NUM_XFORM,
             codec_params: params.encode().to_vec(),
             category: "fits/image",
         })
@@ -91,7 +102,7 @@ impl FileCategorizer for FitsCategorizer {
 /// Parse the FITS primary header. Returns `None` if the magic is
 /// missing or the required keys (`BITPIX`, `NAXIS`) can't be parsed.
 #[must_use]
-fn parse_fits(data: &[u8]) -> Option<FitsParams> {
+pub fn parse_fits(data: &[u8]) -> Option<FitsParams> {
     if data.len() < FITS_MAGIC.len() + FITS_RECORD_LEN {
         return None;
     }
@@ -170,13 +181,13 @@ mod tests {
     }
 
     #[test]
-    fn fits_routes_to_ricepp_when_enabled() {
+    fn fits_routes_to_num_xform_when_enabled() {
         let c = FitsCategorizer;
         let fits = make_fits_header();
         let cat = c
             .categorize(Path::new("/x.fits"), &fits)
             .expect("fits claims");
-        assert_eq!(cat.codec_id, limnifs_core::codec::CODEC_RICEPP);
+        assert_eq!(cat.codec_id, limnifs_core::codec::CODEC_NUM_XFORM);
     }
 
     #[test]

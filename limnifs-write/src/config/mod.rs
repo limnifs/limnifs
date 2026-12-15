@@ -756,6 +756,7 @@ impl WriteConfig {
         registry.insert("bcj-arm64-lz4", 0x23);
         registry.insert("bcj-arm64-zstd", 0x24);
         registry.insert("csv-xform", 0x25);
+        registry.insert("num-xform", 0x27);
 
         if !registry.contains_name(&self.defaults.text_codec) {
             return Err(ConfigError::UnknownCodec(self.defaults.text_codec.clone()));

@@ -3405,6 +3405,15 @@ fn extract(
 }
 
 /// Write a single file to disk. Called from a rayon worker thread.
+/// In-flight decoded chunks per extract batch: bounded memory
+/// (16 × 4 MiB ≈ 64 MiB) with enough parallelism to keep the rayon
+/// pool busy.
+#[cfg(feature = "tar")]
+const DECODE_BATCH: usize = 16;
+
+#[cfg(not(feature = "tar"))]
+const DECODE_BATCH: usize = 16;
+
 fn extract_file(
     path: &Path,
     inode: &limnifs_core::Inode,
@@ -3415,27 +3424,31 @@ fn extract_file(
     // and drop_byte_len. The previous inline copy ignored those
     // fields, which worked only because the writer today always
     // emits slices spanning the whole drop.
-    // Stream chunk-by-chunk (bounded by one chunk of memory);
-    // materializing whole files made multi-GiB extracts multi-GiB
-    // RSS.
+    // Stream chunk-batch-by-chunk-batch: batches decode on the rayon
+    // pool (single-file extracts would otherwise decode on one core
+    // while cross-file parallelism idles) while memory stays bounded
+    // at batch × max_chunk_size — never the whole file.
     if inode.is_regular() || inode.file_len() > 0 {
         use std::io::Write as _;
-        let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(|source| {
-            CliError::ReadFailed {
+        let mut out = std::io::BufWriter::with_capacity(
+            1 << 20,
+            std::fs::File::create(path).map_err(|source| CliError::ReadFailed {
                 path: path.to_path_buf(),
                 source,
-            }
-        })?);
-        for chunk in limnifs_core::live_tree::file_chunks(inode, slab_store) {
-            let chunk = chunk.map_err(|source| CliError::FormatFailed {
+            })?,
+        );
+        for batch in limnifs_core::live_tree::file_chunk_batches(inode, slab_store, DECODE_BATCH) {
+            let batch = batch.map_err(|source| CliError::FormatFailed {
                 path: path.to_path_buf(),
                 source,
             })?;
-            out.write_all(&chunk)
-                .map_err(|source| CliError::ReadFailed {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
+            for chunk in batch {
+                out.write_all(&chunk)
+                    .map_err(|source| CliError::ReadFailed {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+            }
         }
         out.flush().map_err(|source| CliError::ReadFailed {
             path: path.to_path_buf(),
