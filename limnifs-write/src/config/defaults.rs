@@ -29,7 +29,7 @@ pub fn fits() -> CategorizerConfig {
         name: "fits".into(),
         extensions: vec!["fits".into(), "fit".into(), "fts".into()],
         magic_bytes: vec![b'S', b'I', b'M', b'P', b'L', b'E'], // FITS block keyword
-        codec: "ricepp".into(),
+        codec: "num-xform".into(),
         max_size: None,
         enabled: true,
     }
