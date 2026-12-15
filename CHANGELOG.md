@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.66] — 2026-12-15
+
+The transform-and-budget release: typed numeric-array transforms for
+FITS, a faster csv-xform decode path, and the archive-tier create
+budget.
+
+### Added
+
+- **num-xform codec `0x27` (NXF1)** (PR #357) — FITS byte/nibble-plane
+  transform: wrapping byte-delta high-byte plane plus low-nibble planes
+  packed two samples per byte, each plane ZSTD-compressed; the FITS
+  header is carried verbatim (ZSTD-compressed). The built-in FITS
+  categorizer routes to num-xform, with RICEPP kept in competition (the
+  best structural codec wins per file). fits-synthetic max-ratio
+  33.6% → 25.3%.
+- **Gated phase traces** under `LIMNIFS_TRACE_ASSEMBLE`
+  (survey/pipeline/merge/dictionaries/assemble) — used to profile the
+  archive-tier create path.
+
+### Changed
+
+- **csv-xform decode fast path** (PR #357) — flat columnar decode
+  (lane-major → row-major transpose, pre-rendered integer decimals
+  without allocation, rayon row-range reassembly) and batched parallel
+  chunk decode in `limni extract`: taxi-csv extract 64 → 395 MiB/s,
+  byte-identical output.
+- **Archive-tier create budget** (#355, PR #358) — the max-ratio
+  tournament is cut to `{zstd-19, xz-6}` (probe-measured: lz4, lz4-hc,
+  brotli, ppmd7 and bzip2 were never the final winner on php/linux/gpt2
+  text chunks while costing ~230 ms of ~475 ms per chunk), xz runs
+  preset 4 (+~0.25 pp), inline-sized files are prefetched in parallel
+  off the producer thread, and the streaming pipeline consumes batches
+  via `par_iter`. php max-ratio create 67.8 → 32–36 s (11.5 → 12.0%);
+  linux 620 → 335–389 s (16.0 → 16.7%). Determinism preserved
+  (config/size-based only).
+- **Config**: new `codec_tunables.xz.preset` field (0 = codec default
+  preset 6), threaded to the xz codec.
+
 ## [0.3.65] — 2026-12-14
 
 The SOTA-scorecard release: every change below is measured against
