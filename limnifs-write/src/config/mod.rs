@@ -415,6 +415,8 @@ pub struct CodecTunables {
     pub lzma: LzmaTunables,
     #[serde(default)]
     pub bzip2: Bzip2Tunables,
+    #[serde(default)]
+    pub xz: XzTunables,
 }
 
 /// PPMd7 tunables: context order + memory budget.
@@ -512,6 +514,19 @@ pub struct Bzip2Tunables {
 impl Default for Bzip2Tunables {
     fn default() -> Self {
         Self { block_size_kb: 900 }
+    }
+}
+
+/// XZ tunables: LZMA2 preset 0..=9. 0 keeps the codec's balanced
+/// default (preset 6).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct XzTunables {
+    pub preset: u8,
+}
+
+impl Default for XzTunables {
+    fn default() -> Self {
+        Self { preset: 0 }
     }
 }
 
@@ -814,7 +829,7 @@ impl WriteConfig {
         limnifs_core::codec::CodecTunables {
             quality: self.codec_tunables.brotli.quality,
             zstd_quality: self.codec_tunables.zstd.quality,
-            xz_level: 0,
+            xz_level: self.codec_tunables.xz.preset,
             ppmd_order: self
                 .codec_tunables
                 .ppmd7

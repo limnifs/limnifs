@@ -1002,6 +1002,7 @@ fn write_directory_streaming(
     ctx.pending_sink = Some(tx);
     let carry_index = ctx.carry_index.clone();
 
+    let pipeline_t = std::time::Instant::now();
     let (root_inode_number, mut results): (
         u64,
         Vec<(usize, PendingFile, Result<ChunkedFileResult, WriteError>)>,
@@ -1015,7 +1016,16 @@ fn write_directory_streaming(
         // the mutex) and deadlock. The survey must finish before the
         // first fold anyway, so hoisting it costs nothing and leaves
         // the producer thread pool-free.
+        let survey_t = std::time::Instant::now();
         let survey = survey_tree(root, &ctx.metadata_policy)?;
+        ctx.inline_prefetch = prefetch_inline_files(&survey, root, ctx.inline_threshold);
+        if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
+            eprintln!(
+                "[trace] survey: {:.1} ms (prefetch {} inline files)",
+                survey_t.elapsed().as_secs_f64() * 1000.0,
+                ctx.inline_prefetch.len()
+            );
+        }
         std::thread::scope(|scope| {
             let producer = {
                 let ctx = &mut *ctx;
@@ -1031,37 +1041,67 @@ fn write_directory_streaming(
             };
             // par_bridge does not preserve order; carry the arrival index
             // and re-sequence before merging.
-            let results = rx
-                .into_iter()
-                .enumerate()
-                .par_bridge()
-                .map(|(i, pf)| {
-                    let r = process_file(
-                        &pf,
-                        &chunker,
-                        classifier,
-                        text_codec,
-                        binary_codec,
-                        &tunables,
-                        use_categorizers,
-                        skip_chunking,
-                        &tournament_spec,
-                        base_drop_index.as_deref(),
-                        inline_threshold,
-                        max_drop_size,
-                        seekable_drops,
-                        config.categorizers.as_slice(),
-                        &|name| {
-                            config
-                                .codec_registry()
-                                .ok()
-                                .and_then(|r| r.lookup_by_name(name))
-                        },
-                        carry_index.as_deref(),
-                    );
-                    (i, pf, r)
-                })
-                .collect();
+            //
+            // The consumer drains the channel in batches and maps each
+            // batch with `par_iter` rather than using `par_bridge`:
+            // par_bridge hands one item at a time through an internal
+            // mutex and keeps the pulling worker in the bridge for the
+            // whole file, which measurably caps the pool at ~3-5× on
+            // file-count-heavy trees. A batched `par_iter` gets the
+            // pool's normal splitter and fills all workers. The batch
+            // window is a plain `recv` drain bounded by PIPELINE
+            // BATCH, so the producer's bounded-channel backpressure
+            // still applies; ordering is handled by the arrival index
+            // exactly as par_bridge required.
+            const PIPELINE_BATCH: usize = 64;
+            let mut arrival = 0usize;
+            let mut results = Vec::new();
+            loop {
+                let Ok(first) = rx.recv() else {
+                    break;
+                };
+                let mut batch = Vec::with_capacity(PIPELINE_BATCH);
+                batch.push(first);
+                while batch.len() < PIPELINE_BATCH {
+                    match rx.try_recv() {
+                        Ok(pf) => batch.push(pf),
+                        Err(_) => break,
+                    }
+                }
+                let base = arrival;
+                arrival += batch.len();
+                let mapped: Vec<_> = batch
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(k, pf)| {
+                        let r = process_file(
+                            &pf,
+                            &chunker,
+                            classifier,
+                            text_codec,
+                            binary_codec,
+                            &tunables,
+                            use_categorizers,
+                            skip_chunking,
+                            &tournament_spec,
+                            base_drop_index.as_deref(),
+                            inline_threshold,
+                            max_drop_size,
+                            seekable_drops,
+                            config.categorizers.as_slice(),
+                            &|name| {
+                                config
+                                    .codec_registry()
+                                    .ok()
+                                    .and_then(|r| r.lookup_by_name(name))
+                            },
+                            carry_index.as_deref(),
+                        );
+                        (base + k, pf, r)
+                    })
+                    .collect();
+                results.extend(mapped);
+            }
             let joined = producer
                 .join()
                 .unwrap_or_else(|_| {
@@ -1076,16 +1116,32 @@ fn write_directory_streaming(
         })
     }?;
     ctx.pending_sink = None;
+    ctx.inline_prefetch.clear();
     ctx.root_inode_number = root_inode_number;
 
     results.sort_unstable_by_key(|(i, _, _)| *i);
+    if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
+        eprintln!(
+            "[trace] pipeline (walk+compress): {:.1} ms",
+            pipeline_t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     // Fail on the lowest walk index first, matching the
     // collect::<Result<Vec<_>, _>> abort semantics of the
     // collect-then-dispatch shape.
+    let merge_t = std::time::Instant::now();
     for (_, pf, r) in results {
         ctx.merge_chunked_file(&pf, r?);
     }
+    let dict_t = std::time::Instant::now();
     ctx.train_and_apply_dictionary(&config.dictionaries);
+    if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
+        eprintln!(
+            "[trace] merge: {:.1} ms | dictionaries: {:.1} ms",
+            merge_t.elapsed().as_secs_f64() * 1000.0,
+            dict_t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     Ok(())
 }
 
@@ -2270,6 +2326,62 @@ fn survey_tree(root: &Path, policy: &MetadataPolicy) -> Result<SurveyNode, Write
     survey_node(root, policy)
 }
 
+/// Bound on the inline-prefetch buffer: above this many bytes the
+/// remaining small files are read by the fold as before. The map
+/// trades memory (bounded) for keeping ~all file reads off the
+/// single producer thread on file-count-heavy trees.
+const INLINE_PREFETCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read every surveyed file at or below `inline_threshold` bytes into
+/// a map, in parallel, BEFORE the fold starts. The fold runs on one
+/// producer thread and used to issue these reads itself — on trees
+/// dominated by small files (most source trees: >80% of entries are
+/// inline-sized) that serial read pass starved the compressor pool.
+/// Content bytes are path-keyed; the fold's order, inode numbering
+/// and emitted bytes are untouched. Overflow past the byte cap is
+/// absent from the map and the fold falls back to its direct read.
+fn prefetch_inline_files(
+    node: &SurveyNode,
+    root: &Path,
+    inline_threshold: usize,
+) -> std::collections::HashMap<std::path::PathBuf, Vec<u8>> {
+    use rayon::prelude::*;
+
+    fn collect(
+        node: &SurveyNode,
+        dir: &Path,
+        inline_threshold: usize,
+        budget: &mut u64,
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        for (name, child) in &node.children {
+            let child_path = dir.join(name);
+            if child.meta().is_dir {
+                collect(child, &child_path, inline_threshold, budget, out);
+            } else if child.meta().is_file
+                && child.meta().len <= u64::try_from(inline_threshold).unwrap_or(u64::MAX)
+                && child.meta().len <= *budget
+            {
+                *budget -= child.meta().len;
+                out.push(child_path);
+            }
+        }
+    }
+
+    let mut budget = INLINE_PREFETCH_MAX_BYTES;
+    let mut paths = Vec::new();
+    collect(node, root, inline_threshold, &mut budget, &mut paths);
+    if paths.len() < 64 {
+        // Tiny trees: the parallel map's overhead rivals the serial
+        // reads it would replace.
+        return std::collections::HashMap::new();
+    }
+    paths
+        .par_iter()
+        .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), b)))
+        .collect()
+}
+
 struct PendingInode {
     number: u64,
     mode: u32,
@@ -2316,6 +2428,9 @@ struct WriteContext {
     drops: Vec<PendingDrop>,
     drop_index: HashSet<[u8; 32]>,
     pending_files: Vec<PendingFile>,
+    /// Pre-read inline file contents (see `prefetch_inline_files`),
+    /// keyed by path; emptied once the fold has consumed it.
+    inline_prefetch: std::collections::HashMap<std::path::PathBuf, Vec<u8>>,
     file_count: usize,
     dir_count: usize,
     root_inode_number: u64,
@@ -2438,6 +2553,7 @@ impl WriteContext {
             drops: Vec::new(),
             drop_index: HashSet::new(),
             pending_files: Vec::new(),
+            inline_prefetch: HashMap::new(),
             file_count: 0,
             dir_count: 0,
             root_inode_number: 0,
@@ -2505,8 +2621,16 @@ impl WriteContext {
     /// Merge a parallel-processed chunked file's results into the
     /// context. Dedup: only new `DropId`s get added to the drops list.
     fn merge_chunked_file(&mut self, pf: &PendingFile, result: ChunkedFileResult) {
+        let trace = std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some();
+        let t = if trace {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let mut dup = 0usize;
         for (drop_id, plaintext, compressed, codec, flags) in result.drops {
             if self.drop_index.insert(drop_id) {
+                dup += 1;
                 // When dictionary training is enabled, classify the
                 // plaintext and retain it for per-class dictionary
                 // training. Text-like classes share a "text" dict;
@@ -2551,6 +2675,15 @@ impl WriteContext {
                 slices: result.slices,
             },
         });
+        if let (true, Some(t)) = (trace, t) {
+            eprintln!(
+                "[trace] merge file {} ({} B): {} unique drops, {:.1} ms",
+                pf.path.display(),
+                pf.file_len,
+                dup,
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 
     /// Apply the seine classifier to a chunk and compress it if the
@@ -2693,7 +2826,10 @@ impl WriteContext {
                     });
                 let data = match carried {
                     Some(bytes) => bytes,
-                    None => std::fs::read(path)?,
+                    None => match self.inline_prefetch.remove(path) {
+                        Some(bytes) => bytes,
+                        None => std::fs::read(path)?,
+                    },
                 };
                 if !meta.xattrs.is_empty() {
                     self.inode_xattrs.insert(inode_number, meta.xattrs.clone());

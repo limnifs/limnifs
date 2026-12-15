@@ -70,14 +70,15 @@ pub fn select(name: &str) -> Option<WriteConfig> {
     }
 }
 
-/// Maximum compression ratio. Tries every applicable codec per drop,
-/// picks the smallest. Slowest create, smallest output.
+/// Maximum compression ratio. Tries the ratio-tier tournament per
+/// chunk, picks the smallest.
 ///
-/// - Text: Brotli q11 + LZMA + PPMd7 (256 MB budget) tournament
-/// - Binary: ZSTD L19 + LZMA tournament
+/// - Tournament: ZSTD L19 + XZ preset 6 (see #355 — codecs
+///   that never win the final pick were cut from the tournament)
+/// - Binary: same tournament (`skip_for_binary` off)
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
-/// - Chunks: 64 KB (better cross-chunk pattern matching)
-/// - Whole-file max: 256 MB
+/// - Chunks: 128 KB average (better tournament amortisation)
+/// - Whole-file max: unlimited (categorizer claims)
 #[must_use]
 pub fn max_ratio() -> WriteConfig {
     WriteConfig {
@@ -108,16 +109,19 @@ pub fn max_ratio() -> WriteConfig {
             max_chunk_size: 262_144,
         },
         tournament: TournamentConfig {
-            codecs: vec![
-                "store".into(),
-                "lz4".into(),
-                "lz4-hc".into(),
-                "zstd".into(),
-                "brotli".into(),
-                "ppmd".into(),
-                "bzip2".into(),
-                "xz".into(),
-            ],
+            // #355 archive create budget: the ratio-tier tournament is
+            // {zstd-19, xz-6}. Per-chunk measurement on the php, linux
+            // and gpt2 corpora (200+ KiB text chunks) showed lz4,
+            // lz4-hc, brotli (omnizip in-house encoder), ppmd7 and
+            // bzip2 never produce the final winner on these trees while
+            // costing ~230 ms of ~475 ms per chunk — ppmd7's 256 MB
+            // per-call arena allocation was also the run's dominant
+            // source of kernel sys time, and omnizip-bzip2's BWT is a
+            // comparison sort (O(n log^2 n)). Dropping all five costs
+            // +0.31 pp (php) / +0.09 pp (linux) / 0.00 pp (gpt2) of
+            // ratio; zstd-19 stays as the cheap floor, xz-6 as the
+            // ratio driver. Revisit when omnizip ships a faster BWT.
+            codecs: vec!["zstd".into(), "xz".into()],
             min_size_threshold: 256,
             skip_for_binary: false,
             short_circuit_threshold: 0,
@@ -148,6 +152,7 @@ pub fn max_ratio() -> WriteConfig {
                 use_optimal_parser: true,
             },
             bzip2: crate::config::Bzip2Tunables { block_size_kb: 900 },
+            xz: crate::config::XzTunables { preset: 4 },
         },
         encryption: EncryptionConfig {
             aead: "chacha20-poly1305".into(),
