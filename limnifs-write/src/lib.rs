@@ -1190,6 +1190,50 @@ pub(crate) fn seekable_or_monolithic(
 pub(crate) const SEEKABLE_CHUNK_EMISSION_THRESHOLD: usize =
     limnifs_core::seekable::SEEKABLE_FRAME_SIZE;
 
+/// num-xform compression for a categorizer-claimed FITS file: the
+/// categorizer's params (16-byte `FitsParams` encoding) supply
+/// `BITPIX` and the axis lengths; the header/data boundary is
+/// `file_len − pixels × bytes_per_sample`. Unsupported `BITPIX`
+/// (anything but 8/16) returns an error so the general codecs take it.
+fn num_xform_result(data: &[u8], codec_params: &[u8]) -> Result<Vec<u8>, limnifs_core::CoreError> {
+    if codec_params.len() < 16 {
+        return Err(limnifs_core::CoreError::Corrupt {
+            reason: "num-xform: missing fits params".into(),
+        });
+    }
+    let bitpix = i32::from_le_bytes(codec_params[0..4].try_into().expect("4"));
+    let naxis1 = u32::from_le_bytes(codec_params[8..12].try_into().expect("4"));
+    let naxis2 = u32::from_le_bytes(codec_params[12..16].try_into().expect("4"));
+    let format: u16 = match bitpix {
+        8 => 0,
+        16 => 1,
+        _ => {
+            return Err(limnifs_core::CoreError::Corrupt {
+                reason: format!("num-xform: unsupported BITPIX {bitpix}"),
+            });
+        }
+    };
+    let bytes_per_sample = usize::try_from(bitpix.unsigned_abs() / 8).map_err(|_| {
+        limnifs_core::CoreError::Corrupt {
+            reason: "num-xform: BITPIX overflow".into(),
+        }
+    })?;
+    let pixels = u64::from(naxis1) * u64::from(naxis2);
+    let data_bytes =
+        usize::try_from(pixels.saturating_mul(bytes_per_sample as u64)).map_err(|_| {
+            limnifs_core::CoreError::Corrupt {
+                reason: "num-xform: pixel array exceeds addressable size".into(),
+            }
+        })?;
+    let header_len =
+        data.len()
+            .checked_sub(data_bytes)
+            .ok_or_else(|| limnifs_core::CoreError::Corrupt {
+                reason: "num-xform: pixel array larger than file".into(),
+            })?;
+    limnifs_core::codec::transform_num::compress_with_layout(data, format, header_len)
+}
+
 fn process_whole_file_drop(
     pf: &PendingFile,
     data: &[u8],
@@ -1252,7 +1296,9 @@ fn process_whole_file_drop(
     if general_ratio > 0.15
         || matches!(
             cat.codec_id,
-            limnifs_core::codec::CODEC_RICEPP | limnifs_core::codec::CODEC_CSV_XFORM
+            limnifs_core::codec::CODEC_RICEPP
+                | limnifs_core::codec::CODEC_CSV_XFORM
+                | limnifs_core::codec::CODEC_NUM_XFORM
         )
     {
         // For FSST+Brotli, pass the already-computed Brotli baseline so
@@ -1260,6 +1306,10 @@ fn process_whole_file_drop(
         // for the comparison check.
         let spec_result = if cat.codec_id == limnifs_core::codec::CODEC_FSST_BROTLI {
             limnifs_core::codec::fsst_brotli::compress_with_baseline(data, Some(&best_compressed))
+        } else if cat.codec_id == limnifs_core::codec::CODEC_NUM_XFORM {
+            // num-xform needs the FITS layout (header/data boundary,
+            // sample format) from the categorizer's params.
+            num_xform_result(data, &cat.codec_params)
         } else {
             // Tunables-routed so future codec knobs (FLAC/RicePP have
             // none today — all parameters come from the file header)
@@ -1270,6 +1320,21 @@ fn process_whole_file_drop(
             if spec_c.len() < best_compressed.len() {
                 best_codec = cat.codec_id;
                 best_compressed = spec_c.into();
+            }
+        }
+        // Structural competition: for byte-plane FITS claims, RICEPP
+        // is tried against num-xform too — whichever codec is smaller
+        // wins the drop (same best-of pattern as the csv path).
+        if cat.codec_id == limnifs_core::codec::CODEC_NUM_XFORM {
+            if let Ok(rice_c) = limnifs_core::codec::compress_with_tunables(
+                limnifs_core::codec::CODEC_RICEPP,
+                data,
+                tunables,
+            ) {
+                if rice_c.len() < best_compressed.len() {
+                    best_codec = limnifs_core::codec::CODEC_RICEPP;
+                    best_compressed = rice_c.into();
+                }
             }
         }
     }
@@ -1605,17 +1670,29 @@ fn process_file(
                 let within_cap = max_drop_size == 0 || file_len <= max_drop_size;
                 let needs_whole_file = matches!(
                     codec_id,
-                    limnifs_core::codec::CODEC_FLAC | limnifs_core::codec::CODEC_RICEPP
+                    limnifs_core::codec::CODEC_FLAC
+                        | limnifs_core::codec::CODEC_RICEPP
+                        | limnifs_core::codec::CODEC_NUM_XFORM
                 );
                 // Whole-file codecs bypass the drop cap: they were
                 // designed for single-drop containers, and capping them
                 // silently discards the categorizer's claim (PCM chunks
                 // then classify as incompressible and land in STORE).
+                let mut cat = cat;
+                cat.codec_id = codec_id;
+                // Config-rule params hold the rule-name routing bytes,
+                // already consumed by resolution — num-xform needs the
+                // FITS layout instead (header/data boundary, sample
+                // format) from a header parse. A non-FITS payload
+                // leaves params empty and num-xform errors, letting
+                // the general codecs take it.
+                if codec_id == limnifs_core::codec::CODEC_NUM_XFORM {
+                    cat.codec_params =
+                        file_categorizer::fits::params_bytes(&data).unwrap_or_default();
+                }
                 if (within_cap || needs_whole_file)
                     && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
                 {
-                    let mut cat = cat;
-                    cat.codec_id = codec_id;
                     return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
                 }
                 if codec_id == limnifs_core::codec::CODEC_CSV_XFORM
@@ -1630,7 +1707,9 @@ fn process_file(
         if let Some(cat) = file_categorizer::default_registry().categorize(&pf.path, &data) {
             let needs_whole_file = matches!(
                 cat.codec_id,
-                limnifs_core::codec::CODEC_FLAC | limnifs_core::codec::CODEC_RICEPP
+                limnifs_core::codec::CODEC_FLAC
+                    | limnifs_core::codec::CODEC_RICEPP
+                    | limnifs_core::codec::CODEC_NUM_XFORM
             );
             // max_drop_size bounds the decompressed unit: files over
             // the cap fall through to chunking + tournament (0 = off).
