@@ -275,7 +275,6 @@ impl Codec for AoLzCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{compress, decompress, CODEC_STORE};
 
     fn corpus() -> Vec<u8> {
         // Text-ish with repeats at unit-crossing distances.
@@ -306,8 +305,10 @@ mod tests {
     #[test]
     fn codec_trait_round_trips_and_reports_ratio() {
         let data = corpus();
-        let enc = compress(CODEC_AO_LZ, &data).expect("compress");
-        let dec = decompress(CODEC_AO_LZ, &enc, u32::try_from(data.len()).expect("fits"))
+        let codec = AoLzCodec;
+        let enc = codec.compress(&data).expect("compress");
+        let dec = codec
+            .decompress(&enc, u32::try_from(data.len()).expect("fits"))
             .expect("decode");
         assert_eq!(dec, data);
         let ratio = enc.len() as f64 / data.len() as f64;
