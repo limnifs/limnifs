@@ -20,6 +20,7 @@ clap.workspace = true
 getrandom.workspace = true
 rayon.workspace = true
 tar = { version = "0.4", optional = true, default-features = false }
+sha2 = { workspace = true, optional = true }
 memmap2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -35,7 +36,7 @@ fuser = { version = "0.18", optional = true, default-features = false, features 
 [features]
 default = []
 fuse = ["dep:fuser"]
-tar = ["dep:tar", "dep:memmap2"]
+tar = ["dep:tar", "dep:memmap2", "dep:sha2"]
 xattr = ["limnifs-write/xattr", "dep:xattr"]
 sparse-index = ["limnifs-write/sparse-index"]
 

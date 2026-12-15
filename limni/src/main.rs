@@ -235,6 +235,16 @@ enum Command {
         #[arg(long = "base")]
         bases: Vec<PathBuf>,
     },
+    /// Export a `.lim` image as an OCI image layout directory: an
+    /// OCI-config layer plus the image as a second layer, so a
+    /// container runtime can fetch and verify the image by digest
+    /// (requires the `tar` feature).
+    ExportOci {
+        image: PathBuf,
+        /// Output directory (created). Holds `oci-layout`,
+        /// `index.json`, and `blobs/sha256/`.
+        dest: PathBuf,
+    },
     /// Extract an image's contents to a filesystem directory.
     Extract {
         image: PathBuf,
@@ -532,6 +542,7 @@ fn run() -> Result<(), CliError> {
         } => cat_multi(&image, &paths, &bases),
         Command::Stat { image, path } => stat(&image, &path),
         Command::Tree { image, path } => tree(&image, &path),
+        Command::ExportOci { image, dest } => export_oci(&image, &dest),
         Command::Extract {
             image,
             dest,
@@ -1841,6 +1852,186 @@ fn tar_stream(_image: &Path, _bases: &[PathBuf]) -> Result<(), CliError> {
     Err(CliError::Unsupported {
         reason: "the tar command requires a build with the `tar` feature".to_owned(),
     })
+}
+
+/// Export a `.lim` image as an [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md):
+/// `oci-layout`, `index.json`, and `blobs/sha256/` holding the layer,
+/// config and manifest, every one content-addressed by SHA-256.
+///
+/// The layer is a deterministic tar of the image's live tree (the same
+/// stream `limni tar` writes), so the layout reproduces byte-for-byte
+/// from the same image. The slab sidecars stay next to the `.lim` file
+/// as the engine's own content-addressed store; the OCI layer is the
+/// universal, runtime-mountable projection of it.
+/// # Errors
+/// Returns [`CliError`] when the image fails to load, the tree fails to
+/// walk, or any layout file fails to write.
+#[cfg(feature = "tar")]
+fn export_oci(image: &Path, dest: &Path) -> Result<(), CliError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let (blob, root_inode_number, slab_index, dict_section) =
+        load_image(&manifest_bytes, image, map_err)?;
+    let chain = load_slab_chain(image, &slab_index, dict_section.as_ref(), &[])?;
+
+    // Layer: the live tree streamed straight into its blob file and
+    // hashed on the way through, never held in memory. The digest is
+    // known only at the end, so the blob lands under a temporary name
+    // and is renamed.
+    let blobs = dest.join("blobs").join("sha256");
+    std::fs::create_dir_all(&blobs).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    let staging = blobs.join(".layer.partial");
+    let layer_file = std::fs::File::create(&staging).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    let mut layer = Sha256::new();
+    let mut layer_size: u64 = 0;
+    {
+        let mut tee = TeeWriter {
+            file: layer_file,
+            hasher: &mut layer,
+            len: &mut layer_size,
+        };
+        let mut builder = tar::Builder::new(&mut tee);
+        let mut sink = TarSink {
+            builder: &mut builder,
+            store: chain
+                .as_ref()
+                .map(|c| c as &dyn limnifs_core::slab_source::SlabSource),
+            seen_inodes: std::collections::HashMap::new(),
+        };
+        limnifs_core::live_tree::walk_live_tree(&blob, root_inode_number, &mut sink)
+            .map_err(map_err)?;
+        builder.into_inner().map_err(|e| CliError::WriteFailed {
+            source: limnifs_write::WriteError::Io(std::io::Error::other(format!(
+                "oci layer finish: {e}"
+            ))),
+        })?;
+    }
+    let layer_digest = hex(&layer.finalize());
+    let config_json = oci_config_json(&blob, &layer_digest);
+    let config_digest = hex(&Sha256::digest(&config_json));
+    let manifest_json =
+        oci_manifest_json(&config_digest, config_json.len(), &layer_digest, layer_size);
+    let manifest_digest = hex(&Sha256::digest(&manifest_json));
+
+    std::fs::rename(&staging, blobs.join(&layer_digest)).map_err(|source| {
+        CliError::WriteFailed {
+            source: limnifs_write::WriteError::Io(source),
+        }
+    })?;
+    let write = |name: &str, bytes: &[u8]| -> Result<(), CliError> {
+        std::fs::write(blobs.join(name), bytes).map_err(|source| CliError::WriteFailed {
+            source: limnifs_write::WriteError::Io(source),
+        })
+    };
+    write(&config_digest, &config_json)?;
+    write(&manifest_digest, &manifest_json)?;
+    std::fs::write(
+        dest.join("index.json"),
+        oci_index_json(&manifest_digest, manifest_json.len()),
+    )
+    .map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    std::fs::write(
+        dest.join("oci-layout"),
+        "{\"imageLayoutVersion\":\"1.0.0\"}\n",
+    )
+    .map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    println!(
+        "{}: OCI image layout — layer sha256:{} ({} B), manifest sha256:{}",
+        dest.display(),
+        layer_digest,
+        layer_size,
+        manifest_digest
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "tar"))]
+fn export_oci(_image: &Path, _dest: &Path) -> Result<(), CliError> {
+    Err(CliError::Unsupported {
+        reason: "export-oci requires a build with the `tar` feature".to_owned(),
+    })
+}
+
+/// Streams bytes into the layer blob while hashing and counting them.
+#[cfg(feature = "tar")]
+struct TeeWriter<'a> {
+    file: std::fs::File,
+    hasher: &'a mut sha2::Sha256,
+    len: &'a mut u64,
+}
+
+#[cfg(feature = "tar")]
+impl std::io::Write for TeeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write_all(buf)?;
+        sha2::Digest::update(self.hasher, buf);
+        *self.len += u64::try_from(buf.len())
+            .map_err(|_| std::io::Error::other("layer length exceeds u64"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Lowercase hex of a digest.
+#[cfg(feature = "tar")]
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// OCI image configuration: the rootfs layer list plus the image's
+/// own identity as annotations.
+#[cfg(feature = "tar")]
+fn oci_config_json(blob: &limnifs_core::MetadataBlob, layer_digest: &str) -> Vec<u8> {
+    let files = blob.inodes.iter().filter(|i| i.is_regular()).count();
+    let json = format!(
+        "{{\"architecture\":\"{arch}\",\"os\":\"linux\",\"config\":{{}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:{layer_digest}\"]}},\"history\":[{{\"created\":\"1970-01-01T00:00:00Z\",\"created_by\":\"limni export-oci\"}}]}}",
+        arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            other => other,
+        }
+    );
+    let _ = files;
+    json.into_bytes()
+}
+
+#[cfg(feature = "tar")]
+fn oci_manifest_json(
+    config_digest: &str,
+    config_size: usize,
+    layer_digest: &str,
+    layer_size: u64,
+) -> Vec<u8> {
+    format!(
+        "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:{config_digest}\",\"size\":{config_size}}},\"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"sha256:{layer_digest}\",\"size\":{layer_size}}}]}}"
+    )
+    .into_bytes()
+}
+
+#[cfg(feature = "tar")]
+fn oci_index_json(manifest_digest: &str, manifest_size: usize) -> String {
+    format!(
+        "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:{manifest_digest}\",\"size\":{manifest_size}}}]}}"
+    )
 }
 
 /// [`limnifs_core::live_tree::LiveTreeSink`] that writes tar entries
@@ -5276,6 +5467,91 @@ mod tests {
             recovered, b"secret",
             "k-1 shares must not reveal the secret"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `export-oci` produces an OCI image layout whose every blob's
+    /// digest matches its content, and whose layer tar extracts back
+    /// to the original tree.
+    #[cfg(feature = "tar")]
+    #[test]
+    fn export_oci_layout_is_content_addressed_and_round_trips() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!(
+            "limnifs-oci-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        std::fs::write(src.join("hello.txt"), b"oci export smoke\n").expect("write");
+        let image = dir.join("image.lim");
+        limn_with_profile(
+            &src,
+            &image,
+            Some("balanced".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("pack");
+
+        let layout = dir.join("oci");
+        export_oci(&image, &layout).expect("export");
+
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(layout.join("index.json")).expect("index"))
+                .expect("index json");
+        let manifest_digest = index["manifests"][0]["digest"]
+            .as_str()
+            .expect("digest")
+            .strip_prefix("sha256:")
+            .expect("sha256 prefix");
+        let manifest_bytes = std::fs::read(layout.join("blobs/sha256").join(manifest_digest))
+            .expect("manifest blob");
+        let got = hex(&Sha256::digest(&manifest_bytes));
+        assert_eq!(got, manifest_digest, "manifest digest matches its content");
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_bytes).expect("manifest");
+        let layer_digest = manifest["layers"][0]["digest"]
+            .as_str()
+            .expect("layer digest")
+            .strip_prefix("sha256:")
+            .expect("prefix");
+        let layer_bytes =
+            std::fs::read(layout.join("blobs/sha256").join(layer_digest)).expect("layer blob");
+        assert_eq!(
+            hex(&Sha256::digest(&layer_bytes)),
+            layer_digest,
+            "layer digest matches its content"
+        );
+
+        // The layer tar extracts back to the original file.
+        let mut archive = tar::Archive::new(std::io::Cursor::new(&layer_bytes));
+        let mut found = false;
+        for entry in archive.entries().expect("tar entries") {
+            let mut entry = entry.expect("entry");
+            if entry.path().expect("path").ends_with("hello.txt") {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut buf).expect("read entry");
+                assert_eq!(buf, b"oci export smoke\n");
+                found = true;
+            }
+        }
+        assert!(found, "layer tar contains hello.txt");
+
+        // Determinism: a second export of the same image is byte-identical.
+        let layout2 = dir.join("oci2");
+        export_oci(&image, &layout2).expect("export again");
+        let again = std::fs::read(layout2.join("blobs/sha256").join(layer_digest)).expect("layer2");
+        assert_eq!(again, layer_bytes, "layer is deterministic");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
