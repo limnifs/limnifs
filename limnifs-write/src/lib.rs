@@ -1018,8 +1018,7 @@ fn write_directory_streaming(
         // the producer thread pool-free.
         let survey_t = std::time::Instant::now();
         let survey = survey_tree(root, &ctx.metadata_policy)?;
-        ctx.inline_prefetch =
-            prefetch_inline_files(&survey, root, ctx.inline_threshold);
+        ctx.inline_prefetch = prefetch_inline_files(&survey, root, ctx.inline_threshold);
         if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
             eprintln!(
                 "[trace] survey: {:.1} ms (prefetch {} inline files)",
