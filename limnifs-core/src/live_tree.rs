@@ -260,8 +260,36 @@ fn decode_slice<S: SlabSource + ?Sized>(
     store: &S,
     slice: &crate::inode::SliceRef,
 ) -> Result<Vec<u8>, CoreError> {
-    let plaintext = store
-        .plaintext_for(slice.drop_id.as_bytes())
+    // Range read through the SlabSource seam: the cache slices a
+    // cached drop or decodes only the covering frames, never the
+    // whole-drop decode+copy per slice (fatal when many slices share
+    // one solid-window group drop).
+    let start = u64::from(slice.drop_byte_start);
+    let len = usize::try_from(slice.drop_byte_len).map_err(|_| CoreError::Corrupt {
+        reason: format!(
+            "file_plaintext: slice length {} overflows usize",
+            slice.drop_byte_len
+        ),
+    })?;
+    if len == 0 {
+        // Zero-length slice: keep the old existence check so a
+        // missing drop is still reported.
+        return match store.plaintext_for(slice.drop_id.as_bytes()) {
+            None => Err(CoreError::Corrupt {
+                reason: format!(
+                    "file_plaintext: drop {:02x?} not in any slab",
+                    &slice.drop_id.as_bytes()[..4]
+                ),
+            }),
+            Some(Err(e)) => Err(CoreError::Corrupt {
+                reason: format!("file_plaintext: decompress: {e}"),
+            }),
+            Some(Ok(_)) => Ok(Vec::new()),
+        };
+    }
+    let mut buf = vec![0u8; len];
+    let n = store
+        .decoded_range_into(slice.drop_id.as_bytes(), start, &mut buf)
         .ok_or_else(|| CoreError::Corrupt {
             reason: format!(
                 "file_plaintext: drop {:02x?} not in any slab",
@@ -271,18 +299,14 @@ fn decode_slice<S: SlabSource + ?Sized>(
         .map_err(|e| CoreError::Corrupt {
             reason: format!("file_plaintext: decompress: {e}"),
         })?;
-    let start = usize::try_from(slice.drop_byte_start).unwrap_or(0);
-    let len = usize::try_from(slice.drop_byte_len).unwrap_or(plaintext.len());
-    let end = start.saturating_add(len).min(plaintext.len());
-    if start > plaintext.len() || end > plaintext.len() {
+    if n != len {
         return Err(CoreError::Corrupt {
             reason: format!(
-                "file_plaintext: slice range {start}..{end} outside drop of len {}",
-                plaintext.len()
+                "file_plaintext: slice range {start}..+{len} outside drop (short read {n} bytes)"
             ),
         });
     }
-    Ok(plaintext[start..end].to_vec())
+    Ok(buf)
 }
 
 /// Slices per parallel decode batch. Bounded so peak extra memory

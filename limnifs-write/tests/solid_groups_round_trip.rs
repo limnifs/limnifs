@@ -221,3 +221,58 @@ fn sine_pcm_claimed_drop_stays_standalone_under_grouping() {
         assert_eq!(a.bytes, b.bytes, "slab unchanged (ratio preserved)");
     }
 }
+
+/// Slices of several files share one group drop: the cached store must
+/// decode each group once (not once per slice) and the slab chain must
+/// forward the ranged-read fast path. Regression for the per-slice
+/// re-decode that made extracting a 16 MiB-group image ~50x slower.
+#[test]
+fn shared_group_drop_decodes_once_across_files() {
+    let src = scratch("cache");
+    for i in 0..5usize {
+        std::fs::write(src.join(format!("f{i}.txt")), text_file(i, 40_000)).expect("write");
+    }
+    let art = write_directory_with_config(&src, &solid_config()).expect("write");
+    assert_eq!(art.drop_count, 2, "two group drops");
+    let blob = parse_blob(&art);
+    let slab_bytes: Vec<Vec<u8>> = art.slabs.iter().map(|s| s.bytes.clone()).collect();
+
+    let store =
+        limnifs_core::slab_store::SlabStore::from_bytes(slab_bytes.clone()).expect("slab store");
+    let cached = limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store);
+    let mut decoded = 0usize;
+    for inode in &blob.inodes {
+        if matches!(
+            inode.content_handle,
+            limnifs_core::ContentHandle::SliceMap(_)
+        ) {
+            let pt = limnifs_core::live_tree::file_plaintext(inode, Some(&cached))
+                .expect("file decodes");
+            assert!(!pt.is_empty());
+            decoded += 1;
+        }
+    }
+    assert_eq!(decoded, 5, "five files decoded");
+    let stats = cached.cache_stats();
+    assert_eq!(stats.misses, 2, "each group drop decoded once: {stats:?}");
+    assert!(
+        stats.hits >= 3,
+        "remaining slices reuse the cached group: {stats:?}"
+    );
+
+    // The slab chain must reach the cached store's ranged fast path.
+    let store = limnifs_core::slab_store::SlabStore::from_bytes(slab_bytes).expect("slab store");
+    let chain = limnifs_core::slab_source::OwnedSlabChain::new(vec![Box::new(
+        limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store),
+    )]);
+    for inode in &blob.inodes {
+        if matches!(
+            inode.content_handle,
+            limnifs_core::ContentHandle::SliceMap(_)
+        ) {
+            let pt = limnifs_core::live_tree::file_plaintext(inode, Some(&chain))
+                .expect("chain file decodes");
+            assert!(!pt.is_empty());
+        }
+    }
+}
