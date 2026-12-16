@@ -245,6 +245,13 @@ enum Command {
         /// `index.json`, and `blobs/sha256/`.
         dest: PathBuf,
     },
+    /// Export a `.lim` image as an EROFS filesystem image (plain,
+    /// uncompressed profile — clean-room pure-Rust writer).
+    ExportErofs {
+        image: PathBuf,
+        /// Output `.erofs` file (created or overwritten).
+        out: PathBuf,
+    },
     /// Extract an image's contents to a filesystem directory.
     Extract {
         image: PathBuf,
@@ -543,6 +550,7 @@ fn run() -> Result<(), CliError> {
         Command::Stat { image, path } => stat(&image, &path),
         Command::Tree { image, path } => tree(&image, &path),
         Command::ExportOci { image, dest } => export_oci(&image, &dest),
+        Command::ExportErofs { image, out } => export_erofs(&image, &out),
         Command::Extract {
             image,
             dest,
@@ -1967,6 +1975,61 @@ fn export_oci(_image: &Path, _dest: &Path) -> Result<(), CliError> {
     Err(CliError::Unsupported {
         reason: "export-oci requires a build with the `tar` feature".to_owned(),
     })
+}
+
+/// Export `image` as a plain (uncompressed) EROFS filesystem image to
+/// `out` using the clean-room pure-Rust EROFS writer.
+///
+/// # Errors
+/// Returns [`CliError`] when the image fails to load, the tree walk or
+/// content decode fails, or the output file cannot be written.
+fn export_erofs(image: &Path, out: &Path) -> Result<(), CliError> {
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let (blob, root_inode_number, slab_index, dict_section) =
+        load_image(&manifest_bytes, image, map_err)?;
+    let chain = load_slab_chain(image, &slab_index, dict_section.as_ref(), &[])?;
+    let store = chain
+        .as_ref()
+        .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
+    let file = std::fs::File::create(out).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    let mut writer = std::io::BufWriter::new(file);
+    let stats = limnifs_write::erofs::write_erofs::<dyn limnifs_core::slab_source::SlabSource>(
+        &blob,
+        root_inode_number,
+        store,
+        &mut writer,
+    )
+    .map_err(|e| match e {
+        limnifs_write::erofs::ErofsError::Core(core) => CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source: core,
+        },
+        limnifs_write::erofs::ErofsError::Io(io) => CliError::WriteFailed {
+            source: limnifs_write::WriteError::Io(io),
+        },
+        limnifs_write::erofs::ErofsError::Invalid(reason) => CliError::Unsupported { reason },
+    })?;
+    use std::io::Write;
+    writer.flush().map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    println!(
+        "{}: EROFS image — {} inodes, {} blocks ({} B)",
+        out.display(),
+        stats.inodes,
+        stats.blocks,
+        stats.bytes
+    );
+    Ok(())
 }
 
 /// Streams bytes into the layer blob while hashing and counting them.
@@ -5565,6 +5628,52 @@ mod tests {
         let again = std::fs::read(layout2.join("blobs/sha256").join(layer_digest)).expect("layer2");
         assert_eq!(again, layer_bytes, "layer is deterministic");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_erofs_writes_a_valid_plain_erofs_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnifs-erofs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("sub")).expect("src");
+        std::fs::write(src.join("hello.txt"), b"erofs export smoke\n").expect("write");
+        std::fs::write(src.join("sub/nested.bin"), vec![0xABu8; 5000]).expect("write");
+        let image = dir.join("image.lim");
+        limn_with_profile(
+            &src,
+            &image,
+            Some("balanced".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("pack");
+
+        let out = dir.join("image.erofs");
+        export_erofs(&image, &out).expect("export erofs");
+        let bytes = std::fs::read(&out).expect("read erofs");
+        assert_eq!(bytes.len() % 4096, 0, "image is block aligned");
+        let magic = u32::from_le_bytes(bytes[1024..1028].try_into().unwrap());
+        assert_eq!(magic, 0xE0F5_E1E2, "EROFS superblock magic at 1024");
+
+        // Determinism: a second export is byte-identical.
+        let out2 = dir.join("image2.erofs");
+        export_erofs(&image, &out2).expect("export again");
+        assert_eq!(std::fs::read(&out2).expect("read"), bytes);
+
+        // fsck.erofs, when installed, accepts the image.
+        if let Ok(status) = std::process::Command::new("fsck.erofs").arg(&out).status() {
+            assert!(status.success(), "fsck.erofs rejected the exported image");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

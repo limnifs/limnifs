@@ -26,6 +26,7 @@ pub mod compaction;
 pub mod config;
 pub mod delta_builder;
 pub mod dictionary;
+pub mod erofs;
 pub mod file_categorizer;
 use file_categorizer::FileCategorizer;
 pub mod flatten;
