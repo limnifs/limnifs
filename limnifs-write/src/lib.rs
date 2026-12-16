@@ -2960,6 +2960,7 @@ impl WriteContext {
             if drop.flags != 0
                 || drop.dict_id != limnifs_core::drop_record::NO_DICT
                 || drop.plaintext_len == 0
+                || drop.codec == limnifs_core::codec::CODEC_STORE
                 || !tournament.codec_ids.contains(&drop.codec)
             {
                 continue;
@@ -2969,6 +2970,17 @@ impl WriteContext {
             else {
                 continue;
             };
+            // A generic-codec drop can still carry content the
+            // classifier reads as non-text/binary (e.g. PCM audio:
+            // high byte entropy, structurally compressible). Keep
+            // those standalone — regrouping would fall to STORE and
+            // throw their ratio away.
+            if !matches!(
+                classifier.classify_solid(&plain),
+                classifier::Class::Text | classifier::Class::Binary
+            ) {
+                continue;
+            }
             if buf.is_empty() {
                 first_idx = i;
             }
@@ -3053,9 +3065,12 @@ impl WriteContext {
         }
         let group_id = hash_section(buf);
         let class = classifier.classify_solid(buf);
+        // Drive the tournament unconditionally (Class::Text): the
+        // group's members are already known-compressible drops, so a
+        // class-based STORE short-circuit would discard the group.
         let (codec_id, compressed) = compress_chunk_with_tournament(
             buf,
-            class,
+            classifier::Class::Text,
             text_codec,
             binary_codec,
             tunables,

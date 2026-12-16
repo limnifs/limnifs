@@ -163,3 +163,59 @@ fn solid_group_off_keeps_one_drop_per_chunk() {
     let art = write_directory_with_config(&src, &cfg).expect("write");
     assert_eq!(art.drop_count, 4, "grouping off: one drop per chunk");
 }
+
+/// A pure sine PCM wave compresses extremely well through a generic
+/// codec yet its byte entropy classifies as Incompressible. Such a
+/// claimed whole-file drop must stay standalone when grouping is on —
+/// regrouping it would classify the group STORE and destroy its ratio.
+#[test]
+fn sine_pcm_claimed_drop_stays_standalone_under_grouping() {
+    let src = scratch("sine");
+    let header_len = 44usize;
+    let data_size = 512 * 1024usize;
+    let mut wav = Vec::with_capacity(header_len + data_size);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&u32::try_from(36 + data_size).unwrap().to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&[1, 0]);
+    wav.extend_from_slice(&44_100u32.to_le_bytes());
+    wav.extend_from_slice(&88_200u32.to_le_bytes());
+    wav.extend_from_slice(&[2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&u32::try_from(data_size).unwrap().to_le_bytes());
+    let samples = data_size / 2;
+    for i in 0..samples {
+        let t = i as f64 / 44_100.0;
+        let v = ((t * 2.0 * std::f64::consts::PI * 440.0).sin() * 0.8 * 26_000.0) as i16;
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(wav.len(), header_len + data_size);
+    std::fs::write(src.join("audio.wav"), &wav).expect("write wav");
+
+    let mut cfg = solid_config();
+    cfg.dictionaries.enabled = false;
+    cfg.categorizers
+        .push(limnifs_write::config::CategorizerConfig {
+            name: "wav-zstd".into(),
+            extensions: vec!["wav".into()],
+            magic_bytes: Vec::new(),
+            codec: "zstd".into(),
+            max_size: None,
+            enabled: true,
+        });
+    let baseline = write_directory_with_config(&src, &cfg).expect("baseline write");
+    assert_eq!(baseline.drop_count, 1, "categorizer claims the whole file");
+
+    cfg.solid_group_bytes = 100_000;
+    let grouped = write_directory_with_config(&src, &cfg).expect("grouped write");
+    assert_eq!(
+        grouped.drop_count, 1,
+        "claimed sine drop must stay standalone, not join a group"
+    );
+    assert_eq!(grouped.bytes, baseline.bytes, "manifest unchanged");
+    for (a, b) in grouped.slabs.iter().zip(baseline.slabs.iter()) {
+        assert_eq!(a.bytes, b.bytes, "slab unchanged (ratio preserved)");
+    }
+}
