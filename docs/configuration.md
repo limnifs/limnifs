@@ -114,7 +114,7 @@ their metadata and can already pass fixed values.
 | Profile | Optimizes | Notes |
 |---|---|---|
 | `balanced` (default) | all-round | The v0.1 defaults |
-| `max-ratio` | smallest output | Brotli q11 + zstd L19 tournament, all categorizers, no seekable containers (a container's independent frames cost 1-3%) |
+| `max-ratio` | smallest output | `{zstd-19, xz}` tournament, xz preset 4, all categorizers, 16 MiB solid-window groups (`solid_group_bytes`; decode unit becomes one group), no seekable containers |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |
 | `competitive` | benchmark posture | Tournament-first |
 | `max-read` / `max-write` | read / write path | Read: seekable everywhere |
