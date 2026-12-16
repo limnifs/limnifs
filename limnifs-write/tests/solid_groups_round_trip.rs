@@ -248,7 +248,7 @@ fn shared_group_drop_decodes_once_across_files() {
         ) {
             let pt = limnifs_core::live_tree::file_plaintext(inode, Some(&cached))
                 .expect("file decodes");
-            assert!(!pt.is_empty());
+            assert_eq!(pt.len(), 40_000, "file decodes to its full content");
             decoded += 1;
         }
     }
@@ -272,7 +272,7 @@ fn shared_group_drop_decodes_once_across_files() {
         ) {
             let pt = limnifs_core::live_tree::file_plaintext(inode, Some(&chain))
                 .expect("chain file decodes");
-            assert!(!pt.is_empty());
+            assert_eq!(pt.len(), 40_000, "chain decodes the full content");
         }
     }
 }
