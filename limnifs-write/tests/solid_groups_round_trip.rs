@@ -51,7 +51,7 @@ fn text_file(tag: usize, bytes: usize) -> Vec<u8> {
     while out.len() < bytes {
         let line = format!(
             "line {i} of file {tag}: the quick brown fox jumps over the lazy dog {}\n",
-            i.wrapping_mul(2654435761) % 10_007
+            i.wrapping_mul(2_654_435_761) % 10_007
         );
         out.extend_from_slice(line.as_bytes());
         i += 1;
