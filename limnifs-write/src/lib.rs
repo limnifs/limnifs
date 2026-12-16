@@ -1217,8 +1217,10 @@ fn chunker_from_config(config: &WriteConfig) -> Result<ParallelFastCDC, WriteErr
 /// enough to hurt cold random reads and the codec supports
 /// independent frames (TODO.sota-fs/05). Ratio cost is bounded by
 /// per-frame independence; the reader gains 256 KiB-bounded windowed
-/// decode. Encoder failure degrades to the monolithic stream — a
-/// container problem must never fail the write.
+/// decode. Emits LMSK v2 (per-frame BLAKE3 commitments, 40 B/frame)
+/// so vault drops are frame-auditable (PoR-lite, #361). Encoder
+/// failure degrades to the monolithic stream — a container problem
+/// must never fail the write.
 pub(crate) fn seekable_or_monolithic(
     codec: u8,
     plaintext: &[u8],
@@ -1228,10 +1230,11 @@ pub(crate) fn seekable_or_monolithic(
     threshold: usize,
 ) -> (std::sync::Arc<[u8]>, u8) {
     use limnifs_core::seekable::{
-        encode_seekable, is_seekable_codec, DROP_FLAG_SEEKABLE as FLAG, SEEKABLE_EMISSION_THRESHOLD,
+        encode_seekable_v2, is_seekable_codec, DROP_FLAG_SEEKABLE as FLAG,
+        SEEKABLE_EMISSION_THRESHOLD,
     };
     if seekable_drops && plaintext.len() > threshold && is_seekable_codec(codec) {
-        if let Ok(container) = encode_seekable(codec, plaintext, tunables) {
+        if let Ok(container) = encode_seekable_v2(codec, plaintext, tunables) {
             return (container.into(), FLAG);
         }
     }
