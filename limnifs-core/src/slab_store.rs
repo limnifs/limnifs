@@ -80,6 +80,9 @@ pub struct SlabStore {
     /// Slab-hints entries (spec §5.11), when the caller parsed them
     /// from the manifest. Backs `storage_class()`; advisory only.
     hints: Option<crate::slab_hints::SlabHints>,
+    /// Vault key for decrypting sealed drops (#369). `None` means
+    /// plaintext-only; sealed drops then fail closed.
+    vault_key: Option<crate::vault_crypto::VaultKey>,
 }
 
 /// Parse one slab and derive its owned index entries: the record
@@ -110,7 +113,45 @@ fn decode_drop(
     record: &crate::drop_record::DropRecord,
     raw: &[u8],
     dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
+    vault_key: Option<&crate::vault_crypto::VaultKey>,
+    slab_id: &limnifs_format::SlabId,
 ) -> Result<Vec<u8>, CoreError> {
+    // Sealed drop (#369): open the AEAD layer first, then decode the
+    // compressed payload inside it. Errors name the offending slab so
+    // verify reports the tampered slab id.
+    let opened_storage: Vec<u8>;
+    let raw: &[u8] = if record.representation.aead != 0x00 {
+        let Some(key) = vault_key else {
+            return Err(CoreError::UnsupportedFeature {
+                feature: format!(
+                    "slab {slab_id:?}: sealed drop {} (AEAD 0x{:02X}) requires a vault key",
+                    record.drop_id.to_text(),
+                    record.representation.aead
+                ),
+            });
+        };
+        match crate::vault_crypto::open_drop(
+            key,
+            record.representation.aead,
+            record.drop_id.as_bytes(),
+            raw,
+        ) {
+            Ok(plain) => {
+                opened_storage = plain;
+                &opened_storage[..]
+            }
+            Err(e) => {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "slab {slab_id:?}: sealed drop {} failed to open: {e}",
+                        record.drop_id.to_text()
+                    ),
+                });
+            }
+        }
+    } else {
+        raw
+    };
     if record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0 {
         if record.dict_id != crate::drop_record::NO_DICT {
             return Err(CoreError::UnsupportedFeature {
@@ -122,14 +163,6 @@ fn decode_drop(
             raw,
             record.plaintext_len,
         );
-    }
-    if record.representation.aead != 0x00 {
-        return Err(CoreError::UnsupportedFeature {
-            feature: format!(
-                "drop aead 0x{:02X} (only plaintext/0x00 supported in v0.1)",
-                record.representation.aead
-            ),
-        });
     }
     if record.solid_window_index != 0 {
         return Err(CoreError::UnsupportedFeature {
@@ -213,6 +246,7 @@ impl SlabStore {
             drop_index,
             dictionaries: HashMap::new(),
             hints: None,
+            vault_key: None,
         })
     }
 
@@ -332,6 +366,7 @@ impl SlabStore {
             drop_index,
             dictionaries: HashMap::new(),
             hints: None,
+            vault_key: None,
         })
     }
 
@@ -353,6 +388,7 @@ impl SlabStore {
             drop_index,
             dictionaries: HashMap::new(),
             hints: None,
+            vault_key: None,
         })
     }
 
@@ -376,6 +412,7 @@ impl SlabStore {
             drop_index,
             dictionaries: HashMap::new(),
             hints: None,
+            vault_key: None,
         })
     }
 
@@ -438,11 +475,15 @@ impl SlabStore {
     /// - `Some(Ok(bytes))` on success.
     #[must_use]
     pub fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
-        let (bytes, record, (start, end)) = self.locate_window(drop_id)?;
+        let (bytes, record, (start, end), slab_id) = self.locate_window(drop_id)?;
         let raw = &bytes[start..end];
-        Some(decode_drop(record, raw, &|id| {
-            self.dictionaries.get(&id).cloned()
-        }))
+        Some(decode_drop(
+            record,
+            raw,
+            &|id| self.dictionaries.get(&id).cloned(),
+            self.vault_key.as_ref(),
+            slab_id,
+        ))
     }
 
     /// Locate a drop: its slab's bytes, its record, and its resolved
@@ -451,7 +492,12 @@ impl SlabStore {
     fn locate_window(
         &self,
         drop_id: &[u8; 32],
-    ) -> Option<(&[u8], &crate::drop_record::DropRecord, (usize, usize))> {
+    ) -> Option<(
+        &[u8],
+        &crate::drop_record::DropRecord,
+        (usize, usize),
+        &limnifs_format::SlabId,
+    )> {
         let (ordinal, ridx) = *self.drop_index.get(drop_id)?;
         let bytes = self.slabs.get(ordinal)?.as_bytes();
         let slab = self.parsed.get(ordinal)?;
@@ -463,7 +509,7 @@ impl SlabStore {
         if end > bytes.len() {
             return None;
         }
-        Some((bytes, record, (start, end)))
+        Some((bytes, record, (start, end), &slab.slab_id))
     }
 
     /// Decompress only `[off, off+len)` of `drop_id`'s plaintext.
@@ -478,9 +524,11 @@ impl SlabStore {
         off: u64,
         len: usize,
     ) -> Option<Result<Vec<u8>, CoreError>> {
-        let (bytes, record, (start, end)) = self.locate_window(drop_id)?;
+        let (bytes, record, (start, end), slab_id) = self.locate_window(drop_id)?;
         let raw = &bytes[start..end];
-        if record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0 {
+        if record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
+            && record.representation.aead == 0
+        {
             return Some(crate::seekable::decode_seekable_range(
                 record.representation.codec,
                 raw,
@@ -488,8 +536,14 @@ impl SlabStore {
                 len,
             ));
         }
-        // Non-seekable: full decode + slice.
-        let plaintext = decode_drop(record, raw, &|id| self.dictionaries.get(&id).cloned());
+        // Non-seekable (or sealed): full decode + slice.
+        let plaintext = decode_drop(
+            record,
+            raw,
+            &|id| self.dictionaries.get(&id).cloned(),
+            self.vault_key.as_ref(),
+            slab_id,
+        );
         Some(match plaintext {
             Ok(bytes) => {
                 let total = bytes.len() as u64;
@@ -515,7 +569,7 @@ impl SlabStore {
         &self,
         drop_id: &[u8; 32],
     ) -> Option<(&[u8], &crate::drop_record::DropRecord)> {
-        let (bytes, record, (start, end)) = self.locate_window(drop_id)?;
+        let (bytes, record, (start, end), _) = self.locate_window(drop_id)?;
         Some((&bytes[start..end], record))
     }
 
@@ -523,8 +577,13 @@ impl SlabStore {
     /// Returns `None` if no slab contains this drop.
     #[must_use]
     pub fn drop_is_seekable(&self, drop_id: &[u8; 32]) -> Option<bool> {
-        let (_, record, _) = self.locate_window(drop_id)?;
-        Some(record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0)
+        let (_, record, _, _) = self.locate_window(drop_id)?;
+        // Sealed drops are decoded as a whole (decrypt then decode), so
+        // the frame cache's raw-window path must not engage for them.
+        Some(
+            record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
+                && record.representation.aead == 0,
+        )
     }
 
     /// Set the dictionary table parsed from the manifest's
@@ -542,6 +601,13 @@ impl SlabStore {
     /// [`SlabSource::storage_class`] for tiered-read orchestration.
     pub fn set_hints(&mut self, hints: crate::slab_hints::SlabHints) {
         self.hints = Some(hints);
+    }
+
+    /// Attach a vault key so sealed drops (`representation.aead != 0`)
+    /// decrypt on read (#369). Without a key, sealed drops fail closed
+    /// with an `UnsupportedFeature` naming the slab.
+    pub fn set_vault_key(&mut self, key: crate::vault_crypto::VaultKey) {
+        self.vault_key = Some(key);
     }
 
     /// Number of registered dictionaries.
@@ -567,13 +633,19 @@ impl SlabStore {
         drop_id: &[u8; 32],
         writer: &mut W,
     ) -> Result<u64, CoreError> {
-        let (bytes, record, (start, end)) =
+        let (bytes, record, (start, end), slab_id) =
             self.locate_window(drop_id)
                 .ok_or_else(|| CoreError::Corrupt {
                     reason: format!("stream_drop: drop {:02x?} not in any slab", &drop_id[..4]),
                 })?;
         let raw = &bytes[start..end];
-        let plaintext = decode_drop(record, raw, &|id| self.dictionaries.get(&id).cloned())?;
+        let plaintext = decode_drop(
+            record,
+            raw,
+            &|id| self.dictionaries.get(&id).cloned(),
+            self.vault_key.as_ref(),
+            slab_id,
+        )?;
         let len = plaintext.len() as u64;
         writer
             .write_all(&plaintext)

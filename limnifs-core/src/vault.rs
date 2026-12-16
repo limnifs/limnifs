@@ -1306,6 +1306,8 @@ pub struct VaultSlabSource {
     index: Arc<VaultIndex>,
     dir: PathBuf,
     slabs: Mutex<HashMap<SlabId, Arc<OnceLock<Option<Arc<SlabStore>>>>>>,
+    /// Vault key for sealed drops (#369); `None` = plaintext-only.
+    vault_key: Option<crate::vault_crypto::VaultKey>,
 }
 
 impl VaultSlabSource {
@@ -1317,7 +1319,16 @@ impl VaultSlabSource {
             index,
             dir: dir.to_path_buf(),
             slabs: Mutex::new(HashMap::new()),
+            vault_key: None,
         }
+    }
+
+    /// Attach the vault key so sealed drops decrypt on read (#369).
+    /// Must be called before the first read (slab stores are cached).
+    #[must_use]
+    pub fn with_master_key(mut self, key: crate::vault_crypto::VaultKey) -> Self {
+        self.vault_key = Some(key);
+        self
     }
 
     /// How many distinct slabs have actually been opened/mmapped so
@@ -1346,7 +1357,11 @@ impl VaultSlabSource {
                     }],
                 }],
             };
-            SlabStore::load_mmap(&anchor, &single).ok().map(Arc::new)
+            let mut store = SlabStore::load_mmap(&anchor, &single).ok()?;
+            if let Some(key) = &self.vault_key {
+                store.set_vault_key(key.clone());
+            }
+            Some(Arc::new(store))
         })
         .clone()
     }

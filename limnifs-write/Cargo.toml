@@ -28,6 +28,9 @@ default = []
 # the base?" without opening its slabs (see `BaseDropSet`).
 sparse-index = []
 xattr = ["dep:xattr"]
+# Opt-in: HPKE key-envelope helpers for vault-level encryption
+# (limnifs-core/key-wrap) — #369.
+key-wrap = ["limnifs-core/key-wrap"]
 
 [lints]
 workspace = true
