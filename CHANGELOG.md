@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.70] — 2026-12-16
+
+The archive-budget and metadata-fidelity release: `max-ratio` meets the
+create-throughput floor, and engine capture now covers platform ACLs,
+capabilities, ADS, and security descriptors.
+
+### Added
+
+- **Platform metadata capture** (#375, PR #378) —
+  `capture_extended_metadata` now captures macOS extended ACLs
+  (`acl_get_link_np` + `acl_to_text` → `limnifs.meta.acl` kind Darwin,
+  canonical `!#acl 1` form), Linux POSIX access/default ACLs (raw
+  `system.posix_acl_*` blobs) and file capabilities (`security.capability`,
+  namespace `0x03`, via new `metadata_ext::capture_platform_xattrs`), and
+  Windows NTFS alternate data streams (`limnifs.meta.ads.<stream>`) plus
+  self-relative security descriptors (`limnifs.meta.win_sd`,
+  `GetFileSecurityW`). Per-OS fixture tests in `limnifs-core` and
+  `limnifs-write/tests/metadata_superset.rs`.
+
+### Changed
+
+- **`max-ratio` archive create budget** (#355, PR #377) —
+  solid-group-eligible chunk drops skip the per-chunk `{zstd-19, xz}`
+  tournament (`CODEC_DEFERRED_SOLID`, plaintext retained) and are
+  compressed once at group time; solid groups compress in parallel
+  batches, re-sequenced for determinism. The `max-ratio` metadata blob
+  moves to xz preset 1. Measured: php create 40–44 s → **7.1 s
+  (19.8 MB/s)**, ratio 9.45% → 9.83% (+0.38 pp); linux create ~650 s →
+  **115.1 s (11.6 MB/s)**, ratio 11.42% → 11.62% (+0.20 pp). Both meet
+  the ≥10 MB/s floor at ≤1 pp ratio cost. See `docs/sota-scorecard.md`
+  (post-#355 section).
+- **`nn` neural codec spike parked (NO-GO)** (#351, PR #376) — both
+  pre-registered gates failed (ratio: −74.6%/−38.1% vs per-chunk
+  classical on php/linux; decode 0.08–0.12 KB/s vs 30 KB/s). Documented
+  in `docs/fmt2-spike-results.md`; feature not shipped, no codec id
+  allocated.
+
 ## [0.3.69] — 2026-12-16
 
 The vault release: client-side encryption and cross-host concurrent
