@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.67] — 2026-12-16
+
+The export-and-vault release: a pure-Rust EROFS writer, LMSK v2
+seekable containers from the writer, and snapshot progress/cancel for
+the Limnium daemon.
+
+### Added
+
+- **EROFS export** (#356, PR #364) — clean-room pure-Rust EROFS writer
+  (`limnifs-write::erofs`: plain uncompressed profile, FLAT_PLAIN
+  extended inodes, CRC32-C superblock checksum, deterministic) and
+  `limni export-erofs image.lim out.erofs`. Verified with `fsck.erofs`
+  and byte-identical extraction on the php corpus.
+- **Writer emits LMSK v2 seekable containers** (#361, PR #365) — every
+  seekable drop now carries per-frame BLAKE3 commitments (40 B/frame)
+  so vault drops are frame-auditable (`verify_frame`,
+  `verify_sampled_frames`); v1 containers still decode unchanged.
+- **Snapshot progress + cancellation** (#363, PR #366) —
+  `WriteProgress` and `commit_vault_snapshot_with_progress(...)` report
+  files/bytes done and total on the calling thread (~every 200 ms) and
+  cancel on `false` with `WriteError::Cancelled` before any slab is
+  written; `commit_vault_snapshot` keeps its no-callback behavior.
+
 ## [0.3.66] — 2026-12-15
 
 The transform-and-budget release: typed numeric-array transforms for
