@@ -96,6 +96,7 @@ pub mod slab_reader;
 pub mod slab_source;
 pub mod slab_store;
 pub mod vault;
+pub mod vault_crypto;
 pub mod verify;
 
 pub use cursor::ManifestCursor;

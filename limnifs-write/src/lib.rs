@@ -419,7 +419,7 @@ pub fn write_layer(
     // Rest is identical to write_directory_with_config.
     let root_inode_number = ctx.walk(root)?;
     ctx.root_inode_number = root_inode_number;
-    write_directory_body(&mut ctx, config, None)?;
+    write_directory_body(&mut ctx, config, None, None)?;
     Ok(ctx.assemble())
 }
 
@@ -508,7 +508,7 @@ pub fn write_against_registry(
     prev_manifest: Option<(&[u8], &Path)>,
     config: &WriteConfig,
 ) -> Result<WriteArtifact, WriteError> {
-    write_against_registry_impl(root, registry, prev_manifest, config, None)
+    write_against_registry_impl(root, registry, prev_manifest, config, None, None)
 }
 
 fn write_against_registry_impl(
@@ -517,6 +517,7 @@ fn write_against_registry_impl(
     prev_manifest: Option<(&[u8], &Path)>,
     config: &WriteConfig,
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
+    vault_key: Option<&limnifs_core::vault_crypto::VaultKey>,
 ) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
@@ -541,7 +542,7 @@ fn write_against_registry_impl(
 
     let root_inode_number = ctx.walk(root)?;
     ctx.root_inode_number = root_inode_number;
-    write_directory_body(&mut ctx, config, on_progress)?;
+    write_directory_body(&mut ctx, config, on_progress, vault_key)?;
     Ok(ctx.assemble())
 }
 
@@ -583,6 +584,40 @@ pub fn commit_vault_snapshot_with_progress(
     config: &WriteConfig,
     on_progress: &mut dyn FnMut(WriteProgress) -> bool,
 ) -> Result<VaultSnapshot, WriteError> {
+    commit_vault_snapshot_inner(vault, root, prev_manifest, config, Some(on_progress), None)
+}
+
+/// [`commit_vault_snapshot`] with vault-level client-side encryption
+/// (#369): every drop payload is AEAD-sealed with a key and nonce
+/// derived from `key` and the drop id, recorded as `representation.aead`
+/// and the slab header's `crypto_hint`. Slab bytes hold ciphertext;
+/// reading them back requires the same key (`VaultSlabSource::
+/// with_master_key`). Seekable containers are disabled for sealed
+/// writes (a sealed container cannot be frame-served).
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem, WAL, format, or sealing errors.
+pub fn commit_vault_snapshot_with_key(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+    key: &limnifs_core::vault_crypto::VaultKey,
+) -> Result<VaultSnapshot, WriteError> {
+    let mut sealed_cfg = config.clone();
+    sealed_cfg.defaults.seekable_drops = false;
+    commit_vault_snapshot_inner(vault, root, prev_manifest, &sealed_cfg, None, Some(key))
+}
+
+fn commit_vault_snapshot_inner(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+    on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
+    vault_key: Option<&limnifs_core::vault_crypto::VaultKey>,
+) -> Result<VaultSnapshot, WriteError> {
     // Merge any other host's committed entries into the registry
     // before dedup consults it (cheap: two size stats when unchanged).
     vault.refresh().map_err(io_core)?;
@@ -598,7 +633,8 @@ pub fn commit_vault_snapshot_with_progress(
         registry,
         prev_manifest.map(|b| (b, anchor.as_path())),
         config,
-        Some(on_progress),
+        on_progress,
+        vault_key,
     );
     // Restore VaultIndex before propagating any error so the caller's
     // VaultStore is never left empty.
@@ -901,6 +937,7 @@ fn write_directory_body(
     ctx: &mut WriteContext,
     config: &WriteConfig,
     mut on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
+    vault_key: Option<&limnifs_core::vault_crypto::VaultKey>,
 ) -> Result<(), WriteError> {
     use rayon::prelude::*;
 
@@ -1021,6 +1058,9 @@ fn write_directory_body(
         ctx.merge_chunked_file(pf, result);
     }
     ctx.train_and_apply_dictionary(&config.dictionaries);
+    if let Some(key) = vault_key {
+        ctx.seal_drops(key)?;
+    }
     Ok(())
 }
 
@@ -2038,6 +2078,8 @@ struct PendingDrop {
     /// `limnifs_core::seekable` container); 0 = plain monolithic
     /// codec stream.
     flags: u8,
+    /// AEAD id sealing `compressed` (0x00 = plaintext; #369).
+    aead: u8,
 }
 
 impl PendingDrop {
@@ -2799,6 +2841,7 @@ impl WriteContext {
                         None
                     },
                     flags,
+                    aead: 0,
                 });
             }
         }
@@ -2853,6 +2896,7 @@ impl WriteContext {
             dict_id: limnifs_core::drop_record::NO_DICT,
             plaintext: None,
             flags: 0,
+            aead: 0,
         }
     }
 
@@ -3210,6 +3254,7 @@ impl WriteContext {
                 dict_id: limnifs_core::drop_record::NO_DICT,
                 plaintext: None,
                 flags: 0,
+                aead: 0,
             },
         );
         for (id, off, len) in members.drain(..) {
@@ -3394,6 +3439,23 @@ impl WriteContext {
         }
 
         Self::release_dictionary_samples(self);
+    }
+
+    /// Seal every local drop's stored payload with the vault key
+    /// (#369). Runs after compression/dictionaries and before slab
+    /// packing; the drop id (over plaintext) stays the AEAD derivation
+    /// input, so sealing is deterministic and stable across snapshots.
+    fn seal_drops(&mut self, key: &limnifs_core::vault_crypto::VaultKey) -> Result<(), WriteError> {
+        for drop in &mut self.drops {
+            if drop.codec == limnifs_core::codec::CODEC_REFERENCED || drop.aead != 0 {
+                continue;
+            }
+            let sealed = limnifs_core::vault_crypto::seal_drop(key, &drop.id, &drop.compressed)
+                .map_err(io_core)?;
+            drop.compressed = sealed.into();
+            drop.aead = key.aead_id();
+        }
+        Ok(())
     }
 
     /// Drop the plaintext retained for the dictionary pass; the
@@ -3996,8 +4058,8 @@ fn encode_slab(ordinal: u64, drops: &[&PendingDrop], ec_descriptor: u8) -> SlabA
         let window_len = drop.len_in_window();
         drop_records.extend_from_slice(&drop.id);
         drop_records.extend_from_slice(&plaintext_len.to_le_bytes());
-        // representation: (codec, aead=0, ec=0)
-        drop_records.extend_from_slice(&[drop.codec, 0x00, 0x00]);
+        // representation: (codec, aead, ec=0)
+        drop_records.extend_from_slice(&[drop.codec, drop.aead, 0x00]);
         drop_records.push(0x00); // solid_window_index
         drop_records.extend_from_slice(&offset_in_window.to_le_bytes());
         drop_records.extend_from_slice(&window_len.to_le_bytes());
@@ -4015,6 +4077,7 @@ fn encode_slab(ordinal: u64, drops: &[&PendingDrop], ec_descriptor: u8) -> SlabA
     let slab_id = SlabId::new(ordinal, slab_hash);
 
     let total_length = SLAB_HEADER_LEN + slab_content.len();
+    let crypto_hint = drops.iter().find(|d| d.aead != 0).map_or(0x00, |d| d.aead);
     let mut slab_bytes = Vec::with_capacity(total_length);
     slab_bytes.extend_from_slice(b"LIM1");
     slab_bytes.extend_from_slice(&1u16.to_le_bytes()); // the slab format version
@@ -4025,7 +4088,7 @@ fn encode_slab(ordinal: u64, drops: &[&PendingDrop], ec_descriptor: u8) -> SlabA
             .to_le_bytes(),
     );
     slab_bytes.push(ec_descriptor);
-    slab_bytes.push(0x00);
+    slab_bytes.push(crypto_hint);
     slab_bytes.extend_from_slice(&slab_content);
 
     // Content-derived slab name — see the metadata sidecar comment
