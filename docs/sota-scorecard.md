@@ -295,3 +295,45 @@ measurement, so the create timings below are ranges across runs (±30%).
 - **Long-range ratio gaps** (gpt2/resnet50/linux/php vs solid-window xz)
   remain unmeasured-candidate: the #352 probe (solid-window ceiling) is
   pending.
+
+## Re-measurement — 2026-12-16 (post-#352 solid windows)
+
+Long-range matching landed in `max-ratio` (#352, PR #368): eligible
+chunk drops regroup into 16 MiB solid-window group drops (one tournament
+stream per group; slice maps address sub-ranges via
+`drop_byte_start`/`drop_byte_len`). Harness command:
+`limnifs-bench run --datasets php,linux --iterations 1 --profile max-ratio`.
+The host was heavily loaded during the run (load average > 100), so the
+create timings are inflated — ratios are exact.
+
+### Rows that moved
+
+| Measure | 2026-12-15 | 2026-12-16 | Note |
+|---|---:|---:|---|
+| php, `max-ratio` ratio | 12.0% | **9.45%** | 16 MiB solid groups (+2.49 pp); gap to tar+xz-6 (8.80%) now 0.65 pp |
+| linux, `max-ratio` ratio | 16.7% | **11.42%** | 16 MiB solid groups (+5.20 pp vs 16.62% baseline); gap to tar+xz-6 (10.35%) now 1.07 pp |
+| php, `max-ratio` extract | 3 MB/s | **33 MB/s** (4.2 s) | scanless range-read extract fix (cache hit + `decoded_range_into` through chains) |
+| linux, `max-ratio` extract | 4 MB/s | **38 MB/s** (35.4 s) | same; byte-identical to source (`diff -r`, 81,690 files) |
+| php, `max-ratio` create | 31.9–36.3 s | 44.3 s (105.6 s under load) | regroup pass: decode + recompress whole corpus (~1.4–2×) |
+| linux, `max-ratio` create | 335–389 s | ~650 s (probe; loaded harness run 3289 s) | same (~2×) |
+
+### Findings
+
+- **Source trees close most of the gap.** 16 MiB groups measure php
+  11.94% → 9.45% and linux 16.62% → 11.42%. Beyond 16 MiB gains are
+  marginal: 64 MiB groups measure 11.29% on linux (+0.14 pp) for 4× the
+  decode unit; 4 MiB groups measure 9.61% php / 11.83% linux.
+- **Model weights and specialist datasets are untouched.** gpt2
+  91.29% → 91.28% (STORE-dominated weights stay standalone — its gap
+  remains encoder strength, not window); fits-synthetic 25.34%
+  (num-xform drop); wav-synthetic 0.117% (categorizer-claimed drop).
+- **Read path fixed along the way.** `CachedSlabStore::plaintext_for`
+  bypassed the cache (re-decoded every call, regression from a627da2)
+  and `decode_slice` decoded + copied the whole drop per slice with slab
+  chains not forwarding `decoded_range_into`; fixing both turned the
+  16 MiB-group extract from >30 min (incomplete) into 35.4 s on linux
+  and 4.2 s on php — faster than the per-chunk baseline despite the
+  larger decode unit.
+- **Trade.** `max-ratio` create is ~1.4–2× slower (single regroup pass)
+  and a random file read decodes the covering 16 MiB group (archive
+  tier). The ≥10 MB/s create floor (#355) remains open.

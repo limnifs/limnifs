@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.69] — 2026-12-16
+
+The vault release: client-side encryption and cross-host concurrent
+snapshots for the Limnium vault, plus the solid-window scorecard
+re-measurement.
+
+### Added
+
+- **Vault-level client-side encryption** (#369, PR #373) —
+  `limnifs_core::vault_crypto`: `VaultKey` with per-drop key/nonce/AAD
+  derived from `(master, drop_id)` (deterministic, transplant-resistant);
+  `commit_vault_snapshot_with_key` seals every drop payload (slab
+  `crypto_hint` + record `aead` = XChaCha20-Poly1305); `SlabStore::
+  set_vault_key` / `VaultSlabSource::with_master_key` decrypt on read
+  (sealed drops fail closed without a key; failures name the offending
+  slab id). HPKE X25519 key envelopes in `<vault>/vault.key`
+  (`write_vault_key_envelopes`, `load_vault_key_with_identity`,
+  `rewrap_vault_key_envelopes` — envelope-only rotation, ~116 B/recipient;
+  `key-wrap` feature; `limnifs-write/key-wrap` forwards it). Unencrypted
+  vaults remain readable.
+- **Cross-host dedup registry + concurrent snapshot CAS oplog** (#370,
+  PR #372) — `VaultIndex::merge(newer)` (idempotent, first-registration
+  wins) + commit `generation` (checkpoint v2; v1 still loads);
+  `VaultStore::refresh` (two size stats when unchanged);
+  `commit_snapshot_entry` / `commit_snapshot_with_retry` append a WAL
+  `0x03` `(generation, snapshot_root, slab registrations)` entry under
+  a short cross-process `vault.lock` (stale-base detection without
+  mutation); `checkpoint()` locks + refreshes first; `commit_vault_snapshot`
+  refreshes before dedup and registers all slabs as one CAS entry.
+  Duplicate `register_slab` appends no WAL frame and reports 0 fresh
+  drops.
+
+### Changed
+
+- **`max-ratio` scorecard re-measurement (post-#352)** — php max-ratio
+  ratio 9.45% (was 12.0%), extract 4.2 s (33 MB/s); linux max-ratio
+  ratio 11.42% (was 16.7%), extract 35.4 s (38 MB/s). See
+  `docs/sota-scorecard.md`.
+
 ## [0.3.68] — 2026-12-16
 
 The long-range-ratio release: solid-window group drops in `max-ratio`
