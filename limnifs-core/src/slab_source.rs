@@ -176,6 +176,20 @@ impl SlabSource for OwnedSlabChain {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         self.sources.iter().find_map(|s| s.plaintext_for(drop_id))
     }
+    /// Dispatch the ranged read to the source that owns the drop —
+    /// the cached store's overrides (cache hit slicing; seekable
+    /// frame decode) are reached through the chain instead of the
+    /// default whole-drop decode-and-copy.
+    fn decoded_range_into(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        buf: &mut [u8],
+    ) -> Option<Result<usize, CoreError>> {
+        self.sources
+            .iter()
+            .find_map(|s| s.decoded_range_into(drop_id, off, buf))
+    }
     fn slab_count(&self) -> usize {
         self.sources.iter().map(|s| s.slab_count()).sum()
     }
@@ -187,6 +201,16 @@ impl SlabSource for OwnedSlabChain {
 impl SlabSource for ChainedSlabSource<'_> {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         self.chain.iter().find_map(|s| s.plaintext_for(drop_id))
+    }
+    fn decoded_range_into(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        buf: &mut [u8],
+    ) -> Option<Result<usize, CoreError>> {
+        self.chain
+            .iter()
+            .find_map(|s| s.decoded_range_into(drop_id, off, buf))
     }
     fn slab_count(&self) -> usize {
         self.chain.iter().map(|s| s.slab_count()).sum()

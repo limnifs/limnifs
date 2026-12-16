@@ -79,6 +79,11 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
 /// - Chunks: 128 KB average (better tournament amortisation)
 /// - Whole-file max: unlimited (categorizer claims)
+/// - Solid windows (#352): eligible chunk drops regroup into 16 MiB
+///   shared-window drops — long-range matching for source trees
+///   (+5.2 pp on linux, +2.5 pp on php); the decode unit becomes one
+///   group drop (archive tier: create ~2× slower, random file reads
+///   decode the covering group)
 #[must_use]
 pub fn max_ratio() -> WriteConfig {
     WriteConfig {
@@ -174,6 +179,10 @@ pub fn max_ratio() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
+        // #352: 16 MiB solid-window groups (+5.2 pp linux, +2.5 pp php
+        // over the 128 KiB per-chunk baseline; 4 MiB reaches 11.83%
+        // and 16 MiB 11.42% on linux / 9.45% on php).
+        solid_group_bytes: 16 * 1024 * 1024,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -244,6 +253,7 @@ pub fn max_speed() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -310,6 +320,7 @@ pub fn balanced() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -379,6 +390,7 @@ pub fn max_ratio_fast() -> WriteConfig {
         write_codec: "zstd".into(),
         turnover_threshold: 0,
         skip_chunking: false,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -439,6 +451,7 @@ pub fn competitive() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -512,6 +525,7 @@ pub fn max_read() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -577,6 +591,7 @@ pub fn max_write() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: true,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -631,6 +646,7 @@ pub fn max_write_rw() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 500,
         skip_chunking: true,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -697,6 +713,7 @@ pub fn max_read_rw() -> WriteConfig {
         write_codec: "zstd".into(),
         turnover_threshold: 1000,
         skip_chunking: false,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -762,6 +779,7 @@ pub fn balanced_rw() -> WriteConfig {
         write_codec: "zstd".into(),
         turnover_threshold: 1000,
         skip_chunking: false,
+        solid_group_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -944,5 +962,25 @@ mod tests {
         );
         let mrf = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
         assert!(mrf.tournament.codecs.iter().any(|c| c == "xz"));
+    }
+
+    #[test]
+    fn max_ratio_groups_solid_windows() {
+        let mr = select(MAX_RATIO).expect("max-ratio exists");
+        assert_eq!(mr.solid_group_bytes, 16 * 1024 * 1024);
+        for name in [
+            MAX_RATIO_FAST,
+            MAX_SPEED,
+            BALANCED,
+            COMPETITIVE,
+            MAX_READ,
+            MAX_WRITE,
+        ] {
+            let cfg = select(name).expect("profile exists");
+            assert_eq!(
+                cfg.solid_group_bytes, 0,
+                "{name} must keep solid grouping off"
+            );
+        }
     }
 }

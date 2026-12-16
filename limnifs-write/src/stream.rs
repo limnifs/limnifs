@@ -270,11 +270,11 @@ impl<'a> StreamWriter<'a> {
             let mut offset: u64 = 0;
             for chunk in &chunks {
                 let drop_id = hash_section(chunk);
-                slices.push(crate::PendingSlice {
+                slices.push(crate::PendingSlice::whole_drop(
                     drop_id,
-                    file_byte_start: offset,
-                    file_byte_end: offset + chunk.len() as u64,
-                });
+                    offset,
+                    offset + chunk.len() as u64,
+                ));
                 offset += chunk.len() as u64;
                 let class = self.codecs.classifier.classify(chunk);
                 let (codec_id, compressed) = crate::compress_chunk_with_tournament(
@@ -480,11 +480,11 @@ impl<'a> StreamWriter<'a> {
                 let mut offset: u64 = 0;
                 for chunk in &chunks {
                     let drop_id = crate::hash_section(chunk);
-                    slices.push(crate::PendingSlice {
+                    slices.push(crate::PendingSlice::whole_drop(
                         drop_id,
-                        file_byte_start: offset,
-                        file_byte_end: offset + chunk.len() as u64,
-                    });
+                        offset,
+                        offset + chunk.len() as u64,
+                    ));
                     offset += chunk.len() as u64;
                     let class = codecs.classifier.classify(chunk);
                     let (codec_id, compressed) = crate::compress_chunk_with_tournament(

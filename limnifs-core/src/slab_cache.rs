@@ -596,7 +596,7 @@ impl CachedSlabStore {
     /// hot path — every call pays one copy.
     #[must_use]
     pub fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
-        match self.decoded_fetch_insert(drop_id)? {
+        match self.decoded(drop_id)? {
             Ok(shared) => Some(Ok(shared.to_vec())),
             Err(e) => Some(Err(e)),
         }
@@ -781,6 +781,8 @@ mod tests {
             .expect("decompress ok");
         assert_eq!(pt1, plaintext);
         assert_eq!(cached.cache_len(), 1, "first call should populate cache");
+        let stats = cached.cache_stats();
+        assert_eq!((stats.misses, stats.hits), (1, 0), "first call is a miss");
 
         // Second call: cache hit, same plaintext.
         let pt2 = cached
@@ -789,5 +791,11 @@ mod tests {
             .expect("decompress ok");
         assert_eq!(pt2, plaintext);
         assert_eq!(cached.cache_len(), 1, "second call should hit, not insert");
+        let stats = cached.cache_stats();
+        assert_eq!(
+            (stats.misses, stats.hits),
+            (1, 1),
+            "second call must hit the cache, not decode again"
+        );
     }
 }
