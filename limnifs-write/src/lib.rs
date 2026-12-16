@@ -583,6 +583,9 @@ pub fn commit_vault_snapshot_with_progress(
     config: &WriteConfig,
     on_progress: &mut dyn FnMut(WriteProgress) -> bool,
 ) -> Result<VaultSnapshot, WriteError> {
+    // Merge any other host's committed entries into the registry
+    // before dedup consults it (cheap: two size stats when unchanged).
+    vault.refresh().map_err(io_core)?;
     let anchor = vault.dir().join(limnifs_core::vault::VAULT_INDEX_FILE);
     // Temporarily move VaultIndex into an Arc (zero copy — never
     // clones the drop HashMap) so parallel workers can query it.
@@ -607,8 +610,10 @@ pub fn commit_vault_snapshot_with_progress(
     let hints = limnifs_core::verify::slab_hints_from_manifest(&artifact.bytes)
         .ok()
         .flatten();
-    let mut new_slabs = 0usize;
-    let mut new_drops = 0usize;
+    // Slab bytes go to disk outside any lock (content-addressed,
+    // idempotent); only the index registration is serialized through
+    // the vault's CAS oplog entry (#370).
+    let mut registrations = Vec::with_capacity(artifact.slabs.len());
     for slab in &artifact.slabs {
         let fname = slab.locator.rsplit(['/', ':']).next().unwrap_or("slab.bin");
         let slab_path = vault.dir().join(fname);
@@ -616,15 +621,14 @@ pub fn commit_vault_snapshot_with_progress(
             std::fs::write(&slab_path, &slab.bytes)?;
         }
         let storage_class = hints.as_ref().and_then(|h| h.storage_class(&slab.id));
-        let record = limnifs_core::vault::VaultSlabRecord {
-            locators: vec![slab.locator.clone()],
-            storage_class,
-        };
-        let before = vault.index.slab_count();
-        new_drops += vault.register_slab(slab.id, record, &slab.drop_ids)?;
-        if vault.index.slab_count() > before {
-            new_slabs += 1;
-        }
+        registrations.push(limnifs_core::vault::SnapshotSlabRegistration {
+            slab_id: slab.id,
+            record: limnifs_core::vault::VaultSlabRecord {
+                locators: vec![slab.locator.clone()],
+                storage_class,
+            },
+            drop_ids: slab.drop_ids.clone(),
+        });
     }
     if let Some(ref sidecar) = artifact.metadata_sidecar {
         let fname = sidecar
@@ -638,15 +642,22 @@ pub fn commit_vault_snapshot_with_progress(
         }
     }
 
-    let vault_ref = vault.index.vault_ref();
+    let artifact_bytes = &artifact.bytes;
+    let commit = vault
+        .commit_snapshot_with_retry(&registrations, &mut |vault_ref| {
+            let (_, root) = limnifs_core::vault::rewrite_as_thin(artifact_bytes, vault_ref)?;
+            Ok(*root.as_bytes())
+        })
+        .map_err(io_core)?;
+    let vault_ref = commit.vault_ref;
     let (thin_manifest, merkle_root) =
         limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &vault_ref).map_err(io_core)?;
     Ok(VaultSnapshot {
         thin_manifest,
         merkle_root,
         vault_ref,
-        new_slabs,
-        new_drops,
+        new_slabs: commit.new_slabs,
+        new_drops: commit.new_drops,
     })
 }
 
