@@ -3183,6 +3183,13 @@ impl WriteContext {
         }
 
         Self::trace_phase("metadata_encode", t);
+        if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
+            eprintln!(
+                "[assemble] metadata_blob: {} bytes, codec 0x{:02x}",
+                metadata_blob.len(),
+                self.metadata_codec
+            );
+        }
         // Compress the metadata blob at the profile's declared
         // `metadata_quality`. Metadata is highly compressible
         // (sequential inode numbers, repeated modes, natural-language
