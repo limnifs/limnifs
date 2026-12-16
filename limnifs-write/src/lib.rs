@@ -1017,6 +1017,7 @@ fn write_directory_body(
                     &tunables,
                     use_categorizers,
                     skip_chunking,
+                    false,
                     &tournament_spec,
                     base_drop_index,
                     inline_threshold,
@@ -1233,6 +1234,7 @@ fn write_directory_streaming(
                             &tunables,
                             use_categorizers,
                             skip_chunking,
+                            config.solid_group_bytes > 0,
                             &tournament_spec,
                             base_drop_index.as_deref(),
                             inline_threshold,
@@ -1412,6 +1414,12 @@ pub(crate) fn seekable_or_monolithic(
 /// 8 KiB-ish frame instead of the whole drop.
 pub(crate) const SEEKABLE_CHUNK_EMISSION_THRESHOLD: usize =
     limnifs_core::seekable::SEEKABLE_FRAME_SIZE;
+
+/// Internal-only writer marker (#355): chunk drop whose compression is
+/// deferred to the solid-window grouping pass. Never emitted on the
+/// wire — [`WriteContext::apply_solid_groups`] replaces every marked
+/// drop with its group drop (or a standalone fallback).
+const CODEC_DEFERRED_SOLID: u8 = 0xFD;
 
 /// num-xform compression for a categorizer-claimed FITS file: the
 /// categorizer's params (16-byte `FitsParams` encoding) supply
@@ -1760,6 +1768,7 @@ fn process_file(
     tunables: &limnifs_core::codec::CodecTunables,
     use_categorizers: bool,
     skip_chunking: bool,
+    defer_solid: bool,
     tournament: &TournamentSpec,
     base_drop_index: Option<&dyn BaseDropSet>,
     inline_threshold: usize,
@@ -2006,6 +2015,37 @@ fn process_file(
                 }
             }
             let class = classifier.classify(chunk);
+            // #355: when solid-window grouping will fold this drop into
+            // a 16 MiB group, skip the per-chunk tournament here — the
+            // group pass compresses the same plaintext once instead of
+            // compress → decompress → recompress. The predicate mirrors
+            // `apply_solid_groups` so grouped membership is unchanged
+            // for compressible text/binary chunks.
+            if defer_solid
+                && !chunk.is_empty()
+                && chunk.len() >= tournament.min_size
+                && !(class == classifier::Class::Binary && tournament.skip_for_binary)
+                && !(seekable_drops && chunk.len() > SEEKABLE_CHUNK_EMISSION_THRESHOLD)
+                && matches!(
+                    class,
+                    classifier::Class::Text
+                        | classifier::Class::Code
+                        | classifier::Class::Sparse
+                        | classifier::Class::Binary
+                )
+                && matches!(
+                    classifier.classify_solid(chunk),
+                    classifier::Class::Text | classifier::Class::Binary
+                )
+            {
+                return (
+                    *drop_id,
+                    chunk.to_vec(),
+                    Vec::new().into(),
+                    CODEC_DEFERRED_SOLID,
+                    0,
+                );
+            }
             // Cache fast-path: identical chunk already compressed on
             // this worker → reuse bytes, skip tournament entirely.
             let cached = COMPRESS_CACHE.with(|c| {
@@ -2812,14 +2852,16 @@ impl WriteContext {
         for (drop_id, plaintext, compressed, codec, flags) in result.drops {
             if self.drop_index.insert(drop_id) {
                 dup += 1;
+                let deferred_solid = codec == CODEC_DEFERRED_SOLID;
                 // When dictionary training is enabled, classify the
                 // plaintext and retain it for per-class dictionary
                 // training. Text-like classes share a "text" dict;
                 // Binary gets its own. Compressed/media/incompressible
                 // don't use ZSTD so we skip them entirely.
-                let retain_plaintext =
+                let retain_dict_samples =
                     self.collect_dict_samples && codec == limnifs_core::codec::CODEC_ZSTD;
-                if retain_plaintext {
+                let retain_plaintext = deferred_solid || retain_dict_samples;
+                if retain_dict_samples {
                     let total: usize = self.dict_samples_by_class.values().map(Vec::len).sum();
                     if total < Self::MAX_DICT_SAMPLES {
                         let class = self.classifier.classify(&plaintext);
@@ -3090,6 +3132,14 @@ impl WriteContext {
     /// `drop_byte_start` / `drop_byte_len`. Decode unit becomes one
     /// group. Drops that do not decode, carry the seekable flag, or
     /// carry a dictionary id stay standalone.
+    ///
+    /// #355: chunk drops destined for a group arrive marked
+    /// `CODEC_DEFERRED_SOLID` with their plaintext retained — the
+    /// pipeline skipped per-chunk compression so the tournament runs
+    /// once per group instead of compress → decompress → recompress.
+    /// Group compression runs in parallel batches; results are
+    /// re-sequenced by group order so the output is byte-identical to
+    /// a sequential pass.
     fn apply_solid_groups(
         &mut self,
         group_bytes: usize,
@@ -3099,33 +3149,116 @@ impl WriteContext {
         tunables: &limnifs_core::codec::CodecTunables,
         tournament: &TournamentSpec,
     ) {
+        use rayon::prelude::*;
         use std::collections::HashMap;
 
-        let mut mapping: HashMap<[u8; 32], ([u8; 32], u32, u32)> = HashMap::new();
+        struct SolidGroup {
+            first_idx: usize,
+            buf: Vec<u8>,
+            members: Vec<([u8; 32], u32, u32)>,
+        }
+
+        type GroupMap = HashMap<[u8; 32], ([u8; 32], u32, u32)>;
+        let mut mapping: GroupMap = HashMap::new();
         let mut group_at: HashMap<usize, PendingDrop> = HashMap::new();
+        let batch_limit = rayon::current_num_threads().clamp(2, 32);
+        let trace_solid = std::env::var_os("LIMNIFS_TRACE_SOLID").is_some();
+
+        let flush_batch = |batch: &mut Vec<SolidGroup>,
+                           group_at: &mut HashMap<usize, PendingDrop>,
+                           mapping: &mut GroupMap| {
+            if batch.is_empty() {
+                return;
+            }
+            let taken = std::mem::take(batch);
+            let results: Vec<(SolidGroup, classifier::Class, u8, std::sync::Arc<[u8]>)> = taken
+                .into_par_iter()
+                .map(|group| {
+                    let class = classifier.classify_solid(&group.buf);
+                    // Drive the tournament unconditionally (Class::Text):
+                    // the group's members are already known-compressible
+                    // drops, so a class-based STORE short-circuit would
+                    // discard the group.
+                    let (codec_id, compressed) = compress_chunk_with_tournament(
+                        &group.buf,
+                        classifier::Class::Text,
+                        text_codec,
+                        binary_codec,
+                        tunables,
+                        tournament,
+                    );
+                    (group, class, codec_id, compressed)
+                })
+                .collect();
+            for (group, class, codec_id, compressed) in results {
+                let group_id = hash_section(&group.buf);
+                let plaintext_len = u32::try_from(group.buf.len()).expect("solid group fits u32");
+                if trace_solid {
+                    eprintln!(
+                        "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
+                        group.buf.len(),
+                        group.members.len(),
+                        class,
+                        limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
+                        compressed.len()
+                    );
+                }
+                group_at.insert(
+                    group.first_idx,
+                    PendingDrop {
+                        id: group_id,
+                        plaintext_len,
+                        compressed,
+                        codec: codec_id,
+                        dict_id: limnifs_core::drop_record::NO_DICT,
+                        plaintext: None,
+                        flags: 0,
+                        aead: 0,
+                    },
+                );
+                for (id, off, len) in group.members {
+                    mapping.insert(id, (group_id, off, len));
+                }
+            }
+        };
+
+        let mut groups: Vec<SolidGroup> = Vec::with_capacity(batch_limit);
         let mut buf: Vec<u8> = Vec::new();
         let mut members: Vec<([u8; 32], u32, u32)> = Vec::new();
         let mut first_idx = 0usize;
 
         for i in 0..self.drops.len() {
-            let drop = &self.drops[i];
-            // Only generic-codec drops participate in groups: drops
-            // claimed by a categorizer (num-xform, FLAC, …) keep
-            // their specialist representation, and STORE drops stay
-            // standalone so grouping never spends codec time on
-            // incompressible data.
-            if drop.flags != 0
-                || drop.dict_id != limnifs_core::drop_record::NO_DICT
-                || drop.plaintext_len == 0
-                || drop.codec == limnifs_core::codec::CODEC_STORE
-                || !tournament.codec_ids.contains(&drop.codec)
-            {
-                continue;
-            }
-            let Ok(plain) =
-                limnifs_core::codec::decompress(drop.codec, &drop.compressed, drop.plaintext_len)
-            else {
-                continue;
+            let (deferred, drop_id, codec, plaintext_len) = {
+                let drop = &self.drops[i];
+                let deferred = drop.codec == CODEC_DEFERRED_SOLID;
+                // Only generic-codec drops participate in groups: drops
+                // claimed by a categorizer (num-xform, FLAC, …) keep
+                // their specialist representation, and STORE drops stay
+                // standalone so grouping never spends codec time on
+                // incompressible data.
+                if drop.flags != 0
+                    || drop.dict_id != limnifs_core::drop_record::NO_DICT
+                    || drop.plaintext_len == 0
+                    || (!deferred
+                        && (drop.codec == limnifs_core::codec::CODEC_STORE
+                            || !tournament.codec_ids.contains(&drop.codec)))
+                {
+                    continue;
+                }
+                (deferred, drop.id, drop.codec, drop.plaintext_len)
+            };
+            let plain: Vec<u8> = if deferred {
+                match self.drops[i].plaintext.take() {
+                    Some(p) => p,
+                    None => continue,
+                }
+            } else {
+                let compressed = self.drops[i].compressed.clone();
+                let Ok(plain) = limnifs_core::codec::decompress(codec, &compressed, plaintext_len)
+                else {
+                    continue;
+                };
+                plain
             };
             // A generic-codec drop can still carry content the
             // classifier reads as non-text/binary (e.g. PCM audio:
@@ -3136,6 +3269,9 @@ impl WriteContext {
                 classifier.classify_solid(&plain),
                 classifier::Class::Text | classifier::Class::Binary
             ) {
+                if deferred {
+                    self.drops[i].plaintext = Some(plain);
+                }
                 continue;
             }
             if buf.is_empty() {
@@ -3144,36 +3280,26 @@ impl WriteContext {
             let offset = u32::try_from(buf.len()).expect("solid group offset fits u32");
             let len = u32::try_from(plain.len()).expect("drop length fits u32");
             buf.extend_from_slice(&plain);
-            members.push((drop.id, offset, len));
+            members.push((drop_id, offset, len));
             if buf.len() >= group_bytes {
-                Self::flush_solid_group(
-                    &mut buf,
-                    &mut members,
+                groups.push(SolidGroup {
                     first_idx,
-                    classifier,
-                    text_codec,
-                    binary_codec,
-                    tunables,
-                    tournament,
-                    &mut group_at,
-                    &mut mapping,
-                );
+                    buf: std::mem::take(&mut buf),
+                    members: std::mem::take(&mut members),
+                });
+                if groups.len() >= batch_limit {
+                    flush_batch(&mut groups, &mut group_at, &mut mapping);
+                }
             }
         }
         if !buf.is_empty() {
-            Self::flush_solid_group(
-                &mut buf,
-                &mut members,
+            groups.push(SolidGroup {
                 first_idx,
-                classifier,
-                text_codec,
-                binary_codec,
-                tunables,
-                tournament,
-                &mut group_at,
-                &mut mapping,
-            );
+                buf,
+                members,
+            });
         }
+        flush_batch(&mut groups, &mut group_at, &mut mapping);
 
         // Rebuild the drop list: grouped members collapse into their group.
         let old_drops = std::mem::take(&mut self.drops);
@@ -3190,6 +3316,28 @@ impl WriteContext {
         self.drops = new_drops;
         self.drop_index = self.drops.iter().map(|d| d.id).collect();
 
+        // Defensive fallback: a deferred drop that could not join a
+        // group (should be impossible — process_file only defers drops
+        // passing the same predicate) is compressed standalone here so
+        // the internal marker can never reach the wire.
+        for drop in &mut self.drops {
+            if drop.codec == CODEC_DEFERRED_SOLID {
+                let plain = drop.plaintext.take().unwrap_or_default();
+                let class = classifier.classify(&plain);
+                let (codec_id, compressed) = compress_chunk_with_tournament(
+                    &plain,
+                    class,
+                    text_codec,
+                    binary_codec,
+                    tunables,
+                    tournament,
+                );
+                drop.codec = codec_id;
+                drop.compressed = compressed;
+                drop.plaintext_len = u32::try_from(plain.len()).unwrap_or(u32::MAX);
+            }
+        }
+
         // Point every slice at its sub-range of the group drop.
         for inode in &mut self.inodes {
             if let PendingContent::DropBacked { slices, .. } = &mut inode.content {
@@ -3202,65 +3350,6 @@ impl WriteContext {
                 }
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn flush_solid_group(
-        buf: &mut Vec<u8>,
-        members: &mut Vec<([u8; 32], u32, u32)>,
-        first_idx: usize,
-        classifier: classifier::Classifier,
-        text_codec: u8,
-        binary_codec: u8,
-        tunables: &limnifs_core::codec::CodecTunables,
-        tournament: &TournamentSpec,
-        group_at: &mut std::collections::HashMap<usize, PendingDrop>,
-        mapping: &mut std::collections::HashMap<[u8; 32], ([u8; 32], u32, u32)>,
-    ) {
-        if buf.is_empty() {
-            return;
-        }
-        let group_id = hash_section(buf);
-        let class = classifier.classify_solid(buf);
-        // Drive the tournament unconditionally (Class::Text): the
-        // group's members are already known-compressible drops, so a
-        // class-based STORE short-circuit would discard the group.
-        let (codec_id, compressed) = compress_chunk_with_tournament(
-            buf,
-            classifier::Class::Text,
-            text_codec,
-            binary_codec,
-            tunables,
-            tournament,
-        );
-        let plaintext_len = u32::try_from(buf.len()).expect("solid group fits u32");
-        if std::env::var_os("LIMNIFS_TRACE_SOLID").is_some() {
-            eprintln!(
-                "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
-                buf.len(),
-                members.len(),
-                class,
-                limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
-                compressed.len()
-            );
-        }
-        group_at.insert(
-            first_idx,
-            PendingDrop {
-                id: group_id,
-                plaintext_len,
-                compressed,
-                codec: codec_id,
-                dict_id: limnifs_core::drop_record::NO_DICT,
-                plaintext: None,
-                flags: 0,
-                aead: 0,
-            },
-        );
-        for (id, off, len) in members.drain(..) {
-            mapping.insert(id, (group_id, off, len));
-        }
-        buf.clear();
     }
 
     /// After the parallel compress phase: train one ZSTD dictionary
@@ -3462,7 +3551,12 @@ impl WriteContext {
     /// sample sets are write-time state only.
     fn release_dictionary_samples(ctx: &mut Self) {
         for d in &mut ctx.drops {
-            d.plaintext = None;
+            // Solid-group-deferred drops keep their plaintext: the
+            // grouping pass (#355) consumes it instead of decompressing
+            // a per-chunk stream.
+            if d.codec != CODEC_DEFERRED_SOLID {
+                d.plaintext = None;
+            }
         }
         ctx.dict_samples_by_class.clear();
     }

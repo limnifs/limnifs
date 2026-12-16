@@ -114,7 +114,7 @@ their metadata and can already pass fixed values.
 | Profile | Optimizes | Notes |
 |---|---|---|
 | `balanced` (default) | all-round | The v0.1 defaults |
-| `max-ratio` | smallest output | `{zstd-19, xz}` tournament, xz preset 4, all categorizers, 16 MiB solid-window groups (`solid_group_bytes`; decode unit becomes one group), no seekable containers |
+| `max-ratio` | smallest output | `{zstd-19, xz}` tournament, xz preset 4, all categorizers, 16 MiB solid-window groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group), metadata blob xz preset 1, no seekable containers |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |
 | `competitive` | benchmark posture | Tournament-first |
 | `max-read` / `max-write` | read / write path | Read: seekable everywhere |
