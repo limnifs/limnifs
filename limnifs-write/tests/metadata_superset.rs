@@ -169,10 +169,17 @@ fn linux_posix_acl_and_capability_fixture_is_captured() {
 
     let mut acl = Vec::new();
     acl.extend_from_slice(&2u32.to_le_bytes());
-    for (tag, perm) in [(0x01u16, 0x07u16), (0x04, 0x07), (0x20, 0x00)] {
+    // Extended ACL: USER_OBJ / named USER / GROUP_OBJ / MASK / OTHER.
+    for (tag, perm, id) in [
+        (0x01u16, 0x06u16, u32::MAX),
+        (0x02, 0x04, 12345),
+        (0x04, 0x04, u32::MAX),
+        (0x10, 0x04, u32::MAX),
+        (0x20, 0x00, u32::MAX),
+    ] {
         acl.extend_from_slice(&tag.to_le_bytes());
         acl.extend_from_slice(&perm.to_le_bytes());
-        acl.extend_from_slice(&u32::MAX.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
     }
     let cname = CString::new("system.posix_acl_access").expect("name");
     #[allow(unsafe_code)]
