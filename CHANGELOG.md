@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.68] — 2026-12-16
+
+The long-range-ratio release: solid-window group drops in `max-ratio`
+and the read-path fixes they exposed.
+
+### Added
+
+- **Solid-window group drops** (#352, PR #368) — `WriteConfig::solid_group_bytes`
+  concatenates eligible chunk drops into shared-window groups (16 MiB in the
+  `max-ratio` profile), compresses each group as one tournament stream, and
+  rewrites slice maps to sub-ranges of the group drop (`drop_byte_start` /
+  `drop_byte_len`). Scorecard accounting: php `max-ratio` 11.94% → **9.45%**
+  (+2.49 pp), linux 16.62% → **11.42%** (+5.20 pp) — gap to tar+xz-6 narrows
+  to 0.65 / 1.07 pp. gpt2 (STORE-heavy), fits-synthetic (num-xform) and
+  wav-synthetic (claimed sine drop) unchanged. Decode unit becomes the group
+  drop; create ~1.4–2× slower (archive tier).
+
+### Fixed
+
+- **`CachedSlabStore::plaintext_for` bypassed the cache** — it called the
+  known-miss path directly, re-decoding every call instead of hitting the
+  cache. Repeat reads of a drop are cache hits again.
+- **`limni extract` range-reads slices** — `live_tree::decode_slice` now uses
+  `decoded_range_into`, and `OwnedSlabChain`/`ChainedSlabSource` forward it to
+  their cached source instead of falling back to whole-drop decode + copy.
+  On the 16 MiB-group images extract is php 4.2 s (33 MB/s) and linux 36.8 s
+  (byte-identical to source), instead of the per-slice re-decode that took
+  >30 min; baseline max-ratio extracts benefit from the cache hit too.
+
 ## [0.3.67] — 2026-12-16
 
 The export-and-vault release: a pure-Rust EROFS writer, LMSK v2
