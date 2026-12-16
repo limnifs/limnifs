@@ -235,6 +235,9 @@ pub enum WriteError {
         source: &'static str,
         value: String,
     },
+    /// The progress callback returned `false`; the write stopped
+    /// before producing any output (`WriteProgress`).
+    Cancelled,
 }
 
 impl std::fmt::Display for WriteError {
@@ -253,6 +256,7 @@ impl std::fmt::Display for WriteError {
                 "invalid {source}={value}: expected a non-negative integer of \
                  seconds that fits in u64 nanoseconds (at most 18_446_744_073)"
             ),
+            Self::Cancelled => write!(f, "write cancelled by progress callback"),
         }
     }
 }
@@ -415,7 +419,7 @@ pub fn write_layer(
     // Rest is identical to write_directory_with_config.
     let root_inode_number = ctx.walk(root)?;
     ctx.root_inode_number = root_inode_number;
-    write_directory_body(&mut ctx, config)?;
+    write_directory_body(&mut ctx, config, None)?;
     Ok(ctx.assemble())
 }
 
@@ -470,6 +474,20 @@ pub struct VaultSnapshot {
     pub new_drops: usize,
 }
 
+/// Progress snapshot reported to a
+/// [`commit_vault_snapshot_with_progress`] callback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteProgress {
+    /// Files whose compression work has completed.
+    pub files_done: u64,
+    /// Files the snapshot compresses in this pass.
+    pub files_total: u64,
+    /// Source bytes covered by the completed files.
+    pub bytes_done: u64,
+    /// Source bytes across all files compressed in this pass.
+    pub bytes_total: u64,
+}
+
 /// Write a directory against a [`limnifs_core::drop_registry::DropRegistry`]:
 /// drops already resident in `registry` are skipped (never compressed
 /// or packed into new slabs). When `config.carry_forward` is true and
@@ -489,6 +507,16 @@ pub fn write_against_registry(
     registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry>,
     prev_manifest: Option<(&[u8], &Path)>,
     config: &WriteConfig,
+) -> Result<WriteArtifact, WriteError> {
+    write_against_registry_impl(root, registry, prev_manifest, config, None)
+}
+
+fn write_against_registry_impl(
+    root: &Path,
+    registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry>,
+    prev_manifest: Option<(&[u8], &Path)>,
+    config: &WriteConfig,
+    on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
 ) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
@@ -513,7 +541,7 @@ pub fn write_against_registry(
 
     let root_inode_number = ctx.walk(root)?;
     ctx.root_inode_number = root_inode_number;
-    write_directory_body(&mut ctx, config)?;
+    write_directory_body(&mut ctx, config, on_progress)?;
     Ok(ctx.assemble())
 }
 
@@ -532,6 +560,29 @@ pub fn commit_vault_snapshot(
     prev_manifest: Option<&[u8]>,
     config: &WriteConfig,
 ) -> Result<VaultSnapshot, WriteError> {
+    let mut noop = |_: WriteProgress| true;
+    commit_vault_snapshot_with_progress(vault, root, prev_manifest, config, &mut noop)
+}
+
+/// [`commit_vault_snapshot`] with progress reporting and cancellation
+/// (#363). `on_progress` receives a [`WriteProgress`] snapshot at
+/// least ~once per second while files are compressed and returns
+/// `true` to continue or `false` to cancel. A cancelled write returns
+/// [`WriteError::Cancelled`] and leaves the vault untouched (no new
+/// slab written, index intact; previously committed snapshots remain
+/// restorable).
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem, WAL, format, or
+/// cancellation errors.
+pub fn commit_vault_snapshot_with_progress(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+    on_progress: &mut dyn FnMut(WriteProgress) -> bool,
+) -> Result<VaultSnapshot, WriteError> {
     let anchor = vault.dir().join(limnifs_core::vault::VAULT_INDEX_FILE);
     // Temporarily move VaultIndex into an Arc (zero copy — never
     // clones the drop HashMap) so parallel workers can query it.
@@ -539,11 +590,12 @@ pub fn commit_vault_snapshot(
     let shared: std::sync::Arc<limnifs_core::vault::VaultIndex> = std::sync::Arc::new(owned);
     let registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry> =
         std::sync::Arc::clone(&shared) as _;
-    let write_res = write_against_registry(
+    let write_res = write_against_registry_impl(
         root,
         registry,
         prev_manifest.map(|b| (b, anchor.as_path())),
         config,
+        Some(on_progress),
     );
     // Restore VaultIndex before propagating any error so the caller's
     // VaultStore is never left empty.
@@ -834,7 +886,11 @@ fn io_core(e: limnifs_core::CoreError) -> WriteError {
 /// Walks `ctx.pending_files` through `process_file` in parallel and
 /// merges the results back. Caller is responsible for `walk()` and
 /// `assemble()`.
-fn write_directory_body(ctx: &mut WriteContext, config: &WriteConfig) -> Result<(), WriteError> {
+fn write_directory_body(
+    ctx: &mut WriteContext,
+    config: &WriteConfig,
+    mut on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
+) -> Result<(), WriteError> {
     use rayon::prelude::*;
 
     ctx.metadata_codec = config
@@ -879,34 +935,76 @@ fn write_directory_body(ctx: &mut WriteContext, config: &WriteConfig) -> Result<
     let max_drop_size = config.defaults.max_drop_size as usize;
     let seekable_drops = config.defaults.seekable_drops;
     let seekable_drops = config.defaults.seekable_drops;
-    let results: Vec<ChunkedFileResult> = pending
-        .par_iter()
-        .map(|pf| {
-            process_file(
-                pf,
-                &chunker,
-                classifier,
-                text_codec,
-                binary_codec,
-                &tunables,
-                use_categorizers,
-                skip_chunking,
-                &tournament_spec,
-                base_drop_index,
-                inline_threshold,
-                max_drop_size,
-                seekable_drops,
-                config.categorizers.as_slice(),
-                &|name| {
-                    config
-                        .codec_registry()
-                        .ok()
-                        .and_then(|r| r.lookup_by_name(name))
-                },
-                carry_index.as_deref(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    // Process files in parallel batches so the progress callback can
+    // run on this thread between batches and cancel cleanly (#363).
+    const PROGRESS_BATCH: usize = 64;
+    const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+    let total_files = pending.len() as u64;
+    let total_bytes: u64 = pending.iter().map(|pf| pf.file_len).sum();
+    let mut files_done = 0u64;
+    let mut bytes_done = 0u64;
+    let mut last_report = std::time::Instant::now();
+    if let Some(cb) = on_progress.as_mut() {
+        if !(**cb)(WriteProgress {
+            files_done: 0,
+            files_total: total_files,
+            bytes_done: 0,
+            bytes_total: total_bytes,
+        }) {
+            return Err(WriteError::Cancelled);
+        }
+        last_report = std::time::Instant::now();
+    }
+    let mut results: Vec<ChunkedFileResult> = Vec::with_capacity(pending.len());
+    for batch in pending.chunks(PROGRESS_BATCH) {
+        let mapped: Vec<ChunkedFileResult> = batch
+            .par_iter()
+            .map(|pf| {
+                process_file(
+                    pf,
+                    &chunker,
+                    classifier,
+                    text_codec,
+                    binary_codec,
+                    &tunables,
+                    use_categorizers,
+                    skip_chunking,
+                    &tournament_spec,
+                    base_drop_index,
+                    inline_threshold,
+                    max_drop_size,
+                    seekable_drops,
+                    config.categorizers.as_slice(),
+                    &|name| {
+                        config
+                            .codec_registry()
+                            .ok()
+                            .and_then(|r| r.lookup_by_name(name))
+                    },
+                    carry_index.as_deref(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (pf, result) in batch.iter().zip(mapped) {
+            results.push(result);
+            files_done += 1;
+            bytes_done += pf.file_len;
+        }
+        if let Some(cb) = on_progress.as_mut() {
+            let now = std::time::Instant::now();
+            if files_done == total_files || now.duration_since(last_report) >= PROGRESS_INTERVAL {
+                last_report = now;
+                if !(**cb)(WriteProgress {
+                    files_done,
+                    files_total: total_files,
+                    bytes_done,
+                    bytes_total: total_bytes,
+                }) {
+                    return Err(WriteError::Cancelled);
+                }
+            }
+        }
+    }
 
     for (pf, result) in pending.iter().zip(results) {
         ctx.merge_chunked_file(pf, result);

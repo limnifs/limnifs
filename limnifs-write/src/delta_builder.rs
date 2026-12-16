@@ -76,6 +76,10 @@ impl From<crate::WriteError> for DeltaError {
             crate::WriteError::InvalidSourceDateEpoch { .. } => {
                 Self::Io(std::io::Error::other(e.to_string()))
             }
+            crate::WriteError::Cancelled => Self::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                e.to_string(),
+            )),
         }
     }
 }
