@@ -337,3 +337,44 @@ create timings are inflated — ratios are exact.
 - **Trade.** `max-ratio` create is ~1.4–2× slower (single regroup pass)
   and a random file read decodes the covering 16 MiB group (archive
   tier). The ≥10 MB/s create floor (#355) remains open.
+
+## Re-measurement — 2026-12-16 (post-#355 archive create budget)
+
+`max-ratio` solid-group budget (#355): chunk drops destined for a solid
+group skip the per-chunk tournament and are compressed once at group
+time (deferred marker `CODEC_DEFERRED_SOLID`, plaintext retained);
+group compression runs in parallel batches (re-sequenced by group
+order, byte-identical output); the metadata blob moves from xz preset
+9 to preset 1. Harness command:
+`limnifs-bench run --datasets php,linux --iterations 1 --profile max-ratio`
+(host load average ~40 during the run).
+
+### Rows that moved
+
+| Measure | Post-#352 | Post-#355 | Note |
+|---|---:|---:|---|
+| php, `max-ratio` create | 40.2–44.3 s (~3.2–3.5 MB/s) | **7.085 s (19.77 MB/s)** | floor 10 MB/s met; pipeline 17.6 s → 0.5–1.3 s, groups parallel |
+| php, `max-ratio` ratio | 9.45% | **9.834%** | +0.38 pp (metadata xz-1; within 1 pp budget) |
+| linux, `max-ratio` create | ~650 s (~2.0 MB/s) | **115.068 s (11.55 MB/s)** | floor 10 MB/s met |
+| linux, `max-ratio` ratio | 11.42% | **11.622%** | +0.20 pp (within 1 pp budget) |
+| php / linux `max-ratio` extract | 4.2 s / 35.4 s | 2.605 s / 16.327 s | representation unchanged (53.8 / 81.4 MB/s; verify byte-exact) |
+
+### Findings
+
+- **Double compression removed.** The pipeline used to run the
+  `{zstd-19, xz}` tournament on every 128 KiB chunk, then decompress it
+  in the solid-group pass and run the tournament again on the 16 MiB
+  group. Deferring solid-eligible chunks skips the first pass entirely
+  (php pipeline user+sys 133 s → 31 s).
+- **Group compression parallelized.** The 8 php groups (6 xz, 2 zstd)
+  compress in one rayon batch; linux runs 80+ groups in batches of
+  `current_num_threads` (bounded memory), re-sequenced in group order so
+  images stay byte-deterministic.
+- **Metadata blob cost.** xz preset 1 on the 20 MB php metadata blob:
+  0.87 s, 3,050,352 B (14.94%) vs 5.6–7.6 s at presets 6/9 (12.18%,
+  2,486,140 B). It accounts for nearly the whole ratio delta (+0.38 pp
+  on php; ~+0.2 pp on linux); presets 2/3 are slower (7.8–8.0 s) than
+  6/9 in omnizip's tuner, and zstd-19 is 7.8 s at 12.79%.
+- **Acceptance (#355): met.** `max-ratio` ≥ 10 MB/s on php and linux
+  with ≤ 1 pp ratio cost, all determinism tests green. Peak RSS grows
+  (php 3.2 GB, linux 5.4 GB) from retained plaintext until grouping.
