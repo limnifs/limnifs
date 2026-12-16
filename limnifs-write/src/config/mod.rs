@@ -133,6 +133,14 @@ pub struct WriteConfig {
     /// `max-write` profile where speed >> ratio.
     #[serde(default)]
     pub skip_chunking: bool,
+    /// Solid-window grouping (#352 spike): when > 0, eligible chunk
+    /// drops are re-packed into shared-window groups of roughly this
+    /// many plaintext bytes (concatenated, compressed as one solid
+    /// stream, slice maps referencing sub-ranges via
+    /// `drop_byte_start`/`drop_byte_len`). 0 = off. Decode unit
+    /// becomes one group; archive tiers only.
+    #[serde(default)]
+    pub solid_group_bytes: u32,
     /// Stat-tuple carry-forward (#317): when true and a base is
     /// present, regular files whose `(size, mtime, ctime)` match the
     /// base snapshot are referenced without being read — an hourly
@@ -581,6 +589,7 @@ impl WriteConfig {
             write_codec: default_write_codec(),
             turnover_threshold: 0,
             skip_chunking: false,
+            solid_group_bytes: 0,
             carry_forward: false,
             slab_hints: None,
             capture_extended_metadata: false,

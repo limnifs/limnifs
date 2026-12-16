@@ -370,10 +370,8 @@ fn encode_inode(out: &mut Vec<u8>, inode: &Inode) {
                 out.extend_from_slice(&slice.file_byte_start.to_le_bytes());
                 out.extend_from_slice(&slice.file_byte_end.to_le_bytes());
                 out.extend_from_slice(slice.drop_id.as_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes());
-                let drop_byte_len = u32::try_from(slice.file_byte_end - slice.file_byte_start)
-                    .expect("slice range fits u32");
-                out.extend_from_slice(&drop_byte_len.to_le_bytes());
+                out.extend_from_slice(&slice.drop_byte_start.to_le_bytes());
+                out.extend_from_slice(&slice.drop_byte_len.to_le_bytes());
             }
         }
         ContentHandle::Directory(hash) => {

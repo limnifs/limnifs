@@ -460,11 +460,15 @@ pub fn read_window_into(
                     continue;
                 }
                 // Zero-copy: write directly into the remaining
-                // slice of the caller's buffer.
+                // slice of the caller's buffer. The range within the
+                // drop starts at `drop_byte_start` (nonzero for
+                // shared solid-window group drops).
+                let drop_offset =
+                    u64::from(slice.drop_byte_start) + (from_abs - slice.file_byte_start);
                 let n = store
                     .decoded_range_into(
                         slice.drop_id.as_bytes(),
-                        from_abs - slice.file_byte_start,
+                        drop_offset,
                         &mut buf[filled..filled + want],
                     )
                     .transpose()?
@@ -527,8 +531,18 @@ pub fn extract_file(
                                 })
                         })
                         .collect::<Result<_, CoreError>>()?;
-                    for bytes in decoded {
-                        writer.write_all(&bytes).map_err(io_err)?;
+                    for (slice, bytes) in batch.iter().zip(decoded) {
+                        let start = usize::try_from(slice.drop_byte_start)
+                            .map_err(|_| io_err(std::io::Error::other("slice offset overflow")))?;
+                        let end = start
+                            .checked_add(usize::try_from(slice.drop_byte_len).map_err(|_| {
+                                io_err(std::io::Error::other("slice length overflow"))
+                            })?)
+                            .filter(|&e| e <= bytes.len())
+                            .ok_or_else(|| {
+                                io_err(std::io::Error::other("slice range exceeds drop plaintext"))
+                            })?;
+                        writer.write_all(&bytes[start..end]).map_err(io_err)?;
                     }
                 }
                 Ok(())

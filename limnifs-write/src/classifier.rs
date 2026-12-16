@@ -146,6 +146,43 @@ impl Classifier {
         }
         Class::Binary
     }
+
+    /// Classify a concatenated solid-window group (#352) from
+    /// evenly-spaced samples instead of only the leading bytes. A
+    /// group opens with whichever chunk happened to come first, so a
+    /// single leading window can mislabel a whole group whose first
+    /// member is a compressed/blob chunk. Returns `Text`/`Binary`
+    /// (which allow the codec tournament) when any sample is
+    /// compressible, and an incompressible class only when every
+    /// sample is.
+    #[must_use]
+    pub fn classify_solid(&self, data: &[u8]) -> Class {
+        if data.is_empty() {
+            return Class::Sparse;
+        }
+        if data.len() <= CLASSIFIER_SAMPLE_SIZE {
+            return self.classify(data);
+        }
+        const SAMPLES: usize = 8;
+        let span = data.len() - CLASSIFIER_SAMPLE_SIZE;
+        let mut saw_text = false;
+        let mut saw_binary = false;
+        for i in 0..SAMPLES {
+            let start = i * span / (SAMPLES - 1);
+            match self.classify(&data[start..start + CLASSIFIER_SAMPLE_SIZE]) {
+                Class::Text | Class::Code | Class::Sparse => saw_text = true,
+                Class::Binary => saw_binary = true,
+                _ => {}
+            }
+        }
+        if saw_text {
+            Class::Text
+        } else if saw_binary {
+            Class::Binary
+        } else {
+            self.classify(&data[..CLASSIFIER_SAMPLE_SIZE])
+        }
+    }
 }
 
 /// Check the first bytes against known magic constants. Returns
@@ -420,5 +457,31 @@ mod tests {
         let a = Classifier.classify(&data);
         let b = Classifier.classify(&data);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn solid_class_ignores_a_compressed_leading_chunk() {
+        let mut data = Vec::with_capacity(16 * CLASSIFIER_SAMPLE_SIZE);
+        data.extend_from_slice(&[0x1F, 0x8B, 0x08]);
+        data.resize(CLASSIFIER_SAMPLE_SIZE, 0);
+        let text = b"the quick brown fox jumps over the lazy dog\n";
+        for _ in 0..(8 * CLASSIFIER_SAMPLE_SIZE / text.len()) {
+            data.extend_from_slice(text);
+        }
+        assert_eq!(Classifier.classify(&data), Class::Compressed);
+        assert_eq!(Classifier.classify_solid(&data), Class::Text);
+    }
+
+    #[test]
+    fn solid_class_stays_incompressible_when_all_samples_are() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut data = Vec::with_capacity(16 * CLASSIFIER_SAMPLE_SIZE);
+        for _ in 0..(16 * CLASSIFIER_SAMPLE_SIZE) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data.push(u8::try_from(state & 0xFF).expect("fits"));
+        }
+        assert_eq!(Classifier.classify_solid(&data), Class::Incompressible);
     }
 }

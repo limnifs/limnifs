@@ -1134,7 +1134,21 @@ fn write_directory_streaming(
         ctx.merge_chunked_file(&pf, r?);
     }
     let dict_t = std::time::Instant::now();
-    ctx.train_and_apply_dictionary(&config.dictionaries);
+    if config.solid_group_bytes > 0 {
+        // Solid-window grouping (#352): dictionaries are skipped (their
+        // dict-compressed frames would not be re-groupable).
+        WriteContext::release_dictionary_samples(ctx);
+        ctx.apply_solid_groups(
+            config.solid_group_bytes as usize,
+            classifier,
+            text_codec,
+            binary_codec,
+            &tunables,
+            &tournament_spec,
+        );
+    } else {
+        ctx.train_and_apply_dictionary(&config.dictionaries);
+    }
     if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
         eprintln!(
             "[trace] merge: {:.1} ms | dictionaries: {:.1} ms",
@@ -1405,11 +1419,7 @@ fn process_whole_file_drop(
     );
     Ok(ChunkedFileResult {
         drops: vec![(drop_id, data.to_vec(), best_compressed, best_codec, flags)],
-        slices: vec![PendingSlice {
-            drop_id,
-            file_byte_start: 0,
-            file_byte_end: file_len,
-        }],
+        slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len)],
     })
 }
 
@@ -1486,11 +1496,11 @@ fn segmented_csv_drops(
     let mut slices: Vec<PendingSlice> = Vec::with_capacity(encoded.len());
     for (start, end, drop_id, codec_id, compressed) in encoded {
         drops.push((drop_id, data[start..end].to_vec(), compressed, codec_id, 0));
-        slices.push(PendingSlice {
+        slices.push(PendingSlice::whole_drop(
             drop_id,
-            file_byte_start: offset(start)?,
-            file_byte_end: offset(end)?,
-        });
+            offset(start)?,
+            offset(end)?,
+        ));
     }
     Ok(ChunkedFileResult { drops, slices })
 }
@@ -1621,6 +1631,8 @@ fn process_file(
                         drop_id: *s.drop_id.as_bytes(),
                         file_byte_start: s.file_byte_start,
                         file_byte_end: s.file_byte_end,
+                        drop_byte_start: s.drop_byte_start,
+                        drop_byte_len: s.drop_byte_len,
                     })
                     .collect();
                 let drops: Vec<RawDrop> = prev
@@ -1705,11 +1717,7 @@ fn process_file(
         );
         return Ok(ChunkedFileResult {
             drops: vec![(drop_id, data.to_vec(), compressed, codec_id, flags)],
-            slices: vec![PendingSlice {
-                drop_id,
-                file_byte_start: 0,
-                file_byte_end: file_len as u64,
-            }],
+            slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len as u64)],
         });
     }
 
@@ -1807,11 +1815,11 @@ fn process_file(
     let mut unique_chunks: Vec<(&[u8], [u8; 32])> = Vec::with_capacity(chunks.len());
     for (chunk, drop_id) in chunks.iter().zip(drop_ids) {
         let chunk_len = u64::try_from(chunk.len()).expect("chunk len fits u64");
-        slices.push(PendingSlice {
+        slices.push(PendingSlice::whole_drop(
             drop_id,
-            file_byte_start: file_offset,
-            file_byte_end: file_offset + chunk_len,
-        });
+            file_offset,
+            file_offset + chunk_len,
+        ));
         file_offset += chunk_len;
         if seen_in_file.insert(drop_id) {
             unique_chunks.push((chunk, drop_id));
@@ -1941,12 +1949,30 @@ impl PendingDrop {
 
 /// One slice of a file backed by drops. Records which drop holds
 /// this slice's bytes and which byte range of the original file
-/// the slice covers. The slice always spans the entire drop (the
-/// chunker never splits a drop across multiple slices).
+/// the slice covers. Ordinarily a slice spans its drop's whole
+/// plaintext (`drop_byte_start == 0`, `drop_byte_len == file range`);
+/// solid-window group drops (#352) are shared by many slices, each
+/// addressing its chunk's sub-range of the group plaintext.
 struct PendingSlice {
     drop_id: [u8; 32],
     file_byte_start: u64,
     file_byte_end: u64,
+    drop_byte_start: u32,
+    drop_byte_len: u32,
+}
+
+impl PendingSlice {
+    /// A slice that spans the drop's whole plaintext.
+    fn whole_drop(drop_id: [u8; 32], file_byte_start: u64, file_byte_end: u64) -> Self {
+        Self {
+            drop_id,
+            file_byte_start,
+            file_byte_end,
+            drop_byte_start: 0,
+            drop_byte_len: u32::try_from(file_byte_end - file_byte_start)
+                .expect("slice range fits u32"),
+        }
+    }
 }
 
 /// A file that needs chunking (> `INLINE_THRESHOLD`). Collected during
@@ -2899,6 +2925,171 @@ impl WriteContext {
         }
     }
 
+    /// #352 spike: solid-window grouping. Concatenates eligible
+    /// monolithic chunk-drop payloads in drop order into shared-window
+    /// groups (bounded by `group_bytes` of plaintext), compresses each
+    /// group as one solid stream through the tournament, and rewrites
+    /// the slice maps to address sub-ranges of the group drop via
+    /// `drop_byte_start` / `drop_byte_len`. Decode unit becomes one
+    /// group. Drops that do not decode, carry the seekable flag, or
+    /// carry a dictionary id stay standalone.
+    fn apply_solid_groups(
+        &mut self,
+        group_bytes: usize,
+        classifier: classifier::Classifier,
+        text_codec: u8,
+        binary_codec: u8,
+        tunables: &limnifs_core::codec::CodecTunables,
+        tournament: &TournamentSpec,
+    ) {
+        use std::collections::HashMap;
+
+        let mut mapping: HashMap<[u8; 32], ([u8; 32], u32, u32)> = HashMap::new();
+        let mut group_at: HashMap<usize, PendingDrop> = HashMap::new();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut members: Vec<([u8; 32], u32, u32)> = Vec::new();
+        let mut first_idx = 0usize;
+
+        for i in 0..self.drops.len() {
+            let drop = &self.drops[i];
+            // Only generic-codec drops participate in groups: drops
+            // claimed by a categorizer (num-xform, FLAC, …) keep
+            // their specialist representation, and STORE drops stay
+            // standalone so grouping never spends codec time on
+            // incompressible data.
+            if drop.flags != 0
+                || drop.dict_id != limnifs_core::drop_record::NO_DICT
+                || drop.plaintext_len == 0
+                || !tournament.codec_ids.contains(&drop.codec)
+            {
+                continue;
+            }
+            let Ok(plain) =
+                limnifs_core::codec::decompress(drop.codec, &drop.compressed, drop.plaintext_len)
+            else {
+                continue;
+            };
+            if buf.is_empty() {
+                first_idx = i;
+            }
+            let offset = u32::try_from(buf.len()).expect("solid group offset fits u32");
+            let len = u32::try_from(plain.len()).expect("drop length fits u32");
+            buf.extend_from_slice(&plain);
+            members.push((drop.id, offset, len));
+            if buf.len() >= group_bytes {
+                Self::flush_solid_group(
+                    &mut buf,
+                    &mut members,
+                    first_idx,
+                    classifier,
+                    text_codec,
+                    binary_codec,
+                    tunables,
+                    tournament,
+                    &mut group_at,
+                    &mut mapping,
+                );
+            }
+        }
+        if !buf.is_empty() {
+            Self::flush_solid_group(
+                &mut buf,
+                &mut members,
+                first_idx,
+                classifier,
+                text_codec,
+                binary_codec,
+                tunables,
+                tournament,
+                &mut group_at,
+                &mut mapping,
+            );
+        }
+
+        // Rebuild the drop list: grouped members collapse into their group.
+        let old_drops = std::mem::take(&mut self.drops);
+        let mut new_drops = Vec::with_capacity(old_drops.len());
+        for (i, drop) in old_drops.into_iter().enumerate() {
+            if mapping.contains_key(&drop.id) {
+                if let Some(group) = group_at.remove(&i) {
+                    new_drops.push(group);
+                }
+            } else {
+                new_drops.push(drop);
+            }
+        }
+        self.drops = new_drops;
+        self.drop_index = self.drops.iter().map(|d| d.id).collect();
+
+        // Point every slice at its sub-range of the group drop.
+        for inode in &mut self.inodes {
+            if let PendingContent::DropBacked { slices, .. } = &mut inode.content {
+                for slice in slices {
+                    if let Some(&(group_id, off, len)) = mapping.get(&slice.drop_id) {
+                        slice.drop_id = group_id;
+                        slice.drop_byte_start = off;
+                        slice.drop_byte_len = len;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_solid_group(
+        buf: &mut Vec<u8>,
+        members: &mut Vec<([u8; 32], u32, u32)>,
+        first_idx: usize,
+        classifier: classifier::Classifier,
+        text_codec: u8,
+        binary_codec: u8,
+        tunables: &limnifs_core::codec::CodecTunables,
+        tournament: &TournamentSpec,
+        group_at: &mut std::collections::HashMap<usize, PendingDrop>,
+        mapping: &mut std::collections::HashMap<[u8; 32], ([u8; 32], u32, u32)>,
+    ) {
+        if buf.is_empty() {
+            return;
+        }
+        let group_id = hash_section(buf);
+        let class = classifier.classify_solid(buf);
+        let (codec_id, compressed) = compress_chunk_with_tournament(
+            buf,
+            class,
+            text_codec,
+            binary_codec,
+            tunables,
+            tournament,
+        );
+        let plaintext_len = u32::try_from(buf.len()).expect("solid group fits u32");
+        if std::env::var_os("LIMNIFS_TRACE_SOLID").is_some() {
+            eprintln!(
+                "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
+                buf.len(),
+                members.len(),
+                class,
+                limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
+                compressed.len()
+            );
+        }
+        group_at.insert(
+            first_idx,
+            PendingDrop {
+                id: group_id,
+                plaintext_len,
+                compressed,
+                codec: codec_id,
+                dict_id: limnifs_core::drop_record::NO_DICT,
+                plaintext: None,
+                flags: 0,
+            },
+        );
+        for (id, off, len) in members.drain(..) {
+            mapping.insert(id, (group_id, off, len));
+        }
+        buf.clear();
+    }
+
     /// After the parallel compress phase: train one ZSTD dictionary
     /// per classifier class with enough samples, then re-compress
     /// each ZSTD drop with the dictionary for its class. Keep
@@ -3537,14 +3728,8 @@ impl WriteContext {
                     out.extend_from_slice(&slice.file_byte_start.to_le_bytes());
                     out.extend_from_slice(&slice.file_byte_end.to_le_bytes());
                     out.extend_from_slice(&slice.drop_id);
-                    // drop_byte_start = 0 (slice covers the whole drop)
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    // drop_byte_len = the byte length of this slice in the
-                    // drop's decompressed plaintext. Each slice maps to
-                    // exactly one chunk, so this equals the file range.
-                    let drop_byte_len = u32::try_from(slice.file_byte_end - slice.file_byte_start)
-                        .expect("slice range fits u32");
-                    out.extend_from_slice(&drop_byte_len.to_le_bytes());
+                    out.extend_from_slice(&slice.drop_byte_start.to_le_bytes());
+                    out.extend_from_slice(&slice.drop_byte_len.to_le_bytes());
                 }
                 let _ = file_len;
             }
