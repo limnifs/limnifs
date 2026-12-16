@@ -272,6 +272,11 @@ pub fn capture_from_path(path: &Path) -> ExtendedMetadata {
         if flags != 0 {
             out.bsd_flags = Some(flags);
         }
+        capture_macos_acl(path, &mut out);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        capture_linux_acls(path, &mut out);
     }
     #[cfg(windows)]
     {
@@ -280,8 +285,210 @@ pub fn capture_from_path(path: &Path) -> ExtendedMetadata {
         if attrs != 0 {
             out.win_attrs = Some(attrs);
         }
+        capture_windows_ads_and_sd(path, &mut out);
     }
     out
+}
+
+/// Capture platform-native host xattrs that are not part of the
+/// `limnifs.meta.*` superset but must ride in the ordinary xattr list:
+/// Linux file capabilities (`security.capability`), namespace
+/// `0x03` (`XATTR_NS_SECURITY`). Other platforms return empty.
+#[must_use]
+pub fn capture_platform_xattrs(_path: &Path) -> Vec<XAttr> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(value) = lget_xattr(_path, "security.capability") {
+            return vec![XAttr {
+                namespace: XATTR_NS_SECURITY,
+                key: "security.capability".to_owned(),
+                value,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// Linux `lgetxattr` read into an owned buffer; `None` when absent or
+/// unreadable.
+#[cfg(target_os = "linux")]
+fn lget_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let cname = CString::new(name).ok()?;
+    #[allow(unsafe_code)]
+    let size = unsafe { libc::lgetxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+    if size <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; usize::try_from(size).ok()?];
+    #[allow(unsafe_code)]
+    let got = unsafe {
+        libc::lgetxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if got < 0 {
+        return None;
+    }
+    buf.truncate(usize::try_from(got).ok()?);
+    Some(buf)
+}
+
+/// POSIX access/default ACLs stored by the Linux kernel in
+/// `system.posix_acl_{access,default}` — the raw blob is exactly what
+/// restorers write back via `setxattr`.
+#[cfg(target_os = "linux")]
+fn capture_linux_acls(path: &Path, out: &mut ExtendedMetadata) {
+    if let Some(raw) = lget_xattr(path, "system.posix_acl_access") {
+        out.acls.push(AclRecord {
+            kind: AclKind::PosixAccess,
+            raw,
+        });
+    }
+    if let Some(raw) = lget_xattr(path, "system.posix_acl_default") {
+        out.acls.push(AclRecord {
+            kind: AclKind::PosixDefault,
+            raw,
+        });
+    }
+}
+
+/// macOS extended ACL via the native ACL API: `acl_get_link_np` +
+/// `acl_to_text`. Stored raw bytes are the canonical
+/// `!#acl 1\n...` text form that `acl_from_text` restores.
+#[cfg(target_os = "macos")]
+fn capture_macos_acl(path: &Path, out: &mut ExtendedMetadata) {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    const ACL_TYPE_EXTENDED: u32 = 0x0000_0100;
+    extern "C" {
+        fn acl_get_link_np(path_p: *const c_char, acl_type: u32) -> *mut c_void;
+        fn acl_to_text(acl: *mut c_void, len_p: *mut isize) -> *mut c_char;
+        fn acl_free(obj: *mut c_void) -> c_int;
+    }
+
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: cpath is a valid NUL-terminated C string; the returned
+    // ACL pointer is null on files without an extended ACL and must
+    // otherwise be released with acl_free.
+    #[allow(unsafe_code)]
+    let acl = unsafe { acl_get_link_np(cpath.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return;
+    }
+    let mut len: isize = 0;
+    // SAFETY: `acl` is a live ACL handle; `len` receives the text length.
+    #[allow(unsafe_code)]
+    let text = unsafe { acl_to_text(acl, &mut len) };
+    if !text.is_null() && len > 0 {
+        // SAFETY: acl_to_text returned `len` bytes at `text`.
+        #[allow(unsafe_code)]
+        let raw = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len as usize) }.to_vec();
+        out.acls.push(AclRecord {
+            kind: AclKind::Darwin,
+            raw,
+        });
+    }
+    // SAFETY: both pointers came from the ACL API; acl_free accepts the
+    // text buffer and the ACL handle.
+    #[allow(unsafe_code)]
+    unsafe {
+        if !text.is_null() {
+            let _ = acl_free(text.cast());
+        }
+        let _ = acl_free(acl);
+    }
+}
+
+/// Windows NTFS alternate data streams and self-relative security
+/// descriptor via kernel32/advapi32.
+#[cfg(windows)]
+fn capture_windows_ads_and_sd(path: &Path, out: &mut ExtendedMetadata) {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Security::{
+        GetFileSecurityW, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+        WIN32_FIND_STREAM_DATA,
+    };
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+
+    // SAFETY: `wide` is NUL-terminated; `data` is a valid out-struct for
+    // the Find*StreamW family; the handle is closed with FindClose.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut data = WIN32_FIND_STREAM_DATA::default();
+        let handle = FindFirstStreamW(
+            wide.as_ptr(),
+            FindStreamInfoStandard,
+            (&mut data as *mut WIN32_FIND_STREAM_DATA).cast(),
+            0,
+        );
+        if handle != INVALID_HANDLE_VALUE {
+            loop {
+                let name_len = data
+                    .cStreamName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(data.cStreamName.len());
+                let raw_name = String::from_utf16_lossy(&data.cStreamName[..name_len]);
+                if let Some(stream) = raw_name
+                    .strip_prefix(':')
+                    .and_then(|s| s.strip_suffix(":$DATA"))
+                {
+                    if !stream.is_empty() {
+                        let mut stream_path = path.as_os_str().to_os_string();
+                        stream_path.push(":");
+                        stream_path.push(stream);
+                        if let Ok(bytes) = std::fs::read(std::path::PathBuf::from(stream_path)) {
+                            out.alternate_data_streams.push((stream.to_owned(), bytes));
+                        }
+                    }
+                }
+                let more =
+                    FindNextStreamW(handle, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast());
+                if more == 0 {
+                    break;
+                }
+            }
+            let _ = FindClose(handle);
+        }
+        out.alternate_data_streams.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let info =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut needed: u32 = 0;
+        let probe = GetFileSecurityW(wide.as_ptr(), info, std::ptr::null_mut(), 0, &mut needed);
+        if probe == 0 && needed > 0 {
+            if let Ok(cap) = usize::try_from(needed) {
+                let mut buf = vec![0u8; cap];
+                let ok = GetFileSecurityW(
+                    wide.as_ptr(),
+                    info,
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                );
+                if ok != 0 {
+                    out.win_security_descriptor = Some(buf);
+                }
+            }
+        }
+    }
 }
 
 /// Target operating system for restore-fidelity assessment.
@@ -693,5 +900,134 @@ mod tests {
             "macOS/Windows must capture birthtime"
         );
         let _ = captured;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn capture_from_path_reads_darwin_acl() {
+        let p = std::env::temp_dir().join(format!(
+            "limnifs-meta-ext-darwin-acl-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&p, b"acl").expect("write");
+        let plain = capture_from_path(&p);
+        assert!(plain.acls.is_empty(), "plain file has no Darwin ACL");
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "everyone deny delete"])
+            .arg(&p)
+            .status()
+            .expect("run chmod +a");
+        assert!(status.success(), "chmod +a failed");
+        let captured = capture_from_path(&p);
+        let acl = captured
+            .acls
+            .iter()
+            .find(|a| a.kind == AclKind::Darwin)
+            .expect("Darwin ACL captured");
+        let text = String::from_utf8_lossy(&acl.raw);
+        assert!(
+            text.starts_with("!#acl 1\n") && text.contains("everyone"),
+            "unexpected Darwin ACL raw: {text:?}"
+        );
+        let decoded = ExtendedMetadata::from_xattrs(&captured.to_xattrs());
+        assert_eq!(decoded.acls, captured.acls);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_from_path_reads_linux_acl_and_capability() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let p = std::env::temp_dir().join(format!(
+            "limnifs-meta-ext-linux-acl-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&p, b"acl").expect("write");
+        let cpath = CString::new(p.as_os_str().as_bytes()).expect("cpath");
+
+        // Minimal POSIX access ACL blob: version 2, USER_OBJ/GROUP_OBJ/OTHER.
+        let mut acl = Vec::new();
+        acl.extend_from_slice(&2u32.to_le_bytes());
+        for (tag, perm) in [(0x01u16, 0x07u16), (0x04, 0x07), (0x20, 0x00)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let cname = CString::new("system.posix_acl_access").expect("name");
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::setxattr(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        if rc == 0 {
+            let captured = capture_from_path(&p);
+            let rec = captured
+                .acls
+                .iter()
+                .find(|a| a.kind == AclKind::PosixAccess)
+                .expect("POSIX access ACL captured");
+            assert_eq!(rec.raw, acl);
+            let decoded = ExtendedMetadata::from_xattrs(&captured.to_xattrs());
+            assert_eq!(decoded.acls, captured.acls);
+        } else {
+            eprintln!("skipping POSIX ACL assert: setxattr not permitted here");
+        }
+
+        // File capability xattr (requires CAP_SETFCAP; best-effort).
+        let mut cap = Vec::new();
+        cap.extend_from_slice(&0x0200_0001u32.to_le_bytes()); // VFS_CAP_REVISION_2 | EFFECTIVE
+        cap.extend_from_slice(&1u32.to_le_bytes());
+        cap.extend_from_slice(&0u32.to_le_bytes());
+        cap.extend_from_slice(&0u32.to_le_bytes());
+        cap.extend_from_slice(&0u32.to_le_bytes());
+        let cap_name = CString::new("security.capability").expect("name");
+        #[allow(unsafe_code)]
+        let cap_rc = unsafe {
+            libc::setxattr(
+                cpath.as_ptr(),
+                cap_name.as_ptr(),
+                cap.as_ptr().cast(),
+                cap.len(),
+                0,
+            )
+        };
+        if cap_rc == 0 {
+            let extra = capture_platform_xattrs(&p);
+            assert_eq!(extra.len(), 1);
+            assert_eq!(extra[0].namespace, XATTR_NS_SECURITY);
+            assert_eq!(extra[0].key, "security.capability");
+            assert_eq!(extra[0].value, cap);
+        } else {
+            eprintln!("skipping capability assert: setxattr not permitted here");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_from_path_reads_windows_ads_and_security_descriptor() {
+        let p =
+            std::env::temp_dir().join(format!("limnifs-meta-ext-win-{}.tmp", std::process::id()));
+        std::fs::write(&p, b"base").expect("write");
+        let mut stream_path = p.as_os_str().to_os_string();
+        stream_path.push(":Zone.Identifier");
+        std::fs::write(std::path::PathBuf::from(stream_path), b"zone=3\r\n").expect("write ADS");
+        let captured = capture_from_path(&p);
+        assert!(captured
+            .alternate_data_streams
+            .iter()
+            .any(|(name, data)| name == "Zone.Identifier" && data == b"zone=3\r\n"));
+        assert!(captured
+            .win_security_descriptor
+            .as_ref()
+            .is_some_and(|sd| !sd.is_empty()));
+        let _ = std::fs::remove_file(&p);
     }
 }

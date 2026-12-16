@@ -2457,6 +2457,15 @@ fn survey_node(path: &Path, policy: &MetadataPolicy) -> Result<SurveyNode, Write
         if !ext.is_empty() {
             ext.merge_into_xattrs(&mut sm.xattrs);
         }
+        for extra in limnifs_core::metadata_ext::capture_platform_xattrs(path) {
+            if !sm
+                .xattrs
+                .iter()
+                .any(|x| x.namespace == extra.namespace && x.key == extra.key)
+            {
+                sm.xattrs.push(extra);
+            }
+        }
     }
     if sm.is_symlink {
         let target = std::fs::read_link(path)?;
