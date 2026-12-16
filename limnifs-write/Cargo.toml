@@ -37,3 +37,6 @@ workspace = true
 
 [target.'cfg(unix)'.dependencies]
 xattr = { version = "1", optional = true }
+
+[dev-dependencies]
+libc = "0.2"

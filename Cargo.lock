@@ -697,6 +697,7 @@ dependencies = [
  "rayon",
  "sha2 0.10.9",
  "tempfile",
+ "windows-sys",
  "x25519-dalek",
 ]
 
@@ -728,6 +729,7 @@ dependencies = [
 name = "limnifs-write"
 version = "0.3.69"
 dependencies = [
+ "libc",
  "limnifs-core",
  "limnifs-format",
  "memmap2",

@@ -114,3 +114,179 @@ fn extended_metadata_captures_round_trips_and_survives_vault_adoption() {
         "vault adoption must preserve extended metadata verbatim"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_fixture_is_captured_and_lossless() {
+    let work = workdir("macos-acl");
+    let tree = work.join("tree");
+    std::fs::create_dir_all(&tree).expect("tree");
+    let f = tree.join("acl.txt");
+    std::fs::write(&f, b"darwin acl").expect("file");
+    let status = std::process::Command::new("chmod")
+        .args(["+a", "everyone deny delete"])
+        .arg(&f)
+        .status()
+        .expect("chmod +a");
+    assert!(status.success());
+
+    let mut cfg = WriteConfig::default_v0_1();
+    cfg.capture_extended_metadata = true;
+    let artifact = write_directory_with_config(&tree, &cfg).expect("write");
+    let (blob, root) = parse_blob(&artifact.bytes);
+    let paths = query::path_map(&blob, root).expect("paths");
+    let ino = paths
+        .get(Path::new("acl.txt"))
+        .expect("acl.txt")
+        .inode_number;
+    let inode = blob.inode_by_number(ino).expect("inode");
+    let ext = ExtendedMetadata::from_inode(inode);
+    assert!(
+        ext.acls
+            .iter()
+            .any(|a| a.kind == limnifs_core::metadata_ext::AclKind::Darwin
+                && String::from_utf8_lossy(&a.raw).contains("everyone")),
+        "Darwin ACL not captured: {:?}",
+        ext.acls
+    );
+    assert!(inode.xattrs.iter().any(|x| x.key == "limnifs.meta.acl"));
+    let report = assess_tree_fidelity(&blob, root, Platform::MacOs).expect("fidelity");
+    assert!(report.is_lossless(), "{:?}", report.lossy_entries);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_posix_acl_and_capability_fixture_is_captured() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let work = workdir("linux-acl");
+    let tree = work.join("tree");
+    std::fs::create_dir_all(&tree).expect("tree");
+    let f = tree.join("acl.bin");
+    std::fs::write(&f, b"linux acl").expect("file");
+    let cpath = CString::new(f.as_os_str().as_bytes()).expect("cpath");
+
+    let mut acl = Vec::new();
+    acl.extend_from_slice(&2u32.to_le_bytes());
+    // Extended ACL: USER_OBJ / named USER / GROUP_OBJ / MASK / OTHER.
+    for (tag, perm, id) in [
+        (0x01u16, 0x06u16, u32::MAX),
+        (0x02, 0x04, 12345),
+        (0x04, 0x04, u32::MAX),
+        (0x10, 0x04, u32::MAX),
+        (0x20, 0x00, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    let cname = CString::new("system.posix_acl_access").expect("name");
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        libc::setxattr(
+            cpath.as_ptr(),
+            cname.as_ptr(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        )
+    };
+    let acl_set = rc == 0;
+
+    let mut cap = Vec::new();
+    cap.extend_from_slice(&0x0200_0001u32.to_le_bytes());
+    cap.extend_from_slice(&1u32.to_le_bytes());
+    cap.extend_from_slice(&0u32.to_le_bytes());
+    cap.extend_from_slice(&0u32.to_le_bytes());
+    cap.extend_from_slice(&0u32.to_le_bytes());
+    let cap_name = CString::new("security.capability").expect("name");
+    #[allow(unsafe_code)]
+    let cap_rc = unsafe {
+        libc::setxattr(
+            cpath.as_ptr(),
+            cap_name.as_ptr(),
+            cap.as_ptr().cast(),
+            cap.len(),
+            0,
+        )
+    };
+    let cap_set = cap_rc == 0;
+    if !acl_set && !cap_set {
+        eprintln!("skipping Linux fixture: setxattr not permitted here");
+        return;
+    }
+
+    let mut cfg = WriteConfig::default_v0_1();
+    cfg.capture_extended_metadata = true;
+    let artifact = write_directory_with_config(&tree, &cfg).expect("write");
+    let (blob, root) = parse_blob(&artifact.bytes);
+    let paths = query::path_map(&blob, root).expect("paths");
+    let ino = paths
+        .get(Path::new("acl.bin"))
+        .expect("acl.bin")
+        .inode_number;
+    let inode = blob.inode_by_number(ino).expect("inode");
+    let ext = ExtendedMetadata::from_inode(inode);
+    if acl_set {
+        assert!(
+            ext.acls.iter().any(
+                |a| a.kind == limnifs_core::metadata_ext::AclKind::PosixAccess && a.raw == acl
+            ),
+            "POSIX access ACL not captured: {:?}",
+            ext.acls
+        );
+        assert!(inode.xattrs.iter().any(|x| x.key == "limnifs.meta.acl"));
+    }
+    if cap_set {
+        assert!(
+            inode.xattrs.iter().any(|x| {
+                x.namespace == limnifs_core::metadata_ext::XATTR_NS_SECURITY
+                    && x.key == "security.capability"
+                    && x.value == cap
+            }),
+            "security.capability not captured: {:?}",
+            inode.xattrs
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_ads_fixture_is_captured_and_lossless() {
+    let work = workdir("win-ads");
+    let tree = work.join("tree");
+    std::fs::create_dir_all(&tree).expect("tree");
+    let f = tree.join("ads.txt");
+    std::fs::write(&f, b"base").expect("file");
+    let mut stream_path = f.as_os_str().to_os_string();
+    stream_path.push(":Zone.Identifier");
+    std::fs::write(std::path::PathBuf::from(stream_path), b"zone=3\r\n").expect("ads");
+
+    let mut cfg = WriteConfig::default_v0_1();
+    cfg.capture_extended_metadata = true;
+    let artifact = write_directory_with_config(&tree, &cfg).expect("write");
+    let (blob, root) = parse_blob(&artifact.bytes);
+    let paths = query::path_map(&blob, root).expect("paths");
+    let ino = paths
+        .get(Path::new("ads.txt"))
+        .expect("ads.txt")
+        .inode_number;
+    let inode = blob.inode_by_number(ino).expect("inode");
+    let ext = ExtendedMetadata::from_inode(inode);
+    assert!(ext
+        .alternate_data_streams
+        .iter()
+        .any(|(name, data)| name == "Zone.Identifier" && data == b"zone=3\r\n"));
+    assert!(ext
+        .win_security_descriptor
+        .as_ref()
+        .is_some_and(|sd| !sd.is_empty()));
+    assert!(inode
+        .xattrs
+        .iter()
+        .any(|x| x.key == "limnifs.meta.ads.Zone.Identifier"));
+    assert!(inode.xattrs.iter().any(|x| x.key == "limnifs.meta.win_sd"));
+    let report = assess_tree_fidelity(&blob, root, Platform::Windows).expect("fidelity");
+    assert!(report.is_lossless(), "{:?}", report.lossy_entries);
+}
