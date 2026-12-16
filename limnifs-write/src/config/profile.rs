@@ -85,7 +85,13 @@ pub fn max_ratio() -> WriteConfig {
         defaults: Defaults {
             text_codec: "brotli".into(),
             binary_codec: "zstd".into(),
-            metadata_codec: "brotli".into(),
+            // #355 continuation: metadata blob through xz preset 9 (quality
+            // 11 → metadata_tunables' min(9) mapping). The omnizip brotli
+            // encoder at q11 is superlinear on large inputs — the 20 MB php
+            // metadata blob took 31-58 s to compress and the ~70 MB linux
+            // blob minutes; xz-9 is ~12 s on php at a SMALLER size (12.64%
+            // vs 13.06%).
+            metadata_codec: "xz".into(),
             metadata_quality: 11,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,
