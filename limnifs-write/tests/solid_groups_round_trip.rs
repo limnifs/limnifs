@@ -6,6 +6,8 @@
 //! `drop_byte_len`). These tests pin the end-to-end contract: byte-exact
 //! round trips through both read paths, determinism, and drop collapse.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+
 use limnifs_core::read::{extract_file, ImageReader, ReadConfig};
 use limnifs_write::{write_directory_with_config, WriteConfig};
 
