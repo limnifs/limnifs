@@ -184,6 +184,74 @@ pub struct VaultIndex {
     slabs: BTreeMap<SlabId, VaultSlabRecord>,
     drops: HashMap<[u8; 32], SlabId>,
     filter: Mutex<CuckooFilter>,
+    /// Monotonic commit generation: bumped on every accepted WAL
+    /// entry (register / prune / snapshot). Multi-writer CAS token
+    /// (#370); persisted in checkpoint v2 and replayed identically.
+    generation: u64,
+}
+
+/// Result of merging one [`VaultIndex`] into another (cross-host
+/// registry refresh, #370).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IndexMergeReport {
+    pub new_slabs: usize,
+    pub new_drops: usize,
+    pub duplicate_slabs: usize,
+    pub duplicate_drops: usize,
+}
+
+/// One slab registration carried by a snapshot oplog entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotSlabRegistration {
+    pub slab_id: SlabId,
+    pub record: VaultSlabRecord,
+    pub drop_ids: Vec<[u8; 32]>,
+}
+
+/// Outcome of a completed snapshot oplog commit (#370).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotCommit {
+    pub generation: u64,
+    pub vault_ref: VaultRef,
+    pub new_slabs: usize,
+    pub new_drops: usize,
+    pub duplicate_slabs: usize,
+    pub duplicate_drops: usize,
+}
+
+/// Result of a single CAS-protected snapshot oplog attempt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SnapshotCommitAttempt {
+    Committed(SnapshotCommit),
+    StaleBase { actual_generation: u64 },
+}
+
+fn index_root_of(
+    vault_id: &[u8; 32],
+    slabs: &BTreeMap<SlabId, VaultSlabRecord>,
+    drops: &HashMap<[u8; 32], SlabId>,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"limnifs/vault-index/v1");
+    hasher.update(vault_id);
+    hasher.update(&(slabs.len() as u64).to_le_bytes());
+    for (slab_id, record) in slabs {
+        hasher.update(&slab_id.to_bytes());
+        hasher.update(&(record.locators.len() as u32).to_le_bytes());
+        for locator in &record.locators {
+            hasher.update(&(locator.len() as u32).to_le_bytes());
+            hasher.update(locator.as_bytes());
+        }
+        hasher.update(&[record.storage_class.unwrap_or(0)]);
+    }
+    let mut sorted: Vec<(&[u8; 32], &SlabId)> = drops.iter().collect();
+    sorted.sort_unstable();
+    hasher.update(&(sorted.len() as u64).to_le_bytes());
+    for (drop_id, slab_id) in sorted {
+        hasher.update(drop_id);
+        hasher.update(&slab_id.to_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
 impl Default for VaultIndex {
@@ -210,6 +278,7 @@ impl VaultIndex {
                 1 << 12,
                 FingerprintWidth::Compact,
             )),
+            generation: 0,
         }
     }
 
@@ -217,6 +286,19 @@ impl VaultIndex {
     #[must_use]
     pub const fn vault_id(&self) -> [u8; 32] {
         self.vault_id
+    }
+
+    /// Monotonic commit generation (CAS token for concurrent
+    /// snapshot writers; #370).
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn set_generation(&mut self, generation: u64) {
+        if generation > self.generation {
+            self.generation = generation;
+        }
     }
 
     /// Number of slabs in the shared namespace.
@@ -250,31 +332,14 @@ impl VaultIndex {
     /// the vault id, sorted slab table, and sorted drop map.
     #[must_use]
     pub fn index_root(&self) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"limnifs/vault-index/v1");
-        hasher.update(&self.vault_id);
-        hasher.update(&(self.slabs.len() as u64).to_le_bytes());
-        for (slab_id, record) in &self.slabs {
-            hasher.update(&slab_id.to_bytes());
-            hasher.update(&(record.locators.len() as u32).to_le_bytes());
-            for locator in &record.locators {
-                hasher.update(&(locator.len() as u32).to_le_bytes());
-                hasher.update(locator.as_bytes());
-            }
-            hasher.update(&[record.storage_class.unwrap_or(0)]);
-        }
-        let mut drops: Vec<(&[u8; 32], &SlabId)> = self.drops.iter().collect();
-        drops.sort_unstable();
-        hasher.update(&(drops.len() as u64).to_le_bytes());
-        for (drop_id, slab_id) in drops {
-            hasher.update(drop_id);
-            hasher.update(&slab_id.to_bytes());
-        }
-        *hasher.finalize().as_bytes()
+        index_root_of(&self.vault_id, &self.slabs, &self.drops)
     }
 
-    /// Register a slab and its drops. Idempotent per slab id.
-    /// Returns how many drops were newly registered.
+    /// Register a slab and its drops. Idempotent per slab id and per
+    /// drop id: an already-registered slab keeps its first record and
+    /// an already-mapped drop keeps its first slab (no double-count,
+    /// no reassignment on duplicate cross-host registration). Returns
+    /// how many drops were newly registered.
     pub fn register_slab(
         &mut self,
         slab_id: SlabId,
@@ -285,7 +350,8 @@ impl VaultIndex {
         let mut fresh = 0usize;
         let mut filter = self.filter.lock().expect("filter lock");
         for drop_id in drop_ids {
-            if self.drops.insert(*drop_id, slab_id).is_none() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.drops.entry(*drop_id) {
+                slot.insert(slab_id);
                 if !filter.insert(drop_id) {
                     let mut bigger = CuckooFilter::with_capacity(
                         (self.drops.len() * 2).max(1 << 12),
@@ -300,6 +366,108 @@ impl VaultIndex {
             }
         }
         fresh
+    }
+
+    /// Merge another writer's index state into this one (#370).
+    /// Additive and idempotent: slabs/drops already present are kept
+    /// (first registration wins) and counted as duplicates; the
+    /// generation advances to the newer value.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Corrupt`] if the two indexes belong to different
+    /// vaults.
+    pub fn merge(&mut self, newer: &VaultIndex) -> Result<IndexMergeReport, CoreError> {
+        if newer.vault_id != self.vault_id {
+            return Err(CoreError::Corrupt {
+                reason: "vault index merge: vault_id mismatch".into(),
+            });
+        }
+        let mut report = IndexMergeReport::default();
+        for (slab_id, record) in &newer.slabs {
+            match self.slabs.entry(*slab_id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(record.clone());
+                    report.new_slabs += 1;
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    report.duplicate_slabs += 1;
+                }
+            }
+        }
+        let fresh = self.register_slab_drops(newer);
+        report.new_drops = fresh;
+        report.duplicate_drops = newer.drops.len() - fresh;
+        self.set_generation(newer.generation);
+        Ok(report)
+    }
+
+    /// Insert every drop mapping from `newer` whose drop is absent;
+    /// returns the number inserted.
+    fn register_slab_drops(&mut self, newer: &VaultIndex) -> usize {
+        let mut fresh = 0usize;
+        let mut filter = self.filter.lock().expect("filter lock");
+        for (drop_id, slab_id) in &newer.drops {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.drops.entry(*drop_id) {
+                slot.insert(*slab_id);
+                if !filter.insert(drop_id) {
+                    let mut bigger = CuckooFilter::with_capacity(
+                        (self.drops.len() * 2).max(1 << 12),
+                        FingerprintWidth::Compact,
+                    );
+                    for key in self.drops.keys() {
+                        let _ = bigger.insert(key);
+                    }
+                    *filter = bigger;
+                }
+                fresh += 1;
+            }
+        }
+        fresh
+    }
+
+    /// Preview the merged state after applying `registrations`:
+    /// returns the would-be `VaultRef` and the registration counts,
+    /// without mutating the index. Used to compute a snapshot's thin
+    /// manifest root before appending its oplog entry (#370).
+    #[must_use]
+    pub fn preview_registrations(
+        &self,
+        registrations: &[SnapshotSlabRegistration],
+    ) -> (VaultRef, IndexMergeReport) {
+        let mut slabs = self.slabs.clone();
+        let mut drops = self.drops.clone();
+        let mut report = IndexMergeReport::default();
+        for reg in registrations {
+            match slabs.entry(reg.slab_id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(reg.record.clone());
+                    report.new_slabs += 1;
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    report.duplicate_slabs += 1;
+                }
+            }
+            for drop_id in &reg.drop_ids {
+                match drops.entry(*drop_id) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(reg.slab_id);
+                        report.new_drops += 1;
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        report.duplicate_drops += 1;
+                    }
+                }
+            }
+        }
+        let root = index_root_of(&self.vault_id, &slabs, &drops);
+        (
+            VaultRef {
+                vault_id: self.vault_id,
+                index_root: root,
+            },
+            report,
+        )
     }
 
     /// Apply a prune: remove dead drops and unreferenced slabs.
@@ -342,8 +510,9 @@ impl VaultIndex {
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"LVLT");
-        out.push(1);
+        out.push(2);
         out.extend_from_slice(&self.vault_id);
+        out.extend_from_slice(&self.generation.to_le_bytes());
         out.extend_from_slice(
             &u32::try_from(self.slabs.len())
                 .expect("slab count fits u32")
@@ -391,15 +560,22 @@ impl VaultIndex {
                 reason: "vault index: bad magic or truncated header".into(),
             });
         }
-        if bytes[4] != 1 {
+        let version = bytes[4];
+        if version != 1 && version != 2 {
             return Err(CoreError::UnsupportedFeature {
-                feature: format!("vault index format version {}", bytes[4]),
+                feature: format!("vault index format version {version}"),
             });
         }
         let mut vault_id = [0u8; 32];
         vault_id.copy_from_slice(&bytes[5..37]);
-        let slab_count = read_u32(bytes, 37)? as usize;
-        let mut pos = 41usize;
+        let mut pos = 37usize;
+        // v2 adds the commit generation (v1 checkpoints read as 0).
+        let generation = if version >= 2 {
+            read_u64_adv(bytes, &mut pos)?
+        } else {
+            0
+        };
+        let slab_count = read_u32_adv(bytes, &mut pos)? as usize;
         let mut slabs = BTreeMap::new();
         for _ in 0..slab_count {
             let slab_id = read_slab_id(bytes, &mut pos)?;
@@ -453,6 +629,7 @@ impl VaultIndex {
             slabs,
             drops,
             filter: Mutex::new(filter),
+            generation,
         })
     }
 }
@@ -552,6 +729,64 @@ fn splitmix64(mut x: u64) -> u64 {
 
 const WAL_REGISTER_SLAB: u8 = 0x01;
 const WAL_PRUNE: u8 = 0x02;
+/// Atomic snapshot commit entry: `(generation, snapshot_root,
+/// registrations)` — the multi-writer CAS oplog record (#370).
+const WAL_SNAPSHOT_ENTRY: u8 = 0x03;
+
+const VAULT_LOCK_FILE: &str = "vault.lock";
+
+/// Short-lived cross-process exclusive lock around vault WAL/index
+/// mutations (the CAS section of a snapshot commit; slab data writes
+/// happen outside it — content-addressed and idempotent, #370).
+struct VaultLock {
+    path: PathBuf,
+}
+
+impl VaultLock {
+    fn acquire(dir: &Path) -> Result<Self, CoreError> {
+        let path = dir.join(VAULT_LOCK_FILE);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    let _ = f.write_all(std::process::id().to_string().as_bytes());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CoreError::Corrupt {
+                            reason: "vault lock: timed out waiting for vault.lock".into(),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => return Err(wal_io(e)),
+            }
+        }
+    }
+}
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn core_to_io(e: CoreError) -> std::io::Error {
+    std::io::Error::other(e.to_string())
+}
+
+/// Cheap change detector for cross-host refresh: (checkpoint size,
+/// WAL size). A different writer's append or checkpoint changes at
+/// least one of the two.
+fn disk_fingerprint(dir: &Path) -> (u64, u64) {
+    let len = |name: &str| std::fs::metadata(dir.join(name)).map_or(0, |m| m.len());
+    (len(VAULT_INDEX_FILE), len(VAULT_WAL_FILE))
+}
 
 /// Crash-safe vault persistence: atomic checkpoint (`vault.idx`) +
 /// checksummed append-only WAL (`vault.wal`).
@@ -559,6 +794,9 @@ pub struct VaultStore {
     dir: PathBuf,
     pub index: VaultIndex,
     wal: Mutex<std::fs::File>,
+    /// Last on-disk fingerprint this store observed; `refresh` skips
+    /// the read+replay when unchanged (two stats).
+    disk_seen: (u64, u64),
 }
 
 impl VaultStore {
@@ -572,23 +810,166 @@ impl VaultStore {
     pub fn open(dir: &Path) -> Result<Self, CoreError> {
         std::fs::create_dir_all(dir).map_err(wal_io)?;
         let index_path = dir.join(VAULT_INDEX_FILE);
-        let mut index = if index_path.exists() {
-            let bytes = std::fs::read(&index_path).map_err(wal_io)?;
-            VaultIndex::deserialize(&bytes)?
-        } else {
-            VaultIndex::new()
-        };
         let mut wal = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .open(dir.join(VAULT_WAL_FILE))
             .map_err(wal_io)?;
-        replay_wal(&mut index, &mut wal)?;
+        let mut index = if index_path.exists() {
+            let bytes = std::fs::read(&index_path).map_err(wal_io)?;
+            VaultIndex::deserialize(&bytes)?
+        } else {
+            // First open persists the checkpoint under the vault lock
+            // so concurrent hosts opening a fresh vault agree on one
+            // vault_id (and any pre-existing WAL replays into it).
+            let _lock = VaultLock::acquire(dir)?;
+            if index_path.exists() {
+                let bytes = std::fs::read(&index_path).map_err(wal_io)?;
+                VaultIndex::deserialize(&bytes)?
+            } else {
+                let mut fresh = VaultIndex::new();
+                replay_wal(&mut fresh, &mut wal, true)?;
+                write_checkpoint_file(dir, &fresh).map_err(wal_io)?;
+                wal.set_len(0).map_err(wal_io)?;
+                wal.seek(SeekFrom::Start(0)).map_err(wal_io)?;
+                wal.sync_all().map_err(wal_io)?;
+                fresh
+            }
+        };
+        replay_wal(&mut index, &mut wal, true)?;
+        let disk_seen = disk_fingerprint(dir);
         Ok(Self {
             dir: dir.to_path_buf(),
             index,
             wal: Mutex::new(wal),
+            disk_seen,
+        })
+    }
+
+    /// Reload other writers' checkpoint/WAL entries and merge them
+    /// into the in-memory index (#370). Cheap when nothing changed on
+    /// disk: just the two size stats.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] on unreadable/corrupt vault files.
+    pub fn refresh(&mut self) -> Result<IndexMergeReport, CoreError> {
+        let fp = disk_fingerprint(&self.dir);
+        if fp == self.disk_seen {
+            return Ok(IndexMergeReport::default());
+        }
+        let index_path = self.dir.join(VAULT_INDEX_FILE);
+        let mut disk = if index_path.exists() {
+            let bytes = std::fs::read(&index_path).map_err(wal_io)?;
+            VaultIndex::deserialize(&bytes)?
+        } else {
+            VaultIndex::with_id(self.index.vault_id())
+        };
+        if let Ok(mut wal) = std::fs::OpenOptions::new()
+            .read(true)
+            .open(self.dir.join(VAULT_WAL_FILE))
+        {
+            replay_wal(&mut disk, &mut wal, false)?;
+        }
+        let report = self.index.merge(&disk)?;
+        self.disk_seen = fp;
+        Ok(report)
+    }
+
+    /// Commit a snapshot's slab registrations as one atomic oplog
+    /// entry carrying `snapshot_root`, with `expected_generation` as
+    /// the CAS token (#370). Under a short cross-process lock:
+    /// refresh from disk, check the generation, append the entry,
+    /// apply it. Returns [`SnapshotCommitAttempt::StaleBase`] (no
+    /// mutation) when another writer committed first.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] on I/O, lock timeout, or corrupt vault files.
+    pub fn commit_snapshot_entry(
+        &mut self,
+        expected_generation: u64,
+        snapshot_root: [u8; 32],
+        registrations: &[SnapshotSlabRegistration],
+    ) -> Result<SnapshotCommitAttempt, CoreError> {
+        self.commit_snapshot_entry_with(expected_generation, registrations, &mut |_| {
+            Ok(snapshot_root)
+        })
+    }
+
+    /// [`Self::commit_snapshot_entry`] with the snapshot root derived
+    /// from the would-be merged `VaultRef` (thin-manifest rewrite
+    /// happens inside the CAS section so the oplog records the root
+    /// of the state actually committed).
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] on I/O, lock timeout, corrupt vault files, or a
+    /// snapshot-root closure error.
+    pub fn commit_snapshot_entry_with(
+        &mut self,
+        expected_generation: u64,
+        registrations: &[SnapshotSlabRegistration],
+        snapshot_root: &mut dyn FnMut(&VaultRef) -> Result<[u8; 32], CoreError>,
+    ) -> Result<SnapshotCommitAttempt, CoreError> {
+        let _lock = VaultLock::acquire(&self.dir)?;
+        self.refresh()?;
+        if self.index.generation() != expected_generation {
+            return Ok(SnapshotCommitAttempt::StaleBase {
+                actual_generation: self.index.generation(),
+            });
+        }
+        let (vault_ref, counts) = self.index.preview_registrations(registrations);
+        let root = snapshot_root(&vault_ref)?;
+        let generation = expected_generation + 1;
+        let payload = encode_snapshot_entry(generation, &root, registrations);
+        {
+            let mut wal = self.wal.lock().expect("wal lock");
+            append_frame(&mut wal, &payload).map_err(wal_io)?;
+            wal.flush().map_err(wal_io)?;
+            wal.sync_data().map_err(wal_io)?;
+        }
+        for reg in registrations {
+            self.index
+                .register_slab(reg.slab_id, reg.record.clone(), &reg.drop_ids);
+        }
+        self.index.set_generation(generation);
+        self.disk_seen = disk_fingerprint(&self.dir);
+        Ok(SnapshotCommitAttempt::Committed(SnapshotCommit {
+            generation,
+            vault_ref,
+            new_slabs: counts.new_slabs,
+            new_drops: counts.new_drops,
+            duplicate_slabs: counts.duplicate_slabs,
+            duplicate_drops: counts.duplicate_drops,
+        }))
+    }
+
+    /// CAS snapshot commit with automatic stale-base retry: refresh,
+    /// attempt, retry when another writer committed first (#370).
+    /// Registrations are additive and idempotent, so retrying after a
+    /// refresh is always safe.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] on I/O, corrupt vault files, closure error, or
+    /// persistent CAS contention.
+    pub fn commit_snapshot_with_retry(
+        &mut self,
+        registrations: &[SnapshotSlabRegistration],
+        snapshot_root: &mut dyn FnMut(&VaultRef) -> Result<[u8; 32], CoreError>,
+    ) -> Result<SnapshotCommit, CoreError> {
+        for _ in 0..64 {
+            self.refresh()?;
+            let expected = self.index.generation();
+            match self.commit_snapshot_entry_with(expected, registrations, snapshot_root)? {
+                SnapshotCommitAttempt::Committed(commit) => return Ok(commit),
+                SnapshotCommitAttempt::StaleBase { .. } => {}
+            }
+        }
+        Err(CoreError::Corrupt {
+            reason: "vault snapshot CAS: stale base after 64 retries".into(),
         })
     }
 
@@ -609,6 +990,18 @@ impl VaultStore {
         record: VaultSlabRecord,
         drop_ids: &[[u8; 32]],
     ) -> std::io::Result<usize> {
+        let _lock = VaultLock::acquire(&self.dir).map_err(core_to_io)?;
+        self.refresh().map_err(core_to_io)?;
+        // Idempotent cross-host registration: a slab already present
+        // with every drop mapped appends nothing and reports 0 fresh
+        // drops (no double-count, #370).
+        let slab_known = self.index.slab_record(&slab_id).is_some();
+        let drops_known = drop_ids
+            .iter()
+            .all(|drop_id| self.index.slab_of(drop_id).is_some());
+        if slab_known && drops_known {
+            return Ok(0);
+        }
         {
             let mut wal = self.wal.lock().expect("wal lock");
             let mut payload = Vec::with_capacity(64 + drop_ids.len() * 32);
@@ -640,7 +1033,10 @@ impl VaultStore {
             wal.flush()?;
             wal.sync_data()?;
         }
-        Ok(self.index.register_slab(slab_id, record, drop_ids))
+        let fresh = self.index.register_slab(slab_id, record, drop_ids);
+        self.index.set_generation(self.index.generation() + 1);
+        self.disk_seen = disk_fingerprint(&self.dir);
+        Ok(fresh)
     }
 
     /// Append a prune WAL frame (fsynced) and apply it.
@@ -653,6 +1049,8 @@ impl VaultStore {
         dead_drops: &[[u8; 32]],
         dead_slabs: &[SlabId],
     ) -> std::io::Result<()> {
+        let _lock = VaultLock::acquire(&self.dir).map_err(core_to_io)?;
+        self.refresh().map_err(core_to_io)?;
         {
             let mut wal = self.wal.lock().expect("wal lock");
             let mut payload =
@@ -679,30 +1077,87 @@ impl VaultStore {
             wal.sync_data()?;
         }
         self.index.apply_prune(dead_drops, dead_slabs);
+        self.index.set_generation(self.index.generation() + 1);
+        self.disk_seen = disk_fingerprint(&self.dir);
         Ok(())
     }
 
     /// Atomically checkpoint `vault.idx` (temp file → sync → rename)
-    /// and truncate the WAL.
+    /// and truncate the WAL. Takes the vault lock and refreshes from
+    /// disk first so a concurrent writer's committed entries land in
+    /// the checkpoint instead of being truncated away (#370).
     ///
     /// # Errors
     ///
     /// Propagates filesystem write / rename errors.
     pub fn checkpoint(&mut self) -> std::io::Result<()> {
-        let bytes = self.index.serialize();
-        let tmp = self.dir.join(format!("{VAULT_INDEX_FILE}.tmp"));
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, self.dir.join(VAULT_INDEX_FILE))?;
+        let _lock = VaultLock::acquire(&self.dir).map_err(core_to_io)?;
+        self.refresh().map_err(core_to_io)?;
+        write_checkpoint_file(&self.dir, &self.index)?;
         let mut wal = self.wal.lock().expect("wal lock");
         wal.set_len(0)?;
         wal.seek(SeekFrom::Start(0))?;
         wal.sync_all()?;
+        drop(wal);
+        self.disk_seen = disk_fingerprint(&self.dir);
         Ok(())
     }
+}
+
+/// Write `index` to `vault.idx` via temp file + fsync + atomic rename.
+fn write_checkpoint_file(dir: &Path, index: &VaultIndex) -> std::io::Result<()> {
+    let bytes = index.serialize();
+    let tmp = dir.join(format!("{VAULT_INDEX_FILE}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(VAULT_INDEX_FILE))?;
+    Ok(())
+}
+
+/// Encode a `WAL_SNAPSHOT_ENTRY` payload (#370).
+fn encode_snapshot_entry(
+    generation: u64,
+    snapshot_root: &[u8; 32],
+    registrations: &[SnapshotSlabRegistration],
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.push(WAL_SNAPSHOT_ENTRY);
+    payload.extend_from_slice(&generation.to_le_bytes());
+    payload.extend_from_slice(snapshot_root);
+    payload.extend_from_slice(
+        &u32::try_from(registrations.len())
+            .expect("slab count fits u32")
+            .to_le_bytes(),
+    );
+    for reg in registrations {
+        payload.extend_from_slice(&reg.slab_id.to_bytes());
+        payload.push(reg.record.storage_class.unwrap_or(0));
+        payload.extend_from_slice(
+            &u32::try_from(reg.record.locators.len())
+                .expect("locator count fits u32")
+                .to_le_bytes(),
+        );
+        for locator in &reg.record.locators {
+            payload.extend_from_slice(
+                &u32::try_from(locator.len())
+                    .expect("locator length fits u32")
+                    .to_le_bytes(),
+            );
+            payload.extend_from_slice(locator.as_bytes());
+        }
+        payload.extend_from_slice(
+            &u32::try_from(reg.drop_ids.len())
+                .expect("drop count fits u32")
+                .to_le_bytes(),
+        );
+        for drop_id in &reg.drop_ids {
+            payload.extend_from_slice(drop_id);
+        }
+    }
+    payload
 }
 
 /// Frame layout: `[b"LVWF"][len: u32 LE][payload: len][blake3(len||payload): 32]`.
@@ -724,7 +1179,11 @@ fn append_frame(wal: &mut std::fs::File, payload: &[u8]) -> std::io::Result<()> 
     wal.write_all(&frame)
 }
 
-fn replay_wal(index: &mut VaultIndex, wal: &mut std::fs::File) -> Result<(), CoreError> {
+fn replay_wal(
+    index: &mut VaultIndex,
+    wal: &mut std::fs::File,
+    truncate_torn_tail: bool,
+) -> Result<(), CoreError> {
     wal.seek(SeekFrom::Start(0)).map_err(wal_io)?;
     let mut bytes = Vec::new();
     wal.read_to_end(&mut bytes).map_err(wal_io)?;
@@ -752,7 +1211,7 @@ fn replay_wal(index: &mut VaultIndex, wal: &mut std::fs::File) -> Result<(), Cor
         apply_frame(index, &bytes[pos + 8..pos + 8 + len])?;
         pos = frame_end;
     }
-    if pos < bytes.len() {
+    if truncate_torn_tail && pos < bytes.len() {
         wal.set_len(pos as u64).map_err(wal_io)?;
     }
     wal.seek(SeekFrom::End(0)).map_err(wal_io)?;
@@ -782,6 +1241,7 @@ fn apply_frame(index: &mut VaultIndex, payload: &[u8]) -> Result<(), CoreError> 
                 storage_class: if class == 0 { None } else { Some(class) },
             };
             index.register_slab(slab_id, record, &drop_ids);
+            index.set_generation(index.generation() + 1);
             Ok(())
         }
         WAL_PRUNE => {
@@ -796,6 +1256,35 @@ fn apply_frame(index: &mut VaultIndex, payload: &[u8]) -> Result<(), CoreError> 
                 dead_slabs.push(read_slab_id(payload, &mut pos)?);
             }
             index.apply_prune(&dead_drops, &dead_slabs);
+            index.set_generation(index.generation() + 1);
+            Ok(())
+        }
+        WAL_SNAPSHOT_ENTRY => {
+            let generation = read_u64_adv(payload, &mut pos)?;
+            let _snapshot_root = read_32(payload, &mut pos)?;
+            let slab_count = read_u32_adv(payload, &mut pos)? as usize;
+            for _ in 0..slab_count {
+                let slab_id = read_slab_id(payload, &mut pos)?;
+                let class = read_u8(payload, &mut pos)?;
+                let locator_count = read_u32_adv(payload, &mut pos)? as usize;
+                let mut locators = Vec::with_capacity(locator_count);
+                for _ in 0..locator_count {
+                    let len = read_u32_adv(payload, &mut pos)? as usize;
+                    let uri = read_slice(payload, &mut pos, len)?;
+                    locators.push(String::from_utf8_lossy(uri).into_owned());
+                }
+                let drop_count = read_u32_adv(payload, &mut pos)? as usize;
+                let mut drop_ids = Vec::with_capacity(drop_count);
+                for _ in 0..drop_count {
+                    drop_ids.push(read_32(payload, &mut pos)?);
+                }
+                let record = VaultSlabRecord {
+                    locators,
+                    storage_class: if class == 0 { None } else { Some(class) },
+                };
+                index.register_slab(slab_id, record, &drop_ids);
+            }
+            index.set_generation(generation);
             Ok(())
         }
         other => Err(CoreError::Corrupt {
@@ -1472,5 +1961,240 @@ mod tests {
                 crate::live_tree::file_plaintext(inode, Some(&source)).expect("read back");
             assert_eq!(&read_back, expected, "mismatch at {name}");
         }
+    }
+
+    fn record(name: &str) -> VaultSlabRecord {
+        VaultSlabRecord {
+            locators: vec![format!("file:{name}")],
+            storage_class: None,
+        }
+    }
+
+    #[test]
+    fn v1_checkpoint_still_loads_with_generation_zero() {
+        let mut idx = VaultIndex::with_id([0x5A; 32]);
+        let drops: Vec<[u8; 32]> = (0..8u64).map(did).collect();
+        idx.register_slab(sid(0), record("slab-0.bin"), &drops);
+        idx.set_generation(7);
+        let v2 = idx.serialize();
+        // Re-encode the same checkpoint as v1 (no generation field).
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&v2[..4]);
+        v1.push(1);
+        v1.extend_from_slice(&v2[5..37]); // vault_id
+        v1.extend_from_slice(&v2[45..v2.len() - 32]); // everything after generation
+        let checksum = blake3::hash(&v1);
+        v1.extend_from_slice(checksum.as_bytes());
+        let loaded = VaultIndex::deserialize(&v1).expect("v1 loads");
+        assert_eq!(loaded.vault_id(), [0x5A; 32]);
+        assert_eq!(loaded.generation(), 0);
+        assert_eq!(loaded.slab_count(), 1);
+        assert_eq!(loaded.drop_count(), 8);
+        assert_eq!(loaded.slab_of(&drops[0]), Some(sid(0)));
+        // v2 round-trips the generation.
+        let v2_loaded = VaultIndex::deserialize(&v2).expect("v2 loads");
+        assert_eq!(v2_loaded.generation(), 7);
+    }
+
+    #[test]
+    fn merge_is_idempotent_and_keeps_first_drop_mapping() {
+        let mut a = VaultIndex::with_id([0x11; 32]);
+        let mut b = VaultIndex::with_id([0x11; 32]);
+        let da: Vec<[u8; 32]> = (0..6u64).map(did).collect();
+        let db: Vec<[u8; 32]> = (3..9u64).map(did).collect();
+        a.register_slab(sid(0), record("a.bin"), &da);
+        b.register_slab(sid(1), record("b.bin"), &db);
+        b.set_generation(3);
+
+        let report = a.merge(&b).expect("merge");
+        assert_eq!(report.new_slabs, 1);
+        assert_eq!(report.new_drops, 3, "drops 6..9 are new");
+        assert_eq!(report.duplicate_drops, 3, "shared drops 3..6");
+        assert_eq!(a.generation(), 3);
+        assert_eq!(
+            a.slab_of(&da[4]),
+            Some(sid(0)),
+            "shared drop keeps its first slab mapping"
+        );
+
+        let again = a.merge(&b).expect("idempotent merge");
+        assert_eq!(again.new_slabs, 0);
+        assert_eq!(again.new_drops, 0);
+        assert_eq!(again.duplicate_slabs, 1);
+        assert_eq!(again.duplicate_drops, 6);
+
+        let other = VaultIndex::with_id([0x22; 32]);
+        assert!(a.merge(&other).is_err(), "vault_id mismatch rejected");
+    }
+
+    #[test]
+    fn refresh_sees_another_writers_committed_entry() {
+        let dir = workdir("refresh");
+        let a_drops: Vec<[u8; 32]> = (0..10u64).map(did).collect();
+        let b_drops: Vec<[u8; 32]> = (5..15u64).map(did).collect();
+        let mut a = VaultStore::open(&dir).expect("open a");
+        let mut b = VaultStore::open(&dir).expect("open b");
+        let regs_a = vec![SnapshotSlabRegistration {
+            slab_id: sid(0),
+            record: record("a.bin"),
+            drop_ids: a_drops.clone(),
+        }];
+        let attempt = a
+            .commit_snapshot_entry(0, [0xAA; 32], &regs_a)
+            .expect("commit a");
+        match attempt {
+            SnapshotCommitAttempt::Committed(c) => assert_eq!(c.generation, 1),
+            SnapshotCommitAttempt::StaleBase { .. } => panic!("unexpected stale base"),
+        }
+        assert_eq!(b.index.drop_count(), 0, "b has not refreshed yet");
+
+        let report = b.refresh().expect("refresh b");
+        assert_eq!(report.new_slabs, 1);
+        assert_eq!(report.new_drops, 10);
+        assert_eq!(b.index.generation(), 1);
+        assert_eq!(b.index.slab_of(&a_drops[0]), Some(sid(0)));
+        assert_eq!(
+            b.refresh().expect("second refresh"),
+            IndexMergeReport::default(),
+            "unchanged disk is a no-op"
+        );
+
+        // b commits on the refreshed generation with overlapping drops.
+        let regs_b = vec![SnapshotSlabRegistration {
+            slab_id: sid(1),
+            record: record("b.bin"),
+            drop_ids: b_drops,
+        }];
+        let attempt = b
+            .commit_snapshot_entry(1, [0xBB; 32], &regs_b)
+            .expect("commit b");
+        match attempt {
+            SnapshotCommitAttempt::Committed(c) => {
+                assert_eq!(c.generation, 2);
+                assert_eq!(c.new_slabs, 1);
+                assert_eq!(c.new_drops, 5);
+                assert_eq!(c.duplicate_drops, 5);
+            }
+            SnapshotCommitAttempt::StaleBase { .. } => panic!("unexpected stale base"),
+        }
+    }
+
+    #[test]
+    fn stale_base_detected_and_retry_merges_both_writers() {
+        let dir = workdir("cas");
+        let a_drops: Vec<[u8; 32]> = (0..6u64).map(did).collect();
+        let b_drops: Vec<[u8; 32]> = (3..9u64).map(did).collect();
+        let mut a = VaultStore::open(&dir).expect("open a");
+        let mut b = VaultStore::open(&dir).expect("open b");
+        let regs_a = vec![SnapshotSlabRegistration {
+            slab_id: sid(0),
+            record: record("a.bin"),
+            drop_ids: a_drops.clone(),
+        }];
+        let regs_b = vec![SnapshotSlabRegistration {
+            slab_id: sid(1),
+            record: record("b.bin"),
+            drop_ids: b_drops.clone(),
+        }];
+        assert!(matches!(
+            a.commit_snapshot_entry(0, [1; 32], &regs_a).expect("a"),
+            SnapshotCommitAttempt::Committed(_)
+        ));
+        // b still thinks generation 0 → CAS conflict, no mutation.
+        match b.commit_snapshot_entry(0, [2; 32], &regs_b).expect("b") {
+            SnapshotCommitAttempt::StaleBase { actual_generation } => {
+                assert_eq!(actual_generation, 1);
+            }
+            SnapshotCommitAttempt::Committed(_) => panic!("expected stale base"),
+        }
+        assert_eq!(
+            b.index.drop_count(),
+            6,
+            "refresh merged a's entry; b's own registrations were not applied"
+        );
+        assert_eq!(b.index.generation(), 1);
+        assert!(
+            b.index.slab_of(&b_drops[5]).is_none(),
+            "stale attempt must not apply b's new drops"
+        );
+
+        // Retry path: refresh + commit against the new generation.
+        let mut root_calls = 0usize;
+        let commit = b
+            .commit_snapshot_with_retry(&regs_b, &mut |vref| {
+                root_calls += 1;
+                assert_eq!(vref.vault_id, a.index.vault_id());
+                Ok([0xCD; 32])
+            })
+            .expect("retry commit");
+        assert_eq!(root_calls, 1);
+        assert_eq!(commit.generation, 2);
+        assert_eq!(commit.new_drops, 3);
+        assert_eq!(commit.duplicate_drops, 3);
+        assert_eq!(b.index.slab_count(), 2);
+        assert_eq!(b.index.drop_count(), 9, "union 0..9");
+        assert_eq!(b.index.slab_of(&a_drops[5]), Some(sid(0)));
+
+        // Reopen replays the oplog: both entries + generation persist.
+        drop(a);
+        drop(b);
+        let reopened = VaultStore::open(&dir).expect("reopen");
+        assert_eq!(reopened.index.generation(), 2);
+        assert_eq!(reopened.index.drop_count(), 9);
+        assert_eq!(reopened.index.slab_count(), 2);
+    }
+
+    #[test]
+    fn duplicate_register_is_idempotent_no_wal_growth() {
+        let dir = workdir("dup");
+        let drops: Vec<[u8; 32]> = (0..4u64).map(did).collect();
+        let mut store = VaultStore::open(&dir).expect("open");
+        assert_eq!(
+            store
+                .register_slab(sid(0), record("a.bin"), &drops)
+                .expect("first"),
+            4
+        );
+        let wal_len_first = std::fs::metadata(dir.join(VAULT_WAL_FILE))
+            .expect("wal")
+            .len();
+        assert_eq!(
+            store
+                .register_slab(sid(0), record("a.bin"), &drops)
+                .expect("dup"),
+            0,
+            "duplicate registration reports zero fresh drops"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join(VAULT_WAL_FILE))
+                .expect("wal")
+                .len(),
+            wal_len_first,
+            "duplicate registration appends no WAL frame"
+        );
+        assert_eq!(store.index.drop_count(), 4);
+        assert_eq!(store.index.generation(), 1);
+    }
+
+    #[test]
+    fn checkpoint_preserves_generation_and_snapshot_entries() {
+        let dir = workdir("ckpt");
+        let drops: Vec<[u8; 32]> = (0..5u64).map(did).collect();
+        let mut store = VaultStore::open(&dir).expect("open");
+        let regs = vec![SnapshotSlabRegistration {
+            slab_id: sid(0),
+            record: record("a.bin"),
+            drop_ids: drops.clone(),
+        }];
+        let commit = store
+            .commit_snapshot_entry(0, [0x77; 32], &regs)
+            .expect("commit");
+        assert!(matches!(commit, SnapshotCommitAttempt::Committed(_)));
+        store.checkpoint().expect("checkpoint");
+        drop(store);
+        let reopened = VaultStore::open(&dir).expect("reopen");
+        assert_eq!(reopened.index.generation(), 1);
+        assert_eq!(reopened.index.drop_count(), 5);
+        assert_eq!(reopened.index.slab_of(&drops[2]), Some(sid(0)));
     }
 }
