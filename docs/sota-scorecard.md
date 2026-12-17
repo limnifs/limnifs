@@ -469,3 +469,47 @@ slabs + metadata sidecar:
   (~1.2× measured); routing/determinism unchanged.
 - SquashFS parity rows remain in the scorecard tables; nightly
   baselines gate the synthetic rows unchanged.
+
+## Re-measurement — 2026-12-17 (max-ratio xz-5 tier, #380)
+
+`max-ratio`'s tournament now runs xz preset 5 first with a 40% ratio
+short-circuit that skips the zstd-19 group pass on ratio-solved input
+(source-tree groups sit at 11–17%); high-entropy binary groups (model
+weights, xz > 40%) still compare both codecs. Measurement:
+`limni limn --profile max-ratio` on the same dataset state, accounting =
+manifest + slabs + metadata sidecar; shared host under load ~125–145, so
+user CPU is quoted alongside wall time.
+
+### Rows that moved
+
+| Measure | Before (v0.3.72) | After | Note |
+|---|---:|---:|---|
+| php, `max-ratio` ratio | 9.795% | **9.353%** | −0.44 pp; gap to tar+xz-6 1.03 → 0.55 pp |
+| php, total bytes | 14,383,671 | **13,734,621** | −4.5% |
+| php, user CPU | 22.40 s | **21.76 s** | −2.9% (wall 19.2 → 21.1 s, load noise) |
+| linux, `max-ratio` ratio | 11.959% | **11.135%** | −0.82 pp; gap to tar+xz-6 1.61 → 0.78 pp |
+| linux, total bytes | 161,913,804 | **150,753,866** | −6.9% |
+| linux, user CPU | 396.72 s | **358.83 s** | −9.6% (wall 149.4 → 185.8 s, load noise; peak RSS 5.46 → 3.71 GB) |
+
+### Findings
+
+- **xz-5 beats xz-4 on the ratio tier.** Single-thread probes on a 16 MiB
+  linux source sample (shared host, load ~140; times inflated, relative
+  ordering only): xz-4 16.572% / 17.76 s, xz-5 15.688% / 24.24 s,
+  xz-6 15.458% / 43.48 s, xz-2 15.410% / 54.13 s, zstd-19 18.040% /
+  11.83 s. Level 5's `nice_match 32` finds longer matches than level 4's
+  16.
+- **The zstd-19 group pass was overhead on source trees.** Running xz
+  first with a 40% short-circuit drops that pass on source groups
+  (11–17% ratio), covering level 5's extra encode time: linux user CPU
+  −9.6%, php −2.9%. Model-weight groups (xz > 40%) still run both
+  codecs, so the v0.3.71 weight ratios hold.
+- **Remaining gap to tar+xz-6:** php 9.353% vs 8.80% (+0.55 pp); linux
+  11.135% vs 10.35% (+0.78 pp). The metadata blob stays at xz preset 1
+  (php 3,050,140 B = 14.94% of the 20.4 MB raw blob; xz preset 3 gives
+  12.05% = 2.46 MB) and every 16 MiB solid group resets the LZMA model;
+  closing the rest needs metadata-quality compute outside the serial
+  path — #380 remains open.
+- **max-ratio vs balanced (#386):** the ratio tier stays CPU-bound in
+  xz (linux 358.8 s user at load ~140); the ≤3× balanced target is not
+  met by this change.

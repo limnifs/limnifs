@@ -73,8 +73,9 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 /// Maximum compression ratio. Tries the ratio-tier tournament per
 /// chunk, picks the smallest.
 ///
-/// - Tournament: ZSTD L19 + XZ preset 6 (see #355 — codecs
-///   that never win the final pick were cut from the tournament)
+/// - Tournament: XZ preset 5 then ZSTD L19 — xz runs first and a ≤40%
+///   ratio short-circuits the zstd pass (#380); codecs that never win
+///   the final pick were cut from the tournament (#355)
 /// - Binary: same tournament (`skip_for_binary` off)
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
 /// - Chunks: 128 KB average (better tournament amortisation)
@@ -123,7 +124,7 @@ pub fn max_ratio() -> WriteConfig {
         },
         tournament: TournamentConfig {
             // #355 archive create budget: the ratio-tier tournament is
-            // {zstd-19, xz-6}. Per-chunk measurement on the php, linux
+            // {xz, zstd-19}. Per-chunk measurement on the php, linux
             // and gpt2 corpora (200+ KiB text chunks) showed lz4,
             // lz4-hc, brotli (omnizip in-house encoder), ppmd7 and
             // bzip2 never produce the final winner on these trees while
@@ -132,12 +133,16 @@ pub fn max_ratio() -> WriteConfig {
             // source of kernel sys time, and omnizip-bzip2's BWT is a
             // comparison sort (O(n log^2 n)). Dropping all five costs
             // +0.31 pp (php) / +0.09 pp (linux) / 0.00 pp (gpt2) of
-            // ratio; zstd-19 stays as the cheap floor, xz-6 as the
-            // ratio driver. Revisit when omnizip ships a faster BWT.
-            codecs: vec!["zstd".into(), "xz".into()],
+            // ratio.
+            // #380: xz-5 runs first and a 40% short-circuit skips the
+            // zstd-19 pass on ratio-solved input (source-tree groups
+            // sit at 11-17%); zstd still competes on the high-entropy
+            // binary bands where xz cannot reach 40%, so model-weight
+            // groups keep their tournament winner.
+            codecs: vec!["xz".into(), "zstd".into()],
             min_size_threshold: 256,
             skip_for_binary: false,
-            short_circuit_threshold: 0,
+            short_circuit_threshold: 400,
         },
         codec_tunables: CodecTunables {
             ppmd7: crate::config::Ppmd7Tunables {
@@ -165,7 +170,11 @@ pub fn max_ratio() -> WriteConfig {
                 use_optimal_parser: true,
             },
             bzip2: crate::config::Bzip2Tunables { block_size_kb: 900 },
-            xz: crate::config::XzTunables { preset: 4 },
+            // #380: xz preset 5 (nice_match 32 / chain 32) measured
+            // 15.69% on a 16 MiB linux source sample vs 16.57% at
+            // preset 4, at 1.37x the encode time — roughly paid for by
+            // the skipped zstd-19 group pass.
+            xz: crate::config::XzTunables { preset: 5 },
         },
         encryption: EncryptionConfig {
             aead: "chacha20-poly1305".into(),
@@ -943,19 +952,18 @@ mod tests {
     fn ratio_profiles_compete_xz() {
         // The 2026-12-14 scorecard: xz absent from the tournament was
         // the single largest source-tree ratio gap (-4..-7 pp vs
-        // tar+xz-6 and dwarfs). PPMd/BZip2 run AFTER xz in max-ratio —
-        // they beat it on many code chunks (php: 9.73% full tournament
-        // vs 11.26% with a short-circuit before them).
+        // tar+xz-6 and dwarfs). #380: xz runs FIRST at preset 5 and a
+        // 40% short-circuit skips the zstd-19 pass on source-tree
+        // groups; high-entropy binary groups still get the zstd
+        // comparison.
         let mr = select(MAX_RATIO).expect("max-ratio exists");
-        assert!(
-            mr.tournament.codecs.iter().any(|c| c == "xz"),
-            "max-ratio must compete xz"
-        );
         assert_eq!(
-            mr.tournament.codecs.last(),
-            Some(&"xz".to_string()),
-            "xz runs last: ppmd/bzip2 after it measurably win chunks"
+            mr.tournament.codecs,
+            vec!["xz".to_string(), "zstd".to_string()],
+            "max-ratio runs xz first, zstd as the binary-band fallback"
         );
+        assert_eq!(mr.tournament.short_circuit_threshold, 400);
+        assert_eq!(mr.codec_tunables.xz.preset, 5);
         // max-ratio-fast closes the zstd-15 ladder rung with a single
         // ZSTD-19 encoder over 8 MiB solid groups (#384) — no per-chunk
         // xz pass (that is max-ratio's 3× slower path).
