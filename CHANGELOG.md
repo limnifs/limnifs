@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.72] — 2026-12-17
+
+The fast-tier and fidelity-floor release: the ladder rung now closes the
+squashfs-zstd15 gap, Linux inode flags restore, and the tiny-files ratio
+gap is documented as a fidelity floor.
+
+### Added
+
+- **Linux inode flags restore** (#391 follow-up) —
+  `metadata_ext::restore_linux_flags` via `FS_IOC_SETFLAGS`; `limni
+  extract` applies `ExtendedMetadata::linux_flags` natively on Linux
+  (best-effort, needs `CAP_LINUX_IMMUTABLE`). Capture→clear→restore→
+  capture test + writer fixture coverage.
+- **Fidelity-aware tiny-files comparison** (#382) — documented in
+  `docs/sota-scorecard.md`: equal-fidelity (second-resolution mtimes)
+  LimniFS 13.89% vs squashfs-zstd15 34.59%; full-nanosecond fidelity
+  costs 28.07 pp; gate comment added to `benchmarks/sota-baselines.toml`.
+
+### Changed
+
+- **`max-ratio-fast` retuned** (#384) to ZSTD quality 19 over 8 MiB
+  solid-window groups (deterministic deferred compression): python
+  24.74% vs squashfs-zstd15 25.00%, linux 13.24% vs 14.51%; create time
+  2.69× balanced on linux (≤3× acceptance).
+- **`balanced` chunks enlarged** 16 KiB → 64 KiB average: python ratio
+  36.49% → 36.06% with faster create; routing/determinism unchanged.
+- **Lazy extract batches** — `live_tree::file_chunk_batches` now streams
+  batches lazily (bounded memory; no whole-file materialization).
+
 ## [0.3.71] — 2026-12-17
 
 The model-weight and Linux-metadata release: the 6.5–7.5 bits/byte entropy
