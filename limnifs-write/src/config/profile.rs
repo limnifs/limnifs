@@ -956,22 +956,22 @@ mod tests {
             Some(&"xz".to_string()),
             "xz runs last: ppmd/bzip2 after it measurably win chunks"
         );
+        // max-ratio-fast closes the zstd-15 ladder rung with a single
+        // ZSTD-19 encoder over 8 MiB solid groups (#384) — no per-chunk
+        // xz pass (that is max-ratio's 3× slower path).
         let mrf = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
-        assert!(mrf.tournament.codecs.iter().any(|c| c == "xz"));
+        assert_eq!(mrf.tournament.codecs, vec!["zstd".to_string()]);
+        assert_eq!(mrf.codec_tunables.zstd.quality, 19);
+        assert_eq!(mrf.tournament.short_circuit_threshold, 0);
     }
 
     #[test]
     fn max_ratio_groups_solid_windows() {
         let mr = select(MAX_RATIO).expect("max-ratio exists");
         assert_eq!(mr.solid_group_bytes, 16 * 1024 * 1024);
-        for name in [
-            MAX_RATIO_FAST,
-            MAX_SPEED,
-            BALANCED,
-            COMPETITIVE,
-            MAX_READ,
-            MAX_WRITE,
-        ] {
+        let mrf = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
+        assert_eq!(mrf.solid_group_bytes, 8 * 1024 * 1024);
+        for name in [MAX_SPEED, BALANCED, COMPETITIVE, MAX_READ, MAX_WRITE] {
             let cfg = select(name).expect("profile exists");
             assert_eq!(
                 cfg.solid_group_bytes, 0,
