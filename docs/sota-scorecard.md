@@ -418,3 +418,54 @@ metadata sidecar (bench-equivalent).
 - **omnizip-zstd 0.21.123** replaces the Better-band corrupt-frame
   exposure (#778); the write-side decode-back self-check stays as a
   guard.
+
+## Fidelity-aware tiny-files comparison — 2026-12-17 (#382)
+
+The +6.98 pp tiny-files gap (41.57% vs squashfs-zstd15 34.59%) is a
+**fidelity** cost, not an encoding regression. The corpus is 50,000
+18-byte files (900,000 B); every source file has a distinct nanosecond
+mtime (~26 ns apart, all within the same wall-clock second).
+
+Same `limni limn --profile max-ratio` build, accounting = manifest +
+slabs + metadata sidecar:
+
+| Variant | Timestamp fidelity | Output | Ratio vs 900 kB |
+|---|---|---:|---:|
+| LimniFS tiny-files (shipped) | full nanosecond mtime | 377,638 B | **41.96%** |
+| LimniFS equal-fidelity replica | second-resolution mtime (same info squashfs stores) | 124,986 B | **13.89%** |
+| squashfs-zstd15 | second-resolution mtime | 311,310 B | 34.59% |
+
+- **Fair comparison.** At equal (second-resolution) timestamp fidelity
+  LimniFS is **20.7 pp smaller** than squashfs-zstd15 (13.89% vs
+  34.59%) on this corpus.
+- **Formal structural floor.** Full-nanosecond fidelity costs
+  **252,652 B = 28.07 pp** on the 900 kB corpus (50k unique ns
+  timestamps vs all-same-second); LimniFS's equal-fidelity footprint is
+  124,986 B vs squashfs's 311,310 B. The observed +6.98 pp gap is the
+  net of the fidelity cost (+28.07 pp) and LimniFS's smaller
+  equal-fidelity metadata (−20.7 pp); closing it without a fidelity
+  change would require compacting the v1 fixed inode record (41 B) or
+  timestamp encoding — a format-version change, not a codec knob.
+  Metadata recompression alone was probed: xz-6 shrinks the 3,339,098 B
+  raw blob 377,544 → 361,148 B (41.96 → 40.13%), still fidelity-bound.
+- **Regression gate.** `benchmarks/sota-baselines.toml` gates the
+  fidelity-honest tiny-files max-ratio row at 41.568% (5% tolerance);
+  the equal-fidelity 13.89% figure is the fidelity-aware reference
+  floor, not a gated baseline (the nightly tiny-files dataset keeps its
+  real nanosecond mtimes; dropping timestamp precision to pass a ratio
+  gate is forbidden by #382).
+
+## Fast-tier tuning — 2026-12-17 (#384)
+
+- **`max-ratio-fast` retuned** to ZSTD quality 19 over 8 MiB solid-window
+  groups (deferred-compression path, deterministic; replaces Brotli q7 +
+  64 KiB tournament + dictionaries). `limni limn --profile max-ratio-fast`:
+  - python **24.74%** vs squashfs-zstd15 25.00% (was 31.58% / 28.49%)
+  - linux **13.24%** vs squashfs-zstd15 14.51% (was 20.34% / 22.76%)
+  - create time vs `balanced` on the shared host: python 1.7–2.3×,
+    linux 92.7 s vs 34.5 s = **2.69×** (≤3× acceptance).
+- **`balanced` chunks enlarged** 16 KiB → 64 KiB average (min 8 KiB,
+  max 256 KiB): python ratio 36.49% → **36.06%** with faster create
+  (~1.2× measured); routing/determinism unchanged.
+- SquashFS parity rows remain in the scorecard tables; nightly
+  baselines gate the synthetic rows unchanged.

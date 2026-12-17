@@ -37,6 +37,10 @@ max-ratio = 0.01
 max-ratio-fast = 0.053
 max-speed = 0.028
 
+# Fidelity-aware note (#382): tiny-files stores distinct nanosecond mtimes
+# for all 50k files; at squashfs-equivalent second resolution the same
+# tree measures 13.89% (124,986 B) vs squashfs-zstd15 34.59%. Keep the
+# fidelity-honest 41.568% row gated; never drop timestamp precision to win.
 [datasets.tiny-files]
 balanced = 46.08
 competitive = 46.08

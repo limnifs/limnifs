@@ -212,8 +212,9 @@ fn linux_posix_acl_and_capability_fixture_is_captured() {
         )
     };
     let cap_set = cap_rc == 0;
-    if !acl_set && !cap_set {
-        eprintln!("skipping Linux fixture: setxattr not permitted here");
+    let flags_set = limnifs_core::metadata_ext::restore_linux_flags(&f, 0x10).is_ok();
+    if !acl_set && !cap_set && !flags_set {
+        eprintln!("skipping Linux fixture: setxattr/ioctl not permitted here");
         return;
     }
 
@@ -248,6 +249,16 @@ fn linux_posix_acl_and_capability_fixture_is_captured() {
             "security.capability not captured: {:?}",
             inode.xattrs
         );
+    }
+    if flags_set {
+        // Clear before any assertion panic so temp cleanup succeeds.
+        let cleared = limnifs_core::metadata_ext::restore_linux_flags(&f, 0);
+        assert!(cleared.is_ok(), "clear FS_IMMUTABLE_FL");
+        assert_eq!(ext.linux_flags, Some(0x10));
+        assert!(inode
+            .xattrs
+            .iter()
+            .any(|x| x.key == limnifs_core::metadata_ext::KEY_LINUX_FLAGS));
     }
 }
 
