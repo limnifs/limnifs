@@ -84,12 +84,18 @@ jobs:
         id: ctx
         run: |
           ver="$(grep -m1 '^version' Cargo.toml | tr -d ' "' | cut -d= -f2)"
-          if git rev-parse -q --verify "refs/tags/limni-v${ver}" >/dev/null 2>&1; then
+          head_sha="$(git rev-parse HEAD)"
+          # Chain the binary pipeline only when the release tag for this
+          # version points at THIS commit. An existing tag from an earlier
+          # release must not re-run the binary builds on unrelated pushes
+          # to main (and can race/re-upload already-published assets).
+          tag_sha="$(git rev-parse -q --verify "refs/tags/limni-v${ver}^{commit}" 2>/dev/null || true)"
+          if [ -n "$tag_sha" ] && [ "$tag_sha" = "$head_sha" ]; then
             echo "tag=limni-v${ver}" >> "$GITHUB_OUTPUT"
-            echo "chained release: limni-v${ver}"
+            echo "chained release: limni-v${ver} (tag at ${head_sha})"
           else
             echo "tag=" >> "$GITHUB_OUTPUT"
-            echo "no release-plz tag for v${ver} — binary jobs skip"
+            echo "no freshly created tag for v${ver} at HEAD — binary jobs skip"
           fi
 
   # Hard perf gates run inside the release itself: the publish job
