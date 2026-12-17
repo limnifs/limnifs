@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.73] — 2026-12-17
+
+Ratio-tier tuning for `max-ratio` (#380): xz preset 5 runs first in the
+tournament with a 40% ratio short-circuit that skips the zstd-19 group pass
+on ratio-solved input.
+
+### Changed
+
+- **`max-ratio` xz-5 tier + 40% short-circuit** (#380) — tournament order
+  is now `xz` then `zstd-19`; a group that xz compresses to ≤40% skips the
+  zstd pass, while high-entropy binary groups (xz > 40%, e.g. model
+  weights) still compare both codecs. xz preset 4 → 5 (`nice_match` 16 →
+  32, chain 24 → 32). php `max-ratio` 9.795% → **9.353%** (−0.44 pp),
+  linux 11.618% → **10.817%** (−0.80 pp); linux user CPU −9.6%, php
+  −2.9%. Gap to tar+xz-6: php 1.03 → 0.55 pp, linux 1.27 → 0.47 pp.
+- Scorecard re-measurement section added (`docs/sota-scorecard.md`);
+  linux ratios use the bench `dir_size` denominator.
+
 ## [0.3.72] — 2026-12-17
 
 The fast-tier and fidelity-floor release: the ladder rung now closes the
