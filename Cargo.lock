@@ -870,9 +870,9 @@ dependencies = [
 
 [[package]]
 name = "omnizip-codecs"
-version = "0.21.117"
+version = "0.21.123"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d25c296c4120a01fe418f925cab2aff5cea7c973982fd3838b40fbe7bc1485b2"
+checksum = "173247ac189bd084da10002614de7185bad9bc1c2e5105dbbe6814b16f9baad1"
 
 [[package]]
 name = "omnizip-crypto"
@@ -1013,9 +1013,9 @@ dependencies = [
 
 [[package]]
 name = "omnizip-zstd"
-version = "0.21.117"
+version = "0.21.123"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "262b71f39380d2ae366d756a36f902103f2feae40f432f3b6fdfd0932f5bd666"
+checksum = "0f950486a3700f36c6a2ee1eef5db6ade9d7150e4b6f98e57817aff165186482"
 dependencies = [
  "omnizip-codecs",
 ]
