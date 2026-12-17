@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.71] — 2026-12-17
+
+The model-weight and Linux-metadata release: the 6.5–7.5 bits/byte entropy
+band now reaches the compression tournament (closing the model-weight ratio
+gap), and Linux inode flags are captured.
+
+### Added
+
+- **Linux inode flags capture** (#375 follow-up; spec limnifs/spec#37) —
+  reserved `limnifs.meta.linux_flags` (`u32 LE`, `FS_IOC_GETFLAGS` via
+  `ioctl`), captured by `capture_from_path`, typed on
+  `ExtendedMetadata::linux_flags`, wire-encoded/decoded, and assessed
+  lossless on Linux / lossy cross-OS. Unit + Linux-gated capture tests.
+
+### Changed
+
+- **Model-weight classifier entropy band** — `Incompressible` threshold
+  raised 6.5 → 7.5 bits/byte: model-weight tensors (6.5–7.4, compressible
+  8–14%) now route to the solid-group tournament while uniform
+  random/encrypted bytes (≥7.5) still go to STORE. `max-ratio` ratio:
+  gpt2 91.30% → **83.68%** (best competitor 83.69%), resnet50
+  100.18% → **92.55%** (92.51%), whisper-tiny 45.59% → **45.31%**
+  (45.27%), python 26.80% → **23.25%** (20.67%); random unchanged
+  (100.12%). See `docs/sota-scorecard.md` (2026-12-17 re-measurement).
+- **`omnizip-zstd` 0.21.117 → 0.21.123** (`omnizip-codecs` likewise),
+  picking up the omnizip#778 Better-band corrupt-frame fix; the write-side
+  decode-back self-check stays as a guard.
+
 ## [0.3.70] — 2026-12-16
 
 The archive-budget and metadata-fidelity release: `max-ratio` meets the
