@@ -74,7 +74,7 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 /// chunk, picks the smallest.
 ///
 /// - Tournament: XZ preset 5 then ZSTD L19 — xz runs first and a ≤40%
-///   ratio short-circuits the zstd pass (#380); codes that never win
+///   ratio short-circuits the zstd pass (#380); codecs that never win
 ///   the final pick were cut from the tournament (#355)
 /// - Binary: same tournament (`skip_for_binary` off)
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
