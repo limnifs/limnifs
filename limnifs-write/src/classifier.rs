@@ -20,9 +20,8 @@
 //!    immediately. Magic detection is the highest-confidence signal.
 //! 2. Otherwise, compute Shannon entropy over a sample (first 4 KiB):
 //!    - < 0.5 → `Sparse` if zero-byte ratio is also high, else `Text`
-//!    - 0.5–6.5 → `Text` if mostly printable, else `Binary`
-//!    - 6.5–7.5 → `Incompressible` (likely random/encrypted; skip codec)
-//!    - ≥ 7.5 → `Incompressible` (very high entropy, no magic: same)
+//!    - 0.5–7.5 → `Text` if mostly printable, else `Binary`
+//!    - ≥ 7.5 → `Incompressible` (very high entropy, no magic: skip codec)
 //! 3. Fall back to `Binary`.
 //!
 //! Note: `Compressed` is only ever returned by the magic-byte path
@@ -30,6 +29,12 @@
 //! magic is `Incompressible`, not `Compressed` — the previous label
 //! was a misnomer that caused the writer to attempt (and fail)
 //! compression on random/encrypted input.
+//!
+//! The `Incompressible` threshold is 7.5 bits/byte (uniform random is
+//! 7.99): model-weight tensors sit at 6.5–7.4 bits/byte and compress
+//! 8–14% with ZSTD/XZ on their repeated exponent/sign bit patterns, so
+//! routing the 6.5–7.5 band to STORE threw away the scorecard's largest
+//! remaining ratio win. Only truly uniform/encrypted bytes skip codecs.
 
 /// Number of bytes at the drop's start used for classification.
 /// The full drop can be megabytes; the first 4 KiB is enough signal.
@@ -40,12 +45,6 @@ const LOW_ENTROPY_THRESHOLD: f32 = 0.5;
 /// Shannon entropy threshold above which data is "high entropy"
 /// (typical of compressed or encrypted bytes).
 const HIGH_ENTROPY_THRESHOLD: f32 = 7.5;
-/// Shannon entropy above which mid-entropy data with no magic match
-/// is almost certainly random/encrypted and uncompressible. Below
-/// `HIGH_ENTROPY_THRESHOLD` so genuinely-compressed streams (which
-/// have very high entropy AND magic bytes) still get caught by the
-/// magic-byte check first.
-const INCOMPRESSIBLE_THRESHOLD: f32 = 6.5;
 /// Zero-byte ratio above which low-entropy data is labelled `Sparse`.
 const SPARSE_ZERO_RATIO_THRESHOLD: f32 = 0.8;
 /// Printable-ASCII ratio above which mid-entropy data is labelled `Text`.
@@ -132,12 +131,6 @@ impl Classifier {
             // Very high entropy + no magic match: either random/
             // encrypted, or a compressed stream whose header wasn't
             // recognised. Either way compression won't help.
-            return Class::Incompressible;
-        }
-        if entropy >= INCOMPRESSIBLE_THRESHOLD {
-            // High-but-not-very-high entropy with no magic: probably
-            // random/encrypted. Compression attempt wastes CPU for
-            // no ratio gain. Route straight to STORE.
             return Class::Incompressible;
         }
         let printable_ratio = printable_ascii_ratio(sample);
@@ -432,6 +425,16 @@ mod tests {
             class != Class::Text && class != Class::Sparse,
             "expected non-text non-sparse for mid-entropy non-printable, got {class:?}"
         );
+    }
+
+    #[test]
+    fn high_but_compressible_entropy_classifies_as_binary() {
+        // 128 uniform symbols = 7.0 bits/byte: the model-weight band that
+        // compresses 8–14% and must reach the tournament (not STORE).
+        let data: Vec<u8> = (0..4096u32)
+            .map(|i| u8::try_from(i & 0x7F).expect("fits"))
+            .collect();
+        assert_eq!(Classifier.classify(&data), Class::Binary);
     }
 
     #[test]

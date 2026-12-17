@@ -44,6 +44,9 @@ pub const KEY_WIN_SD: &str = "limnifs.meta.win_sd";
 pub const KEY_ACL: &str = "limnifs.meta.acl";
 /// Prefix for NTFS Alternate Data Streams (`limnifs.meta.ads.<stream>`).
 pub const KEY_ADS_PREFIX: &str = "limnifs.meta.ads.";
+/// Linux inode flags from `FS_IOC_GETFLAGS` (`u32 LE`: `FS_IMMUTABLE_FL`,
+/// `FS_APPEND_FL`, `FS_NODUMP_FL`, `FS_NOATIME_FL`, …).
+pub const KEY_LINUX_FLAGS: &str = "limnifs.meta.linux_flags";
 
 /// True iff `xattr` is a reserved `limnifs.meta.*` superset entry
 /// (must be intercepted by extractors rather than set as a literal
@@ -101,6 +104,8 @@ pub struct ExtendedMetadata {
     pub birthtime_ns: Option<u64>,
     /// macOS / BSD `st_flags` bitmask.
     pub bsd_flags: Option<u32>,
+    /// Linux inode flags (`FS_IOC_GETFLAGS`: immutable, append, nodump, …).
+    pub linux_flags: Option<u32>,
     /// Windows `FILE_ATTRIBUTE_*` bitmask.
     pub win_attrs: Option<u32>,
     /// Opaque Windows self-relative `SECURITY_DESCRIPTOR`.
@@ -120,6 +125,7 @@ impl ExtendedMetadata {
     pub fn is_empty(&self) -> bool {
         self.birthtime_ns.is_none()
             && self.bsd_flags.is_none()
+            && self.linux_flags.is_none()
             && self.win_attrs.is_none()
             && self.win_security_descriptor.is_none()
             && self.acls.is_empty()
@@ -145,6 +151,10 @@ impl ExtendedMetadata {
                 KEY_BSD_FLAGS if x.value.len() == 4 => {
                     let bytes: [u8; 4] = x.value.as_slice().try_into().expect("4 bytes");
                     out.bsd_flags = Some(u32::from_le_bytes(bytes));
+                }
+                KEY_LINUX_FLAGS if x.value.len() == 4 => {
+                    let bytes: [u8; 4] = x.value.as_slice().try_into().expect("4 bytes");
+                    out.linux_flags = Some(u32::from_le_bytes(bytes));
                 }
                 KEY_WIN_ATTRS if x.value.len() == 4 => {
                     let bytes: [u8; 4] = x.value.as_slice().try_into().expect("4 bytes");
@@ -215,6 +225,13 @@ impl ExtendedMetadata {
                 value: flags.to_le_bytes().to_vec(),
             });
         }
+        if let Some(flags) = self.linux_flags {
+            out.push(XAttr {
+                namespace: XATTR_NS_SYSTEM,
+                key: KEY_LINUX_FLAGS.to_owned(),
+                value: flags.to_le_bytes().to_vec(),
+            });
+        }
         if let Some(attrs) = self.win_attrs {
             out.push(XAttr {
                 namespace: XATTR_NS_SYSTEM,
@@ -277,6 +294,7 @@ pub fn capture_from_path(path: &Path) -> ExtendedMetadata {
     #[cfg(target_os = "linux")]
     {
         capture_linux_acls(path, &mut out);
+        out.linux_flags = linux_inode_flags(path);
     }
     #[cfg(windows)]
     {
@@ -357,6 +375,39 @@ fn capture_linux_acls(path: &Path, out: &mut ExtendedMetadata) {
             raw,
         });
     }
+}
+
+/// Linux inode flags (`FS_IOC_GETFLAGS`: immutable, append, nodump,
+/// noatime, …). `None` when zero, unsupported by the filesystem, or
+/// unreadable (best-effort).
+#[cfg(target_os = "linux")]
+fn linux_inode_flags(path: &Path) -> Option<u32> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    #[allow(unsafe_code)]
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut flags: libc::c_int = 0;
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::ioctl(fd, libc::FS_IOC_GETFLAGS as _, &mut flags) };
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::close(fd);
+    }
+    if rc < 0 {
+        return None;
+    }
+    let flags = flags as u32;
+    (flags != 0).then_some(flags)
 }
 
 /// macOS extended ACL via the native ACL API: `acl_get_link_np` +
@@ -580,6 +631,17 @@ pub fn assess_inode_fidelity(inode: &Inode, target: Platform) -> FileFidelity {
         }
     }
 
+    if ext.linux_flags.is_some() {
+        if target == Platform::Linux {
+            report.lossless_fields.push("linux_flags".into());
+        } else {
+            report.losses.push(FidelityLoss {
+                attribute: "linux_flags".into(),
+                reason: "Linux inode flags (FS_IOC_GETFLAGS) are Linux-specific".into(),
+            });
+        }
+    }
+
     if ext.win_attrs.is_some() {
         if target == Platform::Windows {
             report.lossless_fields.push("win_attrs".into());
@@ -796,8 +858,9 @@ mod tests {
         ];
         let ext = ExtendedMetadata {
             birthtime_ns: Some(1_700_000_123_456_789_000),
-            bsd_flags: Some(0x0000_8002), // UF_HIDDEN | UF_IMMUTABLE
-            win_attrs: Some(0x22),        // ARCHIVE | HIDDEN
+            bsd_flags: Some(0x0000_8002),   // UF_HIDDEN | UF_IMMUTABLE
+            linux_flags: Some(0x0000_0010), // FS_IMMUTABLE_FL
+            win_attrs: Some(0x22),          // ARCHIVE | HIDDEN
             win_security_descriptor: Some(vec![0x01, 0x00, 0x04, 0x80]),
             acls: vec![
                 AclRecord {
@@ -820,7 +883,7 @@ mod tests {
         // All reserved keys are recognized as reserved so extractors
         // never write them as literal host xattrs.
         let reserved_count = xattrs.iter().filter(|x| is_reserved_meta_xattr(x)).count();
-        assert_eq!(reserved_count, 8);
+        assert_eq!(reserved_count, 9);
 
         let decoded = ExtendedMetadata::from_xattrs(&xattrs);
         assert_eq!(decoded, ext);
@@ -1037,5 +1100,72 @@ mod tests {
             .as_ref()
             .is_some_and(|sd| !sd.is_empty()));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn linux_flags_round_trip_and_fidelity() {
+        let ext = ExtendedMetadata {
+            linux_flags: Some(0x10), // FS_IMMUTABLE_FL
+            ..Default::default()
+        };
+        let inode = sample_inode(ext.to_xattrs());
+        assert_eq!(ExtendedMetadata::from_inode(&inode), ext);
+        assert!(assess_inode_fidelity(&inode, Platform::Linux).is_lossless());
+        let cross = assess_inode_fidelity(&inode, Platform::MacOs);
+        assert!(!cross.is_lossless());
+        assert!(cross.losses.iter().any(|l| l.attribute == "linux_flags"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_from_path_reads_linux_inode_flags() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let p = std::env::temp_dir().join(format!(
+            "limnifs-meta-ext-linux-flags-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&p, b"flags").expect("write");
+        let cpath = CString::new(p.as_os_str().as_bytes()).expect("cpath");
+        #[allow(unsafe_code)]
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        assert!(fd >= 0, "open probe file");
+        let mut immutable: libc::c_int = 0x10; // FS_IMMUTABLE_FL
+        #[allow(unsafe_code)]
+        let set_rc = unsafe { libc::ioctl(fd, libc::FS_IOC_SETFLAGS as _, &mut immutable) };
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::close(fd);
+        }
+        if set_rc == 0 {
+            let captured = capture_from_path(&p);
+            // Clear the flag before cleanup so remove_file succeeds.
+            #[allow(unsafe_code)]
+            let fd2 = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd2 >= 0 {
+                let mut zero: libc::c_int = 0;
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::ioctl(fd2, libc::FS_IOC_SETFLAGS as _, &mut zero);
+                    libc::close(fd2);
+                }
+            }
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(captured.linux_flags, Some(0x10));
+        } else {
+            eprintln!("skipping linux_flags assert: FS_IOC_SETFLAGS not permitted here");
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }

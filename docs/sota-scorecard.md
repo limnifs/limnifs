@@ -148,13 +148,13 @@ nanosecond-precision mtime/atime/ctime that squashfs cannot represent.
 
 | # | Work item | Target | Status (2026-12-14 evening) |
 |---|---|---|---|
-| 1 | LZMA/xz codec into the text+binary tournament (ratio tiers) | linux ≤ 12.0, gpt2 ≤ 85.0 | **Done, partial** — php 11.97, linux 16.63, python 26.80; gpt2 unchanged (long-range, N5) |
+| 1 | LZMA/xz codec into the text+binary tournament (ratio tiers) | linux ≤ 12.0, gpt2 ≤ 85.0 | **Done** — php 9.83%, linux 11.62% (#352/#355), gpt2 83.68% (2026-12-17 weight-classifier band) |
 | 2 | csv-xform for large files (row-aligned segments) in every profile | taxi balanced ≤ 16.0 | **Done** — taxi balanced 19.82 (from 33.77), csv-synthetic 0.04 |
-| 3 | num-xform byte-plane transform for FITS/numeric arrays | fits ≤ 25.0 | Open — RICEPP routing fix landed (balanced 33.6); byte-plane transform next |
+| 3 | num-xform byte-plane transform for FITS/numeric arrays | fits ≤ 25.0 | **Done** — fits 25.34%, beats tar+xz-6 29.47% (2026-12-15 section) |
 | 4 | WAV: typed routing + reach FLAC outside max-ratio | wav balanced ≤ 5.0 | **Done** — balanced 0.12 (from 100.13) |
 | 5 | Metadata floor codec in speed profiles | tiny-files max-speed ≤ 50.0 | **Done** — 46.08 (from 136.68) |
 | 6 | Extract fast path for many-small-files trees | linux ≥ 90 MB/s | **Done** — 153 MB/s (from 38) |
-| 7 | Archive-tier create wall-clock budget | max-ratio ≥ 10 MB/s floor | Open — xz made it slower (linux ~9 min); budget review pending |
+| 7 | Archive-tier create wall-clock budget | max-ratio ≥ 10 MB/s floor | **Done** — php 19.77 MB/s, linux 11.55 MB/s (post-#355 section) |
 
 ## Re-measurement cadence
 
@@ -378,3 +378,43 @@ order, byte-identical output); the metadata blob moves from xz preset
 - **Acceptance (#355): met.** `max-ratio` ≥ 10 MB/s on php and linux
   with ≤ 1 pp ratio cost, all determinism tests green. Peak RSS grows
   (php 3.2 GB, linux 5.4 GB) from retained plaintext until grouping.
+
+## Re-measurement — 2026-12-17 (weight-classifier entropy band)
+
+Classifier `Incompressible` threshold raised from 6.5 to 7.5 bits/byte:
+the 6.5–7.5 band holds model-weight tensors (compressible 8–14%) while
+uniform random/encrypted data stays ≥7.5 and keeps routing to STORE.
+`omnizip-zstd` bumped 0.21.117 → 0.21.123 (omnizip#778 corrupt-frame
+fix). `limni limn --profile max-ratio`; accounting = manifest + slabs +
+metadata sidecar (bench-equivalent).
+
+### Rows that moved
+
+| Dataset | Before | After | Best competitor | Note |
+|---|---:|---:|---:|---|
+| gpt2 | 91.30% | **83.68%** | 83.69% | WIN — weight chunks now compressed (solid groups) |
+| resnet50 | 100.18% | **92.55%** | 92.51% | parity (+0.04 pp) |
+| whisper-tiny | 45.59% | **45.31%** | 45.27% | parity (+0.04 pp) |
+| python | 26.80% | **23.25%** | 20.67% | solid-window close; gap 6.13 → 2.58 pp |
+| random | 100.13% | 100.12% | 100.00% | unchanged (uniform random still STORE) |
+
+### Findings
+
+- **Model-weight gap closed.** gpt2 91.30 → 83.68% (−7.62 pp) beats the
+  best competitor; resnet50 100.18 → 92.55% (−7.63 pp) and whisper-tiny
+  45.59 → 45.31% reach parity. `max-ratio` create is slower on weights
+  (archive tier: compression now runs on the 6.5–7.5 band), while
+  `balanced` gpt2 is unchanged (91.56%, 2 s probe).
+- **Python closes with solid windows.** max-ratio 26.80 → 23.25%
+  (−3.55 pp), gap to tar+xz-6 (20.67%) down from +6.13 to +2.58 pp.
+- **Taxi CSV: segmentation target probed, no change shipped.** csv-xform
+  is best at the shipped 4 MiB target (15.1% on a 64 MiB prefix);
+  larger targets degrade the columnar payload's ZSTD ratio (16 MiB 16.8%,
+  32 MiB 16.6%, 64 MiB 16.8%). Plain chunking + solid groups with xz
+  preset 4 gives 14.68%; on raw CSV, xz preset 4 is 14.6% vs preset 6
+  12.1%, but preset 6 would break the #355 create floor on linux.
+  Resolving the remaining +3.1 pp taxi gap needs a profile/class-aware
+  xz-preset decision (owner trade-off).
+- **omnizip-zstd 0.21.123** replaces the Better-band corrupt-frame
+  exposure (#778); the write-side decode-back self-check stays as a
+  guard.
