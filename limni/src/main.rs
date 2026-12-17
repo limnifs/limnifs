@@ -3519,8 +3519,22 @@ fn extract_file(
         })?;
         apply_xattrs(path, &inode.xattrs);
         apply_unix_identity(path, inode.mode, inode.mtime_ns);
+        apply_extended_metadata(path, inode);
     }
     Ok(())
+}
+
+/// Apply reserved `limnifs.meta.*` extended metadata natively where
+/// the target OS supports it (best-effort; currently Linux inode
+/// flags via `FS_IOC_SETFLAGS`).
+fn apply_extended_metadata(path: &Path, inode: &limnifs_core::Inode) {
+    let ext = limnifs_core::metadata_ext::ExtendedMetadata::from_inode(inode);
+    #[cfg(target_os = "linux")]
+    if let Some(flags) = ext.linux_flags {
+        let _ = limnifs_core::metadata_ext::restore_linux_flags(path, flags);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (path, ext);
 }
 
 /// Extraction fidelity is best-effort and shared with the RW

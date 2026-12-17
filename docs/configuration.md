@@ -113,7 +113,8 @@ their metadata and can already pass fixed values.
 
 | Profile | Optimizes | Notes |
 |---|---|---|
-| `balanced` (default) | all-round | The v0.1 defaults |
+| `balanced` (default) | all-round | The v0.1 defaults; 64 KiB average chunks |
+| `max-ratio-fast` | near-max ratio at balanced-class speed | ZSTD quality 19 over 8 MiB solid-window groups (deterministic deferred compression) |
 | `max-ratio` | smallest output | `{zstd-19, xz}` tournament, xz preset 4, all categorizers, 16 MiB solid-window groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group), metadata blob xz preset 1, no seekable containers |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |
 | `competitive` | benchmark posture | Tournament-first |

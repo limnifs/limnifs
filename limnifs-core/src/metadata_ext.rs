@@ -410,6 +410,48 @@ fn linux_inode_flags(path: &Path) -> Option<u32> {
     (flags != 0).then_some(flags)
 }
 
+/// Restore Linux inode flags via `FS_IOC_SETFLAGS` (best-effort;
+/// requires `CAP_LINUX_IMMUTABLE` for immutable/append bits).
+///
+/// # Errors
+/// Returns the OS error when the file cannot be opened or `ioctl`
+/// rejects the flags (unsupported filesystem, insufficient privilege).
+#[cfg(target_os = "linux")]
+pub fn restore_linux_flags(path: &Path, flags: u32) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    #[allow(unsafe_code)]
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut value = libc::c_int::try_from(flags)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "flags overflow"))?;
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::ioctl(fd, libc::FS_IOC_SETFLAGS as _, &mut value) };
+    let err = if rc < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::close(fd);
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// macOS extended ACL via the native ACL API: `acl_get_link_np` +
 /// `acl_to_text`. Stored raw bytes are the canonical
 /// `!#acl 1\n...` text form that `acl_from_text` restores.
@@ -1119,50 +1161,26 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn capture_from_path_reads_linux_inode_flags() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt as _;
-
         let p = std::env::temp_dir().join(format!(
             "limnifs-meta-ext-linux-flags-{}.tmp",
             std::process::id()
         ));
         std::fs::write(&p, b"flags").expect("write");
-        let cpath = CString::new(p.as_os_str().as_bytes()).expect("cpath");
-        #[allow(unsafe_code)]
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        assert!(fd >= 0, "open probe file");
-        let mut immutable: libc::c_int = 0x10; // FS_IMMUTABLE_FL
-        #[allow(unsafe_code)]
-        let set_rc = unsafe { libc::ioctl(fd, libc::FS_IOC_SETFLAGS as _, &mut immutable) };
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::close(fd);
-        }
-        if set_rc == 0 {
+        if restore_linux_flags(&p, 0x10).is_ok() {
+            // FS_IMMUTABLE_FL set: capture, clear, capture, restore,
+            // capture again; always clear before removing the file.
             let captured = capture_from_path(&p);
-            // Clear the flag before cleanup so remove_file succeeds.
-            #[allow(unsafe_code)]
-            let fd2 = unsafe {
-                libc::open(
-                    cpath.as_ptr(),
-                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                )
-            };
-            if fd2 >= 0 {
-                let mut zero: libc::c_int = 0;
-                #[allow(unsafe_code)]
-                unsafe {
-                    libc::ioctl(fd2, libc::FS_IOC_SETFLAGS as _, &mut zero);
-                    libc::close(fd2);
-                }
-            }
+            let cleared = restore_linux_flags(&p, 0);
+            let after_clear = capture_from_path(&p);
+            let restored = restore_linux_flags(&p, 0x10);
+            let after_restore = capture_from_path(&p);
+            let _ = restore_linux_flags(&p, 0);
             let _ = std::fs::remove_file(&p);
             assert_eq!(captured.linux_flags, Some(0x10));
+            assert!(cleared.is_ok(), "clear FS_IMMUTABLE_FL");
+            assert_eq!(after_clear.linux_flags, None);
+            assert!(restored.is_ok(), "restore FS_IMMUTABLE_FL");
+            assert_eq!(after_restore.linux_flags, Some(0x10));
         } else {
             eprintln!("skipping linux_flags assert: FS_IOC_SETFLAGS not permitted here");
             let _ = std::fs::remove_file(&p);

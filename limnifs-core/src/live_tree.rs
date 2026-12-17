@@ -405,50 +405,74 @@ pub fn file_chunks<'a, S: SlabSource + ?Sized>(
     FileChunks::new(inode, store)
 }
 
+/// Lazy bounded-memory parallel batch iterator over a file's
+/// plaintext. Produced by [`file_chunk_batches`].
+pub struct FileChunkBatches<'a, S: SlabSource + ?Sized> {
+    inline: Option<Vec<u8>>,
+    slices: Option<&'a [crate::inode::SliceRef]>,
+    store: Option<&'a S>,
+    idx: usize,
+    batch: usize,
+    done: bool,
+}
+
+impl<S: SlabSource + ?Sized + Sync> Iterator for FileChunkBatches<'_, S> {
+    type Item = Result<Vec<Vec<u8>>, CoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if let Some(data) = self.inline.take() {
+            self.done = true;
+            return Some(Ok(vec![data]));
+        }
+        let Some(slices) = self.slices else {
+            self.done = true;
+            return None;
+        };
+        if self.idx >= slices.len() {
+            self.done = true;
+            return None;
+        }
+        let Some(store) = self.store else {
+            self.done = true;
+            return Some(Err(CoreError::Corrupt {
+                reason: "file_chunk_batches: slice-backed file but no slab store".into(),
+            }));
+        };
+        let end = (self.idx + self.batch).min(slices.len());
+        let part = &slices[self.idx..end];
+        self.idx = end;
+        use rayon::prelude::*;
+        Some(part.par_iter().map(|s| decode_slice(store, s)).collect())
+    }
+}
+
 /// Bounded-memory parallel form of [`file_plaintext`]: yields
-/// batches of decoded chunks, each batch decoded on the rayon pool
-/// (in order within the batch; output concatenation is byte-identical
-/// to the sequential loop). `batch` caps the in-flight chunk count —
-/// memory stays bounded at roughly `batch × max_chunk_size` instead
-/// of the whole file.
-///
-/// # Errors
-/// Returns [`CoreError`] when a slice references a missing drop or a
-/// payload fails to decompress.
+/// batches of decoded chunks lazily, each batch decoded on the rayon
+/// pool (in order within the batch; output concatenation is
+/// byte-identical to the sequential loop). `batch` caps the in-flight
+/// chunk count — memory stays bounded at roughly
+/// `batch × max_chunk_size` instead of the whole file.
 pub fn file_chunk_batches<'a, S: SlabSource + ?Sized + Sync>(
     inode: &'a Inode,
     slab_store: Option<&'a S>,
     batch: usize,
-) -> impl Iterator<Item = Result<Vec<Vec<u8>>, CoreError>> + 'a {
-    use rayon::prelude::*;
-
-    let inline = match &inode.content_handle {
-        ContentHandle::InlineData(data) => Some(Ok(vec![data.clone()])),
-        _ => None,
+) -> FileChunkBatches<'a, S> {
+    let (inline, slices) = match &inode.content_handle {
+        ContentHandle::InlineData(data) => (Some(data.clone()), None),
+        ContentHandle::SliceMap(slices) => (None, Some(slices.as_slice())),
+        _ => (None, None),
     };
-    let slice_map = match &inode.content_handle {
-        ContentHandle::SliceMap(slices) => Some(slices),
-        _ => None,
-    };
-    // A single Vec feeds the returned iterator from one point, so
-    // the early-error arm and the normal arm share one type.
-    let make_err = |reason| CoreError::Corrupt { reason };
-    let batches: Vec<Result<Vec<Vec<u8>>, CoreError>> = if let Some(inline) = inline {
-        vec![inline]
-    } else if let Some(slices) = slice_map {
-        match slab_store {
-            Some(store) => slices
-                .chunks(batch.max(1))
-                .map(|b| b.par_iter().map(|s| decode_slice(store, s)).collect())
-                .collect(),
-            None => vec![Err(make_err(
-                "file_chunk_batches: slice-backed file but no slab store".into(),
-            ))],
-        }
-    } else {
-        Vec::new()
-    };
-    batches.into_iter()
+    FileChunkBatches {
+        inline,
+        slices,
+        store: slab_store,
+        idx: 0,
+        batch: batch.max(1),
+        done: false,
+    }
 }
 
 pub fn file_plaintext<S: SlabSource + ?Sized>(
