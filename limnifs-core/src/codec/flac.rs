@@ -43,12 +43,7 @@ const ENVELOPE_MAGIC: &[u8; 4] = b"LFL1";
 /// partition order; `decompress` trims back to `pcm_len`.
 const FLAC_BLOCK_SIZE: usize = 256;
 
-fn envelope(
-    prefix: &[u8],
-    tail: &[u8],
-    pcm_len: usize,
-    flac: &[u8],
-) -> Result<Vec<u8>, CoreError> {
+fn envelope(prefix: &[u8], tail: &[u8], pcm_len: usize, flac: &[u8]) -> Result<Vec<u8>, CoreError> {
     let bad = |what: &str| CoreError::Corrupt {
         reason: format!("flac envelope: {what}"),
     };
@@ -83,7 +78,8 @@ fn parse_envelope(bytes: &[u8]) -> Result<EnvelopeParts<'_>, CoreError> {
     if p1 + 4 > bytes.len() {
         return Err(bad("prefix out of range"));
     }
-    let tlen = u32::from_le_bytes([bytes[p1], bytes[p1 + 1], bytes[p1 + 2], bytes[p1 + 3]]) as usize;
+    let tlen =
+        u32::from_le_bytes([bytes[p1], bytes[p1 + 1], bytes[p1 + 2], bytes[p1 + 3]]) as usize;
     let t0 = p1 + 4;
     let t1 = t0
         .checked_add(tlen)
@@ -91,7 +87,8 @@ fn parse_envelope(bytes: &[u8]) -> Result<EnvelopeParts<'_>, CoreError> {
     if t1 + 4 > bytes.len() {
         return Err(bad("tail out of range"));
     }
-    let clen = u32::from_le_bytes([bytes[t1], bytes[t1 + 1], bytes[t1 + 2], bytes[t1 + 3]]) as usize;
+    let clen =
+        u32::from_le_bytes([bytes[t1], bytes[t1 + 1], bytes[t1 + 2], bytes[t1 + 3]]) as usize;
     let c0 = t1 + 4;
     Ok((&bytes[p0..p1], &bytes[t0..t1], clen, &bytes[c0..]))
 }
@@ -300,7 +297,9 @@ mod tests {
         let wav = make_test_wav(8000, 1, 16, 4096);
         let c = FlacCodec;
         let compressed = c.compress(&wav).expect("compress");
-        let recovered = c.decompress(&compressed, wav.len() as u32).expect("decompress");
+        let recovered = c
+            .decompress(&compressed, wav.len() as u32)
+            .expect("decompress");
         assert_eq!(recovered, wav, "the whole WAV file must round-trip exactly");
     }
 
@@ -323,8 +322,8 @@ mod tests {
         with_list.extend_from_slice(&wav[data_pos..]);
         // Fix the RIFF size field for the added LIST chunk.
         let added = (4 + 4 + list_payload.len()) as u32;
-        let riff_size = u32::from_le_bytes([with_list[4], with_list[5], with_list[6], with_list[7]])
-            + added;
+        let riff_size =
+            u32::from_le_bytes([with_list[4], with_list[5], with_list[6], with_list[7]]) + added;
         with_list[4..8].copy_from_slice(&riff_size.to_le_bytes());
 
         let c = FlacCodec;
