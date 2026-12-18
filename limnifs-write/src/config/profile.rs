@@ -171,11 +171,15 @@ pub fn max_ratio() -> WriteConfig {
                 use_optimal_parser: true,
             },
             bzip2: crate::config::Bzip2Tunables { block_size_kb: 900 },
-            // #380: xz preset 5 (nice_match 32 / chain 32) measured
-            // 15.69% on a 16 MiB linux source sample vs 16.57% at
-            // preset 4, at 1.37x the encode time — roughly paid for by
-            // the skipped zstd-19 group pass.
-            xz: crate::config::XzTunables { preset: 5 },
+            // #380: xz preset 5 with a nice_match 64 override. On a
+            // 16 MiB linux source sample: nice 32 15.69%, nice 64
+            // 15.46% (= the preset-6 ratio) at the same encode time
+            // (match-finder chain depth 24/32/48 does not change the
+            // output; nice_match is the ratio knob).
+            xz: crate::config::XzTunables {
+                preset: 5,
+                nice_match: 64,
+            },
         },
         encryption: EncryptionConfig {
             aead: "chacha20-poly1305".into(),
@@ -965,6 +969,10 @@ mod tests {
         );
         assert_eq!(mr.tournament.short_circuit_threshold, 400);
         assert_eq!(mr.codec_tunables.xz.preset, 5);
+        assert_eq!(
+            mr.codec_tunables.xz.nice_match, 64,
+            "max-ratio xz uses nice_match 64: preset-6-class ratio at preset-5 time"
+        );
         // max-ratio-fast closes the zstd-15 ladder rung with a single
         // ZSTD-19 encoder over 8 MiB solid groups (#384) — no per-chunk
         // xz pass (that is max-ratio's 3× slower path).

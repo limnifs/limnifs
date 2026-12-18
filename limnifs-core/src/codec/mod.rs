@@ -174,6 +174,11 @@ pub struct CodecTunables {
     /// encoder exists yet; field is here so profiles can declare
     /// intent and we wire it when omnizip-lzma ships an encoder.
     pub lzma_dict_mb: u32,
+    /// XZ match-finder `nice_match` override (0 = preset default).
+    /// Higher lets the optimal parser keep searching for longer
+    /// matches: max-ratio uses preset 5 with 64 — same output as the
+    /// preset-6 tuning on source trees at preset-5-class time (#380).
+    pub xz_nice_match: u32,
 }
 
 impl CodecTunables {
@@ -191,6 +196,7 @@ impl CodecTunables {
             ppmd8_budget: 0,
             bzip2_block_kb: 0,
             lzma_dict_mb: 0,
+            xz_nice_match: 0,
         }
     }
 }
@@ -206,6 +212,7 @@ impl Default for CodecTunables {
             ppmd8_budget: 0,
             bzip2_block_kb: 0,
             lzma_dict_mb: 0,
+            xz_nice_match: 0,
         }
     }
 }
@@ -715,6 +722,7 @@ mod tests {
             ppmd8_budget: 0,
             bzip2_block_kb: 0,
             lzma_dict_mb: 0,
+            xz_nice_match: 0,
         };
         let big = CodecTunables {
             ppmd7_budget: 256 * 1024 * 1024,

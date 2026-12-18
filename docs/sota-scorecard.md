@@ -554,3 +554,43 @@ under load ~110–200 (wall timings not comparable across runs).
 - **Still open (#380):** the rest is the per-16 MiB-group LZMA model
   reset and the group xz level (preset 6 on the 16 MiB linux sample:
   15.458% vs 15.688% at preset 5, at 1.8× the encode time).
+
+## Re-measurement — 2026-12-18 (xz nice_match 64, #380)
+
+`max-ratio` xz now runs preset 5 with `nice_match = 64` — a new
+`codec_tunables.xz.nice_match` knob (0 = preset default, plumbed through
+`CodecTunables.xz_nice_match` into the XZ codec). On the 16 MiB linux
+source sample the match-finder chain depth is not the ratio lever
+(24/32/48 produce identical output); `nice_match` is: n32 15.688%,
+n48 15.530%, n64 15.458% (= the preset-6 tuning, at preset-5 chain).
+Interleaved single-process timing: n32 min 9.46 s, n64 min 9.45 s
+(medians inflated by host load spikes; real php workload user CPU
+27.3 → 35.6 s). The metadata blob inherits the same nice_match through
+`metadata_tunables`.
+
+### Rows that moved
+
+| Measure | v0.3.74 | After | Δ |
+|---|---:|---:|---:|
+| php, `max-ratio` ratio | 9.016% | **8.739%** | −0.28 pp (beats tar+xz-6 8.80% by 0.06 pp) |
+| php, total bytes | 13,240,205 | **12,833,393** | −3.1% |
+| linux, `max-ratio` ratio | 10.637% | **10.263%** | −0.37 pp (beats tar+xz-6 10.35% by 0.09 pp) |
+| linux, total bytes | 148,244,986 | **143,028,602** | −3.5% |
+| python, `max-ratio` ratio | 23.25% (v0.3.71) | **21.80%** | −1.45 pp; gap to tar+xz-6 20.67% still +1.13 pp |
+
+### Findings
+
+- **php and linux now beat tar+xz-6 at max-ratio.** php 8.739% vs
+  8.80% (−0.06 pp), linux 10.263% vs 10.35% (−0.09 pp); both images
+  `verify --deep` clean (91 / 159 drops). `nice_match` 64 also drops
+  the php metadata blob 2,555,724 → 2,485,988 B and linux
+  12,106,072 → 11,837,528 B.
+- **python still trails** (21.80% vs 20.67%): 6.04 MB of its 96.7 MB
+  plaintext is STORE (incompressible-classified chunks, 112 drops); the
+  six xz solid groups hold 15,008,752 B / 90,527,421 B (16.58%). The
+  remaining +1.13 pp is group-boundary resets / ordering against
+  tar+xz-6's single stream.
+- **Cost:** the nice_match 64 XZ step takes ~30% more user CPU on php
+  (27.3 → 35.6 s); linux user 515 s in this run (v0.3.74 logged 406 s
+  under heavier host load). The archive create floor and #386 are
+  unchanged or slightly worse — #386 stays open.
