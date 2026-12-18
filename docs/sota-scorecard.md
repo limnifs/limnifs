@@ -678,3 +678,65 @@ what takes linux to 10.037% and python to 20.617%.
 - **nice_match higher / BT4**: nice 128 (15.338%) and 273 (15.333%) are
   worse than 64 (15.284%); BT4 (20.032%) much worse — no further xz
   quality lever there.
+
+## Re-measurement — 2026-12-19 (max-ratio solid-group work-stealing, #386)
+
+Solid-group compression now runs as one work-stealing `par_iter` over
+all groups instead of synchronised `chunks_mut(threads)` batches.
+Per-group encode cost varies 7–20 s with compressibility, so the batch
+barrier idled workers; the indexed collect re-sequences results by
+group order, so output is byte-identical (identical image bytes, ratio
+unchanged).
+
+Measurement: `limni limn --profile max-ratio`, accounting = manifest +
+slabs + metadata sidecar; shared host, load 45–85 (1-min load average at
+start/end of each run). Interleaved base (origin/main) vs work-stealing
+pairs, linux (ratio 10.037%, 139,878,130 B in every run):
+
+| run | base wall | work-stealing wall | base user+sys | work-stealing user+sys |
+|---|---:|---:|---:|---:|
+| pair 1 | 236.8 s | 97.6 s | 543.5 s | 510.0 s |
+| pair 2 | 174.8 s | 137.7 s | 525.1 s | 518.0 s |
+| pair 3 | 146.5 s | 101.0 s | 511.1 s | 516.6 s |
+| median | 174.8 s | **101.0 s** | 525.1 s | 516.6 s |
+
+php (4 groups — a single batch, unaffected): ratio 8.6087% (12,641,576 B)
+identical in all four runs; base 15.2/14.2 s wall, 35.1/35.4 s CPU vs
+work-stealing 17.4/14.2 s wall, 35.8/35.0 s CPU — neutral.
+
+linux wall improves ~1.7× (median; 1.27–2.43× per pair) and
+instructions retired are neutral (−0.15%); user+sys CPU is ~2% lower on
+average (526.6 → 514.9 s, within noise). Output is byte-identical
+across all six linux runs and all four php runs (same file hashes);
+`limni verify --deep` clean (121 / 56 drops). `solid_groups_round_trip`,
+`reproducible_imaging`, `phase1_determinism` and the `config::profile`
+tests pass. Ratio is unchanged at 10.037% (php 8.608%) — still beating
+tar+xz-6 (10.35% / 8.80%).
+
+### Investigated, not shipped: the ≤3× time target is still open
+
+The ≤3× balanced create target remains unmet. The levers explored and
+their measured trade (linux, same corpus), all rejected for blowing the
++1 pp ratio budget:
+
+| xz `nice_match` | ratio | instructions retired |
+|---:|---:|---:|
+| 64 (shipped) | 10.037% | 3.27e12 |
+| 32 | 10.412% | — (CPU 466 s at load 98) |
+| 20 | 10.935% | 1.608e12 |
+| 19 | 11.024% | 1.539e12 |
+| 16 | 11.331% | 1.427e12 |
+
+The Bt4 match-finder tree-walk depth is `16 + nice_len / 2` and the
+walk is ~60% of encoder CPU (sampled profile:
+`Bt4MatchFinder::find`/`tree_walk`), so `nice_match` is the xz speed
+lever — but even nice 16 (11.33%, over the 1 pp budget) is ~6× balanced
+in instructions retired. Also measured on representative 33.6 MB
+groups: xz lazy chain-4 is ~8× cheaper but +3.5–4.5 pp; zstd-19 lands
+at 13.7% on the solid groups at ~213 s CPU for the corpus (not cheaper
+than xz); zstd-22 / brotli-11 / ppmd8 / bzip2 / zpaq / glza are slower
+or worse; per-group n32/n16 tier mixes sit on the same ~8e-6 s/byte
+frontier; 4–8 MiB dictionaries (xz block-parallel splits) cost 0.1–0.7 pp
+on the compressible groups; 32 rayon threads cut loaded-host wall to
+222 s but pushed RSS to 8.7 GB. Closing the remaining gap needs a
+faster xz-class encoder.

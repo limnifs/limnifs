@@ -3502,7 +3502,6 @@ impl WriteContext {
 
         type GroupMap = HashMap<[u8; 32], ([u8; 32], u32, u32)>;
         let mut mapping: GroupMap = HashMap::new();
-        let batch_limit = rayon::current_num_threads().clamp(2, 32);
         let trace_solid = std::env::var_os("LIMNIFS_TRACE_SOLID").is_some();
 
         // #380: build every group before compressing any. Group ids are
@@ -3666,49 +3665,51 @@ impl WriteContext {
         // the pair to `assemble` through `precomputed_metadata`.
         let metadata_handle = self.spawn_metadata_compression();
 
-        // Compress groups in order-preserving parallel batches; results
-        // are re-sequenced by group order so the output is
-        // byte-identical to a sequential pass.
-        for chunk in groups.chunks_mut(batch_limit) {
-            let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>)> = chunk
-                .par_iter()
-                .map(|group| {
-                    let class = classifier.classify_solid(&group.buf);
-                    // Drive the tournament unconditionally (Class::Text):
-                    // the group's members are already known-compressible
-                    // drops, so a class-based STORE short-circuit would
-                    // discard the group.
-                    let (codec_id, compressed) = compress_chunk_with_tournament(
-                        &group.buf,
-                        classifier::Class::Text,
-                        text_codec,
-                        binary_codec,
-                        tunables,
-                        tournament,
-                    );
-                    (class, codec_id, compressed)
-                })
-                .collect();
-            for (group, (class, codec_id, compressed)) in chunk.iter_mut().zip(results) {
-                if trace_solid {
-                    eprintln!(
-                        "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
-                        group.buf.len(),
-                        group.members.len(),
-                        class,
-                        limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
-                        compressed.len()
-                    );
-                }
-                let idx = *group_pos
-                    .get(&group.first_idx)
-                    .expect("group placeholder present");
-                let drop = &mut self.drops[idx];
-                drop.codec = codec_id;
-                drop.compressed = compressed;
-                group.buf = Vec::new();
-                group.members = Vec::new();
+        // Compress every group in one work-stealing parallel pass; the
+        // indexed collect re-sequences results by group order so the
+        // output is byte-identical to a sequential pass. (#386: the
+        // previous `chunks_mut(batch_limit)` barrier made each batch
+        // wait for its slowest group — per-group encode cost varies
+        // ~3× with compressibility, so the tail of every batch sat
+        // idle.)
+        let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>)> = groups
+            .par_iter()
+            .map(|group| {
+                let class = classifier.classify_solid(&group.buf);
+                // Drive the tournament unconditionally (Class::Text):
+                // the group's members are already known-compressible
+                // drops, so a class-based STORE short-circuit would
+                // discard the group.
+                let (codec_id, compressed) = compress_chunk_with_tournament(
+                    &group.buf,
+                    classifier::Class::Text,
+                    text_codec,
+                    binary_codec,
+                    tunables,
+                    tournament,
+                );
+                (class, codec_id, compressed)
+            })
+            .collect();
+        for (group, (class, codec_id, compressed)) in groups.iter_mut().zip(results) {
+            if trace_solid {
+                eprintln!(
+                    "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
+                    group.buf.len(),
+                    group.members.len(),
+                    class,
+                    limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
+                    compressed.len()
+                );
             }
+            let idx = *group_pos
+                .get(&group.first_idx)
+                .expect("group placeholder present");
+            let drop = &mut self.drops[idx];
+            drop.codec = codec_id;
+            drop.compressed = compressed;
+            group.buf = Vec::new();
+            group.members = Vec::new();
         }
 
         if let Some(handle) = metadata_handle {
