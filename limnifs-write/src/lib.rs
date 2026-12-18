@@ -5441,6 +5441,15 @@ mod tests {
 
     fn pack_survey_variant(root: &Path, prefetch: Option<&SurveyPrefetch>) -> WriteArtifact {
         let mut ctx = WriteContext::new();
+        // Pin mtime: the two survey passes run milliseconds apart, and a
+        // filesystem with lazy timestamp updates (NTFS) can report a
+        // slightly different mtime for a just-written file on the second
+        // pass — the manifests would then differ by mtime alone (seen on
+        // the Windows CI runner: a ~440 µs drift on one fixture).
+        ctx.metadata_policy = MetadataPolicy {
+            pin_mtime_ns: Some(1_700_000_000_000_000_000),
+            ..MetadataPolicy::default()
+        };
         ctx.inline_threshold = INLINE_THRESHOLD;
         ctx.emit_shared_inline = true;
         ctx.metadata_codec = limnifs_core::codec::CODEC_ZSTD;
