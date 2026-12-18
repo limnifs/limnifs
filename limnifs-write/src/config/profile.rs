@@ -80,11 +80,13 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
 /// - Chunks: 128 KB average (better tournament amortisation)
 /// - Whole-file max: unlimited (categorizer claims)
-/// - Solid windows (#352): eligible chunk drops regroup into 16 MiB
+/// - Solid windows (#352): eligible chunk drops regroup into 32 MiB
 ///   shared-window drops — long-range matching for source trees
-///   (+5.2 pp on linux, +2.5 pp on php); the decode unit becomes one
-///   group drop (archive tier: create ~2× slower, random file reads
-///   decode the covering group)
+///   (+5.2 pp on linux, +2.5 pp on php at 16 MiB; #380 raised the
+///   group to 32 MiB: php 8.71→8.61%, linux 10.26→10.04%, python
+///   20.83→20.62% — all three beat tar+xz-6); the decode unit becomes
+///   one group drop (archive tier: create ~2× slower, random file
+///   reads decode the covering group)
 #[must_use]
 pub fn max_ratio() -> WriteConfig {
     WriteConfig {
@@ -171,14 +173,16 @@ pub fn max_ratio() -> WriteConfig {
                 use_optimal_parser: true,
             },
             bzip2: crate::config::Bzip2Tunables { block_size_kb: 900 },
-            // #380: xz preset 5 with a nice_match 64 override. On a
-            // 16 MiB linux source sample: nice 32 15.69%, nice 64
-            // 15.46% (= the preset-6 ratio) at the same encode time
-            // (match-finder chain depth 24/32/48 does not change the
-            // output; nice_match is the ratio knob).
+            // #380: xz preset 5 with overrides: nice_match 64 (preset-6
+            // ratio at preset-5 chain; chain depth 24/32/48 does not
+            // change output), lc 4 and pb 0 (literal context 4, no
+            // position alignment: 16 MiB linux source sample 15.458%
+            // -> 15.284%, -1.1% relative).
             xz: crate::config::XzTunables {
                 preset: 5,
                 nice_match: 64,
+                lc: Some(4),
+                pb: Some(0),
             },
         },
         encryption: EncryptionConfig {
@@ -195,10 +199,12 @@ pub fn max_ratio() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
-        // #352: 16 MiB solid-window groups (+5.2 pp linux, +2.5 pp php
-        // over the 128 KiB per-chunk baseline; 4 MiB reaches 11.83%
-        // and 16 MiB 11.42% on linux / 9.45% on php).
-        solid_group_bytes: 16 * 1024 * 1024,
+        // #380: 32 MiB solid-window groups (was 16 MiB; #352: 4 MiB
+        // 11.83% / 16 MiB 11.42% on linux). Each group boundary pays a
+        // fresh LZMA model (~0.34 pp of corpus over python's 6 groups
+        // at 16 MiB) — doubling the group: php 8.71→8.61%, linux
+        // 10.26→10.04%, python 20.83→20.62% (beats tar+xz-6 20.67%).
+        solid_group_bytes: 32 * 1024 * 1024,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -973,6 +979,8 @@ mod tests {
             mr.codec_tunables.xz.nice_match, 64,
             "max-ratio xz uses nice_match 64: preset-6-class ratio at preset-5 time"
         );
+        assert_eq!(mr.codec_tunables.xz.lc, Some(4));
+        assert_eq!(mr.codec_tunables.xz.pb, Some(0));
         // max-ratio-fast closes the zstd-15 ladder rung with a single
         // ZSTD-19 encoder over 8 MiB solid groups (#384) — no per-chunk
         // xz pass (that is max-ratio's 3× slower path).
@@ -985,7 +993,7 @@ mod tests {
     #[test]
     fn max_ratio_groups_solid_windows() {
         let mr = select(MAX_RATIO).expect("max-ratio exists");
-        assert_eq!(mr.solid_group_bytes, 16 * 1024 * 1024);
+        assert_eq!(mr.solid_group_bytes, 32 * 1024 * 1024);
         let mrf = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
         assert_eq!(mrf.solid_group_bytes, 8 * 1024 * 1024);
         for name in [MAX_SPEED, BALANCED, COMPETITIVE, MAX_READ, MAX_WRITE] {

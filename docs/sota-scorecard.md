@@ -638,3 +638,43 @@ FLAC drops (php 8.739%, linux 10.263%).
   the FLAC categorizer was enabled; extraction emitted headerless PCM.
   FLAC drops keep the container bytes (envelope) and the wrapper
   self-checks every encode.
+
+## Re-measurement — 2026-12-18 (xz lc 4 / pb 0 + 32 MiB solid groups, #380)
+
+Two further `max-ratio` steps close the source-tree gap — all three
+corpora now beat tar+xz-6.
+
+- **XZ literal/position tuning**: `codec_tunables.xz.lc = 4`,
+  `pb = 0` (new optional overrides plumbed as `CodecTunables.xz_lc` /
+  `xz_pb`). On the 16 MiB linux sample 15.458% → 15.284% (−1.1%
+  relative); higher `nice_match` (128/273) and BT4 measured worse.
+- **Solid groups 16 → 32 MiB**: a single-stream probe of python's six
+  16 MiB xz groups (94.55 MB plaintext) measured 338,688 B (0.34 pp of
+  corpus) of LZMA model-reset loss at group boundaries (18,110,720 B
+  in groups vs 17,772,032 B as one stream). Doubling the group to
+  32 MiB (3 groups for python) recovers most of it.
+
+### Rows that moved
+
+| Measure | v0.3.75 | After | tar+xz-6 | Verdict |
+|---|---:|---:|---:|---|
+| php, `max-ratio` ratio | 8.739% | **8.608%** | 8.80% | WIN −0.19 pp |
+| linux, `max-ratio` ratio | 10.263% | **10.037%** | 10.35% | WIN −0.31 pp |
+| python, `max-ratio` ratio | 21.80% | **20.617%** | 20.67% | WIN −0.05 pp |
+
+The lc/pb-only step measured php 8.7115% / python 20.832% before the
+group-size change (linux unchanged measurement); the 32 MiB group is
+what takes linux to 10.037% and python to 20.617%.
+
+### Findings
+
+- **#380 acceptance — ratio clause met.** All three source corpora beat
+  tar+xz-6 at max-ratio: php 8.608% (was +1.03 pp behind), linux
+  10.037% (was +1.27 pp), python 20.617% (was +6.94 pp at baseline).
+  All three images verify `--deep` clean (56 / 121 / 66 drops).
+- **Group-size cost**: php 16→32 MiB 83.2 s → 118.5 s on the loaded host
+  (~1.42×, 5 groups instead of 8); the ≥10 MB/s create floor needs a
+  quiet-host re-measure after this change (noted for #380/#386).
+- **nice_match higher / BT4**: nice 128 (15.338%) and 273 (15.333%) are
+  worse than 64 (15.284%); BT4 (20.032%) much worse — no further xz
+  quality lever there.
