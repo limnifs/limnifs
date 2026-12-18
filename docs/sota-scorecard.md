@@ -740,3 +740,81 @@ frontier; 4–8 MiB dictionaries (xz block-parallel splits) cost 0.1–0.7 pp
 on the compressible groups; 32 rayon threads cut loaded-host wall to
 222 s but pushed RSS to 8.7 GB. Closing the remaining gap needs a
 faster xz-class encoder.
+
+## Re-measurement — 2026-12-19 (extract zero-copy + fast decode, small-file create diet — #383/#385)
+
+All ratios are unchanged (max-ratio still beats tar+xz-6 on
+php/linux/python: 8.608% / 10.037% / 20.617%). Solid-group work-stealing
+(#386, PR #407) is recorded in the section above.
+
+### Extract path (#383, PR #408)
+
+- **Zero-copy slice seam** — `PlaintextSlice` + `SlabSource::slice_plaintext`:
+  STORE drops borrow from the slab mmap; decoded/seekable drops skip
+  redundant copies; the decoded-drop cache is only populated for drops
+  referenced by more than one slice.
+- **Decode-ahead pipeline** — files with ≥64 slices write batch N while
+  rayon decodes batch N+1; single-slice batches skip the rayon bridge;
+  mtime/mode stamped through the open handle.
+- **Fast ZSTD decoder** (`codec::zstd_fast`) — same frame → block →
+  literals → sequences loop via omnizip-zstd's public API with slice-copy
+  sequence execution (replaces the per-byte `i % distance` match copy;
+  ~3–5× on match-heavy payloads; upstream omnizip-rs#841).
+- **Typed-transform decode** — num-xform parallel plane decode +
+  block-parallel prefix sum; csv-xform lane gathers / direct integer
+  rendering / parallel fill.
+- **Gates** — new `limnifs-bench extractperf` (6 fixtures, wall + CPU
+  floors) wired into the PR canary and the release perf gate.
+
+Measured (balanced, interleaved A/B vs unsquashfs built with
+`mksquashfs -comp zstd -Xcompression-level 1`, shared host load 70–175;
+wall is scheduler-dominated — user+sys CPU is the comparable figure):
+
+| Dataset | extract CPU s before → after | speed-up | vs unsquashfs (wall) |
+|---|---:|---:|---|
+| random | 0.131 → 0.058 | 2.26× | 1.21× |
+| zeros | 0.045 → 0.025 | 1.80× | 1.28× |
+| repetitive | 0.053 → 0.037 | 1.43× | 0.95× |
+| gpt2 | 0.703 → 0.357 | 1.97× | 1.01× |
+| whisper-tiny | 0.350 → 0.225 | 1.56× | 0.88× |
+| resnet50 | 0.181 → 0.099 | 1.83× | 1.01× |
+| fits-synthetic | 0.166 → 0.122 | 1.36× | 0.48× |
+| wav-synthetic | 0.070 → 0.050 | 1.40× | 0.64× |
+| csv-synthetic | 0.154 → 0.089 | 1.73× | 0.39× |
+| taxi-csv | 3.965 → 2.902 | 1.37× | 0.20× |
+| python | 1.357 → 1.172 | 1.16× | ~parity |
+| php | 4.704 → 3.852 | 1.22× | 1.78× |
+
+At or above unsquashfs (wall): random 1.21×, zeros 1.28×, gpt2 1.01×,
+resnet50 1.01×, php 1.78×; close: whisper-tiny 0.88×, repetitive 0.95×,
+python ~parity. Still below: fits-synthetic 0.48×, wav-synthetic 0.64×,
+csv-synthetic 0.39×, taxi-csv 0.20× — those are now dominated by
+codec-side decode (omnizip-zstd sequence decoding for csv-xform;
+RICEPP/FLAC/whole-file decode for fits/wav). #383 stays open for those.
+
+### Small-file create path (#385, PR #406)
+
+Zero-copy stat path (`DirEntry::metadata`), inline prefetch folded into the
+survey (same task as the stat), parallel directory-grouped inline hashing
+with cached hashes, bounded rayon worker sizing, lazy dictionary training
+(1 MiB sampled-plaintext floor), metadata encode pre-reserve, and a
+`createperf` many-small-files canary (100 dirs × 50 files × 1 KiB,
+2 MB/s CPU-time gate).
+
+100k-file / 105 MB synthetic tree, `balanced`, CPU phase table (ms,
+before → after): survey stat + inline prefetch 4,507 → 3,272–3,710;
+fold 63 → 25; inline hash 363 → 181; metadata encode 169 → 29; metadata
+compress 1,915 → 1,915–2,035; total 7,110 → 5,640–6,000.
+Wall (interleaved, 3 runs each): median 11.87 → **6.37 s** (1.86×);
+tiny-files 50k balanced 4.41 → 3.54 s; outputs byte-identical across
+profiles/sizes. The ≤2.5 s acceptance remains unverified on quiet hardware
+(the run was on a loaded host) — #385 stays open.
+
+### Solid-group work-stealing (#386, PR #407)
+
+See the preceding section: linux `max-ratio` wall median 174.8 s → 101.0 s
+across three interleaved pairs (load 45–85), CPU neutral, ratio unchanged.
+Investigated and not shipped: nice_match 64 → 19 (linux 11.024%,
++0.99 pp, −34% CPU — loses the tar+xz-6 win), nice 16/32, BT4,
+zstd-19/22, lazy xz chain-4 — the ≤3× balanced target needs a faster
+xz-class encoder; #386 stays open with this frontier.

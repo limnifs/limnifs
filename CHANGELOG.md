@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.77] — 2026-12-19
+
+Performance wave for the remaining SOTA gaps — extract parity, the
+many-small-file create path, and solid-group scheduling (#383, #385, #386).
+
+### Added
+
+- **`limnifs-bench extractperf`** (#408) — six extract canaries (STORE,
+  shared/dedup, mixed model, csv-xform, fits-xform, wav-seekable) with wall
+  and CPU throughput floors, wired into the PR benchmark canary and the
+  release perf gate.
+- **`createperf` many-small-files case** (#406) — 100 dirs × 50 files × 1 KiB
+  (`balanced`), 2 MB/s CPU-time gate.
+
+### Changed
+
+- **Extract path** (#408) — zero-copy slice seam (`PlaintextSlice`,
+  `SlabSource::slice_plaintext`; STORE drops borrow from the slab mmap),
+  decode-ahead pipeline for files with ≥64 slices, fast ZSTD frame driver
+  with slice-copy sequence execution (3–5× on match-heavy payloads; upstream
+  omnizip-rs#841), parallel num-xform plane decode, csv-xform fast column
+  decode. Extract CPU ~1.2–2.3× faster across the catalog.
+- **Small-file create path** (#406) — zero-copy stat path
+  (`DirEntry::metadata`), inline prefetch folded into the survey, parallel
+  directory-grouped inline hashing, bounded rayon worker sizing, lazy
+  dictionary training (1 MiB floor), metadata encode pre-reserve.
+  100k-file/105 MB tree `balanced`: wall median 11.87 s → 6.37 s (1.86×);
+  tiny-files 50k: 4.41 → 3.54 s; outputs byte-identical.
+- **Work-stealing solid-group pass** (#407) — `apply_solid_groups` compresses
+  all groups in one work-stealing `par_iter` (re-sequenced, byte-identical)
+  instead of synchronised batches: linux `max-ratio` wall median 174.8 s →
+  101.0 s (load 45–85), ratio unchanged (10.037% / php 8.608%).
+- Scorecard 2026-12-19 re-measurement section added.
+
+### Fixed
+
+- **Flaky Windows test** (#409) — `inline_prefetch_is_output_identical_to_fold_reads`
+  pins the test metadata mtime (NTFS reported a ~440 µs mtime drift between
+  two surveys).
+
 ## [0.3.76] — 2026-12-18
 
 All three source corpora now beat tar+xz-6 at `max-ratio`, plus a FLAC
