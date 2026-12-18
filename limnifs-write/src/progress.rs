@@ -39,6 +39,13 @@ pub fn clear_sink() {
     *SINK.write().expect("progress sink lock poisoned") = None;
 }
 
+/// Whether a sink is installed. Callers that would have to build
+/// per-file paths just to emit an event check this first — building
+/// a path per file is real work on a 100k-file walk.
+pub fn has_sink() -> bool {
+    SINK.read().expect("progress sink lock poisoned").is_some()
+}
+
 /// Emit a file event; a no-op when no sink is installed.
 pub fn emit_file(path: &Path, bytes: u64) {
     // Clone the Arc out of the lock so sink code never runs under

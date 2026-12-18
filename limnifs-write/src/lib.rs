@@ -1005,35 +1005,45 @@ fn write_directory_body(
     }
     let mut results: Vec<ChunkedFileResult> = Vec::with_capacity(pending.len());
     for batch in pending.chunks(PROGRESS_BATCH) {
-        let mapped: Vec<ChunkedFileResult> = batch
-            .par_iter()
-            .map(|pf| {
-                process_file(
-                    pf,
-                    &chunker,
-                    classifier,
-                    text_codec,
-                    binary_codec,
-                    &tunables,
-                    use_categorizers,
-                    skip_chunking,
-                    false,
-                    &tournament_spec,
-                    base_drop_index,
-                    inline_threshold,
-                    max_drop_size,
-                    seekable_drops,
-                    config.categorizers.as_slice(),
-                    &|name| {
-                        config
-                            .codec_registry()
-                            .ok()
-                            .and_then(|r| r.lookup_by_name(name))
-                    },
-                    carry_index.as_deref(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let run_one = |pf: &PendingFile| {
+            process_file(
+                pf,
+                &chunker,
+                classifier,
+                text_codec,
+                binary_codec,
+                &tunables,
+                use_categorizers,
+                skip_chunking,
+                false,
+                &tournament_spec,
+                base_drop_index,
+                inline_threshold,
+                max_drop_size,
+                seekable_drops,
+                config.categorizers.as_slice(),
+                &|name| {
+                    config
+                        .codec_registry()
+                        .ok()
+                        .and_then(|r| r.lookup_by_name(name))
+                },
+                carry_index.as_deref(),
+            )
+        };
+        // Bounded rayon sizing: a one-file batch stays on the calling
+        // thread; larger batches split into at most `writer_cores()`
+        // tasks.
+        let mapped: Vec<ChunkedFileResult> = if batch.len() <= 1 {
+            batch.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
+        } else {
+            let min_len = batch.len().div_ceil(writer_cores()).max(1);
+            batch
+                .par_iter()
+                .with_min_len(min_len)
+                .map(run_one)
+                .collect::<Result<Vec<_>, _>>()?
+        };
         for (pf, result) in batch.iter().zip(mapped) {
             results.push(result);
             files_done += 1;
@@ -1137,11 +1147,11 @@ fn write_directory_streaming(
     // The producer thread owns `&mut ctx` for the duration of the
     // walk, so the layer fast-path index travels as a clone.
     let base_drop_index = ctx.base_drop_index.clone();
-    let inline_threshold = ctx.inline_threshold;
+    let inline_threshold = config.defaults.inline_threshold as usize;
     let max_drop_size = config.defaults.max_drop_size as usize;
     let seekable_drops = config.defaults.seekable_drops;
 
-    ctx.inline_threshold = config.defaults.inline_threshold as usize;
+    ctx.inline_threshold = inline_threshold;
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
     ctx.emit_shared_inline = config.defaults.shared_inline;
 
@@ -1168,13 +1178,14 @@ fn write_directory_streaming(
         // first fold anyway, so hoisting it costs nothing and leaves
         // the producer thread pool-free.
         let survey_t = std::time::Instant::now();
-        let survey = survey_tree(root, &ctx.metadata_policy)?;
-        ctx.inline_prefetch = prefetch_inline_files(&survey, root, ctx.inline_threshold);
+        let prefetch = SurveyPrefetch::new(ctx.inline_threshold);
+        let mut survey = survey_tree(root, &ctx.metadata_policy, Some(&prefetch))?;
         if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
+            let remaining = prefetch.budget.load(std::sync::atomic::Ordering::Relaxed);
             eprintln!(
-                "[trace] survey: {:.1} ms (prefetch {} inline files)",
+                "[trace] survey: {:.1} ms (inline prefetch {} bytes)",
                 survey_t.elapsed().as_secs_f64() * 1000.0,
-                ctx.inline_prefetch.len()
+                INLINE_PREFETCH_MAX_BYTES - remaining
             );
         }
         std::thread::scope(|scope| {
@@ -1182,7 +1193,7 @@ fn write_directory_streaming(
                 let ctx = &mut *ctx;
                 let root = root;
                 scope.spawn(move || {
-                    let r = ctx.fold_survey(root, &survey, None);
+                    let r = ctx.fold_survey(root, None, &mut survey, None);
                     // Disconnect the channel so the consumer's iterator
                     // terminates; the sink stays None until the next
                     // streaming write resets it after the scope.
@@ -1221,37 +1232,47 @@ fn write_directory_streaming(
                 }
                 let base = arrival;
                 arrival += batch.len();
-                let mapped: Vec<_> = batch
-                    .into_par_iter()
-                    .enumerate()
-                    .map(|(k, pf)| {
-                        let r = process_file(
-                            &pf,
-                            &chunker,
-                            classifier,
-                            text_codec,
-                            binary_codec,
-                            &tunables,
-                            use_categorizers,
-                            skip_chunking,
-                            config.solid_group_bytes > 0,
-                            &tournament_spec,
-                            base_drop_index.as_deref(),
-                            inline_threshold,
-                            max_drop_size,
-                            seekable_drops,
-                            config.categorizers.as_slice(),
-                            &|name| {
-                                config
-                                    .codec_registry()
-                                    .ok()
-                                    .and_then(|r| r.lookup_by_name(name))
-                            },
-                            carry_index.as_deref(),
-                        );
-                        (base + k, pf, r)
-                    })
-                    .collect();
+                let run_one = |(k, pf): (usize, PendingFile)| {
+                    let r = process_file(
+                        &pf,
+                        &chunker,
+                        classifier,
+                        text_codec,
+                        binary_codec,
+                        &tunables,
+                        use_categorizers,
+                        skip_chunking,
+                        config.solid_group_bytes > 0,
+                        &tournament_spec,
+                        base_drop_index.as_deref(),
+                        inline_threshold,
+                        max_drop_size,
+                        seekable_drops,
+                        config.categorizers.as_slice(),
+                        &|name| {
+                            config
+                                .codec_registry()
+                                .ok()
+                                .and_then(|r| r.lookup_by_name(name))
+                        },
+                        carry_index.as_deref(),
+                    );
+                    (base + k, pf, r)
+                };
+                // Bounded rayon sizing: a one-file batch runs on the
+                // calling thread (no rayons dispatch), and a larger
+                // batch splits into at most `writer_cores()` tasks.
+                let mapped: Vec<_> = if batch.len() <= 1 {
+                    batch.into_iter().enumerate().map(run_one).collect()
+                } else {
+                    let min_len = batch.len().div_ceil(writer_cores()).max(1);
+                    batch
+                        .into_par_iter()
+                        .with_min_len(min_len)
+                        .enumerate()
+                        .map(run_one)
+                        .collect()
+                };
                 results.extend(mapped);
             }
             let joined = producer
@@ -1268,7 +1289,6 @@ fn write_directory_streaming(
         })
     }?;
     ctx.pending_sink = None;
-    ctx.inline_prefetch.clear();
     ctx.root_inode_number = root_inode_number;
 
     results.sort_unstable_by_key(|(i, _, _)| *i);
@@ -2261,6 +2281,12 @@ struct SurveyNode {
     /// survey; non-UTF-8 targets are surfaced as survey errors,
     /// matching the walk's previous error).
     symlink_target: Option<String>,
+    /// Inline payload (files at or below the inline threshold),
+    /// read during the survey in the same worker task that stats
+    /// the file. Best-effort: `None` means the read did not happen
+    /// (budget exhausted, I/O error, or prefetch disabled) and the
+    /// fold falls back to its direct read before failing.
+    inline_data: Option<Vec<u8>>,
 }
 
 impl SurveyNode {
@@ -2481,23 +2507,166 @@ fn collect_xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn survey_node(path: &Path, policy: &MetadataPolicy) -> Result<SurveyNode, WriteError> {
+/// Bound on the inline-prefetch buffer: above this many bytes the
+/// remaining small files are read by the fold as before. The survey
+/// trades memory (bounded) for keeping ~all file reads off the single
+/// producer thread on file-count-heavy trees.
+const INLINE_PREFETCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Work-item granularity used to bound rayon fan-out: one worker per
+/// 64 items (or per 64 MiB of payload, whichever asks for more).
+const WORK_ITEMS_PER_WORKER: usize = 64;
+/// Payload granularity used to bound rayon fan-out: one worker per
+/// 64 MiB of in-flight payload.
+const PAYLOAD_BYTES_PER_WORKER: u64 = 64 * 1024 * 1024;
+
+/// Available parallelism (at least one).
+fn writer_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// Worker budget for a parallel pass: `min(cores, max(1, payload /
+/// 64 MiB, items / 64))`. `1` means the pass belongs on the calling
+/// thread — for tiny inputs rayon's wake-up and work-stealing cost
+/// dominates. Big inputs spread over every core; the task count a
+/// `par_iter` with `with_min_len(items.div_ceil(workers))` produces
+/// is bounded by the returned value.
+fn bounded_workers(payload_bytes: u64, items: usize) -> usize {
+    let by_bytes = usize::try_from(payload_bytes / PAYLOAD_BYTES_PER_WORKER).unwrap_or(usize::MAX);
+    let by_items = items / WORK_ITEMS_PER_WORKER;
+    by_bytes.max(by_items).clamp(1, writer_cores())
+}
+
+/// Survey-time inline prefetch state shared by the parallel survey
+/// workers: the inline cutoff and the remaining byte budget, claimed
+/// atomically so the buffer cap stays bounded. Files at or below the
+/// cutoff are read in the same worker task that stats them, keeping
+/// reads off the single producer/consumer thread and overlapping
+/// stat and read latency across workers. A read failure leaves
+/// `inline_data` absent and the fold falls back to its direct read
+/// (so errors surface from the same place as before).
+struct SurveyPrefetch {
+    inline_threshold: u64,
+    budget: std::sync::atomic::AtomicU64,
+}
+
+impl SurveyPrefetch {
+    fn new(inline_threshold: usize) -> Self {
+        Self {
+            inline_threshold: u64::try_from(inline_threshold).unwrap_or(u64::MAX),
+            budget: std::sync::atomic::AtomicU64::new(INLINE_PREFETCH_MAX_BYTES),
+        }
+    }
+
+    fn try_claim(&self, len: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        self.budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+                if b >= len {
+                    Some(b - len)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    }
+}
+
+/// Read a small file whose surveyed length is `len`, in one read
+/// syscall on the common path. `std::fs::read` asks `File::metadata`
+/// and `stream_position` for its capacity hint — two extra syscalls
+/// per tiny file that dominate a 100k-file pass. The buffer carries
+/// one spare byte so a short read proves EOF; a read that fills the
+/// whole buffer means the file grew past the survey and the rest is
+/// drained so the bytes match `std::fs::read` on the current file.
+/// A file that shrank simply yields the bytes that are there now.
+fn read_small_file(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let Ok(len) = usize::try_from(len) else {
+        return std::fs::read(path);
+    };
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; len.saturating_add(1)];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let want = buf.len() - filled;
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                // A short read on a regular file is EOF: the kernel
+                // returns up to the requested count from what remains.
+                if n < want {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if filled == buf.len() {
+        // The file grew after its stat: drain the remainder.
+        file.read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+/// Where a surveyed node came from.
+///
+/// Directory children arrive as [`SurveyEntry::Dir`]: their stat goes
+/// through `DirEntry::metadata()` (fstatat relative to the open
+/// directory fd on Unix) instead of a fresh full-path
+/// `symlink_metadata`, and no `PathBuf` is materialised until a branch
+/// actually needs one (subdirectories, symlinks, xattrs, or the
+/// inline-read). The root arrives as [`SurveyEntry::Path`].
+enum SurveyEntry<'a> {
+    Path(&'a Path),
+    Dir(&'a std::fs::DirEntry),
+}
+
+impl SurveyEntry<'_> {
+    fn path(&self) -> PathBuf {
+        match self {
+            Self::Path(p) => (*p).to_path_buf(),
+            Self::Dir(e) => e.path(),
+        }
+    }
+
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        match self {
+            Self::Path(p) => std::fs::symlink_metadata(p),
+            // DirEntry::metadata is lstat-equivalent (does not follow
+            // symlinks) and, on Unix, stats relative to the directory
+            // fd — no full-path namei walk per file.
+            Self::Dir(e) => e.metadata(),
+        }
+    }
+}
+
+fn survey_node(
+    src: SurveyEntry<'_>,
+    policy: &MetadataPolicy,
+    prefetch: Option<&SurveyPrefetch>,
+) -> Result<SurveyNode, WriteError> {
     use rayon::prelude::*;
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = src.metadata()?;
     let mut sm = survey_meta_of(&meta);
     policy.apply(&mut sm);
     #[cfg(all(unix, feature = "xattr"))]
     {
         if !sm.is_symlink {
-            sm.xattrs = to_core_xattrs(&collect_xattrs(path));
+            sm.xattrs = to_core_xattrs(&collect_xattrs(&src.path()));
         }
     }
     if policy.capture_extended_metadata && !sm.is_symlink {
-        let ext = limnifs_core::metadata_ext::capture_from_path(path);
+        let path = src.path();
+        let ext = limnifs_core::metadata_ext::capture_from_path(&path);
         if !ext.is_empty() {
             ext.merge_into_xattrs(&mut sm.xattrs);
         }
-        for extra in limnifs_core::metadata_ext::capture_platform_xattrs(path) {
+        for extra in limnifs_core::metadata_ext::capture_platform_xattrs(&path) {
             if !sm
                 .xattrs
                 .iter()
@@ -2508,11 +2677,12 @@ fn survey_node(path: &Path, policy: &MetadataPolicy) -> Result<SurveyNode, Write
         }
     }
     if sm.is_symlink {
-        let target = std::fs::read_link(path)?;
+        let path = src.path();
+        let target = std::fs::read_link(&path)?;
         let target = target
             .to_str()
             .ok_or_else(|| WriteError::UnsupportedFileType {
-                path: path.to_path_buf(),
+                path,
                 kind: format!("symlink with non-UTF-8 target ({})", target.display()),
             })?
             .to_owned();
@@ -2520,96 +2690,71 @@ fn survey_node(path: &Path, policy: &MetadataPolicy) -> Result<SurveyNode, Write
             meta: sm,
             children: Vec::new(),
             symlink_target: Some(target),
+            inline_data: None,
         });
     }
     if !sm.is_dir {
+        let inline_data = if sm.is_file {
+            prefetch.and_then(|pf| {
+                if sm.len <= pf.inline_threshold && pf.try_claim(sm.len) {
+                    read_small_file(&src.path(), sm.len).ok()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         return Ok(SurveyNode {
             meta: sm,
             children: Vec::new(),
             symlink_target: None,
+            inline_data,
         });
     }
-    let mut named: Vec<(String, PathBuf)> = std::fs::read_dir(path)?
+    let dir_path = src.path();
+    let mut named: Vec<(String, std::fs::DirEntry)> = std::fs::read_dir(&dir_path)?
         .filter_map(|entry| {
             entry
                 .ok()
-                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e))
         })
         .collect();
     named.sort_by(|a, b| a.0.cmp(&b.0));
-    named
-        .par_iter()
-        .map(|(name, child)| survey_node(child, policy).map(|node| (name.clone(), node)))
-        .collect::<Result<Vec<_>, WriteError>>()
-        .map(|children| SurveyNode {
-            meta: sm,
-            children,
-            symlink_target: None,
-        })
+    // Bound the split count: at most `cores` tasks per directory,
+    // and tiny directories stay on the calling thread.
+    let children = if named.len() < 8 {
+        named
+            .into_iter()
+            .map(|(name, e)| survey_node(SurveyEntry::Dir(&e), policy, prefetch).map(|n| (name, n)))
+            .collect::<Result<Vec<_>, WriteError>>()?
+    } else {
+        let min_len = named.len().div_ceil(writer_cores());
+        named
+            .into_par_iter()
+            .with_min_len(min_len)
+            .map(|(name, e)| survey_node(SurveyEntry::Dir(&e), policy, prefetch).map(|n| (name, n)))
+            .collect::<Result<Vec<_>, WriteError>>()?
+    };
+    Ok(SurveyNode {
+        meta: sm,
+        children,
+        symlink_target: None,
+        inline_data: None,
+    })
 }
 
 /// Parallel tree survey: stats every node under `root` across
-/// rayon workers. The returned structure fully determines the
-/// fold's output — the fold itself never touches the filesystem
-/// except to read file payloads.
-fn survey_tree(root: &Path, policy: &MetadataPolicy) -> Result<SurveyNode, WriteError> {
-    survey_node(root, policy)
-}
-
-/// Bound on the inline-prefetch buffer: above this many bytes the
-/// remaining small files are read by the fold as before. The map
-/// trades memory (bounded) for keeping ~all file reads off the
-/// single producer thread on file-count-heavy trees.
-const INLINE_PREFETCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Read every surveyed file at or below `inline_threshold` bytes into
-/// a map, in parallel, BEFORE the fold starts. The fold runs on one
-/// producer thread and used to issue these reads itself — on trees
-/// dominated by small files (most source trees: >80% of entries are
-/// inline-sized) that serial read pass starved the compressor pool.
-/// Content bytes are path-keyed; the fold's order, inode numbering
-/// and emitted bytes are untouched. Overflow past the byte cap is
-/// absent from the map and the fold falls back to its direct read.
-fn prefetch_inline_files(
-    node: &SurveyNode,
+/// rayon workers (and reads inline-sized file payloads when
+/// `prefetch` is supplied). The returned structure fully determines
+/// the fold's output — the fold itself never touches the filesystem
+/// except for the inline files the prefetch did not read.
+fn survey_tree(
     root: &Path,
-    inline_threshold: usize,
-) -> std::collections::HashMap<std::path::PathBuf, Vec<u8>> {
-    use rayon::prelude::*;
-
-    fn collect(
-        node: &SurveyNode,
-        dir: &Path,
-        inline_threshold: usize,
-        budget: &mut u64,
-        out: &mut Vec<std::path::PathBuf>,
-    ) {
-        for (name, child) in &node.children {
-            let child_path = dir.join(name);
-            if child.meta().is_dir {
-                collect(child, &child_path, inline_threshold, budget, out);
-            } else if child.meta().is_file
-                && child.meta().len <= u64::try_from(inline_threshold).unwrap_or(u64::MAX)
-                && child.meta().len <= *budget
-            {
-                *budget -= child.meta().len;
-                out.push(child_path);
-            }
-        }
-    }
-
-    let mut budget = INLINE_PREFETCH_MAX_BYTES;
-    let mut paths = Vec::new();
-    collect(node, root, inline_threshold, &mut budget, &mut paths);
-    if paths.len() < 64 {
-        // Tiny trees: the parallel map's overhead rivals the serial
-        // reads it would replace.
-        return std::collections::HashMap::new();
-    }
-    paths
-        .par_iter()
-        .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), b)))
-        .collect()
+    policy: &MetadataPolicy,
+    prefetch: Option<&SurveyPrefetch>,
+) -> Result<SurveyNode, WriteError> {
+    survey_node(SurveyEntry::Path(root), policy, prefetch)
 }
 
 struct PendingInode {
@@ -2658,9 +2803,6 @@ struct WriteContext {
     drops: Vec<PendingDrop>,
     drop_index: HashSet<[u8; 32]>,
     pending_files: Vec<PendingFile>,
-    /// Pre-read inline file contents (see `prefetch_inline_files`),
-    /// keyed by path; emptied once the fold has consumed it.
-    inline_prefetch: std::collections::HashMap<std::path::PathBuf, Vec<u8>>,
     file_count: usize,
     dir_count: usize,
     root_inode_number: u64,
@@ -2668,6 +2810,17 @@ struct WriteContext {
     classifier: classifier::Classifier,
     shared_inline_map: HashMap<[u8; 32], usize>,
     shared_inline_table: Vec<Vec<u8>>,
+    /// BLAKE3 of each inode's inline payload, parallel to `inodes`
+    /// (`None` for non-inline inodes). Filled once by
+    /// [`WriteContext::build_shared_inline_table`] in parallel and
+    /// reused by `encode_inode` — the tree used to hash every inline
+    /// payload two to four times across the dedup table and encode
+    /// passes. Empty until the table is built (e.g. `shared_inline`
+    /// off), in which case `encode_inode` skips the lookup.
+    inline_hashes: Vec<Option<[u8; 32]>>,
+    /// Whether `build_shared_inline_table` has run; the pass is
+    /// idempotent and the hash cache makes a second call a no-op.
+    inline_table_built: bool,
     /// Dictionaries adopted from the base image during a layer
     /// write. When present (and dictionaries are enabled), they
     /// displace training: the layer compresses with dictionaries
@@ -2775,6 +2928,12 @@ impl WriteContext {
     /// Cap on collected plaintext samples. Enough signal for the
     /// FrequencyTrainer without unbounded memory growth on huge inputs.
     const MAX_DICT_SAMPLES: usize = 1000;
+    /// Minimum sampled plaintext (bytes, across classes) before a
+    /// dictionary is worth training: a small corpus cannot repay the
+    /// dictionary section's own bytes plus the whole-corpus
+    /// re-compression pass, so training is skipped entirely below
+    /// this floor.
+    const MIN_DICT_TRAIN_BYTES: usize = 1024 * 1024;
 
     fn new() -> Self {
         Self {
@@ -2787,7 +2946,6 @@ impl WriteContext {
             drops: Vec::new(),
             drop_index: HashSet::new(),
             pending_files: Vec::new(),
-            inline_prefetch: HashMap::new(),
             file_count: 0,
             dir_count: 0,
             root_inode_number: 0,
@@ -2795,6 +2953,8 @@ impl WriteContext {
             classifier: classifier::Classifier,
             shared_inline_map: HashMap::new(),
             shared_inline_table: Vec::new(),
+            inline_hashes: Vec::new(),
+            inline_table_built: false,
             base_dictionaries: None,
             profile_name: None,
             metadata_codec: limnifs_core::codec::CODEC_BROTLI,
@@ -2830,36 +2990,94 @@ impl WriteContext {
     /// Scan all inline-data inodes and build a dedup table. Only
     /// content appearing in > 1 inode is deduplicated; unique inline
     /// data stays inline (no overhead change).
+    ///
+    /// Inline inodes are directory-grouped in DFS order (each
+    /// directory's contiguous run of file inodes sits together in
+    /// `inodes`), so the parallel hash pass below splits along
+    /// directory runs. Hashes are cached in `inline_hashes` and
+    /// reused by `encode_inode` — every payload is hashed exactly
+    /// once instead of two to four times. The dedup table's entry
+    /// order is still the inode order (first occurrence wins), so
+    /// the emitted bytes are unchanged.
     fn build_shared_inline_table(&mut self) {
-        let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
+        if self.inline_table_built {
+            return;
+        }
+        use rayon::prelude::*;
+        let mut inline_bytes: u64 = 0;
+        let mut inline_count: usize = 0;
         for inode in &self.inodes {
             if let PendingContent::Inline(data) = &inode.content {
-                let h = hash_section(data);
-                *counts.entry(h).or_default() += 1;
+                inline_bytes += u64::try_from(data.len()).unwrap_or(u64::MAX);
+                inline_count += 1;
             }
+        }
+        let hash_of = |inode: &PendingInode| match &inode.content {
+            PendingContent::Inline(data) => Some(hash_section(data)),
+            _ => None,
+        };
+        let workers = bounded_workers(inline_bytes, inline_count);
+        self.inline_hashes = if workers <= 1 {
+            self.inodes.iter().map(hash_of).collect()
+        } else {
+            let min_len = self.inodes.len().div_ceil(workers).max(1);
+            self.inodes
+                .par_iter()
+                .with_min_len(min_len)
+                .map(hash_of)
+                .collect()
+        };
+        let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
+        for h in self.inline_hashes.iter().flatten() {
+            *counts.entry(*h).or_default() += 1;
         }
         // Only dedup content that appears more than once.
-        for inode in &self.inodes {
-            if let PendingContent::Inline(data) = &inode.content {
-                let h = hash_section(data);
-                if counts.get(&h).copied().unwrap_or(0) > 1
-                    && !self.shared_inline_map.contains_key(&h)
-                {
-                    let idx = self.shared_inline_table.len();
-                    self.shared_inline_table.push(data.clone());
-                    self.shared_inline_map.insert(h, idx);
-                }
+        for (inode, h) in self.inodes.iter().zip(&self.inline_hashes) {
+            let (PendingContent::Inline(data), Some(h)) = (&inode.content, h) else {
+                continue;
+            };
+            if counts.get(h).copied().unwrap_or(0) > 1 && !self.shared_inline_map.contains_key(h) {
+                let idx = self.shared_inline_table.len();
+                self.shared_inline_table.push(data.clone());
+                self.shared_inline_map.insert(*h, idx);
             }
         }
+        self.inline_table_built = true;
+    }
+
+    /// Approximate encoded size of the metadata blob, used as the
+    /// `Vec` capacity hint in `encode_metadata_blob` so a 100k-file
+    /// blob (mostly inline payloads) does not repeatedly reallocate
+    /// and copy itself while growing.
+    fn estimated_metadata_blob_len(&self) -> usize {
+        let mut cap = 8usize + self.dir_nodes.iter().map(|n| n.bytes.len()).sum::<usize>();
+        for inode in &self.inodes {
+            // number/mode/uid/gid/mtime×2/nlink (40) + flags (1) and
+            // slack for the rare xattr block.
+            cap += 64;
+            cap += match &inode.content {
+                PendingContent::Inline(data) => 4 + data.len(),
+                PendingContent::Symlink(target) => 4 + target.len(),
+                PendingContent::DropBacked { slices, .. } => 4 + slices.len() * 56,
+                PendingContent::Directory(_) => 32,
+            };
+        }
+        if !self.shared_inline_table.is_empty() {
+            cap += 4;
+            for entry in &self.shared_inline_table {
+                cap += 4 + entry.len();
+            }
+        }
+        cap
     }
 
     /// Encode the metadata blob: inode table, dir nodes, shared inline
     /// table. Shared by `assemble` and the #380 early-compression path.
     fn encode_metadata_blob(&self) -> Vec<u8> {
-        let mut metadata_blob = Vec::new();
+        let mut metadata_blob = Vec::with_capacity(self.estimated_metadata_blob_len());
         metadata_blob.extend_from_slice(&u32::try_from(self.inodes.len()).unwrap().to_le_bytes());
-        for inode in &self.inodes {
-            self.encode_inode(&mut metadata_blob, inode);
+        for (index, inode) in self.inodes.iter().enumerate() {
+            self.encode_inode(&mut metadata_blob, inode, index);
         }
         metadata_blob
             .extend_from_slice(&u32::try_from(self.dir_nodes.len()).unwrap().to_le_bytes());
@@ -3010,63 +3228,94 @@ impl WriteContext {
     fn walk(&mut self, path: &Path) -> Result<u64, WriteError> {
         // Two-phase walk. Phase A (survey, parallel): stat the tree
         // with rayon — for trees with 100K+ entries the sequential
-        // stat storm was the create tail. Phase B (fold,
-        // sequential, zero syscalls): replicate the exact DFS of
-        // the previous single-threaded walk so inode numbering,
-        // dir-node ordering, and error order are byte-identical
-        // (pinned by the pack-twice determinism test).
-        let survey = survey_tree(path, &self.metadata_policy)?;
-        self.fold_survey(path, &survey, None)
+        // stat storm was the create tail. Inline payloads are read in
+        // the same worker task (unless carry-forward will serve them
+        // from the base without a read). Phase B (fold, sequential,
+        // zero syscalls on the prefetched path): replicate the exact
+        // DFS of the previous single-threaded walk so inode
+        // numbering, dir-node ordering, and error order are
+        // byte-identical (pinned by the pack-twice determinism
+        // test).
+        let prefetch = if self.carry_index.is_some() {
+            None
+        } else {
+            Some(SurveyPrefetch::new(self.inline_threshold))
+        };
+        let mut survey = survey_tree(path, &self.metadata_policy, prefetch.as_ref())?;
+        self.fold_survey(path, None, &mut survey, None)
     }
 
-    /// Sequential fold over a [`SurveyNode`] — the only place that
-    /// allocates inodes and emits pending files. Mirrors the
-    /// pre-survey walk branch-for-branch.
-    fn fold_survey(
+    /// Fold a single regular file from the survey into the context.
+    ///
+    /// `dir` + `name` locate the file lazily: the prefetched inline
+    /// path never materialises a path (`node.inline_data` is moved
+    /// straight into the inode), so a 100k-file inline tree spends no
+    /// `PathBuf` allocation or map lookup per file. Only branches
+    /// that talk to the filesystem (carry-forward, prefetch-miss
+    /// fallback, chunked files) or the progress sink build the path.
+    fn fold_file(
         &mut self,
-        path: &Path,
-        node: &SurveyNode,
-        symlink_target: Option<&str>,
+        dir: &Path,
+        name: Option<&str>,
+        node: &mut SurveyNode,
     ) -> Result<u64, WriteError> {
-        let meta = node.meta();
-        if let Some(target) = symlink_target {
-            let inode_number = self.alloc_inode();
-            let (mode, uid, gid) = meta.identity();
-            self.inodes.push(PendingInode {
-                number: inode_number,
-                mode,
-                uid,
-                gid,
-                mtime_ns: meta.mtime_ns,
-                xattrs: Vec::new(),
-                content: PendingContent::Symlink(target.to_owned()),
-            });
-            return Ok(inode_number);
+        let full_path = || match name {
+            Some(n) => dir.join(n),
+            None => dir.to_path_buf(),
+        };
+        let SurveyNode {
+            meta, inline_data, ..
+        } = node;
+        // Hardlinks (unix): a second directory entry for the same
+        // (dev, ino) references the first inode — no content work,
+        // no second inode, metadata faithful.
+        #[cfg(unix)]
+        if let Some(&existing) = self.hardlink_targets.get(&(meta.dev, meta.ino)) {
+            *self.nlink_counts.entry(existing).or_insert(1) += 1;
+            return Ok(existing);
         }
-        if meta.is_dir {
-            self.dir_count += 1;
-            let inode_number = self.alloc_inode();
-            let mut entries: Vec<(String, u64, u8)> = Vec::new();
+        self.file_count += 1;
+        let inode_number = self.alloc_inode();
+        #[cfg(unix)]
+        {
+            self.hardlink_targets
+                .insert((meta.dev, meta.ino), inode_number);
+        }
+        let file_len = meta.len;
+        if crate::progress::has_sink() {
+            let path = full_path();
+            crate::progress::emit_file(&path, file_len);
+        }
 
-            for (name, child) in &node.children {
-                let child_path = path.join(name);
-                let child_inode =
-                    self.fold_survey(&child_path, child, child.symlink_target.as_deref())?;
-                let entry_type = if child.meta().is_symlink {
-                    0x03
-                } else if child.meta().is_dir {
-                    0x02
-                } else {
-                    0x01
-                };
-                entries.push((name.clone(), child_inode, entry_type));
-            }
-
-            // Survey children are already name-sorted; the sort is
-            // retained so the invariant is local to this fold.
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let dir_node = encode_dir_node(&entries);
-            self.dir_nodes.push(dir_node);
+        if file_len <= u64::try_from(self.inline_threshold).unwrap_or(u64::MAX) {
+            // Stat-tuple carry-forward: an unchanged inline file
+            // reuses the previous snapshot's bytes — no read.
+            let carried = if let Some(idx) = self.carry_index.as_deref() {
+                let path = full_path();
+                idx.get(path.as_path())
+                    .filter(|entry| entry.matches(file_len, meta.mtime_ns, meta.ctime_ns))
+                    .and_then(|entry| match &entry.content {
+                        limnifs_core::inode::ContentHandle::InlineData(bytes) => {
+                            Some(bytes.clone())
+                        }
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            let data = match carried {
+                Some(bytes) => bytes,
+                None => match inline_data.take() {
+                    Some(bytes) => bytes,
+                    // Prefetch miss (tiny file outside budget, or a
+                    // read error in the survey): read it here so the
+                    // error surfaces from the fold, as before.
+                    None => {
+                        let path = full_path();
+                        std::fs::read(&path)?
+                    }
+                },
+            };
             if !meta.xattrs.is_empty() {
                 self.inode_xattrs.insert(inode_number, meta.xattrs.clone());
             }
@@ -3078,103 +3327,134 @@ impl WriteContext {
                 gid,
                 mtime_ns: meta.mtime_ns,
                 xattrs: Vec::new(),
+                content: PendingContent::Inline(data),
+            });
+        } else {
+            // Defer to parallel processing — collect the file info.
+            if !meta.xattrs.is_empty() {
+                self.inode_xattrs.insert(inode_number, meta.xattrs.clone());
+            }
+            let (mode, uid, gid) = meta.identity();
+            let pf = PendingFile {
+                inode_number,
+                path: full_path(),
+                mtime_ns: meta.mtime_ns,
+                ctime_ns: meta.ctime_ns,
+                file_len,
+                mode,
+                uid,
+                gid,
+            };
+            if let Some(sink) = &self.pending_sink {
+                // Streaming mode: hand the file to the compress
+                // workers immediately; the bounded channel
+                // back-pressures if they fall behind. A send
+                // failure means the receiver is gone (a worker
+                // hit an unrecoverable error) — abort the walk.
+                sink.send(pf).map_err(|_| {
+                    WriteError::Io(std::io::Error::other("walk: compress pipeline shut down"))
+                })?;
+            } else {
+                self.pending_files.push(pf);
+            }
+        }
+        Ok(inode_number)
+    }
+
+    /// Sequential fold over a [`SurveyNode`] — the only place that
+    /// allocates inodes and emits pending files. Mirrors the
+    /// pre-survey walk branch-for-branch.
+    ///
+    /// `dir` is the node's own path when `name` is `None` (the root),
+    /// otherwise the parent directory and `name` the entry's file
+    /// name; child paths are built only where a branch needs one.
+    fn fold_survey(
+        &mut self,
+        dir: &Path,
+        name: Option<&str>,
+        node: &mut SurveyNode,
+        symlink_target: Option<&str>,
+    ) -> Result<u64, WriteError> {
+        if let Some(target) = symlink_target {
+            let inode_number = self.alloc_inode();
+            let (mode, uid, gid) = node.meta.identity();
+            self.inodes.push(PendingInode {
+                number: inode_number,
+                mode,
+                uid,
+                gid,
+                mtime_ns: node.meta.mtime_ns,
+                xattrs: Vec::new(),
+                content: PendingContent::Symlink(target.to_owned()),
+            });
+            return Ok(inode_number);
+        }
+        if node.meta.is_dir {
+            self.dir_count += 1;
+            let inode_number = self.alloc_inode();
+            // Take the children so each entry's name moves straight
+            // into the directory node — no per-file String clone.
+            let children = std::mem::take(&mut node.children);
+            let mut entries: Vec<(String, u64, u8)> = Vec::with_capacity(children.len());
+
+            for (child_name, mut child) in children {
+                let child_inode = if child.meta.is_dir {
+                    let child_path = dir.join(&child_name);
+                    self.fold_survey(&child_path, None, &mut child, None)?
+                } else if child.meta.is_file && !child.meta.is_symlink {
+                    self.fold_file(dir, Some(&child_name), &mut child)?
+                } else {
+                    let target = child.symlink_target.clone();
+                    let child_path = dir.join(&child_name);
+                    self.fold_survey(&child_path, None, &mut child, target.as_deref())?
+                };
+                let entry_type = if child.meta.is_symlink {
+                    0x03
+                } else if child.meta.is_dir {
+                    0x02
+                } else {
+                    0x01
+                };
+                entries.push((child_name, child_inode, entry_type));
+            }
+
+            // Survey children are already name-sorted; the sort is
+            // retained so the invariant is local to this fold.
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let dir_node = encode_dir_node(&entries);
+            self.dir_nodes.push(dir_node);
+            if !node.meta.xattrs.is_empty() {
+                self.inode_xattrs
+                    .insert(inode_number, node.meta.xattrs.clone());
+            }
+            let (mode, uid, gid) = node.meta.identity();
+            self.inodes.push(PendingInode {
+                number: inode_number,
+                mode,
+                uid,
+                gid,
+                mtime_ns: node.meta.mtime_ns,
+                xattrs: Vec::new(),
                 content: PendingContent::Directory(entries),
             });
             Ok(inode_number)
-        } else if meta.is_file {
-            // Hardlinks (unix): a second directory entry for the same
-            // (dev, ino) references the first inode — no content work,
-            // no second inode, metadata faithful.
-            #[cfg(unix)]
-            if let Some(&existing) = self.hardlink_targets.get(&(meta.dev, meta.ino)) {
-                *self.nlink_counts.entry(existing).or_insert(1) += 1;
-                return Ok(existing);
-            }
-            self.file_count += 1;
-            let inode_number = self.alloc_inode();
-            #[cfg(unix)]
-            {
-                self.hardlink_targets
-                    .insert((meta.dev, meta.ino), inode_number);
-            }
-            let file_len = meta.len;
-            crate::progress::emit_file(path, file_len);
-
-            if file_len <= u64::try_from(self.inline_threshold).unwrap_or(u64::MAX) {
-                // Stat-tuple carry-forward: an unchanged inline file
-                // reuses the previous snapshot's bytes — no read.
-                let carried = self
-                    .carry_index
-                    .as_deref()
-                    .and_then(|idx| idx.get(path))
-                    .filter(|entry| entry.matches(file_len, meta.mtime_ns, meta.ctime_ns))
-                    .and_then(|entry| match &entry.content {
-                        limnifs_core::inode::ContentHandle::InlineData(bytes) => {
-                            Some(bytes.clone())
-                        }
-                        _ => None,
-                    });
-                let data = match carried {
-                    Some(bytes) => bytes,
-                    None => match self.inline_prefetch.remove(path) {
-                        Some(bytes) => bytes,
-                        None => std::fs::read(path)?,
-                    },
-                };
-                if !meta.xattrs.is_empty() {
-                    self.inode_xattrs.insert(inode_number, meta.xattrs.clone());
-                }
-                let (mode, uid, gid) = meta.identity();
-                self.inodes.push(PendingInode {
-                    number: inode_number,
-                    mode,
-                    uid,
-                    gid,
-                    mtime_ns: meta.mtime_ns,
-                    xattrs: Vec::new(),
-                    content: PendingContent::Inline(data),
-                });
-            } else {
-                // Defer to parallel processing — collect the file info.
-                if !meta.xattrs.is_empty() {
-                    self.inode_xattrs.insert(inode_number, meta.xattrs.clone());
-                }
-                let (mode, uid, gid) = meta.identity();
-                let pf = PendingFile {
-                    inode_number,
-                    path: path.to_path_buf(),
-                    mtime_ns: meta.mtime_ns,
-                    ctime_ns: meta.ctime_ns,
-                    file_len,
-                    mode,
-                    uid,
-                    gid,
-                };
-                if let Some(sink) = &self.pending_sink {
-                    // Streaming mode: hand the file to the compress
-                    // workers immediately; the bounded channel
-                    // back-pressures if they fall behind. A send
-                    // failure means the receiver is gone (a worker
-                    // hit an unrecoverable error) — abort the walk.
-                    sink.send(pf).map_err(|_| {
-                        WriteError::Io(std::io::Error::other("walk: compress pipeline shut down"))
-                    })?;
-                } else {
-                    self.pending_files.push(pf);
-                }
-            }
-            Ok(inode_number)
+        } else if node.meta.is_file {
+            self.fold_file(dir, name, node)
         } else {
+            let path = match name {
+                Some(n) => dir.join(n),
+                None => dir.to_path_buf(),
+            };
             #[cfg(unix)]
             let kind = {
                 use std::os::unix::fs::FileTypeExt;
-                if meta.is_fifo {
+                if node.meta.is_fifo {
                     "fifo".to_owned()
-                } else if meta.is_socket {
+                } else if node.meta.is_socket {
                     "socket".to_owned()
-                } else if meta.is_block_device {
+                } else if node.meta.is_block_device {
                     "block device".to_owned()
-                } else if meta.is_char_device {
+                } else if node.meta.is_char_device {
                     "character device".to_owned()
                 } else {
                     "unknown".to_owned()
@@ -3182,10 +3462,7 @@ impl WriteContext {
             };
             #[cfg(not(unix))]
             let kind = "unknown".to_owned();
-            Err(WriteError::UnsupportedFileType {
-                path: path.to_path_buf(),
-                kind,
-            })
+            Err(WriteError::UnsupportedFileType { path, kind })
         }
     }
 
@@ -3479,6 +3756,19 @@ impl WriteContext {
                 }
             }
             self.apply_trained_dictionaries();
+            return;
+        }
+
+        // Lazy dictionary training: a corpus smaller than the floor
+        // is skipped entirely (no training, no re-compress pass).
+        let sampled_bytes: usize = self
+            .dict_samples_by_class
+            .values()
+            .flat_map(|samples| samples.iter())
+            .map(Vec::len)
+            .sum();
+        if sampled_bytes < Self::MIN_DICT_TRAIN_BYTES {
+            Self::release_dictionary_samples(self);
             return;
         }
 
@@ -4032,7 +4322,7 @@ impl WriteContext {
         }
     }
 
-    fn encode_inode(&self, out: &mut Vec<u8>, inode: &PendingInode) {
+    fn encode_inode(&self, out: &mut Vec<u8>, inode: &PendingInode, index: usize) {
         out.extend_from_slice(&inode.number.to_le_bytes());
         out.extend_from_slice(&inode.mode.to_le_bytes());
         out.extend_from_slice(&inode.uid.to_le_bytes());
@@ -4069,8 +4359,17 @@ impl WriteContext {
         };
         match &inode.content {
             PendingContent::Inline(data) => {
-                let h = hash_section(data);
-                if let Some(&idx) = self.shared_inline_map.get(&h) {
+                // Cached by build_shared_inline_table; an empty map
+                // means `shared_inline` is off and there is nothing
+                // to look up, so no hash is needed at encode time.
+                let shared_idx = if self.shared_inline_map.is_empty() {
+                    None
+                } else if let Some(h) = self.inline_hashes.get(index).copied().flatten() {
+                    self.shared_inline_map.get(&h).copied()
+                } else {
+                    self.shared_inline_map.get(&hash_section(data)).copied()
+                };
+                if let Some(idx) = shared_idx {
                     // Deduplicated: emit shared-inline flag + index.
                     flags_and_xattrs(out, INODE_FLAG_INLINE_DATA | INODE_FLAG_SHARED_INLINE);
                     out.extend_from_slice(&(idx as u32).to_le_bytes());
@@ -5089,5 +5388,124 @@ mod tests {
         assert_eq!(whole.as_slice(), wav.as_slice(), "byte-exact round trip");
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn read_small_file_matches_surveyed_length_and_tolerates_drift() {
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-smallfile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&temp).expect("mkdir");
+        let path = temp.join("f.bin");
+        std::fs::write(&path, b"hello world").expect("write");
+        // Exact surveyed length: one short read returns the payload.
+        assert_eq!(
+            read_small_file(&path, 11).expect("read").as_slice(),
+            b"hello world"
+        );
+        // Surveyed longer than the file (shrank): yields current bytes.
+        assert_eq!(
+            read_small_file(&path, 100).expect("read").as_slice(),
+            b"hello world"
+        );
+        // Surveyed shorter than the file (grew): drains the remainder
+        // so the bytes match `std::fs::read`.
+        assert_eq!(
+            read_small_file(&path, 5).expect("read").as_slice(),
+            b"hello world"
+        );
+        std::fs::write(&path, b"").expect("write empty");
+        assert_eq!(read_small_file(&path, 0).expect("read").as_slice(), b"");
+        assert!(read_small_file(&temp.join("missing"), 0).is_err());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn bounded_workers_scales_with_items_and_payload_then_caps_at_cores() {
+        let cores = writer_cores();
+        assert_eq!(bounded_workers(0, 0), 1);
+        assert_eq!(bounded_workers(4096, 10), 1);
+        assert_eq!(bounded_workers(0, WORK_ITEMS_PER_WORKER), 1);
+        assert_eq!(bounded_workers(0, WORK_ITEMS_PER_WORKER * cores * 4), cores);
+        assert_eq!(bounded_workers(PAYLOAD_BYTES_PER_WORKER, 0), 1);
+        assert_eq!(
+            bounded_workers(PAYLOAD_BYTES_PER_WORKER * cores as u64 * 4, 0),
+            cores
+        );
+        assert!((1..=cores).contains(&bounded_workers(1024 * 1024, 500)));
+    }
+
+    fn pack_survey_variant(root: &Path, prefetch: Option<&SurveyPrefetch>) -> WriteArtifact {
+        let mut ctx = WriteContext::new();
+        ctx.inline_threshold = INLINE_THRESHOLD;
+        ctx.emit_shared_inline = true;
+        ctx.metadata_codec = limnifs_core::codec::CODEC_ZSTD;
+        ctx.metadata_tunables = limnifs_core::codec::CodecTunables::default();
+        let mut survey = survey_tree(root, &ctx.metadata_policy, prefetch).expect("survey");
+        let root_ino = ctx
+            .fold_survey(root, None, &mut survey, None)
+            .expect("fold");
+        ctx.root_inode_number = root_ino;
+        ctx.assemble()
+    }
+
+    #[test]
+    fn inline_prefetch_is_output_identical_to_fold_reads() {
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-prefetch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let tree = temp.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("mkdir");
+        std::fs::write(tree.join("a.txt"), b"alpha payload").expect("write");
+        // Duplicate payload → shared-inline table entry.
+        std::fs::write(tree.join("b.txt"), b"alpha payload").expect("write");
+        std::fs::write(tree.join("sub/c.txt"), b"beta payload").expect("write");
+        // At the inline threshold exactly: still inline.
+        std::fs::write(tree.join("sub/d.txt"), vec![b'z'; INLINE_THRESHOLD]).expect("write");
+
+        let baseline = pack_survey_variant(&tree, None);
+        let prefetch = SurveyPrefetch::new(INLINE_THRESHOLD);
+        let with_prefetch = pack_survey_variant(&tree, Some(&prefetch));
+        assert_eq!(baseline.bytes, with_prefetch.bytes);
+        assert_eq!(baseline.merkle_root, with_prefetch.merkle_root);
+
+        // Partial budget: some inline files prefetched, the rest read
+        // by the fold — still byte-identical.
+        let partial = SurveyPrefetch {
+            inline_threshold: INLINE_THRESHOLD as u64,
+            budget: std::sync::atomic::AtomicU64::new(16),
+        };
+        let mixed = pack_survey_variant(&tree, Some(&partial));
+        assert_eq!(baseline.bytes, mixed.bytes);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn small_corpus_skips_dictionary_training() {
+        let mut ctx = WriteContext::new();
+        ctx.collect_dict_samples = true;
+        let sample = vec![b'a'; 4096];
+        ctx.dict_samples_by_class
+            .insert(crate::classifier::Class::Text, vec![sample; 64]); // 256 KiB < 1 MiB
+        let cfg = crate::config::DictionaryConfig {
+            enabled: true,
+            min_class_size: 10,
+            max_dict_size: 8192,
+            trainer: "frequency".into(),
+        };
+        ctx.train_and_apply_dictionary(&cfg);
+        assert!(
+            ctx.trained_dicts_by_class.is_empty(),
+            "corpus below the floor must not train"
+        );
+        assert!(ctx.dict_samples_by_class.is_empty(), "samples released");
     }
 }

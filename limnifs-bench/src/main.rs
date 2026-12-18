@@ -136,7 +136,10 @@ fn main() {
             let scratch = paths.cache_dir.join("createperf");
             std::fs::create_dir_all(&scratch).expect("create scratch");
             let mbps = createperf::run(&scratch);
-            if mbps < createperf::CREATE_GATE_MBPS {
+            let small_mbps = createperf::run_many_small(&scratch);
+            let large_ok = mbps >= createperf::CREATE_GATE_MBPS;
+            let small_ok = small_mbps >= createperf::MANY_SMALL_GATE_MBPS;
+            if !large_ok || !small_ok {
                 eprintln!("createperf: GATE FAILURE");
                 std::process::exit(1);
             }
