@@ -124,10 +124,13 @@ impl Codec for ZstdCodec {
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        let result =
-            omnizip_zstd::decompress(compressed, expected_len).map_err(|e| CoreError::Corrupt {
-                reason: format!("zstd decompress failed: {e}"),
-            })?;
+        // `zstd_fast` drives the same `omnizip-zstd` frame/block
+        // decoder but replaces the reference byte-at-a-time match
+        // copy with slice copies (~3–5× faster on match-heavy
+        // payloads; see the module docs).
+        let result = super::zstd_fast::decompress(compressed).map_err(|e| CoreError::Corrupt {
+            reason: format!("zstd decompress failed: {e}"),
+        })?;
         let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
             reason: format!("decompress: expected_len {expected_len} exceeds usize"),
         })?;

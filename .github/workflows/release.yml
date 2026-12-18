@@ -103,7 +103,7 @@ jobs:
   # v0.3.3 materialization class, or a codec-dependency cliff)
   # cannot reach crates.io with a red canary.
   perf-gate:
-    name: Perf gate (readperf + createperf)
+    name: Perf gate (readperf + extractperf + createperf)
     needs: context
     if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || needs.context.outputs.tag != '') }}
     runs-on: ubuntu-latest
@@ -116,8 +116,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: perf-gate
+      - name: Build limni (for the extract canaries)
+        run: cargo build --release -p limni
       - name: Read-path canaries (hard gates)
         run: cargo run --release -p limnifs-bench -- readperf
+      - name: Extract-path canaries (hard gates)
+        run: cargo run --release -p limnifs-bench -- extractperf
       - name: Create-path canary (hard gate)
         run: cargo run --release -p limnifs-bench -- createperf
 

@@ -9,8 +9,59 @@
 //! graph clean (no `tokio` / `async-trait`); a batched source can
 //! still present a sync surface that submits and waits internally.
 
+use std::ops::Deref;
+
 use crate::error::CoreError;
 use crate::slab_store::SlabStore;
+
+/// Plaintext bytes for one slice of a drop, as returned by
+/// [`SlabSource::slice_plaintext`]: borrowed straight from the slab
+/// mapping when the drop is stored uncompressed (`CODEC_STORE` —
+/// zero copy), or an owned decoded buffer.
+#[derive(Debug)]
+pub enum PlaintextSlice<'a> {
+    /// A sub-slice of the slab mapping (uncompressed STORE drop).
+    Borrowed(&'a [u8]),
+    /// A decoded buffer.
+    Owned(Vec<u8>),
+    /// A sub-range of a shared decoded drop (cache hit: an `Arc`
+    /// refcount bump instead of a copy).
+    Shared {
+        arc: std::sync::Arc<[u8]>,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl Deref for PlaintextSlice<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(v) => v,
+            Self::Shared { arc, start, len } => &arc[*start..*start + *len],
+        }
+    }
+}
+
+impl PlaintextSlice<'_> {
+    /// Borrow the bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self
+    }
+
+    /// Consume into an owned buffer (copies when borrowed/shared).
+    #[must_use]
+    pub fn into_owned(self) -> Vec<u8> {
+        match self {
+            Self::Borrowed(b) => b.to_vec(),
+            Self::Owned(v) => v,
+            Self::Shared { arc, start, len } => arc[start..start + len].to_vec(),
+        }
+    }
+}
 
 /// Behaviour every slab source implements.
 ///
@@ -62,6 +113,34 @@ pub trait SlabSource: Send + Sync {
                     Ok(avail)
                 })
             }
+        }
+    }
+
+    /// Plaintext bytes for the sub-range `[off, off + len)` of
+    /// `drop_id`.
+    ///
+    /// The default allocates a `len`-byte buffer and calls
+    /// [`Self::decoded_range_into`]. Sources that can hand out the
+    /// bytes without a decode (a `CODEC_STORE` drop is a sub-slice of
+    /// the slab mapping) or decode the whole drop into an owned
+    /// buffer at once override this to avoid the intermediate copy.
+    ///
+    /// Returns `None` if no slab contains this drop. `Some(Ok(p))`
+    /// carries at most `min(len, available)` bytes — a short read,
+    /// left for the caller to report as an out-of-range slice.
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<PlaintextSlice<'a>, CoreError>> {
+        let mut buf = vec![0u8; len];
+        match self.decoded_range_into(drop_id, off, &mut buf)? {
+            Ok(n) => {
+                buf.truncate(n);
+                Some(Ok(PlaintextSlice::Owned(buf)))
+            }
+            Err(e) => Some(Err(e)),
         }
     }
 
@@ -176,6 +255,16 @@ impl SlabSource for OwnedSlabChain {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         self.sources.iter().find_map(|s| s.plaintext_for(drop_id))
     }
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<PlaintextSlice<'a>, CoreError>> {
+        self.sources
+            .iter()
+            .find_map(|s| s.slice_plaintext(drop_id, off, len))
+    }
     /// Dispatch the ranged read to the source that owns the drop —
     /// the cached store's overrides (cache hit slicing; seekable
     /// frame decode) are reached through the chain instead of the
@@ -202,6 +291,16 @@ impl SlabSource for ChainedSlabSource<'_> {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         self.chain.iter().find_map(|s| s.plaintext_for(drop_id))
     }
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<PlaintextSlice<'a>, CoreError>> {
+        self.chain
+            .iter()
+            .find_map(|s| s.slice_plaintext(drop_id, off, len))
+    }
     fn decoded_range_into(
         &self,
         drop_id: &[u8; 32],
@@ -223,6 +322,14 @@ impl SlabSource for ChainedSlabSource<'_> {
 impl SlabSource for MmapSlabSource {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         self.inner.plaintext_for(drop_id)
+    }
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<PlaintextSlice<'a>, CoreError>> {
+        self.inner.slice_plaintext(drop_id, off, len)
     }
 
     fn slab_count(&self) -> usize {

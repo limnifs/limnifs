@@ -56,8 +56,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: read-canary
+      - name: Build limni (for the extract canaries)
+        run: cargo build --release -p limni
       - name: Run readperf canaries (hard gates)
         run: cargo run --release -p limnifs-bench -- readperf
+      - name: Run extractperf canaries (hard gates)
+        run: cargo run --release -p limnifs-bench -- extractperf
       - name: Run createperf canary (hard gate)
         run: cargo run --release -p limnifs-bench -- createperf
       - name: Monolithic vs seekable A/B (informational)
