@@ -21,7 +21,7 @@
 //! 2. Otherwise, compute Shannon entropy over a sample (first 4 KiB):
 //!    - < 0.5 → `Sparse` if zero-byte ratio is also high, else `Text`
 //!    - 0.5–7.5 → `Text` if mostly printable, else `Binary`
-//!    - ≥ 7.5 → `Incompressible` (very high entropy, no magic: skip codec)
+//!    - ≥ 7.5 → ZSTD-fast probe: `Binary` if it shrinks, else `Incompressible` (#380)
 //! 3. Fall back to `Binary`.
 //!
 //! Note: `Compressed` is only ever returned by the magic-byte path
@@ -34,7 +34,10 @@
 //! 7.99): model-weight tensors sit at 6.5–7.4 bits/byte and compress
 //! 8–14% with ZSTD/XZ on their repeated exponent/sign bit patterns, so
 //! routing the 6.5–7.5 band to STORE threw away the scorecard's largest
-//! remaining ratio win. Only truly uniform/encrypted bytes skip codecs.
+//! remaining ratio win. Above the threshold a cheap ZSTD-fast probe
+//! (`probe_compressible`) still rescues structured high-entropy data
+//! that shrinks (python stdlib chunks at 7.74 bits/byte compress to
+//! 88% under XZ); only truly uniform/encrypted bytes skip codecs.
 
 /// Number of bytes at the drop's start used for classification.
 /// The full drop can be megabytes; the first 4 KiB is enough signal.
@@ -49,6 +52,33 @@ const HIGH_ENTROPY_THRESHOLD: f32 = 7.5;
 const SPARSE_ZERO_RATIO_THRESHOLD: f32 = 0.8;
 /// Printable-ASCII ratio above which mid-entropy data is labelled `Text`.
 const TEXT_PRINTABLE_RATIO_THRESHOLD: f32 = 0.85;
+/// Upper bound on the bytes the high-entropy compressibility probe
+/// sees. Chunks are bounded by the profile's max chunk size (≤256 KiB
+/// typical), so the probe covers the chunk; whole-file callers stay
+/// bounded too.
+const PROBE_MAX_BYTES: usize = 256 * 1024;
+
+/// Cheap ZSTD-fast compressibility probe for data the entropy
+/// heuristic calls `Incompressible` (#380). Compresses at most the
+/// first `PROBE_MAX_BYTES` bytes at the Fastest level and reports
+/// whether the encoder strictly shrank them. Structured high-entropy
+/// data (e.g. python stdlib chunks at 7.74 bits/byte: ZSTD-fast 90%,
+/// XZ 88%) shrinks; uniform random or encrypted bytes never do.
+fn probe_compressible(data: &[u8]) -> bool {
+    let probe = &data[..data.len().min(PROBE_MAX_BYTES)];
+    let tunables = limnifs_core::codec::CodecTunables {
+        zstd_quality: 1,
+        ..limnifs_core::codec::CodecTunables::default()
+    };
+    match limnifs_core::codec::compress_with_tunables(
+        limnifs_core::codec::CODEC_ZSTD,
+        probe,
+        &tunables,
+    ) {
+        Ok(c) => c.len() < probe.len(),
+        Err(_) => false,
+    }
+}
 
 /// One of the content classes the seine classifier emits. Each chunk
 /// gets exactly one class; the writer's drop-packing layer routes
@@ -128,10 +158,19 @@ impl Classifier {
             return Class::Sparse;
         }
         if entropy >= HIGH_ENTROPY_THRESHOLD {
-            // Very high entropy + no magic match: either random/
-            // encrypted, or a compressed stream whose header wasn't
-            // recognised. Either way compression won't help.
-            return Class::Incompressible;
+            // Very high entropy + no magic match: usually random/
+            // encrypted (compression won't help) — but entropy alone
+            // mislabels structured high-entropy data (python stdlib
+            // STORE chunks: 7.74 bits/byte but ZSTD-fast 90% / XZ
+            // 88%). A fastest-level ZSTD probe that strictly shrinks
+            // the window promotes it to Binary so the tournament and
+            // solid groups can compress it; uniform random never
+            // shrinks (#380).
+            return if probe_compressible(data) {
+                Class::Binary
+            } else {
+                Class::Incompressible
+            };
         }
         let printable_ratio = printable_ascii_ratio(sample);
         if printable_ratio > TEXT_PRINTABLE_RATIO_THRESHOLD {
@@ -173,7 +212,12 @@ impl Classifier {
         } else if saw_binary {
             Class::Binary
         } else {
-            self.classify(&data[..CLASSIFIER_SAMPLE_SIZE])
+            let fallback = self.classify(&data[..CLASSIFIER_SAMPLE_SIZE]);
+            if fallback == Class::Incompressible && probe_compressible(data) {
+                Class::Binary
+            } else {
+                fallback
+            }
         }
     }
 }

@@ -255,17 +255,14 @@ fn seekable_drops_false_emits_monolithic() {
             limnifs_core::locator::local_sidecar_name(&slab.locator).expect("flat slab locator");
         std::fs::write(dir.join(name), &slab.bytes).expect("slab");
     }
-    // The drop is monolithic: no SEEKABLE flag on its record.
-    let slab_path = {
-        let mut p = None;
-        for entry in std::fs::read_dir(dir).expect("list img dir") {
-            let entry = entry.expect("dir entry");
-            if entry.file_name().to_string_lossy().starts_with("slab-") {
-                p = Some(entry.path());
-            }
-        }
-        p.expect("slab sidecar present")
-    };
+    // The drop is monolithic: no SEEKABLE flag on its record. Read the
+    // slab this artifact wrote by its locator — the pack() image's slab
+    // files may still sit in the same directory (a directory scan
+    // picked whichever name the filesystem listed last).
+    let slab_name =
+        limnifs_core::locator::local_sidecar_name(&art.slabs.first().expect("slab").locator)
+            .expect("flat slab locator");
+    let slab_path = dir.join(slab_name);
     let store = SlabStore::from_bytes(vec![std::fs::read(&slab_path).expect("read slab")])
         .expect("slab parses");
     let drop_id = *store.drop_index_keys().next().expect("one drop");
