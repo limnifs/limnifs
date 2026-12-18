@@ -16,6 +16,7 @@
 mod bcj_bench;
 mod createperf;
 mod datasets;
+mod extractperf;
 mod metrics;
 mod readcompare;
 mod readperf;
@@ -43,6 +44,9 @@ enum Command {
     /// Read-path performance canaries with hard gates (exit nonzero
     /// below thresholds). Fixed synthetic workload, < 60 s.
     Readperf,
+    /// Extract-path canaries for the SOTA gap rows (hard gates on wall
+    /// and CPU throughput). Fixed synthetic fixtures, < 90 s.
+    Extractperf,
     /// Create-path performance canary with a hard throughput gate
     /// (exit nonzero below threshold). Fixed synthetic workload,
     /// < 30 s.
@@ -129,6 +133,15 @@ fn main() {
                 windowed >= readperf::WINDOWED_GATE_MBPS && extract >= readperf::EXTRACT_GATE_MBPS;
             if !ok {
                 eprintln!("readperf: GATE FAILURE");
+                std::process::exit(1);
+            }
+        }
+        Command::Extractperf => {
+            let scratch = paths.work_dir.join("extractperf");
+            std::fs::create_dir_all(&scratch).expect("create scratch");
+            let (_, ok) = extractperf::run(&scratch);
+            if !ok {
+                eprintln!("extractperf: GATE FAILURE");
                 std::process::exit(1);
             }
         }

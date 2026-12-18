@@ -488,6 +488,61 @@ pub fn decode_seekable(
     Ok(out)
 }
 
+/// Decompress a whole seekable container with frame-parallel decode.
+///
+/// The frame table already gives independent compressed frames over
+/// disjoint plaintext ranges, so a full-container decode (extract of
+/// a whole-file drop) can spread them over the rayon pool. Output is
+/// byte-identical to [`decode_seekable`]; small containers fall back
+/// to the sequential loop.
+///
+/// # Errors
+///
+/// Same as [`decode_seekable`]: footer inconsistency, frame decode
+/// failure, or a v2 frame commitment mismatch.
+pub fn decode_seekable_parallel(
+    codec_id: u8,
+    container: &[u8],
+    expected_len: u32,
+) -> Result<Vec<u8>, CoreError> {
+    let footer = parse_footer(container)?;
+    if footer.total_uncomp() != u64::from(expected_len) {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: frames cover {} plaintext bytes, drop record says {expected_len}",
+                footer.total_uncomp()
+            ),
+        });
+    }
+    let frame_count = footer.comp_lens.len();
+    if frame_count < 4 {
+        return decode_seekable(codec_id, container, expected_len);
+    }
+    let mut offsets = Vec::with_capacity(frame_count);
+    let mut pos = 0usize;
+    for &comp_len in &footer.comp_lens {
+        offsets.push(pos);
+        pos += comp_len as usize;
+    }
+    use rayon::prelude::*;
+    let frames: Vec<Vec<u8>> = (0..frame_count)
+        .into_par_iter()
+        .map(|i| -> Result<Vec<u8>, CoreError> {
+            let comp_len = footer.comp_lens[i] as usize;
+            let frame = &container[offsets[i]..offsets[i] + comp_len];
+            FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
+            let decoded = codec::decompress(codec_id, frame, footer.uncomp_lens[i])?;
+            footer.verify_frame_plaintext(i, &decoded)?;
+            Ok(decoded)
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    let mut out = Vec::with_capacity(expected_len as usize);
+    for frame in frames {
+        out.extend_from_slice(&frame);
+    }
+    Ok(out)
+}
+
 /// Decompress only the frames covering `[off, off+len)` of the
 /// plaintext. Edge frames are decoded whole and sliced, so the cost
 /// of any windowed read is bounded by the frames it touches — a cold
@@ -650,6 +705,36 @@ mod tests {
         // v1 container is explicitly rejected by verify_frame (no commitments).
         let v1 = encode_seekable(codec::CODEC_LZ4, &pt, &tunables()).expect("encode v1");
         assert!(crate::verify::verify_frame(codec::CODEC_LZ4, &v1, 0).is_err());
+    }
+
+    #[test]
+    fn parallel_decode_matches_sequential_and_rejects_tamper() {
+        let pt = payload(900 * 1024); // 4 frames at 256 KiB
+        let container = encode_seekable_v2(codec::CODEC_ZSTD, &pt, &tunables()).expect("encode v2");
+        let footer = parse_footer(&container).expect("footer");
+        assert!(footer.frame_count() >= 4, "needs the frame-parallel path");
+        let seq = decode_seekable(codec::CODEC_ZSTD, &container, pt.len() as u32).expect("seq");
+        let par =
+            decode_seekable_parallel(codec::CODEC_ZSTD, &container, pt.len() as u32).expect("par");
+        assert_eq!(seq, pt);
+        assert_eq!(par, pt, "parallel decode is byte-identical");
+
+        // A tampered frame commitment must still fail the parallel
+        // decode (per-frame verification runs on every worker).
+        let mut tampered = container.clone();
+        let table_start =
+            tampered.len() - FOOTER_TAIL_LEN - footer.frame_count() * FOOTER_ENTRY_LEN_V2;
+        tampered[table_start + 8] ^= 0xFF;
+        assert!(decode_seekable_parallel(codec::CODEC_ZSTD, &tampered, pt.len() as u32).is_err());
+    }
+
+    #[test]
+    fn parallel_decode_falls_back_for_small_containers() {
+        let pt = payload(1000); // one frame
+        let container = encode_seekable(codec::CODEC_LZ4, &pt, &tunables()).expect("encode");
+        let par =
+            decode_seekable_parallel(codec::CODEC_LZ4, &container, pt.len() as u32).expect("par");
+        assert_eq!(par, pt);
     }
 
     #[test]

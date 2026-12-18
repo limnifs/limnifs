@@ -165,6 +165,53 @@ fn encode_inner(data: &[u8], format: u16, header_len: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+/// In-place wrapping prefix sum (u8) over `plane`. Large planes are
+/// summed block-parallel: a local prefix sum per block, an exclusive
+/// prefix of the block totals, then an offset broadcast.
+fn prefix_sum_plane(plane: &mut [u8]) {
+    const BLOCK: usize = 32 * 1024;
+    if plane.len() <= BLOCK {
+        let mut prev = 0u8;
+        for b in plane.iter_mut() {
+            prev = prev.wrapping_add(*b);
+            *b = prev;
+        }
+        return;
+    }
+    use rayon::prelude::*;
+    let mut blocks: Vec<&mut [u8]> = plane.chunks_mut(BLOCK).collect();
+    let sums: Vec<u8> = blocks
+        .par_iter_mut()
+        .map(|blk| {
+            let mut prev = 0u8;
+            for b in blk.iter_mut() {
+                prev = prev.wrapping_add(*b);
+                *b = prev;
+            }
+            prev
+        })
+        .collect();
+    let mut acc = 0u8;
+    let offsets: Vec<u8> = sums
+        .iter()
+        .map(|&s| {
+            let o = acc;
+            acc = acc.wrapping_add(s);
+            o
+        })
+        .collect();
+    blocks
+        .par_iter_mut()
+        .zip(offsets.par_iter())
+        .for_each(|(blk, &off)| {
+            if off != 0 {
+                for b in blk.iter_mut() {
+                    *b = b.wrapping_add(off);
+                }
+            }
+        });
+}
+
 fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
     if compressed.len() < 10 || &compressed[..4] != MAGIC {
         return Err(CoreError::Corrupt {
@@ -222,45 +269,50 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
         });
     }
 
-    let mut planes: Vec<Vec<u8>> = Vec::with_capacity(plane_count);
+    // Read every plane's zstd frame, then decode + prefix-sum them in
+    // parallel: the inverse byte-delta is a per-byte dependency chain
+    // over ~50 MiB on this corpus, and the three planes are
+    // independent.
+    let mut specs: Vec<(&[u8], u32)> = Vec::with_capacity(plane_count);
     for _ in 0..plane_count {
         let plane_len = u32::from_le_bytes(take(4)?.try_into().expect("4")) as usize;
         let zstd = take(plane_len)?;
         // Nibble planes are already paired two samples per byte at
         // construction; full planes carry one byte per sample.
         let plane_bound = match format {
-            FORMAT_BE16 if planes.len() >= 1 => sample_count.div_ceil(2),
+            FORMAT_BE16 if !specs.is_empty() => sample_count.div_ceil(2),
             _ => sample_count,
         };
-        let mut plane = crate::codec::decompress(
-            crate::codec::CODEC_ZSTD,
+        specs.push((
             zstd,
             u32::try_from(plane_bound).map_err(|_| CoreError::Corrupt {
                 reason: "num-xform: sample count overflow".into(),
             })?,
-        )?;
-        // Invert the wrapping byte deltas (prefix-sum; `prev` tracks
-        // the reconstructed byte, not the delta). For paired nibble
-        // planes this runs on the PACKED bytes — the deltas were
-        // taken on packed bytes too, so the nibbles stay in place.
-        let mut prev = 0u8;
-        for b in plane.iter_mut() {
-            *b = prev.wrapping_add(*b);
-            prev = *b;
-        }
-        planes.push(plane);
+        ));
     }
     if pos != compressed.len() {
         return Err(CoreError::Corrupt {
             reason: "num-xform: trailing bytes after planes".into(),
         });
     }
+    use rayon::prelude::*;
+    let mut planes: Vec<Vec<u8>> = specs
+        .into_par_iter()
+        .map(|(zstd, bound)| crate::codec::decompress(crate::codec::CODEC_ZSTD, zstd, bound))
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    // Invert the wrapping byte deltas (prefix-sum; `prev` tracks the
+    // reconstructed byte, not the delta). For paired nibble planes
+    // this runs on the PACKED bytes — the deltas were taken on packed
+    // bytes too, so the nibbles stay in place.
+    planes
+        .par_iter_mut()
+        .for_each(|plane| prefix_sum_plane(plane));
 
-    let mut out = Vec::with_capacity(expected_us);
-    out.extend_from_slice(&header);
+    let mut out = vec![0u8; expected_us];
+    out[..header_len].copy_from_slice(&header);
     match (format, planes.as_slice()) {
         (FORMAT_U8, [plane]) if plane.len() == sample_count => {
-            out.extend_from_slice(plane);
+            out[header_len..header_len + sample_count].copy_from_slice(plane);
         }
         (FORMAT_BE16, [high, low_hi, low_lo]) => {
             let pairs = sample_count.div_ceil(2);
@@ -274,17 +326,32 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
                     reason: "num-xform: high plane length mismatch".into(),
                 });
             }
-            for s in 0..sample_count {
-                let pair_hi = low_hi[s / 2];
-                let pair_lo = low_lo[s / 2];
-                let low_byte = if s % 2 == 0 {
-                    ((pair_hi & 0x0F) << 4) | (pair_lo & 0x0F)
-                } else {
-                    ((pair_hi >> 4) << 4) | (pair_lo >> 4)
-                };
-                out.push(high[s]);
-                out.push(low_byte);
-            }
+            let body = &mut out[header_len..header_len + sample_count * 2];
+            // Re-interleave sample pairs in parallel over output
+            // chunks (chunk boundaries align to pair boundaries; the
+            // final chunk may hold one trailing even sample when
+            // `sample_count` is odd).
+            const CHUNK_SAMPLES: usize = 32 * 1024;
+            body.par_chunks_mut(CHUNK_SAMPLES * 2)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let s0 = ci * CHUNK_SAMPLES;
+                    let n = chunk.len() / 2;
+                    let mut j = 0usize;
+                    while j < n {
+                        let pair = (s0 + j) / 2;
+                        let ph = low_hi[pair];
+                        let pl = low_lo[pair];
+                        let o = j * 2;
+                        chunk[o] = high[s0 + j];
+                        chunk[o + 1] = ((ph & 0x0F) << 4) | (pl & 0x0F);
+                        if j + 1 < n {
+                            chunk[o + 2] = high[s0 + j + 1];
+                            chunk[o + 3] = (ph & 0xF0) | (pl >> 4);
+                        }
+                        j += 2;
+                    }
+                });
         }
         _ => {
             return Err(CoreError::Corrupt {
@@ -292,7 +359,9 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
             });
         }
     }
-    out.extend_from_slice(&tail_bytes);
+    if tail > 0 {
+        out[header_len + sample_count * bytes_per_sample..][..tail].copy_from_slice(&tail_bytes);
+    }
     if out.len() != expected_us {
         return Err(CoreError::Corrupt {
             reason: format!(
@@ -433,6 +502,33 @@ mod tests {
         let ratio = enc.len() as f64 / data.len() as f64 * 100.0;
         println!("num-xform ratio on gradient FITS: {ratio:.2}%");
         assert!(ratio < 25.0, "acceptance: ≤ 25% (measured {ratio:.2}%)");
+    }
+
+    #[test]
+    fn odd_sample_count_and_chunk_crossing_round_trip() {
+        // > CHUNK_SAMPLES (32 KiB) with an odd sample count and a
+        // trailing odd byte: exercises the parallel re-interleave's
+        // chunk boundaries, the odd final sample, and the tail.
+        let samples = 33_001usize;
+        let mut data = Vec::with_capacity(samples * 2 + 1);
+        for s in 0..samples {
+            let v = ((s / 8) ^ (s * 7)) & 0xFFFF;
+            data.push((v >> 8) as u8);
+            data.push(v as u8);
+        }
+        data.push(0x5Au8); // partial trailing sample carried as tail
+        let enc = encode_inner(&data, FORMAT_BE16, 0).expect("encode");
+        let dec = decode_inner(&enc, u32::try_from(data.len()).expect("len")).expect("decode");
+        assert_eq!(dec, data, "byte-exact round trip");
+
+        // 8-bit single-plane format, parallel interleave is a copy.
+        let mut bytes = Vec::with_capacity(40_000);
+        for s in 0..40_000usize {
+            bytes.push(((s / 4) ^ (s * 3)) as u8);
+        }
+        let enc = encode_inner(&bytes, FORMAT_U8, 0).expect("encode u8");
+        let dec = decode_inner(&enc, u32::try_from(bytes.len()).expect("len")).expect("decode u8");
+        assert_eq!(dec, bytes);
     }
 
     #[test]

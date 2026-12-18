@@ -253,17 +253,21 @@ fn hex_prefix(bytes: &[u8]) -> String {
 ///
 /// Returns [`CoreError::Corrupt`] if a slice references a drop the
 /// slab store doesn't have, or decompression fails.
-/// Decode one slice's byte range from its drop. Shared by the
-/// sequential and batched-parallel assembly paths so both honor
-/// `SliceRef::drop_byte_start`/`drop_byte_len` identically.
-fn decode_slice<S: SlabSource + ?Sized>(
-    store: &S,
+/// Decode one slice's bytes through the [`SlabSource::slice_plaintext`]
+/// seam: honor `SliceRef::drop_byte_start` / `drop_byte_len`
+/// identically for the sequential and batched-parallel paths, return
+/// a borrowed slab sub-slice for zero-copy STORE drops, and validate
+/// the range against the decodes' actual output length.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Corrupt`] if the drop is missing, decoding
+/// fails, or the slice range lies outside the drop.
+pub fn decode_slice<'a, S: SlabSource + ?Sized>(
+    store: &'a S,
     slice: &crate::inode::SliceRef,
-) -> Result<Vec<u8>, CoreError> {
-    // Range read through the SlabSource seam: the cache slices a
-    // cached drop or decodes only the covering frames, never the
-    // whole-drop decode+copy per slice (fatal when many slices share
-    // one solid-window group drop).
+) -> Result<crate::slab_source::PlaintextSlice<'a>, CoreError> {
+    use crate::slab_source::PlaintextSlice;
     let start = u64::from(slice.drop_byte_start);
     let len = usize::try_from(slice.drop_byte_len).map_err(|_| CoreError::Corrupt {
         reason: format!(
@@ -284,12 +288,11 @@ fn decode_slice<S: SlabSource + ?Sized>(
             Some(Err(e)) => Err(CoreError::Corrupt {
                 reason: format!("file_plaintext: decompress: {e}"),
             }),
-            Some(Ok(_)) => Ok(Vec::new()),
+            Some(Ok(_)) => Ok(PlaintextSlice::Owned(Vec::new())),
         };
     }
-    let mut buf = vec![0u8; len];
-    let n = store
-        .decoded_range_into(slice.drop_id.as_bytes(), start, &mut buf)
+    let plaintext = store
+        .slice_plaintext(slice.drop_id.as_bytes(), start, len)
         .ok_or_else(|| CoreError::Corrupt {
             reason: format!(
                 "file_plaintext: drop {:02x?} not in any slab",
@@ -299,14 +302,15 @@ fn decode_slice<S: SlabSource + ?Sized>(
         .map_err(|e| CoreError::Corrupt {
             reason: format!("file_plaintext: decompress: {e}"),
         })?;
-    if n != len {
+    if plaintext.len() != len {
         return Err(CoreError::Corrupt {
             reason: format!(
-                "file_plaintext: slice range {start}..+{len} outside drop (short read {n} bytes)"
+                "file_plaintext: slice range {start}..+{len} outside drop (short read {} bytes)",
+                plaintext.len()
             ),
         });
     }
-    Ok(buf)
+    Ok(plaintext)
 }
 
 /// Slices per parallel decode batch. Bounded so peak extra memory
@@ -392,7 +396,7 @@ impl<S: SlabSource + ?Sized> Iterator for FileChunks<'_, S> {
         };
         let slice = &slices[self.idx];
         self.idx += 1;
-        Some(decode_slice(store, slice))
+        Some(decode_slice(store, slice).map(crate::slab_source::PlaintextSlice::into_owned))
     }
 }
 
@@ -445,7 +449,11 @@ impl<S: SlabSource + ?Sized + Sync> Iterator for FileChunkBatches<'_, S> {
         let part = &slices[self.idx..end];
         self.idx = end;
         use rayon::prelude::*;
-        Some(part.par_iter().map(|s| decode_slice(store, s)).collect())
+        Some(
+            part.par_iter()
+                .map(|s| decode_slice(store, s).map(crate::slab_source::PlaintextSlice::into_owned))
+                .collect(),
+        )
     }
 }
 
@@ -497,8 +505,13 @@ pub fn file_plaintext<S: SlabSource + ?Sized>(
                 // byte-identical to the sequential loop.
                 use rayon::prelude::*;
                 for batch in slices.chunks(DECODE_BATCH_SLICES) {
-                    let parts: Result<Vec<Vec<u8>>, CoreError> =
-                        batch.par_iter().map(|s| decode_slice(store, s)).collect();
+                    let parts: Result<Vec<Vec<u8>>, CoreError> = batch
+                        .par_iter()
+                        .map(|s| {
+                            decode_slice(store, s)
+                                .map(crate::slab_source::PlaintextSlice::into_owned)
+                        })
+                        .collect();
                     for part in parts? {
                         out.extend_from_slice(&part);
                     }
@@ -506,7 +519,7 @@ pub fn file_plaintext<S: SlabSource + ?Sized>(
                 return Ok(out);
             }
             for slice in slices {
-                out.extend_from_slice(&decode_slice(store, slice)?);
+                out.extend_from_slice(decode_slice(store, slice)?.as_slice());
             }
             Ok(out)
         }
@@ -539,6 +552,35 @@ pub fn apply_unix_identity(path: &Path, mode: u32, mtime_ns: u64) {
         }
     }
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
+}
+
+/// Stamp an open file's mtime and permission bits through its handle
+/// (extract already holds the [`std::fs::File`] it wrote: this saves
+/// reopening by path for `set_times` and the path-based `chmod` on
+/// every extracted file).
+#[cfg(unix)]
+pub fn apply_unix_identity_file(file: &std::fs::File, mode: u32, mtime_ns: u64) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let secs = mtime_ns / 1_000_000_000;
+    let nanos = u32::try_from(mtime_ns % 1_000_000_000).unwrap_or(0);
+    if let Some(t) =
+        std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+    {
+        let times = std::fs::FileTimes::new().set_modified(t);
+        let _ = file.set_times(times);
+    }
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777));
+}
+
+#[cfg(not(unix))]
+pub fn apply_unix_identity_file(file: &std::fs::File, _mode: u32, mtime_ns: u64) {
+    let secs = mtime_ns / 1_000_000_000;
+    let nanos = u32::try_from(mtime_ns % 1_000_000_000).unwrap_or(0);
+    if let Some(t) =
+        std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+    {
+        let _ = file.set_modified(t);
+    }
 }
 
 #[cfg(not(unix))]

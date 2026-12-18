@@ -486,6 +486,100 @@ impl SlabStore {
         ))
     }
 
+    /// Plaintext bytes for the sub-range `[off, off + len)` of
+    /// `drop_id`, with fast paths that skip the decode-and-copy
+    /// round trip:
+    ///
+    /// - `CODEC_STORE` drops (unencrypted, no dictionary): the
+    ///   plaintext is the slab mapping itself — borrowed, zero copy.
+    /// - Seekable containers: the covering frames decode (all frames
+    ///   in parallel when the range spans the whole container).
+    /// - Everything else: decode the drop; the owned buffer is
+    ///   returned directly when the slice spans the whole drop.
+    ///
+    /// Returns `None` if no slab contains this drop. Out-of-range
+    /// requests yield a short read (`min(len, available)` bytes) so
+    /// callers report the same error as the decoded-range path.
+    #[must_use]
+    pub fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<crate::slab_source::PlaintextSlice<'a>, CoreError>> {
+        use crate::slab_source::PlaintextSlice;
+        let (bytes, record, (start, end), slab_id) = self.locate_window(drop_id)?;
+        let raw = &bytes[start..end];
+        let total = u64::from(record.plaintext_len);
+
+        // Zero-copy path: an uncompressed drop's window bytes are its
+        // plaintext.
+        if record.flags & crate::seekable::DROP_FLAG_SEEKABLE == 0
+            && record.representation.aead == 0
+            && record.solid_window_index == 0
+            && record.dict_id == crate::drop_record::NO_DICT
+            && record.representation.codec == crate::codec::CODEC_STORE
+            && raw.len() as u64 == total
+        {
+            let o = usize::try_from(off).unwrap_or(usize::MAX).min(raw.len());
+            let avail = (raw.len() - o).min(len);
+            return Some(Ok(PlaintextSlice::Borrowed(&raw[o..o + avail])));
+        }
+
+        // Seekable container (LMSK): decode only the covering frames —
+        // or every frame, in parallel, when the range is the whole
+        // container.
+        if record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
+            && record.representation.aead == 0
+        {
+            if record.dict_id != crate::drop_record::NO_DICT {
+                return Some(Err(CoreError::UnsupportedFeature {
+                    feature: "seekable drop with trained dictionary (not combinable)".into(),
+                }));
+            }
+            let avail = if off >= total {
+                0
+            } else {
+                usize::try_from((total - off).min(len as u64)).unwrap_or(0)
+            };
+            if avail == 0 {
+                return Some(Ok(PlaintextSlice::Owned(Vec::new())));
+            }
+            let result = if off == 0 && avail as u64 == total {
+                crate::seekable::decode_seekable_parallel(
+                    record.representation.codec,
+                    raw,
+                    record.plaintext_len,
+                )
+            } else {
+                crate::seekable::decode_seekable_range(record.representation.codec, raw, off, avail)
+            };
+            return Some(result.map(PlaintextSlice::Owned));
+        }
+
+        // Everything else (compressed chunks, dictionary drops, sealed
+        // drops, solid-window sub-ranges): decode the drop once.
+        let plaintext = decode_drop(
+            record,
+            raw,
+            &|id| self.dictionaries.get(&id).cloned(),
+            self.vault_key.as_ref(),
+            slab_id,
+        );
+        Some(match plaintext {
+            Ok(bytes) => {
+                let o = usize::try_from(off).unwrap_or(usize::MAX).min(bytes.len());
+                let avail = (bytes.len() - o).min(len);
+                if o == 0 && avail == bytes.len() {
+                    Ok(PlaintextSlice::Owned(bytes))
+                } else {
+                    Ok(PlaintextSlice::Owned(bytes[o..o + avail].to_vec()))
+                }
+            }
+            Err(e) => Err(e),
+        })
+    }
+
     /// Locate a drop: its slab's bytes, its record, and its resolved
     /// byte range in the solid window — all in O(1) via the
     /// construction-time index.
@@ -660,6 +754,14 @@ impl crate::slab_source::SlabSource for SlabStore {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         SlabStore::plaintext_for(self, drop_id)
     }
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<crate::slab_source::PlaintextSlice<'a>, CoreError>> {
+        SlabStore::slice_plaintext(self, drop_id, off, len)
+    }
     fn slab_count(&self) -> usize {
         self.slab_count()
     }
@@ -728,6 +830,139 @@ mod tests {
     fn from_bytes_rejects_invalid_slab() {
         let result = SlabStore::from_bytes(vec![vec![0u8; 16]]);
         assert!(result.is_err(), "garbage slab must fail validation");
+    }
+
+    fn two_drop_slab() -> (SlabStore, [u8; 32], Vec<u8>, [u8; 32], Vec<u8>) {
+        let store_pt = vec![0xABu8; 4096];
+        let store_id = crate::merkle::hash_section(&store_pt);
+        let lz4_pt = vec![0x11u8; 4096];
+        let lz4_id = crate::merkle::hash_section(&lz4_pt);
+        let lz4 = crate::codec::compress(crate::codec::CODEC_LZ4, &lz4_pt).expect("lz4");
+        let mut slab = Vec::new();
+        slab.extend_from_slice(b"LIM1");
+        slab.extend_from_slice(&1u16.to_le_bytes());
+        slab.extend_from_slice(&[0u8; 8]); // slab id ordinal
+        slab.extend_from_slice(&store_id); // slab id hash (arbitrary)
+        let total_len: u64 = 56 + 50 * 2 + store_pt.len() as u64 + lz4.len() as u64;
+        slab.extend_from_slice(&total_len.to_le_bytes());
+        slab.push(0x00); // ec descriptor
+        slab.push(0x00); // crypto hint
+        let mut record = |id: &[u8; 32], pt: &[u8], codec: u8, offset: u32, len: u32| {
+            slab.extend_from_slice(id);
+            slab.extend_from_slice(&(pt.len() as u32).to_le_bytes());
+            slab.push(codec);
+            slab.push(0x00); // aead
+            slab.push(0x00); // ec
+            slab.push(0x00); // swi
+            slab.extend_from_slice(&offset.to_le_bytes());
+            slab.extend_from_slice(&len.to_le_bytes());
+            slab.push(crate::drop_record::NO_DICT);
+            slab.push(0x00); // flags
+        };
+        record(&store_id, &store_pt, crate::codec::CODEC_STORE, 0, 4096);
+        record(
+            &lz4_id,
+            &lz4_pt,
+            crate::codec::CODEC_LZ4,
+            4096,
+            u32::try_from(lz4.len()).unwrap(),
+        );
+        slab.extend_from_slice(&store_pt);
+        slab.extend_from_slice(&lz4);
+        let store = SlabStore::from_bytes(vec![slab]).expect("slab parses");
+        (store, store_id, store_pt, lz4_id, lz4_pt)
+    }
+
+    #[test]
+    fn slice_plaintext_seekable_container_parallel_and_ranged() {
+        use crate::slab_source::PlaintextSlice;
+        // 1.1 MiB → 5 frames at 256 KiB, above the 4-frame threshold
+        // for the frame-parallel whole-container decode.
+        let pt: Vec<u8> = (0..1_100_000usize).map(|i| (i % 251) as u8).collect();
+        let container = crate::seekable::encode_seekable_v2(
+            crate::codec::CODEC_LZ4,
+            &pt,
+            &crate::codec::CodecTunables::default(),
+        )
+        .expect("encode seekable");
+        let drop_id = crate::merkle::hash_section(&pt);
+        let mut slab = Vec::new();
+        slab.extend_from_slice(b"LIM1");
+        slab.extend_from_slice(&1u16.to_le_bytes());
+        slab.extend_from_slice(&[0u8; 8]);
+        slab.extend_from_slice(&drop_id);
+        let total_len: u64 = 56 + 50 + container.len() as u64;
+        slab.extend_from_slice(&total_len.to_le_bytes());
+        slab.push(0x00);
+        slab.push(0x00);
+        slab.extend_from_slice(&drop_id);
+        slab.extend_from_slice(&(pt.len() as u32).to_le_bytes());
+        slab.push(crate::codec::CODEC_LZ4);
+        slab.push(0x00);
+        slab.push(0x00);
+        slab.push(0x00);
+        slab.extend_from_slice(&0u32.to_le_bytes());
+        slab.extend_from_slice(&(container.len() as u32).to_le_bytes());
+        slab.push(crate::drop_record::NO_DICT);
+        slab.push(crate::seekable::DROP_FLAG_SEEKABLE);
+        slab.extend_from_slice(&container);
+        let store = SlabStore::from_bytes(vec![slab]).expect("slab parses");
+
+        // Full range takes the frame-parallel whole-container decode.
+        let full = store
+            .slice_plaintext(&drop_id, 0, pt.len())
+            .expect("present")
+            .expect("ok");
+        assert!(matches!(full, PlaintextSlice::Owned(_)));
+        assert_eq!(full.as_slice(), pt.as_slice());
+
+        // A sub-range decodes only the covering frames and slices.
+        let part = store
+            .slice_plaintext(&drop_id, 300_000, 4096)
+            .expect("present")
+            .expect("ok");
+        assert_eq!(part.as_slice(), &pt[300_000..300_000 + 4096]);
+    }
+
+    #[test]
+    fn slice_plaintext_borrows_store_drops_zero_copy() {
+        use crate::slab_source::PlaintextSlice;
+        let (store, store_id, store_pt, lz4_id, lz4_pt) = two_drop_slab();
+
+        // STORE drop: borrowed straight from the slab bytes.
+        let got = store
+            .slice_plaintext(&store_id, 100, 64)
+            .expect("present")
+            .expect("ok");
+        assert!(
+            matches!(got, PlaintextSlice::Borrowed(_)),
+            "zero-copy STORE slice"
+        );
+        assert_eq!(got.as_slice(), &store_pt[100..164]);
+
+        // Out-of-range request returns a short read (not a panic).
+        let short = store
+            .slice_plaintext(&store_id, 4000, 200)
+            .expect("present")
+            .expect("ok");
+        assert_eq!(short.len(), 96);
+
+        // Compressed drop: owned decode; full range returns the
+        // whole buffer, sub-range the slice.
+        let full = store
+            .slice_plaintext(&lz4_id, 0, 4096)
+            .expect("present")
+            .expect("ok");
+        assert!(matches!(full, PlaintextSlice::Owned(_)));
+        assert_eq!(full.as_slice(), lz4_pt.as_slice());
+        let part = store
+            .slice_plaintext(&lz4_id, 10, 100)
+            .expect("present")
+            .expect("ok");
+        assert_eq!(part.as_slice(), &lz4_pt[10..110]);
+
+        // Missing drop -> None.
+        assert!(store.slice_plaintext(&[0u8; 32], 0, 1).is_none());
     }
 
     #[test]

@@ -388,6 +388,21 @@ impl CachedSlabStore {
                 });
             }
         }
+        self.decoded_range_into_after_miss(drop_id, off, buf)
+    }
+
+    /// [`Self::decoded_range_into`] for a caller that has already
+    /// looked the drop up and missed (no second miss counted).
+    fn decoded_range_into_after_miss(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        buf: &mut [u8],
+    ) -> Option<Result<usize, CoreError>> {
+        if buf.is_empty() {
+            return Some(Ok(0));
+        }
+        let want = buf.len();
         if self.inner.drop_is_seekable(drop_id) == Some(true) {
             return self.cached_frame_range_into(drop_id, off, buf);
         }
@@ -403,6 +418,44 @@ impl CachedSlabStore {
                     buf[..avail].copy_from_slice(&full[off as usize..off as usize + avail]);
                     Ok(avail)
                 })
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Plaintext bytes for `[off, off + len)` of `drop_id`, sharing
+    /// the cached decoded drop on a hit (`Arc` refcount bump, no
+    /// copy); a miss decodes the drop and populates the cache.
+    #[must_use]
+    pub fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<crate::slab_source::PlaintextSlice<'a>, CoreError>> {
+        use crate::slab_source::PlaintextSlice;
+        {
+            let mut cache = self.cache.lock().expect("cache mutex poisoned");
+            if let Some(hit) = cache.get(drop_id) {
+                let total = hit.len() as u64;
+                let avail = if off >= total {
+                    0
+                } else {
+                    usize::try_from((total - off).min(len as u64)).unwrap_or(0)
+                };
+                let start = usize::try_from(off).unwrap_or(usize::MAX).min(hit.len());
+                return Some(Ok(PlaintextSlice::Shared {
+                    arc: hit,
+                    start,
+                    len: avail,
+                }));
+            }
+        }
+        let mut buf = vec![0u8; len];
+        match self.decoded_range_into_after_miss(drop_id, off, &mut buf)? {
+            Ok(n) => {
+                buf.truncate(n);
+                Some(Ok(PlaintextSlice::Owned(buf)))
             }
             Err(e) => Some(Err(e)),
         }
@@ -640,6 +693,14 @@ impl CachedSlabStore {
 impl crate::slab_source::SlabSource for CachedSlabStore {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, crate::CoreError>> {
         CachedSlabStore::plaintext_for(self, drop_id)
+    }
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<crate::slab_source::PlaintextSlice<'a>, crate::CoreError>> {
+        CachedSlabStore::slice_plaintext(self, drop_id, off, len)
     }
     /// Seekable/zero-copy fast path over the inherent method; every
     /// other source falls back to the trait's decode-and-copy

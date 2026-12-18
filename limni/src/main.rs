@@ -1404,6 +1404,35 @@ fn load_slab_chain(
     dict_section: Option<&limnifs_core::dictionary_section::DictionarySection>,
     bases: &[PathBuf],
 ) -> Result<Option<limnifs_core::slab_source::OwnedSlabChain>, CliError> {
+    load_slab_chain_with_cache(image, slab_index, dict_section, bases, true)
+}
+
+/// Push one loaded store into the chain, wrapped in the shared
+/// decoded-drop cache when `cached` is set. Extract builds an
+/// uncached chain for one-shot drops (zero-copy STORE slices,
+/// direct decode, no cache lock per chunk) and a cached chain only
+/// for drops referenced by more than one slice.
+fn push_slab_source(
+    sources: &mut Vec<Box<dyn limnifs_core::slab_source::SlabSource>>,
+    store: limnifs_core::slab_store::SlabStore,
+    cached: bool,
+) {
+    if cached {
+        sources.push(Box::new(
+            limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store),
+        ));
+    } else {
+        sources.push(Box::new(store));
+    }
+}
+
+fn load_slab_chain_with_cache(
+    image: &Path,
+    slab_index: &limnifs_core::SlabIndex,
+    dict_section: Option<&limnifs_core::dictionary_section::DictionarySection>,
+    bases: &[PathBuf],
+    cached: bool,
+) -> Result<Option<limnifs_core::slab_source::OwnedSlabChain>, CliError> {
     let image_err = |source: CoreError| CliError::FormatFailed {
         path: image.to_path_buf(),
         source,
@@ -1415,9 +1444,7 @@ fn load_slab_chain(
         if let Some(d) = dict_section {
             install_dicts(&mut store, d);
         }
-        sources.push(Box::new(
-            limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store),
-        ));
+        push_slab_source(&mut sources, store, cached);
     }
     for base in bases {
         let base_err = |source: CoreError| CliError::FormatFailed {
@@ -1445,9 +1472,7 @@ fn load_slab_chain(
         // every windowed read re-decompressed the covering drop with
         // no ranged/seekable path at all. Bounded by the same
         // default budget as the image's own store.
-        sources.push(Box::new(
-            limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store),
-        ));
+        push_slab_source(&mut sources, store, cached);
     }
     if sources.is_empty() {
         Ok(None)
@@ -3419,11 +3444,37 @@ fn extract(
         .map_err(map_err)?;
     drop(blob); // release the metadata borrow before parallel phase
 
-    // Phase 2: load the slab store chain (cached local + bases) and
-    // write files IN PARALLEL. Layer-referenced drops resolve
-    // through the chain.
-    let chain = load_slab_chain(image, &slab_index, _dict_section.as_ref(), bases)?;
-    let slab_ref: Option<&dyn limnifs_core::slab_source::SlabSource> = chain
+    // Phase 2: load the slab store chains and write files IN PARALLEL.
+    // Drops referenced by more than one slice across the tree (dedup
+    // chunks, solid-window group drops) go through the decoded-drop
+    // cache so one decode serves every slice; every other drop decodes
+    // once via the uncached chain, whose slice path is zero-copy for
+    // STORE drops and frame-parallel for whole-container seekable
+    // drops. Layer-referenced drops resolve through both chains.
+    let mut seen_drops: HashSet<[u8; 32]> = HashSet::new();
+    let mut shared_drops: HashSet<[u8; 32]> = HashSet::new();
+    for (_, inode) in &sink.tasks {
+        if let ContentHandle::SliceMap(slices) = &inode.content_handle {
+            for slice in slices {
+                let key = *slice.drop_id.as_bytes();
+                if !seen_drops.insert(key) {
+                    shared_drops.insert(key);
+                }
+            }
+        }
+    }
+    drop(seen_drops);
+    let raw_chain =
+        load_slab_chain_with_cache(image, &slab_index, _dict_section.as_ref(), bases, false)?;
+    let cached_chain = if shared_drops.is_empty() {
+        None
+    } else {
+        load_slab_chain_with_cache(image, &slab_index, _dict_section.as_ref(), bases, true)?
+    };
+    let raw_ref: Option<&dyn limnifs_core::slab_source::SlabSource> = raw_chain
+        .as_ref()
+        .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
+    let cached_ref: Option<&dyn limnifs_core::slab_source::SlabSource> = cached_chain
         .as_ref()
         .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
 
@@ -3432,7 +3483,7 @@ fn extract(
     let write_errors: Vec<Option<CliError>> = sink
         .tasks
         .par_iter()
-        .map(|(path, inode)| extract_file(path, inode, slab_ref).err())
+        .map(|(path, inode)| extract_file(path, inode, raw_ref, cached_ref, &shared_drops).err())
         .collect();
     if let Some(Some(err)) = write_errors.into_iter().next() {
         return Err(err);
@@ -3467,61 +3518,199 @@ fn extract(
     Ok(())
 }
 
-/// Write a single file to disk. Called from a rayon worker thread.
 /// In-flight decoded chunks per extract batch: bounded memory
 /// (16 × 4 MiB ≈ 64 MiB) with enough parallelism to keep the rayon
 /// pool busy.
-#[cfg(feature = "tar")]
 const DECODE_BATCH: usize = 16;
 
-#[cfg(not(feature = "tar"))]
-const DECODE_BATCH: usize = 16;
+/// Files with at least this many slices extract through the
+/// decode-ahead pipeline (a writer thread overlapping writes with the
+/// next batch's parallel decode); smaller files write inline — the
+/// outer per-file rayon fan-out already overlaps their I/O.
+const PIPELINE_MIN_SLICES: usize = 64;
 
+/// Decode one batch of slices in parallel on the rayon pool. Drops
+/// shared across slices decode through the cached chain; one-shot
+/// drops take the uncached (`slice_plaintext`) path — zero-copy for
+/// STORE drops, direct full-drop decode otherwise.
+fn decode_batch<'a>(
+    chunk: &[limnifs_core::inode::SliceRef],
+    raw_store: &'a dyn limnifs_core::slab_source::SlabSource,
+    cached_store: Option<&'a dyn limnifs_core::slab_source::SlabSource>,
+    shared_drops: &HashSet<[u8; 32]>,
+) -> Result<Vec<limnifs_core::slab_source::PlaintextSlice<'a>>, limnifs_core::CoreError> {
+    let pick =
+        |slice: &limnifs_core::inode::SliceRef| -> &'a dyn limnifs_core::slab_source::SlabSource {
+            if shared_drops.contains(slice.drop_id.as_bytes()) {
+                cached_store.unwrap_or(raw_store)
+            } else {
+                raw_store
+            }
+        };
+    // Single-slice batches (the common small-file shape) skip the
+    // rayon bridge: the caller is already on a pool worker and the
+    // outer per-file fan-out supplies the parallelism.
+    if chunk.len() == 1 {
+        return limnifs_core::live_tree::decode_slice(pick(&chunk[0]), &chunk[0]).map(|p| vec![p]);
+    }
+    use rayon::prelude::*;
+    chunk
+        .par_iter()
+        .map(|slice| limnifs_core::live_tree::decode_slice(pick(slice), slice))
+        .collect()
+}
+
+/// Write a single file to disk. Called from a rayon worker thread.
 fn extract_file(
     path: &Path,
     inode: &limnifs_core::Inode,
-    slab_store: Option<&dyn limnifs_core::slab_source::SlabSource>,
+    store: Option<&dyn limnifs_core::slab_source::SlabSource>,
+    cached_store: Option<&dyn limnifs_core::slab_source::SlabSource>,
+    shared_drops: &HashSet<[u8; 32]>,
 ) -> Result<(), CliError> {
-    // Delegates to limnifs_core::live_tree::file_plaintext, which
-    // is the canonical place that honours SliceRef::drop_byte_start
-    // and drop_byte_len. The previous inline copy ignored those
-    // fields, which worked only because the writer today always
-    // emits slices spanning the whole drop.
-    // Stream chunk-batch-by-chunk-batch: batches decode on the rayon
-    // pool (single-file extracts would otherwise decode on one core
-    // while cross-file parallelism idles) while memory stays bounded
-    // at batch × max_chunk_size — never the whole file.
     if inode.is_regular() || inode.file_len() > 0 {
         use std::io::Write as _;
-        let mut out = std::io::BufWriter::with_capacity(
-            1 << 20,
-            std::fs::File::create(path).map_err(|source| CliError::ReadFailed {
-                path: path.to_path_buf(),
-                source,
-            })?,
-        );
-        for batch in limnifs_core::live_tree::file_chunk_batches(inode, slab_store, DECODE_BATCH) {
-            let batch = batch.map_err(|source| CliError::FormatFailed {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            for chunk in batch {
-                out.write_all(&chunk)
+        let file_len = inode.file_len();
+        let file = std::fs::File::create(path).map_err(|source| CliError::ReadFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let file = match &inode.content_handle {
+            ContentHandle::InlineData(data) => {
+                let mut file = file;
+                file.write_all(data)
                     .map_err(|source| CliError::ReadFailed {
                         path: path.to_path_buf(),
                         source,
                     })?;
+                file
             }
-        }
-        out.flush().map_err(|source| CliError::ReadFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
+            ContentHandle::SliceMap(slices) => write_slices(
+                file,
+                file_len,
+                slices,
+                store,
+                cached_store,
+                shared_drops,
+                path,
+            )?,
+            // Regular file with no content handle payload: leave the
+            // created file empty (same as an empty slice map).
+            _ => file,
+        };
         apply_xattrs(path, &inode.xattrs);
-        apply_unix_identity(path, inode.mode, inode.mtime_ns);
+        // Stamp identity through the open handle (no reopen/chmod
+        // path lookup per file).
+        limnifs_core::live_tree::apply_unix_identity_file(&file, inode.mode, inode.mtime_ns);
         apply_extended_metadata(path, inode);
+        drop(file);
     }
     Ok(())
+}
+
+/// Write a slice-backed file's plaintext to `file`, decoding in
+/// parallel batches. Large files run through a bounded-channel
+/// decode-ahead pipeline (writer thread + rayon decode), overlapping
+/// every batch's write with the next batch's decode; small files
+/// decode then write batch by batch inline.
+fn write_slices<'s>(
+    file: std::fs::File,
+    file_len: u64,
+    slices: &[limnifs_core::inode::SliceRef],
+    store: Option<&'s dyn limnifs_core::slab_source::SlabSource>,
+    cached_store: Option<&'s dyn limnifs_core::slab_source::SlabSource>,
+    shared_drops: &HashSet<[u8; 32]>,
+    path: &Path,
+) -> Result<std::fs::File, CliError> {
+    use std::io::Write as _;
+    let io_err = |source: std::io::Error| CliError::ReadFailed {
+        path: path.to_path_buf(),
+        source,
+    };
+    // Size the write buffer to the file (small files pay one
+    // allocation of their own size instead of a 1 MiB buffer each).
+    let buf_cap = usize::try_from(file_len)
+        .unwrap_or(1 << 20)
+        .clamp(4096, 1 << 20);
+    if slices.is_empty() {
+        return Ok(file);
+    }
+    let Some(raw_store) = store else {
+        return Err(CliError::FormatFailed {
+            path: path.to_path_buf(),
+            source: limnifs_core::CoreError::Corrupt {
+                reason: "file_chunk_batches: slice-backed file but no slab store".into(),
+            },
+        });
+    };
+
+    if slices.len() < PIPELINE_MIN_SLICES {
+        let mut out = std::io::BufWriter::with_capacity(buf_cap, file);
+        for chunk in slices.chunks(DECODE_BATCH) {
+            let batch =
+                decode_batch(chunk, raw_store, cached_store, shared_drops).map_err(|source| {
+                    CliError::FormatFailed {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                })?;
+            for part in &batch {
+                out.write_all(part.as_slice()).map_err(io_err)?;
+            }
+        }
+        out.flush().map_err(io_err)?;
+        return out.into_inner().map_err(|e| io_err(e.into_error()));
+    }
+
+    // Decode-ahead pipeline: batches travel through a bounded channel
+    // (at most two batches in flight) from the rayon decode loop to a
+    // writer thread, so decode and write overlap.
+    type Batch<'a> =
+        Result<Vec<limnifs_core::slab_source::PlaintextSlice<'a>>, limnifs_core::CoreError>;
+    // Batch = rayon pool width: one full parallel wave per batch keeps
+    // the pool evenly loaded when slice costs are uniform (a fixed 16
+    // on a 10-thread pool leaves a 6-slice tail every batch).
+    let batch_size = rayon::current_num_threads().clamp(4, 32);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Batch<'s>>(2);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> Result<std::fs::File, CliError> {
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+            for batch in rx {
+                let batch = batch.map_err(|source| CliError::FormatFailed {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                for part in &batch {
+                    out.write_all(part.as_slice()).map_err(io_err)?;
+                }
+            }
+            out.flush().map_err(io_err)?;
+            out.into_inner().map_err(|e| io_err(e.into_error()))
+        });
+        for chunk in slices.chunks(batch_size) {
+            match decode_batch(chunk, raw_store, cached_store, shared_drops) {
+                Ok(batch) => {
+                    if tx.send(Ok(batch)).is_err() {
+                        break; // writer stopped on an I/O error; it reports it
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        match writer.join() {
+            Ok(result) => result,
+            Err(_) => Err(CliError::FormatFailed {
+                path: path.to_path_buf(),
+                source: limnifs_core::CoreError::Corrupt {
+                    reason: "extract: writer thread panicked".into(),
+                },
+            }),
+        }
+    })
 }
 
 /// Apply reserved `limnifs.meta.*` extended metadata natively where

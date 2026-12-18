@@ -49,11 +49,12 @@ pub fn compress_with_dict(plaintext: &[u8], dict_bytes: &[u8]) -> Result<Vec<u8>
 #[allow(dead_code)]
 pub fn decompress_with_dict(
     compressed: &[u8],
-    expected_len: u32,
+    _expected_len: u32,
     dict_bytes: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
-    let dict = omnizip_zstd::ZstdDictionary::from_raw(0, dict_bytes);
-    omnizip_zstd::decompress_with_dict(compressed, expected_len, &dict).map_err(|e| {
+    // Same dictionary-prefix decode through the fast sequence
+    // executor (see codec::zstd_fast).
+    crate::codec::zstd_fast::decompress_with_prefix(compressed, dict_bytes).map_err(|e| {
         CoreError::Corrupt {
             reason: format!("zstd decompress_with_dict failed: {e}"),
         }
