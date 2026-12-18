@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.76] — 2026-12-18
+
+All three source corpora now beat tar+xz-6 at `max-ratio`, plus a FLAC
+round-trip fix and a high-entropy compressibility probe (#380).
+
+### Fixed
+
+- **FLAC drops round-trip exactly** (#403) — payloads now carry an LFL1
+  envelope (container prefix / trailing bytes + PCM length) around the
+  fLaC stream, and PCM is padded to 256-sample power-of-two blocks
+  (omnizip-flac's partition-order picker could pick an order that does not
+  divide a partial block, truncating the last frame — omnizip/omnizip-rs#831).
+  `limni verify --deep` on python: 69/69 drops match (was 5/127 mismatched).
+
+### Added
+
+- **High-entropy compressibility probe** (#403) — chunks in the ≥ 7.5
+  bits/byte band that a cheapest-level ZSTD probe shrinks are promoted to
+  Binary so solid groups compress them (python 112 STORE drops / 6.04 MB:
+  max-ratio 21.80% → 20.83%).
+
+### Changed
+
+- **`max-ratio` xz lc 4 / pb 0** (#404) — new optional
+  `codec_tunables.xz.lc` / `.pb` overrides; on the 16 MiB linux sample
+  15.458% → 15.284%.
+- **`max-ratio` solid groups 32 MiB** (was 16 MiB, #404) — group-boundary
+  LZMA model resets measured 0.34 pp of corpus on python. Final
+  `max-ratio`: php **8.608%** (vs tar+xz-6 8.80%), linux **10.037%**
+  (vs 10.35%), python **20.617%** (vs 20.67%) — all three WIN;
+  `verify --deep` clean (56 / 121 / 66 drops).
+
 ## [0.3.75] — 2026-12-18
 
 `max-ratio` xz runs preset 5 with nice_match 64 (#380) — the preset-6
