@@ -594,3 +594,47 @@ Interleaved single-process timing: n32 min 9.46 s, n64 min 9.45 s
   (27.3 → 35.6 s); linux user 515 s in this run (v0.3.74 logged 406 s
   under heavier host load). The archive create floor and #386 are
   unchanged or slightly worse — #386 stays open.
+
+## Re-measurement — 2026-12-18 (STORE compressibility probe + FLAC round-trip fix, #380)
+
+Two changes found while chasing python's gap and validating with
+`verify --deep`:
+
+- The entropy classifier routed every ≥ 7.5 bits/byte chunk to STORE
+  without trying a codec. python's 112 "incompressible" chunks average
+  7.74 bits/byte yet ZSTD-fast compresses them to 90.2% and XZ to
+  88.3%. A cheapest-level ZSTD probe (bounded 256 KiB; strictly-shrinks
+  ⇒ Binary) now promotes them to the tournament / solid groups; uniform
+  random data never shrinks and stays STORE.
+- FLAC-routed WAV/AIFF drops lost their container: the payload was PCM
+  only, so 5 of python's 127 drops failed `verify --deep` (and extract
+  would emit headerless PCM). FLAC payloads now carry an LFL1 envelope
+  (container prefix + trailing bytes + PCM length); PCM is padded to
+  whole 256-sample blocks because omnizip-flac's partition-order picker
+  does not require divisibility of partial blocks (its decoder then
+  truncates the last frame; upstream omnizip-rs#831); decompress trims
+  and compress runs a decode round-trip self-check.
+
+### Rows that moved
+
+| Measure | v0.3.75 | After | Δ |
+|---|---:|---:|---:|
+| python, `max-ratio` ratio | 21.80% | **20.882%** | −0.92 pp; gap to tar+xz-6 20.67% now +0.21 pp |
+| python, total bytes | 21,766,623 | **20,845,808** | −4.23% |
+| python, STORE drops | 112 (6.04 MB) | 56 (2.05 MB) | probe folds 6.04 MB into the solid groups |
+| python, FLAC drops | 5 failed `verify --deep` | 69/69 drops match | envelope + padded blocks |
+
+php / linux unchanged: their STORE chunks are magic-classified
+Media/Compressed (JPEG/GIF/qt), not the entropy band, and they have no
+FLAC drops (php 8.739%, linux 10.263%).
+
+### Findings
+
+- **Python gap narrowed to +0.21 pp** (20.882% vs tar+xz-6 20.67%).
+  The remaining ~0.21 MB is the per-16 MiB solid-group model reset plus
+  container/metadata representation.
+- **Correctness:** `limni verify --deep` on python now passes (69 drops)
+  — before this change 5 FLAC drops had content-hash mismatches since
+  the FLAC categorizer was enabled; extraction emitted headerless PCM.
+  FLAC drops keep the container bytes (envelope) and the wrapper
+  self-checks every encode.
