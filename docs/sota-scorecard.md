@@ -515,3 +515,42 @@ user CPU is quoted alongside wall time.
 - **max-ratio vs balanced (#386):** the ratio tier stays CPU-bound in
   xz (linux 358.8 s user at load ~140); the ≤3× balanced target is not
   met by this change.
+
+## Re-measurement — 2026-12-18 (metadata xz-5 overlapped with group pass, #380)
+
+`max-ratio`'s metadata blob moves from xz preset 1 to preset 5 (20.4 MB
+php blob: 14.94% / 0.80 s → 12.52% / 4.71 s; xz-6 12.18% / 5.77 s).
+Because group ids are plaintext hashes, `apply_solid_groups` can finalise
+the drop mapping and slice rewrites before compressing anything: it
+encodes the metadata blob and starts its compression on a worker thread,
+then runs the solid-group compression pass; `assemble` consumes the
+precomputed (blob, compressed) pair instead of compressing serially.
+Measurement: `limni limn --profile max-ratio`, accounting = manifest +
+slabs + metadata sidecar; bench `dir_size` denominator; shared host
+under load ~110–200 (wall timings not comparable across runs).
+
+### Rows that moved
+
+| Measure | v0.3.73 | After | Δ |
+|---|---:|---:|---:|
+| php, `max-ratio` ratio | 9.353% | **9.016%** | −0.34 pp |
+| php, metadata blob | 3,050,140 | **2,555,724** | −16.2% |
+| php, total bytes | 13,734,621 | **13,240,205** | −3.6% |
+| linux, `max-ratio` ratio | 10.817% | **10.637%** | −0.18 pp |
+| linux, metadata blob | 14,614,952 | **12,106,072** | −17.2% |
+| linux, total bytes | 150,753,866 | **148,244,986** | −1.7% |
+
+### Findings
+
+- **Metadata was the largest remaining gap.** With the blob at xz preset
+  5 the gap to tar+xz-6 is php 9.016% vs 8.80% (+0.22 pp, was +0.55)
+  and linux 10.637% vs 10.35% (+0.29 pp, was +0.47). Both new images
+  pass `limni verify --deep` (91 / 159 drops), and php is
+  byte-identical across two runs.
+- **Overlap hides the cost.** The xz-5 metadata pass adds 4.7 s CPU on
+  php (~17 s on linux's 73.9 MB blob) but runs on its own thread
+  concurrently with the solid-group batch (php ~5 s on 8 groups; 83
+  groups on linux), so create wall time stays at the group-pass bound.
+- **Still open (#380):** the rest is the per-16 MiB-group LZMA model
+  reset and the group xz level (preset 6 on the 16 MiB linux sample:
+  15.458% vs 15.688% at preset 5, at 1.8× the encode time).

@@ -2765,6 +2765,10 @@ struct WriteContext {
     ec: Option<crate::config::EcConfig>,
     /// Shamir k-of-n DMS policy config (`WriteConfig::dms`).
     dms: Option<crate::config::DmsConfig>,
+    /// #380: metadata blob + its compressed bytes, precomputed on a
+    /// worker thread while solid groups compress. `assemble` consumes
+    /// this pair instead of re-encoding and re-compressing the blob.
+    precomputed_metadata: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl WriteContext {
@@ -2809,6 +2813,7 @@ impl WriteContext {
             base_slab_hints: Vec::new(),
             ec: None,
             dms: None,
+            precomputed_metadata: None,
             inline_threshold: INLINE_THRESHOLD,
             metadata_externalize_threshold: METADATA_EXTERNALIZE_THRESHOLD,
             emit_shared_inline: true,
@@ -2846,6 +2851,57 @@ impl WriteContext {
                 }
             }
         }
+    }
+
+    /// Encode the metadata blob: inode table, dir nodes, shared inline
+    /// table. Shared by `assemble` and the #380 early-compression path.
+    fn encode_metadata_blob(&self) -> Vec<u8> {
+        let mut metadata_blob = Vec::new();
+        metadata_blob.extend_from_slice(&u32::try_from(self.inodes.len()).unwrap().to_le_bytes());
+        for inode in &self.inodes {
+            self.encode_inode(&mut metadata_blob, inode);
+        }
+        metadata_blob
+            .extend_from_slice(&u32::try_from(self.dir_nodes.len()).unwrap().to_le_bytes());
+        for node in &self.dir_nodes {
+            metadata_blob.extend_from_slice(&node.bytes);
+        }
+        // Shared inline table (only present if any dedup occurred).
+        // Reader checks for remaining bytes after dir_nodes.
+        if !self.shared_inline_table.is_empty() {
+            metadata_blob.extend_from_slice(
+                &u32::try_from(self.shared_inline_table.len())
+                    .unwrap()
+                    .to_le_bytes(),
+            );
+            for entry in &self.shared_inline_table {
+                let len = u32::try_from(entry.len()).expect("shared entry fits u32");
+                metadata_blob.extend_from_slice(&len.to_le_bytes());
+                metadata_blob.extend_from_slice(entry);
+            }
+        }
+        metadata_blob
+    }
+
+    /// #380: build the shared inline table (idempotent), encode the
+    /// metadata blob, and compress it on a worker thread so the
+    /// metadata pass overlaps solid-group compression. The joined
+    /// `(blob, compressed)` pair lands in `precomputed_metadata`.
+    fn spawn_metadata_compression(
+        &mut self,
+    ) -> Option<std::thread::JoinHandle<(Vec<u8>, Vec<u8>)>> {
+        if self.emit_shared_inline {
+            self.build_shared_inline_table();
+        }
+        let metadata_blob = self.encode_metadata_blob();
+        let codec = self.metadata_codec;
+        let tunables = self.metadata_tunables.clone();
+        Some(std::thread::spawn(move || {
+            let compressed =
+                limnifs_core::codec::compress_with_tunables(codec, &metadata_blob, &tunables)
+                    .unwrap_or_else(|_| metadata_blob.clone());
+            (metadata_blob, compressed)
+        }))
     }
 
     /// Merge a parallel-processed chunked file's results into the
@@ -3169,69 +3225,14 @@ impl WriteContext {
 
         type GroupMap = HashMap<[u8; 32], ([u8; 32], u32, u32)>;
         let mut mapping: GroupMap = HashMap::new();
-        let mut group_at: HashMap<usize, PendingDrop> = HashMap::new();
         let batch_limit = rayon::current_num_threads().clamp(2, 32);
         let trace_solid = std::env::var_os("LIMNIFS_TRACE_SOLID").is_some();
 
-        let flush_batch = |batch: &mut Vec<SolidGroup>,
-                           group_at: &mut HashMap<usize, PendingDrop>,
-                           mapping: &mut GroupMap| {
-            if batch.is_empty() {
-                return;
-            }
-            let taken = std::mem::take(batch);
-            let results: Vec<(SolidGroup, classifier::Class, u8, std::sync::Arc<[u8]>)> = taken
-                .into_par_iter()
-                .map(|group| {
-                    let class = classifier.classify_solid(&group.buf);
-                    // Drive the tournament unconditionally (Class::Text):
-                    // the group's members are already known-compressible
-                    // drops, so a class-based STORE short-circuit would
-                    // discard the group.
-                    let (codec_id, compressed) = compress_chunk_with_tournament(
-                        &group.buf,
-                        classifier::Class::Text,
-                        text_codec,
-                        binary_codec,
-                        tunables,
-                        tournament,
-                    );
-                    (group, class, codec_id, compressed)
-                })
-                .collect();
-            for (group, class, codec_id, compressed) in results {
-                let group_id = hash_section(&group.buf);
-                let plaintext_len = u32::try_from(group.buf.len()).expect("solid group fits u32");
-                if trace_solid {
-                    eprintln!(
-                        "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
-                        group.buf.len(),
-                        group.members.len(),
-                        class,
-                        limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
-                        compressed.len()
-                    );
-                }
-                group_at.insert(
-                    group.first_idx,
-                    PendingDrop {
-                        id: group_id,
-                        plaintext_len,
-                        compressed,
-                        codec: codec_id,
-                        dict_id: limnifs_core::drop_record::NO_DICT,
-                        plaintext: None,
-                        flags: 0,
-                        aead: 0,
-                    },
-                );
-                for (id, off, len) in group.members {
-                    mapping.insert(id, (group_id, off, len));
-                }
-            }
-        };
-
-        let mut groups: Vec<SolidGroup> = Vec::with_capacity(batch_limit);
+        // #380: build every group before compressing any. Group ids are
+        // plaintext hashes, so the drop mapping and slice rewrites are
+        // final up front — which lets the metadata blob compress on a
+        // worker thread while the group pass below runs.
+        let mut groups: Vec<SolidGroup> = Vec::new();
         let mut buf: Vec<u8> = Vec::new();
         let mut members: Vec<([u8; 32], u32, u32)> = Vec::new();
         let mut first_idx = 0usize;
@@ -3296,9 +3297,6 @@ impl WriteContext {
                     buf: std::mem::take(&mut buf),
                     members: std::mem::take(&mut members),
                 });
-                if groups.len() >= batch_limit {
-                    flush_batch(&mut groups, &mut group_at, &mut mapping);
-                }
             }
         }
         if !buf.is_empty() {
@@ -3308,14 +3306,40 @@ impl WriteContext {
                 members,
             });
         }
-        flush_batch(&mut groups, &mut group_at, &mut mapping);
 
-        // Rebuild the drop list: grouped members collapse into their group.
+        // Placeholder group drops: id + plaintext_len now, codec/bytes
+        // filled by the compression pass below.
+        let mut group_at: HashMap<usize, PendingDrop> = HashMap::new();
+        for group in &groups {
+            let group_id = hash_section(&group.buf);
+            let plaintext_len = u32::try_from(group.buf.len()).expect("solid group fits u32");
+            for (id, off, len) in &group.members {
+                mapping.insert(*id, (group_id, *off, *len));
+            }
+            group_at.insert(
+                group.first_idx,
+                PendingDrop {
+                    id: group_id,
+                    plaintext_len,
+                    compressed: Vec::new().into(),
+                    codec: 0,
+                    dict_id: limnifs_core::drop_record::NO_DICT,
+                    plaintext: None,
+                    flags: 0,
+                    aead: 0,
+                },
+            );
+        }
+
+        // Rebuild the drop list: grouped members collapse into their
+        // group; remember where each group landed.
+        let mut group_pos: HashMap<usize, usize> = HashMap::new();
         let old_drops = std::mem::take(&mut self.drops);
         let mut new_drops = Vec::with_capacity(old_drops.len());
         for (i, drop) in old_drops.into_iter().enumerate() {
             if mapping.contains_key(&drop.id) {
                 if let Some(group) = group_at.remove(&i) {
+                    group_pos.insert(i, new_drops.len());
                     new_drops.push(group);
                 }
             } else {
@@ -3357,6 +3381,62 @@ impl WriteContext {
                         slice.drop_byte_len = len;
                     }
                 }
+            }
+        }
+
+        // #380: the metadata blob is final now; compress it on a worker
+        // thread concurrently with the solid-group pass below, and hand
+        // the pair to `assemble` through `precomputed_metadata`.
+        let metadata_handle = self.spawn_metadata_compression();
+
+        // Compress groups in order-preserving parallel batches; results
+        // are re-sequenced by group order so the output is
+        // byte-identical to a sequential pass.
+        for chunk in groups.chunks_mut(batch_limit) {
+            let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>)> = chunk
+                .par_iter()
+                .map(|group| {
+                    let class = classifier.classify_solid(&group.buf);
+                    // Drive the tournament unconditionally (Class::Text):
+                    // the group's members are already known-compressible
+                    // drops, so a class-based STORE short-circuit would
+                    // discard the group.
+                    let (codec_id, compressed) = compress_chunk_with_tournament(
+                        &group.buf,
+                        classifier::Class::Text,
+                        text_codec,
+                        binary_codec,
+                        tunables,
+                        tournament,
+                    );
+                    (class, codec_id, compressed)
+                })
+                .collect();
+            for (group, (class, codec_id, compressed)) in chunk.iter_mut().zip(results) {
+                if trace_solid {
+                    eprintln!(
+                        "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
+                        group.buf.len(),
+                        group.members.len(),
+                        class,
+                        limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
+                        compressed.len()
+                    );
+                }
+                let idx = *group_pos
+                    .get(&group.first_idx)
+                    .expect("group placeholder present");
+                let drop = &mut self.drops[idx];
+                drop.codec = codec_id;
+                drop.compressed = compressed;
+                group.buf = Vec::new();
+                group.members = Vec::new();
+            }
+        }
+
+        if let Some(handle) = metadata_handle {
+            if let Ok(pair) = handle.join() {
+                self.precomputed_metadata = Some(pair);
             }
         }
     }
@@ -3641,32 +3721,33 @@ impl WriteContext {
         }
         Self::trace_phase("shared_inline_table", t);
 
-        let mut metadata_blob = Vec::new();
-        metadata_blob.extend_from_slice(&u32::try_from(self.inodes.len()).unwrap().to_le_bytes());
-        for inode in &self.inodes {
-            self.encode_inode(&mut metadata_blob, inode);
-        }
-        metadata_blob
-            .extend_from_slice(&u32::try_from(self.dir_nodes.len()).unwrap().to_le_bytes());
-        for node in &self.dir_nodes {
-            metadata_blob.extend_from_slice(&node.bytes);
-        }
-        // Shared inline table (only present if any dedup occurred).
-        // Reader checks for remaining bytes after dir_nodes.
-        if !self.shared_inline_table.is_empty() {
-            metadata_blob.extend_from_slice(
-                &u32::try_from(self.shared_inline_table.len())
-                    .unwrap()
-                    .to_le_bytes(),
-            );
-            for entry in &self.shared_inline_table {
-                let len = u32::try_from(entry.len()).expect("shared entry fits u32");
-                metadata_blob.extend_from_slice(&len.to_le_bytes());
-                metadata_blob.extend_from_slice(entry);
+        // #380: `apply_solid_groups` may have precomputed the metadata
+        // blob and its compressed bytes on a worker thread while solid
+        // groups compressed. Reuse that pair; otherwise encode and
+        // compress here (non-solid writes, or when the overlap was
+        // unavailable).
+        let (metadata_blob, compressed_blob) = match self.precomputed_metadata.take() {
+            Some(pair) => pair,
+            None => {
+                let t = std::time::Instant::now();
+                let blob = self.encode_metadata_blob();
+                Self::trace_phase("metadata_encode", t);
+                // Compress the metadata blob at the profile's declared
+                // `metadata_quality`. Metadata is highly compressible
+                // (sequential inode numbers, repeated modes, natural-language
+                // file names); a ratio profile asks for q11 and gets it, a
+                // speed profile asks for q1 and gets it.
+                let t = std::time::Instant::now();
+                let compressed = limnifs_core::codec::compress_with_tunables(
+                    self.metadata_codec,
+                    &blob,
+                    &self.metadata_tunables,
+                )
+                .unwrap_or_else(|_| blob.clone());
+                Self::trace_phase("metadata_compress", t);
+                (blob, compressed)
             }
-        }
-
-        Self::trace_phase("metadata_encode", t);
+        };
         if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
             eprintln!(
                 "[assemble] metadata_blob: {} bytes, codec 0x{:02x}",
@@ -3674,23 +3755,10 @@ impl WriteContext {
                 self.metadata_codec
             );
         }
-        // Compress the metadata blob at the profile's declared
-        // `metadata_quality`. Metadata is highly compressible
-        // (sequential inode numbers, repeated modes, natural-language
-        // file names); a ratio profile asks for q11 and gets it, a
-        // speed profile asks for q1 and gets it.
         let uncompressed_len =
             u32::try_from(metadata_blob.len()).expect("metadata blob length fits u32");
-        let t = std::time::Instant::now();
         let metadata_hash = hash_section(&metadata_blob);
         let metadata_codec = self.metadata_codec;
-        let compressed_blob = limnifs_core::codec::compress_with_tunables(
-            metadata_codec,
-            &metadata_blob,
-            &self.metadata_tunables,
-        )
-        .unwrap_or_else(|_| metadata_blob.clone());
-        Self::trace_phase("metadata_compress", t);
         let (on_wire_codec, on_wire_blob) = if compressed_blob.len() < metadata_blob.len() {
             (metadata_codec, compressed_blob)
         } else {
