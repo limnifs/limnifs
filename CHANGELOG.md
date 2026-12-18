@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.74] — 2026-12-18
+
+`max-ratio` metadata compression overlaps the solid-group pass (#380).
+
+### Changed
+
+- **`max-ratio` metadata blob xz preset 5, overlapped** (#380) — the
+  metadata blob moves from xz preset 1 to preset 5 and its compression
+  now runs on a worker thread concurrently with the solid-group pass:
+  `apply_solid_groups` builds all groups first (group ids are plaintext
+  hashes), finalises the drop mapping and slice rewrites, then starts the
+  metadata compression; `assemble` consumes the precomputed pair. php
+  `max-ratio` 9.353% → **9.016%** (−0.34 pp), linux 10.817% → **10.637%**
+  (−0.18 pp); gap to tar+xz-6: php 0.55 → 0.22 pp, linux 0.47 → 0.29 pp.
+- Scorecard re-measurement section added (`docs/sota-scorecard.md`).
+
 ## [0.3.73] — 2026-12-17
 
 Ratio-tier tuning for `max-ratio` (#380): xz preset 5 runs first in the
