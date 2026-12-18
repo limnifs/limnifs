@@ -91,16 +91,17 @@ pub fn max_ratio() -> WriteConfig {
         defaults: Defaults {
             text_codec: "brotli".into(),
             binary_codec: "zstd".into(),
-            // #355 archive create budget: metadata blob through xz
-            // preset 1. The 20 MB php metadata blob compresses in
-            // 0.87 s at preset 1 vs 5.6–7.6 s at preset 6/9 (both
-            // 12.18%); the 3.05 MB blob (14.94%) costs ~0.40 pp of the
-            // php image (within the 1 pp budget), negligible on
-            // linux's ~70 MB metadata + 1.3 GB corpus.
-            // Brotli q11 is superlinear here (31–58 s on php), zstd-19
-            // is 7.8 s and larger.
+            // #380: metadata blob through xz preset 5. The blob is final
+            // once solid-group slice maps are rewritten, so its
+            // compression runs on a worker thread alongside the
+            // solid-group pass (see apply_solid_groups) instead of
+            // serially in assemble. 20.4 MB php metadata: preset 1
+            // 14.94% / 0.80 s, preset 5 12.52% / 4.71 s, preset 6 12.18%
+            // / 5.77 s — the level-5 pass is hidden behind the ~5 s
+            // group batch and removes ~0.34 pp from php.
+            // Brotli q11 is superlinear here (31–58 s on php).
             metadata_codec: "xz".into(),
-            metadata_quality: 1,
+            metadata_quality: 5,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,
             // Ratio over read-cost: keep whole-file categorizer
