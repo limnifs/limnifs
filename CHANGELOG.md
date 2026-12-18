@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.75] — 2026-12-18
+
+`max-ratio` xz runs preset 5 with nice_match 64 (#380) — the preset-6
+ratio at preset-5 match-finder cost.
+
+### Changed
+
+- **`max-ratio` xz nice_match 64** (#380) — new
+  `codec_tunables.xz.nice_match` knob (0 = preset default, plumbed
+  through `CodecTunables.xz_nice_match`). The match-finder chain depth
+  is not the ratio lever (24/32/48 identical output); nice_match is:
+  n32 15.688%, n48 15.530%, n64 15.458% on the 16 MiB linux sample.
+  php `max-ratio` 9.016% → **8.739%** (beats tar+xz-6's 8.80% by
+  0.06 pp), linux 10.637% → **10.263%** (beats 10.35% by 0.09 pp);
+  python 21.80%, gap to tar+xz-6 1.13 pp. The metadata blob inherits
+  nice_match 64 (php metadata 2,555,724 → 2,485,988 B).
+- Scorecard re-measurement section added (`docs/sota-scorecard.md`).
+
 ## [0.3.74] — 2026-12-18
 
 `max-ratio` metadata compression overlaps the solid-group pass (#380).
