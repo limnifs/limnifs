@@ -179,6 +179,10 @@ pub struct CodecTunables {
     /// matches: max-ratio uses preset 5 with 64 — same output as the
     /// preset-6 tuning on source trees at preset-5-class time (#380).
     pub xz_nice_match: u32,
+    /// XZ literal-context bits override (None = 3, the LZMA default).
+    pub xz_lc: Option<u8>,
+    /// XZ position bits override (None = 2, the LZMA default).
+    pub xz_pb: Option<u8>,
 }
 
 impl CodecTunables {
@@ -197,6 +201,8 @@ impl CodecTunables {
             bzip2_block_kb: 0,
             lzma_dict_mb: 0,
             xz_nice_match: 0,
+            xz_lc: None,
+            xz_pb: None,
         }
     }
 }
@@ -213,6 +219,8 @@ impl Default for CodecTunables {
             bzip2_block_kb: 0,
             lzma_dict_mb: 0,
             xz_nice_match: 0,
+            xz_lc: None,
+            xz_pb: None,
         }
     }
 }
@@ -723,6 +731,8 @@ mod tests {
             bzip2_block_kb: 0,
             lzma_dict_mb: 0,
             xz_nice_match: 0,
+            xz_lc: None,
+            xz_pb: None,
         };
         let big = CodecTunables {
             ppmd7_budget: 256 * 1024 * 1024,

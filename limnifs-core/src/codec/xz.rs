@@ -75,7 +75,7 @@ impl Codec for XzCodec {
         // brotli q11 (the same coupling bug zstd shed in v0.3.14).
         // 0 = xz's balanced preset 6.
         let level = if t.xz_level > 0 { t.xz_level.min(9) } else { 6 };
-        compress_at_level_nice(plaintext, level, t.xz_nice_match)
+        compress_at_level_nice(plaintext, level, t)
     }
 }
 
@@ -162,27 +162,35 @@ fn compress_at_level(plaintext: &[u8], level: u8) -> Result<Vec<u8>, CoreError> 
     })
 }
 
-/// Compress at a level with an optional `nice_match` override.
-/// `nice_match == 0` keeps the preset tuning table (the thread-local
-/// `LzmaCompressor` path); non-zero rebuilds `LzmaOptions` with the
-/// level's parser/chain settings and the requested `nice_match`, the
-/// rest at the compressor's defaults (lc 3, lp 0, pb 2, dict 16 MiB).
-/// The optimal-parser cut-off mirrors the compressor's own rule
-/// (level >= 2) — omnizip keeps that threshold private.
+/// Compress at a level with optional LZMA option overrides
+/// (`xz_nice_match`, `xz_lc`, `xz_pb`). With none set, keeps the preset
+/// tuning table (the thread-local `LzmaCompressor` path); any override
+/// rebuilds `LzmaOptions` with the level's parser/chain settings and the
+/// requested overrides, the rest at the compressor's defaults (lc 3,
+/// lp 0, pb 2, dict 16 MiB). The optimal-parser cut-off mirrors the
+/// compressor's own rule (level >= 2) — omnizip keeps that threshold
+/// private.
 fn compress_at_level_nice(
     plaintext: &[u8],
     level: u8,
-    nice_match: u32,
+    t: &CodecTunables,
 ) -> Result<Vec<u8>, CoreError> {
-    if nice_match == 0 {
+    if t.xz_nice_match == 0 && t.xz_lc.is_none() && t.xz_pb.is_none() {
         return compress_at_level(plaintext, level);
     }
     let lv = level.clamp(1, 9);
-    let (max_chain_length, _) = omnizip_lzma::codec::match_finder_tuning(lv);
+    let (max_chain_length, default_nice) = omnizip_lzma::codec::match_finder_tuning(lv);
+    let nice_match = if t.xz_nice_match > 0 {
+        t.xz_nice_match
+    } else {
+        default_nice
+    };
     let opts = omnizip_lzma::LzmaOptions {
         use_optimal_parser: lv >= 2,
         max_chain_length,
         nice_match,
+        lc: u32::from(t.xz_lc.unwrap_or(3)),
+        pb: u32::from(t.xz_pb.unwrap_or(2)),
         ..omnizip_lzma::LzmaOptions::default()
     };
     omnizip_lzma::xz_compress_with_options(plaintext, &opts).map_err(|e| CoreError::Corrupt {

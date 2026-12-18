@@ -526,13 +526,17 @@ impl Default for Bzip2Tunables {
 }
 
 /// XZ tunables: LZMA2 preset 0..=9 (0 keeps the codec's balanced
-/// default, preset 6) plus an optional `nice_match` override
-/// (0 = the preset's own tuning table).
+/// default, preset 6) plus optional overrides for the preset's own
+/// tuning table: `nice_match`, `lc` and `pb`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct XzTunables {
     pub preset: u8,
     #[serde(default)]
     pub nice_match: u32,
+    #[serde(default)]
+    pub lc: Option<u8>,
+    #[serde(default)]
+    pub pb: Option<u8>,
 }
 
 impl Default for XzTunables {
@@ -540,6 +544,8 @@ impl Default for XzTunables {
         Self {
             preset: 0,
             nice_match: 0,
+            lc: None,
+            pb: None,
         }
     }
 }
@@ -857,6 +863,8 @@ impl WriteConfig {
             bzip2_block_kb: self.codec_tunables.bzip2.block_size_kb,
             lzma_dict_mb: self.codec_tunables.lzma.dict_size_mb,
             xz_nice_match: self.codec_tunables.xz.nice_match,
+            xz_lc: self.codec_tunables.xz.lc,
+            xz_pb: self.codec_tunables.xz.pb,
         }
     }
 
