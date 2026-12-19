@@ -14,10 +14,11 @@
 //! |----------------|------------------------------------------|---------------------|
 //! | `store-random` | one large incompressible file (STORE)    | gpt2 / random       |
 //! | `shared-zeros` | one file deduplicated to one drop        | zeros / repetitive  |
-//! | `mixed-model`  | one file, STORE + zstd chunks interleaved| whisper / resnet50  |
+//! | `mixed-model`  | one file, STORE + zstd chunks interleaved| resnet50            |
 //! | `csv-xform`    | integer-column CSV (`csv-xform` drops)   | taxi-csv / csv-syn  |
 //! | `fits-xform`   | 16-bit FITS sample array (`num-xform`)   | fits-synthetic      |
 //! | `wav-seekable` | PCM WAV (whole-file drop, LMSK frames)   | wav-synthetic       |
+//! | `lz4-chunks`   | one file, ~64 KiB binary LZ4 slices      | whisper-tiny        |
 //!
 //! Gates (exit nonzero): every fixture must extract at or above its
 //! wall and CPU throughput floor. Total runtime budget: < 90 s.
@@ -64,21 +65,27 @@ const CANARIES: &[Canary] = &[
     },
     Canary {
         name: "csv-xform",
-        wall_floor_mbps: 40.0,
-        cpu_floor_mbps: 60.0,
+        wall_floor_mbps: 60.0,
+        cpu_floor_mbps: 150.0,
         size: 6 * MIB,
     },
     Canary {
         name: "fits-xform",
-        wall_floor_mbps: 25.0,
-        cpu_floor_mbps: 60.0,
+        wall_floor_mbps: 35.0,
+        cpu_floor_mbps: 90.0,
         size: 6 * MIB,
     },
     Canary {
         name: "wav-seekable",
-        wall_floor_mbps: 60.0,
-        cpu_floor_mbps: 100.0,
+        wall_floor_mbps: 100.0,
+        cpu_floor_mbps: 200.0,
         size: 6 * MIB,
+    },
+    Canary {
+        name: "lz4-chunks",
+        wall_floor_mbps: 60.0,
+        cpu_floor_mbps: 300.0,
+        size: 8 * MIB,
     },
 ];
 
@@ -191,6 +198,48 @@ fn write_fixture(canary: &Canary, src: &Path) {
                 wav.extend_from_slice(&v.to_le_bytes());
             }
             std::fs::write(src.join("audio.wav"), &wav).expect("write wav");
+        }
+        "lz4-chunks" => {
+            // Model-weights-shaped binary: 32-byte records, mostly
+            // noisy float-like bytes with every tenth record drawn
+            // from a 64-entry dictionary — classifies Binary, routes
+            // to LZ4 via the balanced profile's binary codec, and
+            // FastCDC-cuts into many slices of one file (the
+            // whisper-tiny extract shape).
+            let mut state = 0x5151_7A7A_3F80u64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut dict = Vec::with_capacity(64 * 32);
+            for _ in 0..64 {
+                for _ in 0..4 {
+                    dict.extend_from_slice(&next().to_le_bytes());
+                }
+            }
+            let mut data = Vec::with_capacity(canary.size);
+            let mut recs = 0u64;
+            while data.len() < canary.size {
+                if recs % 10 == 9 {
+                    let off = (next() & 63) as usize * 32;
+                    data.extend_from_slice(&dict[off..off + 32]);
+                } else {
+                    for k in 0..4u64 {
+                        let w = next().to_le_bytes();
+                        data.extend_from_slice(&[
+                            w[0],
+                            w[1],
+                            (w[2] & 0x0F) | 0x30,
+                            0x3E | (((recs + k) & 1) as u8),
+                        ]);
+                    }
+                }
+                recs += 1;
+            }
+            data.truncate(canary.size);
+            std::fs::write(src.join("weights.bin"), &data).expect("write lz4 chunks");
         }
         other => panic!("unknown canary {other}"),
     }

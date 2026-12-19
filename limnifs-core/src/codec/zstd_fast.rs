@@ -8,26 +8,139 @@
 //! through `omnizip_zstd::decompress`, and a 25 MiB seekable zstd
 //! drop (429 KiB window) shows the same behaviour.
 //!
-//! Everything else in `omnizip-zstd` is public: frame/block header
-//! parsing, literal-section decoding, FSE/Huffman sequence decoding
-//! and offset resolution. This module drives the same frame → block
-//! → literals → sequences loop and replaces only the sequence
-//! execution with slice-based copies:
+//! This module drives the same frame → block → literals → sequences
+//! loop as `omnizip_zstd::decompress`, replacing the per-decode hot
+//! spots with in-tree equivalents that are pinned byte-for-byte
+//! against the reference decoder:
 //!
-//! - `distance >= match_length`: one `copy_from_slice` (memcpy),
-//! - `distance < match_length` (overlapping / RLE-style): copy the
-//!   pattern period once, then double the produced run until the
-//!   match is filled.
+//! - **Huffman literals** ([`super::zstd_lit`]): compact `1 << tableLog`
+//!   lookup, inlined reverse bit reader.
+//! - **Sequences** ([`super::zstd_seq`]): one fused decode-and-execute
+//!   loop over flat tables; slice-copy match copies (`distance >=
+//!   match_length` is one slice copy, overlapping runs are doubled).
+//! - **Frame checksum**: an unrolled pure-Rust XXH64 (bit-identical to
+//!   `omnizip_zstd::xxhash::zstd_frame_checksum`).
 //!
 //! Output is byte-identical to `omnizip_zstd::decompress`; the
-//! differential tests pin that across codecs levels, checksummed
-//! frames, multi-frame streams and a real csv-xform payload.
+//! differential tests pin that across codec levels, checksummed
+//! frames, multi-frame streams and literal/sequence-heavy payloads.
 
 use omnizip_zstd::constants::{MAGIC_NUMBER, SKIPPABLE_MAGIC_BASE, SKIPPABLE_MAGIC_MASK};
-use omnizip_zstd::{
-    decode_literals_section, decode_sequences_section, BlockHeader, FrameHeader, HuffmanTable,
-    SeqTableState, Sequence, SequenceExecutor, ZstdError,
-};
+use omnizip_zstd::{BlockHeader, FrameHeader, ZstdError};
+
+use super::zstd_lit::{decode_literals_section, FastHuffman};
+use super::zstd_seq::{decode_and_execute, FastSeqState, INITIAL_REPEAT_OFFSETS};
+
+// ── Splitting / finalization primitives for XXH64 ─────────────────────
+//
+// The frame checksum over the decoded payload is a fixed cost on every
+// checksummed frame; `omnizip_codecs::xxhash` reads its words through
+// per-byte closures and costs ~4 instructions per byte. This is a
+// straight-from-the-spec unrolled xxhash64 (RFC-style, same constants
+// as `xxhash.h`) that keeps the four accumulators in registers over
+// `chunks_exact(32)` stripes.
+const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
+
+#[inline]
+fn xxh_round(acc: u64, input: u64) -> u64 {
+    acc.wrapping_add(input.wrapping_mul(PRIME64_2))
+        .rotate_left(31)
+        .wrapping_mul(PRIME64_1)
+}
+
+#[inline]
+fn xxh_merge_round(acc: u64, val: u64) -> u64 {
+    let val = xxh_round(0, val);
+    (acc ^ val).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
+}
+
+#[inline]
+fn read_u64_le(chunk: &[u8]) -> u64 {
+    u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"))
+}
+
+/// XXH64 with an explicit seed — bit-identical to
+/// `omnizip_codecs::xxhash::xxhash64_seeded` (verified by the
+/// differential test below).
+pub(crate) fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
+    let len = data.len();
+    let mut hash: u64;
+    let tail_start: usize;
+
+    if len >= 32 {
+        let mut v1 = seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2);
+        let mut v2 = seed.wrapping_add(PRIME64_2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(PRIME64_1);
+
+        let mut chunks = data.chunks_exact(32);
+        for chunk in &mut chunks {
+            v1 = xxh_round(v1, read_u64_le(&chunk[0..8]));
+            v2 = xxh_round(v2, read_u64_le(&chunk[8..16]));
+            v3 = xxh_round(v3, read_u64_le(&chunk[16..24]));
+            v4 = xxh_round(v4, read_u64_le(&chunk[24..32]));
+        }
+        hash = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        hash = xxh_merge_round(hash, v1);
+        hash = xxh_merge_round(hash, v2);
+        hash = xxh_merge_round(hash, v3);
+        hash = xxh_merge_round(hash, v4);
+        tail_start = len - (len % 32);
+    } else {
+        hash = seed.wrapping_add(PRIME64_5);
+        tail_start = 0;
+    }
+
+    hash = hash.wrapping_add(len as u64);
+
+    let tail = &data[tail_start..];
+    let mut i = 0usize;
+    while i + 8 <= tail.len() {
+        let k1 = xxh_round(0, read_u64_le(&tail[i..i + 8]));
+        hash ^= k1;
+        hash = hash
+            .rotate_left(27)
+            .wrapping_mul(PRIME64_1)
+            .wrapping_add(PRIME64_4);
+        i += 8;
+    }
+    if i + 4 <= tail.len() {
+        let word = u32::from_le_bytes(tail[i..i + 4].try_into().expect("4-byte chunk"));
+        hash ^= u64::from(word).wrapping_mul(PRIME64_1);
+        hash = hash
+            .rotate_left(23)
+            .wrapping_mul(PRIME64_2)
+            .wrapping_add(PRIME64_3);
+        i += 4;
+    }
+    while i < tail.len() {
+        hash ^= u64::from(tail[i]).wrapping_mul(PRIME64_5);
+        hash = hash.rotate_left(11).wrapping_mul(PRIME64_1);
+        i += 1;
+    }
+
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(PRIME64_2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(PRIME64_3);
+    hash ^= hash >> 32;
+    hash
+}
+
+/// ZSTD frame checksum: the low 32 bits of `XXH64(data, 0)` (same
+/// contract as `omnizip_zstd::xxhash::zstd_frame_checksum`).
+#[inline]
+pub(crate) fn zstd_frame_checksum(data: &[u8]) -> u32 {
+    xxhash64_seeded(data, 0) as u32
+}
 
 fn corrupt(reason: String) -> ZstdError {
     ZstdError::Corrupt { reason }
@@ -124,9 +237,9 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
         ),
     );
     output.extend_from_slice(prefix);
-    let mut previous_huffman_table: Option<HuffmanTable> = None;
-    let mut previous_fse_tables = SeqTableState::default();
-    let mut executor = SequenceExecutor::new();
+    let mut previous_huffman_table: Option<FastHuffman> = None;
+    let mut fse_state = FastSeqState::default();
+    let mut repeat_offsets = INITIAL_REPEAT_OFFSETS;
 
     loop {
         let (block, after_block) = BlockHeader::parse(remaining)?;
@@ -141,8 +254,8 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
             after_block,
             &mut output,
             &mut previous_huffman_table,
-            &mut previous_fse_tables,
-            &mut executor,
+            &mut fse_state,
+            &mut repeat_offsets,
             block_max_size,
         )?;
         if block.last_block {
@@ -155,7 +268,7 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
             return Err(corrupt("zstd: truncated frame checksum".into()));
         }
         let expected = u32::from_le_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]);
-        let actual = omnizip_zstd::xxhash::zstd_frame_checksum(&output[prefix_len..]);
+        let actual = zstd_frame_checksum(&output[prefix_len..]);
         if expected != actual {
             return Err(corrupt(format!(
                 "zstd: frame checksum mismatch: stored {expected:#010X}, computed {actual:#010X}"
@@ -175,9 +288,9 @@ fn decode_block<'a>(
     block: BlockHeader,
     input: &'a [u8],
     output: &mut Vec<u8>,
-    previous_huffman_table: &mut Option<HuffmanTable>,
-    previous_fse_tables: &mut SeqTableState,
-    executor: &mut SequenceExecutor,
+    previous_huffman_table: &mut Option<FastHuffman>,
+    fse_state: &mut FastSeqState,
+    repeat_offsets: &mut [u32; 3],
     block_max_size: usize,
 ) -> Result<&'a [u8], ZstdError> {
     if block.is_raw() {
@@ -205,8 +318,8 @@ fn decode_block<'a>(
             input,
             output,
             previous_huffman_table,
-            previous_fse_tables,
-            executor,
+            fse_state,
+            repeat_offsets,
             block_max_size,
         )
     } else {
@@ -221,9 +334,9 @@ fn decode_compressed_block<'a>(
     block: BlockHeader,
     input: &'a [u8],
     output: &mut Vec<u8>,
-    previous_huffman_table: &mut Option<HuffmanTable>,
-    previous_fse_tables: &mut SeqTableState,
-    executor: &mut SequenceExecutor,
+    previous_huffman_table: &mut Option<FastHuffman>,
+    fse_state: &mut FastSeqState,
+    repeat_offsets: &mut [u32; 3],
     block_max_size: usize,
 ) -> Result<&'a [u8], ZstdError> {
     let block_end = block.block_size as usize;
@@ -238,109 +351,26 @@ fn decode_compressed_block<'a>(
 
     // 1. Literals section: raw literals plus (optionally) a Huffman
     //    table carried forward to the next treeless block.
-    let mut lit_section = decode_literals_section(block_input, previous_huffman_table.as_ref())?;
-    if lit_section.huffman_table.is_some() {
-        *previous_huffman_table = lit_section.huffman_table.take();
+    let (literals, new_table, consumed) =
+        decode_literals_section(block_input, previous_huffman_table.as_ref())?;
+    if let Some(table) = new_table {
+        *previous_huffman_table = Some(table);
     }
-    let literals = &lit_section.literals;
-    let after_literals = &block_input[lit_section.consumed..];
+    let after_literals = &block_input[consumed..];
 
-    // 2. Sequences section: resolves offsets (updating the executor's
-    //    repeat-offset slots) and FSE table state in place.
-    let seq_section = decode_sequences_section(after_literals, previous_fse_tables, executor)?;
-
-    // 3. Sequence execution with slice copies instead of the
-    //    reference decoder's byte-at-a-time modulo loop.
-    execute_sequences(literals, &seq_section.sequences, output, block_max_size)?;
+    // 2. Fused sequences decode + execute: same bit-read order as the
+    //    reference, with flat tables, an inlined bit reader and slice
+    //    match copies instead of the per-byte modulo loop.
+    decode_and_execute(
+        after_literals,
+        &literals,
+        output,
+        block_max_size,
+        fse_state,
+        repeat_offsets,
+    )?;
 
     Ok(after_block)
-}
-
-/// Execute `sequences` against `literals`, appending to `output`.
-/// Same contract as `SequenceExecutor::execute_limited`, with
-/// slice-based match copies.
-fn execute_sequences(
-    literals: &[u8],
-    sequences: &[Sequence],
-    output: &mut Vec<u8>,
-    max_new_bytes: usize,
-) -> Result<(), ZstdError> {
-    let start_len = output.len();
-    // The block's total regenerated size is known up front (the
-    // sequences carry the exact literal/match lengths): reserve once
-    // and enforce the block cap before writing anything.
-    let mut total_match = 0usize;
-    for seq in sequences {
-        total_match += seq.match_length as usize;
-    }
-    let total_out = literals.len().saturating_add(total_match);
-    if total_out > max_new_bytes {
-        return Err(corrupt(format!(
-            "zstd: block output exceeds Block_Maximum_Size ({max_new_bytes})"
-        )));
-    }
-    output.reserve(total_out);
-
-    let mut lit_pos = 0usize;
-    for seq in sequences {
-        // 1. Literals before the match.
-        let ll = seq.literal_length as usize;
-        if ll > 0 {
-            let take = ll.min(literals.len().saturating_sub(lit_pos));
-            output.extend_from_slice(&literals[lit_pos..lit_pos + take]);
-            lit_pos += take;
-        }
-        // 2. Distance validation against the current output window
-        //    (dictionary prefix included).
-        let distance = seq.offset;
-        if distance == 0 || distance == u32::MAX {
-            return Err(corrupt(format!("zstd: invalid match distance {distance}")));
-        }
-        let distance_us = usize::try_from(distance)
-            .map_err(|_| corrupt(format!("zstd: match distance {distance} exceeds usize")))?;
-        if distance_us > output.len() {
-            return Err(corrupt(format!(
-                "zstd: match distance {distance} exceeds output length {}",
-                output.len()
-            )));
-        }
-        // 3. Match copy (slice copies, overlapping runs doubled).
-        copy_match(output, distance_us, seq.match_length as usize);
-    }
-    // 4. Trailing literals after the last match.
-    if lit_pos < literals.len() {
-        output.extend_from_slice(&literals[lit_pos..]);
-    }
-    if output.len() - start_len > max_new_bytes {
-        return Err(corrupt(format!(
-            "zstd: block output exceeds Block_Maximum_Size ({max_new_bytes})"
-        )));
-    }
-    Ok(())
-}
-
-/// Append `length` bytes copied from `distance` back in `output`.
-/// Handles overlapping matches (RLE-style, `distance < length`) by
-/// copying one period and then doubling the produced run; every copy
-/// is a non-overlapping `extend_from_within` (no zero-fill, no
-/// per-match split).
-fn copy_match(output: &mut Vec<u8>, distance: usize, length: usize) {
-    if length == 0 {
-        return;
-    }
-    let start = output.len() - distance;
-    if distance >= length {
-        output.extend_from_within(start..start + length);
-    } else {
-        output.extend_from_within(start..start + distance);
-        let mut written = distance;
-        while written < length {
-            let n = written.min(length - written);
-            let src = output.len() - written;
-            output.extend_from_within(src..src + n);
-            written += n;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -420,6 +450,71 @@ mod tests {
         assert_eq!(fast, plaintext);
         let reference = omnizip_zstd::decompress_with_dict(&frame, 0, &dict_obj).expect("ref");
         assert_eq!(fast, reference);
+    }
+
+    #[test]
+    fn literal_heavy_payloads_match_reference() {
+        // Skewed alphabet over several blocks: Huffman-coded literals
+        // dominate, with treeless (repeat-table) blocks and a few
+        // short matches mixed in.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut data = Vec::with_capacity(300 * 1024);
+        for i in 0..300 * 1024u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let b = (state >> 33) as u8;
+            data.push(match b & 0x0F {
+                0..=7 => b'a',
+                8..=11 => b'b',
+                12..=13 => b'c',
+                14 => b'd',
+                _ => (i & 0xFF) as u8,
+            });
+        }
+        for level in [
+            omnizip_zstd::ZstdLevel::Fastest,
+            omnizip_zstd::ZstdLevel::Default,
+            omnizip_zstd::ZstdLevel::Best,
+        ] {
+            let frame = omnizip_zstd::compress(&data, level).expect("compress");
+            let fast = decompress(&frame).expect("fast decode");
+            assert_eq!(fast, data, "level {level:?}");
+            let reference =
+                omnizip_zstd::decompress(&frame, data.len() as u32).expect("reference decode");
+            assert_eq!(fast, reference, "differential vs reference at {level:?}");
+        }
+    }
+
+    #[test]
+    fn fast_xxhash64_matches_reference_across_lengths() {
+        let mut state = 0x0DDB_AA11_5EEDu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let max = 4096usize;
+        let data: Vec<u8> = (0..max).map(|_| (next() >> 56) as u8).collect();
+        for len in 0..=max {
+            let slice = &data[..len];
+            for seed in [0u64, 1, 0x9E37_79B9_7F4A_7C15, u64::MAX] {
+                assert_eq!(
+                    xxhash64_seeded(slice, seed),
+                    omnizip_zstd::xxhash::xxhash64_seeded(slice, seed),
+                    "len {len} seed {seed:#x}"
+                );
+            }
+            assert_eq!(
+                zstd_frame_checksum(slice),
+                omnizip_zstd::xxhash::zstd_frame_checksum(slice),
+                "frame checksum len {len}"
+            );
+        }
+        // Golden vector from the zstd repository (1 MiB of zeros).
+        let zeros = vec![0u8; 1_048_576];
+        assert_eq!(zstd_frame_checksum(&zeros), 0xE116_3EF1);
     }
 
     #[test]

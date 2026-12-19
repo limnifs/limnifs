@@ -166,8 +166,9 @@ fn encode_inner(data: &[u8], format: u16, header_len: usize) -> Result<Vec<u8>, 
 }
 
 /// In-place wrapping prefix sum (u8) over `plane`. Large planes are
-/// summed block-parallel: a local prefix sum per block, an exclusive
-/// prefix of the block totals, then an offset broadcast.
+/// summed block-parallel: a read-only pass computes per-block totals,
+/// then an offset-broadcast pass applies the exclusive block offset
+/// and the local prefix sum in one walk (no separate write pass).
 fn prefix_sum_plane(plane: &mut [u8]) {
     const BLOCK: usize = 32 * 1024;
     if plane.len() <= BLOCK {
@@ -181,15 +182,8 @@ fn prefix_sum_plane(plane: &mut [u8]) {
     use rayon::prelude::*;
     let mut blocks: Vec<&mut [u8]> = plane.chunks_mut(BLOCK).collect();
     let sums: Vec<u8> = blocks
-        .par_iter_mut()
-        .map(|blk| {
-            let mut prev = 0u8;
-            for b in blk.iter_mut() {
-                prev = prev.wrapping_add(*b);
-                *b = prev;
-            }
-            prev
-        })
+        .par_iter()
+        .map(|blk| blk.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)))
         .collect();
     let mut acc = 0u8;
     let offsets: Vec<u8> = sums
@@ -204,10 +198,10 @@ fn prefix_sum_plane(plane: &mut [u8]) {
         .par_iter_mut()
         .zip(offsets.par_iter())
         .for_each(|(blk, &off)| {
-            if off != 0 {
-                for b in blk.iter_mut() {
-                    *b = b.wrapping_add(off);
-                }
+            let mut prev = off;
+            for b in blk.iter_mut() {
+                prev = prev.wrapping_add(*b);
+                *b = prev;
             }
         });
 }
@@ -330,26 +324,39 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
             // Re-interleave sample pairs in parallel over output
             // chunks (chunk boundaries align to pair boundaries; the
             // final chunk may hold one trailing even sample when
-            // `sample_count` is odd).
+            // `sample_count` is odd). Chunked iterators keep every
+            // load/store in bounds without per-sample checks.
             const CHUNK_SAMPLES: usize = 32 * 1024;
             body.par_chunks_mut(CHUNK_SAMPLES * 2)
                 .enumerate()
                 .for_each(|(ci, chunk)| {
                     let s0 = ci * CHUNK_SAMPLES;
                     let n = chunk.len() / 2;
-                    let mut j = 0usize;
-                    while j < n {
-                        let pair = (s0 + j) / 2;
+                    let pair0 = s0 / 2;
+                    let full_pairs = n / 2;
+                    let hi_pairs = &high[s0..s0 + full_pairs * 2];
+                    let lo_hi_s = &low_hi[pair0..pair0 + full_pairs];
+                    let lo_lo_s = &low_lo[pair0..pair0 + full_pairs];
+                    for (((o4, h2), &ph), &pl) in chunk[..full_pairs * 4]
+                        .chunks_exact_mut(4)
+                        .zip(hi_pairs.chunks_exact(2))
+                        .zip(lo_hi_s.iter())
+                        .zip(lo_lo_s.iter())
+                    {
+                        o4[0] = h2[0];
+                        o4[1] = ((ph & 0x0F) << 4) | (pl & 0x0F);
+                        o4[2] = h2[1];
+                        o4[3] = (ph & 0xF0) | (pl >> 4);
+                    }
+                    if n % 2 == 1 {
+                        // One trailing even sample (only possible in the
+                        // final chunk when `sample_count` is odd).
+                        let j = n - 1;
+                        let pair = pair0 + full_pairs;
                         let ph = low_hi[pair];
                         let pl = low_lo[pair];
-                        let o = j * 2;
-                        chunk[o] = high[s0 + j];
-                        chunk[o + 1] = ((ph & 0x0F) << 4) | (pl & 0x0F);
-                        if j + 1 < n {
-                            chunk[o + 2] = high[s0 + j + 1];
-                            chunk[o + 3] = (ph & 0xF0) | (pl >> 4);
-                        }
-                        j += 2;
+                        chunk[j * 2] = high[s0 + j];
+                        chunk[j * 2 + 1] = ((ph & 0x0F) << 4) | (pl & 0x0F);
                     }
                 });
         }
