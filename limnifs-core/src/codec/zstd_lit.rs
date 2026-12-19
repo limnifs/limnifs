@@ -6,11 +6,11 @@
 //! `BitStream::peek_bits` (which saves and restores three reader
 //! fields) and calls the non-inlined `BitStream::reload` after every
 //! symbol or four-symbol group — ~150 instructions per literal byte on
-//! Huffman-heavy blocks. This implementation keeps the same section
-//! header parsing and Huffman table construction (via the public
-//! `omnizip_zstd::huffman::weights::read_huffman_table`) and drives
-//! the symbol loop over a compact `1 << tableLog` lookup table with
-//! the inlined reverse bit reader from [`super::zstd_seq`].
+//! Huffman-heavy blocks. This implementation parses the same section
+//! header and weight encoding in-tree (avoiding the reference's
+//! full `1 << 11` table build) and drives the symbol loop over a
+//! compact `1 << tableLog` packed lookup table with the inlined
+//! reverse bit reader from [`super::zstd_seq`].
 //!
 //! The symbol-loop orchestration mirrors the reference
 //! `HuffmanDecoder::decode_into` exactly: while at least four symbols
@@ -26,19 +26,17 @@ use omnizip_zstd::ZstdError;
 
 use super::zstd_seq::RevBitStream;
 
-/// One compact Huffman lookup entry: the decoded symbol and the code
-/// length in bits.
-#[derive(Clone, Copy)]
-struct LitEntry {
-    symbol: u8,
-    length: u8,
-}
+/// Maximum number of distinct Huffman symbols ZSTD supports.
+const HUF_SYMBOLVALUE_MAX: usize = 255;
+/// Maximum Huffman code length ZSTD permits (`MAX_BITS`).
+const HUF_TABLELOG_MAX: u8 = 11;
 
-/// A Huffman decode table: `1 << table_log` entries indexed by the
-/// top `table_log` bits of the stream.
+/// A Huffman decode table: `1 << table_log` packed entries indexed by
+/// the top `table_log` bits of the stream. Entry layout: low byte =
+/// symbol, high byte = code length (0 = unassigned prefix).
 #[derive(Clone)]
 pub(crate) struct FastHuffman {
-    lookup: Vec<LitEntry>,
+    lookup: Vec<u16>,
     table_log: u32,
 }
 
@@ -46,12 +44,26 @@ impl FastHuffman {
     /// Build the compact decode table from per-symbol weights, using
     /// the ZSTD weight-grouped DTable layout (same construction as the
     /// reference `build_zstd_lookup`, without expanding to `1 << 11`).
+    /// Symbols are bucketed by weight with a counting sort and each
+    /// symbol's run is filled with a slice fill.
     fn from_weights(weights: &[u8]) -> Result<Self, ZstdError> {
-        let weight_total: u32 = weights
-            .iter()
-            .filter(|&&w| w > 0)
-            .map(|&w| (1u32 << w) >> 1)
-            .sum();
+        let mut weight_total: u32 = 0;
+        let mut counts = [0u16; 12];
+        let mut max_weight = 0usize;
+        for &w in weights {
+            if w == 0 {
+                continue;
+            }
+            if w > HUF_TABLELOG_MAX {
+                return Err(ZstdError::Corrupt {
+                    reason: format!("huffman weight {w} exceeds tableLog max"),
+                });
+            }
+            let wu = usize::from(w);
+            weight_total += (1u32 << wu) >> 1;
+            counts[wu] += 1;
+            max_weight = max_weight.max(wu);
+        }
         if weight_total == 0 {
             return Err(ZstdError::Corrupt {
                 reason: "huffman weights: no present symbols".into(),
@@ -68,30 +80,30 @@ impl FastHuffman {
             });
         }
         let table_size = 1usize << table_log;
-        let max_weight = weights.iter().copied().max().unwrap_or(0);
-        let mut lookup = vec![
-            LitEntry {
-                symbol: 0,
-                length: 0
-            };
-            table_size
-        ];
+        let mut starts = [0usize; 13];
+        for w in 1..=max_weight {
+            starts[w + 1] = starts[w] + usize::from(counts[w]);
+        }
+        let mut cursor = starts;
+        let mut order = [0u16; 256];
+        for (sym, &w) in weights.iter().enumerate() {
+            if w != 0 {
+                let wu = usize::from(w);
+                order[cursor[wu]] = sym as u16;
+                cursor[wu] += 1;
+            }
+        }
+        let mut lookup = vec![0u16; table_size];
         let mut pos = 0usize;
         for w in 1..=max_weight {
-            let length = (table_log + 1 - u32::from(w)) as u8;
+            let length = (table_log + 1 - u32::try_from(w).expect("w <= 11")) as u16;
             let entries_per_symbol = (1usize << w) >> 1;
-            for (sym, &sw) in weights.iter().enumerate() {
-                if sw == w {
-                    let entry = LitEntry {
-                        symbol: sym as u8,
-                        length,
-                    };
-                    for _ in 0..entries_per_symbol {
-                        if pos < table_size {
-                            lookup[pos] = entry;
-                            pos += 1;
-                        }
-                    }
+            for &sym in &order[starts[w]..starts[w + 1]] {
+                let entry = sym | (length << 8);
+                let end = (pos + entries_per_symbol).min(table_size);
+                if pos < end {
+                    lookup[pos..end].fill(entry);
+                    pos = end;
                 }
             }
         }
@@ -103,15 +115,112 @@ impl FastHuffman {
     fn decode(&self, bs: &mut RevBitStream<'_>) -> Result<u8, ZstdError> {
         let peek = bs.peek_top(self.table_log) as usize;
         let entry = self.lookup[peek];
-        if entry.length == 0 {
+        let length = entry >> 8;
+        if length == 0 {
             return Err(ZstdError::Corrupt {
                 reason: format!(
                     "huffman lookup miss: peek={peek:#012b} (table has no code for this prefix)"
                 ),
             });
         }
-        bs.skip_bits(u32::from(entry.length));
-        Ok(entry.symbol)
+        bs.skip_bits(u32::from(length));
+        Ok(entry as u8)
+    }
+}
+
+/// Compute the implied last weight from the weights seen so far, using
+/// the Kraft inequality: `sum(1 << w >> 1) == 1 << tableLog`.
+/// Mirrors the reference `HUF_readStats_body` calculation.
+fn implied_last_weight(weights: &[u8]) -> Result<u8, ZstdError> {
+    let mut weight_total: u32 = 0;
+    for &w in weights {
+        if w > HUF_TABLELOG_MAX {
+            return Err(ZstdError::Corrupt {
+                reason: format!("huffman weight {w} exceeds tableLog max"),
+            });
+        }
+        weight_total += (1u32 << w) >> 1;
+    }
+    if weight_total == 0 {
+        return Err(ZstdError::Corrupt {
+            reason: "huffman weights sum to 0".into(),
+        });
+    }
+    let table_log = 32 - weight_total.leading_zeros();
+    if table_log > u32::from(HUF_TABLELOG_MAX) {
+        return Err(ZstdError::Corrupt {
+            reason: format!("huffman tableLog {table_log} exceeds max"),
+        });
+    }
+    let total = 1u32 << table_log;
+    let rest = total - weight_total;
+    if rest == 0 {
+        return Err(ZstdError::Corrupt {
+            reason: "huffman weights already sum to total; no implied weight needed".into(),
+        });
+    }
+    if rest & (rest - 1) != 0 {
+        return Err(ZstdError::Corrupt {
+            reason: format!("huffman implied weight remainder {rest} is not a power of two"),
+        });
+    }
+    let last_weight = 32 - rest.leading_zeros();
+    if last_weight > u32::from(HUF_TABLELOG_MAX) {
+        return Err(ZstdError::Corrupt {
+            reason: format!("huffman implied weight {last_weight} exceeds max"),
+        });
+    }
+    Ok(last_weight as u8)
+}
+
+/// Read the per-symbol Huffman weights from the head of `src` (same
+/// wire format as the reference `HUF_readStats_body`: direct 4-bit
+/// packing when `iSize >= 128`, FSE-compressed otherwise). Returns
+/// the weights (including the implied last weight) and the number of
+/// bytes consumed, without building a decoding table.
+fn read_huffman_weights(src: &[u8]) -> Result<(Vec<u8>, usize), ZstdError> {
+    if src.is_empty() {
+        return Err(ZstdError::Corrupt {
+            reason: "empty huffman header".into(),
+        });
+    }
+    let i_size = usize::from(src[0]);
+    if i_size >= 128 {
+        let o_size = i_size - 127;
+        let packed_bytes = o_size.div_ceil(2);
+        let needed = 1 + packed_bytes;
+        if src.len() < needed {
+            return Err(ZstdError::Corrupt {
+                reason: format!(
+                    "truncated direct huffman weights: need {needed} bytes, got {}",
+                    src.len()
+                ),
+            });
+        }
+        let mut weights = Vec::with_capacity(o_size + 1);
+        for n in (0..o_size).step_by(2) {
+            let byte = src[1 + n / 2];
+            weights.push(byte >> 4);
+            if n + 1 < o_size {
+                weights.push(byte & 0x0F);
+            }
+        }
+        let implied = implied_last_weight(&weights)?;
+        weights.push(implied);
+        Ok((weights, needed))
+    } else {
+        if 1 + i_size > src.len() {
+            return Err(ZstdError::Corrupt {
+                reason: format!("FSE weights: need {} bytes, got {}", 1 + i_size, src.len()),
+            });
+        }
+        let ts = &src[1..=i_size];
+        let (table, tb) = omnizip_zstd::fse::read_fse_table(ts)?;
+        let bs = &ts[tb..];
+        let mut weights = omnizip_zstd::fse::decode_stream(&table, bs, HUF_SYMBOLVALUE_MAX)?;
+        let implied = implied_last_weight(&weights)?;
+        weights.push(implied);
+        Ok((weights, 1 + i_size))
     }
 }
 
@@ -275,8 +384,8 @@ fn decode_compressed(
         table_storage = None;
         table_bytes = 0;
     } else {
-        let (huf, consumed) = omnizip_zstd::huffman::weights::read_huffman_table(compressed)?;
-        table_storage = Some(FastHuffman::from_weights(huf.weights())?);
+        let (weights, consumed) = read_huffman_weights(compressed)?;
+        table_storage = Some(FastHuffman::from_weights(&weights)?);
         table = table_storage.as_ref().expect("just set");
         table_bytes = consumed;
     }

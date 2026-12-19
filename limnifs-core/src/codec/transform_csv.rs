@@ -94,12 +94,15 @@ impl Codec for CsvXformCodec {
         };
         let trailing_nl = flags & FLAG_TRAILING_NL != 0;
 
-        // Row ranges for the fill phase. When decode runs on a rayon
-        // worker (the extract pipeline's parallel batch decode), the
-        // fill is already parallel across drops — splitting each drop
-        // again adds join/spin overhead without more parallelism.
-        // Single-threaded callers (cat, reads) keep the in-drop split.
-        let workers = if rayon::current_thread_index().is_some() {
+        // Row ranges for the fill phase. When decode runs inside the
+        // extract driver's parallel decode (a rayon worker, or the
+        // extract driver's own worker pool), the fill is already
+        // parallel across drops — splitting each drop again adds
+        // join/spin overhead without more parallelism. Single-threaded
+        // callers (cat, reads) keep the in-drop split.
+        let workers = if rayon::current_thread_index().is_some()
+            || crate::live_tree::parallel_decode_hint()
+        {
             1
         } else {
             rayon::current_num_threads().max(2)
@@ -121,14 +124,26 @@ impl Codec for CsvXformCodec {
 
         // -- Column decode --------------------------------------------
         // Integer columns are prefix-summed `i64`s; string cells stay in
-        // the payload as length-prefixed bytes. Both column kinds
-        // accumulate each row's rendered length into `row_lens` during
-        // the same pass, so no second per-row walk is needed. String
-        // columns record only the payload offset at each fill-range
-        // boundary; the fill phase then walks the cells sequentially
-        // instead of storing a per-row start vector.
+        // the payload as length-prefixed bytes. The fill phase walks the
+        // cells sequentially instead of storing a per-row start vector.
+        //
+        // Single-range fill (the extract shape: decode already runs on a
+        // rayon worker, so the fill is one contiguous body): only the
+        // body total is accumulated — no per-row `row_lens` table and no
+        // `row_offsets` prefix sum. Multi-range (single-threaded callers)
+        // keeps per-row lengths to split the body across ranges.
+        let single_range = workers <= 1;
         let base_row_len = (eol.len() + col_count - 1) as u32;
-        let mut row_lens = vec![base_row_len; row_count];
+        let mut row_lens = if single_range {
+            Vec::new()
+        } else {
+            vec![base_row_len; row_count]
+        };
+        let mut single_total: u64 = if single_range {
+            u64::from(base_row_len) * row_count as u64
+        } else {
+            0
+        };
         let mut cols: Vec<DecodedCol> = Vec::with_capacity(col_count);
         for &kind in &col_kinds {
             match kind {
@@ -139,23 +154,31 @@ impl Codec for CsvXformCodec {
                         })?;
                     let raw = read_slice(&payload, &mut pos, lane_bytes)?;
                     let vals = decode_int_column(raw, row_count)?;
-                    for (rl, &v) in row_lens.iter_mut().zip(&vals) {
-                        *rl = rl.checked_add(i64_len(v) as u32).ok_or_else(|| {
-                            CoreError::Corrupt {
-                                reason: "csv-xform: row length overflow".into(),
-                            }
-                        })?;
+                    if single_range {
+                        let mut digits = 0u64;
+                        for &v in &vals {
+                            digits += i64_len(v) as u64;
+                        }
+                        single_total += digits;
+                    } else {
+                        for (rl, &v) in row_lens.iter_mut().zip(&vals) {
+                            *rl = rl.checked_add(i64_len(v) as u32).ok_or_else(|| {
+                                CoreError::Corrupt {
+                                    reason: "csv-xform: row length overflow".into(),
+                                }
+                            })?;
+                        }
                     }
                     cols.push(DecodedCol::Ints(vals));
                 }
                 COL_STRING => {
-                    let mut range_starts = Vec::with_capacity(ranges.len());
                     let payload_len = payload.len();
-                    for &(r0, r1) in &ranges {
-                        range_starts.push(u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                    if single_range {
+                        let start = u32::try_from(pos).map_err(|_| CoreError::Corrupt {
                             reason: "csv-xform: payload exceeds u32".into(),
-                        })?);
-                        for rl in &mut row_lens[r0..r1] {
+                        })?;
+                        let mut skipped = 0u64;
+                        for _ in 0..row_count {
                             if payload_len - pos < 4 {
                                 return Err(CoreError::Corrupt {
                                     reason: "csv-xform: truncated payload".into(),
@@ -171,14 +194,45 @@ impl Codec for CsvXformCodec {
                                 });
                             }
                             pos += slen;
-                            *rl =
-                                rl.checked_add(slen as u32)
-                                    .ok_or_else(|| CoreError::Corrupt {
-                                        reason: "csv-xform: row length overflow".into(),
-                                    })?;
+                            skipped += slen as u64;
                         }
+                        single_total += skipped;
+                        cols.push(DecodedCol::Strings {
+                            range_starts: vec![start],
+                        });
+                    } else {
+                        let mut range_starts = Vec::with_capacity(ranges.len());
+                        for &(r0, r1) in &ranges {
+                            range_starts.push(u32::try_from(pos).map_err(|_| {
+                                CoreError::Corrupt {
+                                    reason: "csv-xform: payload exceeds u32".into(),
+                                }
+                            })?);
+                            for rl in &mut row_lens[r0..r1] {
+                                if payload_len - pos < 4 {
+                                    return Err(CoreError::Corrupt {
+                                        reason: "csv-xform: truncated payload".into(),
+                                    });
+                                }
+                                let slen = u32::from_le_bytes(
+                                    payload[pos..pos + 4].try_into().expect("4 bytes"),
+                                ) as usize;
+                                pos += 4;
+                                if payload_len - pos < slen {
+                                    return Err(CoreError::Corrupt {
+                                        reason: "csv-xform: truncated payload".into(),
+                                    });
+                                }
+                                pos += slen;
+                                *rl = rl.checked_add(slen as u32).ok_or_else(|| {
+                                    CoreError::Corrupt {
+                                        reason: "csv-xform: row length overflow".into(),
+                                    }
+                                })?;
+                            }
+                        }
+                        cols.push(DecodedCol::Strings { range_starts });
                     }
-                    cols.push(DecodedCol::Strings { range_starts });
                 }
                 other => {
                     return Err(CoreError::Corrupt {
@@ -191,6 +245,31 @@ impl Codec for CsvXformCodec {
             return Err(CoreError::Corrupt {
                 reason: "csv-xform: trailing bytes in payload".into(),
             });
+        }
+
+        if single_range {
+            let total = u32::try_from(single_total).map_err(|_| CoreError::Corrupt {
+                reason: "csv-xform: decoded length overflow".into(),
+            })?;
+            let total_usize =
+                header.len() + total as usize + if trailing_nl { eol.len() } else { 0 };
+            if total_usize != expected_len as usize {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "csv-xform: decoded length {} does not match expected {expected_len}",
+                        total_usize
+                    ),
+                });
+            }
+            let mut out = vec![0u8; total_usize];
+            out[..header.len()].copy_from_slice(header);
+            let body = &mut out[header.len()..header.len() + total as usize];
+            let single = [(0usize, row_count)];
+            fill_rows(body, &payload, &cols, &single, 0, eol, delim);
+            if trailing_nl {
+                out[total_usize - eol.len()..].copy_from_slice(eol);
+            }
+            return Ok(out);
         }
 
         // -- Row layout -----------------------------------------------
@@ -500,6 +579,28 @@ fn write_i64_into(dst: &mut [u8], v: i64) -> usize {
         let d = n as usize;
         dst[p] = DEC_DIGITS[2 * d];
         dst[p + 1] = DEC_DIGITS[2 * d + 1];
+        return p + 2;
+    }
+    // 3–4 digit magnitudes (location ids, counts) without the stack
+    // buffer round trip: two-digit table lookups only.
+    if n < 10_000 {
+        let hi = (n / 100) as usize;
+        let lo = (n % 100) as usize;
+        let mut p = 0usize;
+        if v < 0 {
+            dst[0] = b'-';
+            p = 1;
+        }
+        if hi >= 10 {
+            dst[p] = DEC_DIGITS[2 * hi];
+            dst[p + 1] = DEC_DIGITS[2 * hi + 1];
+            p += 2;
+        } else if hi > 0 {
+            dst[p] = b'0' + hi as u8;
+            p += 1;
+        }
+        dst[p] = DEC_DIGITS[2 * lo];
+        dst[p + 1] = DEC_DIGITS[2 * lo + 1];
         return p + 2;
     }
     let mut buf = [0u8; 20];

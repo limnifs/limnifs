@@ -19,6 +19,7 @@
 //! | `fits-xform`   | 16-bit FITS sample array (`num-xform`)   | fits-synthetic      |
 //! | `wav-seekable` | PCM WAV (whole-file drop, LMSK frames)   | wav-synthetic       |
 //! | `lz4-chunks`   | one file, ~64 KiB binary LZ4 slices      | whisper-tiny        |
+//! | `small-files`  | ~1,000 x 8 KiB files in 20 directories   | python              |
 //!
 //! Gates (exit nonzero): every fixture must extract at or above its
 //! wall and CPU throughput floor. Total runtime budget: < 90 s.
@@ -65,7 +66,7 @@ const CANARIES: &[Canary] = &[
     },
     Canary {
         name: "csv-xform",
-        wall_floor_mbps: 60.0,
+        wall_floor_mbps: 120.0,
         cpu_floor_mbps: 150.0,
         size: 6 * MIB,
     },
@@ -83,8 +84,17 @@ const CANARIES: &[Canary] = &[
     },
     Canary {
         name: "lz4-chunks",
-        wall_floor_mbps: 60.0,
-        cpu_floor_mbps: 300.0,
+        wall_floor_mbps: 150.0,
+        cpu_floor_mbps: 400.0,
+        size: 8 * MIB,
+    },
+    // Many-small-file tree (python corpus shape): gates the per-file
+    // path — directory-grouped openat, create-with-mode identity stamp
+    // and single-slice direct writes.
+    Canary {
+        name: "small-files",
+        wall_floor_mbps: 15.0,
+        cpu_floor_mbps: 15.0,
         size: 8 * MIB,
     },
 ];
@@ -240,6 +250,30 @@ fn write_fixture(canary: &Canary, src: &Path) {
             }
             data.truncate(canary.size);
             std::fs::write(src.join("weights.bin"), &data).expect("write lz4 chunks");
+        }
+        "small-files" => {
+            // ~1,000 x 8 KiB text files in 20 directories (above the
+            // 4 KiB inline threshold so each file takes a slice path).
+            let dirs = 20usize;
+            let per_dir = 50usize;
+            for d in 0..dirs {
+                let sub = src.join(format!("dir{d:02}"));
+                std::fs::create_dir_all(&sub).expect("mkdir small-files sub");
+                for f in 0..per_dir {
+                    let i = d * per_dir + f;
+                    let mut body = String::with_capacity(8192);
+                    let mut line = 0usize;
+                    while body.len() < 8192 {
+                        body.push_str(&format!(
+                            "file {i:04} line {line:03} payload payload payload payload\n"
+                        ));
+                        line += 1;
+                    }
+                    body.truncate(8192);
+                    std::fs::write(sub.join(format!("f{i:04}.txt")), body.as_bytes())
+                        .expect("write small file");
+                }
+            }
         }
         other => panic!("unknown canary {other}"),
     }
