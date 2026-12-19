@@ -165,7 +165,9 @@ pub(crate) fn decode_literals_section(
         }
         LITERALS_BLOCK_COMPRESSED => decode_compressed(input, None, false),
         LITERALS_BLOCK_TREELESS => decode_compressed(input, previous, true),
-        _ => unreachable!("block_type is masked to 2 bits"),
+        other => Err(ZstdError::Corrupt {
+            reason: format!("invalid literals block type {other}"),
+        }),
     }
 }
 
