@@ -3520,6 +3520,14 @@ fn extract(
     // current directory handle. A single group (one large file) runs
     // inline on this thread.
     let group_count = groups.len();
+    // When the per-directory worker pool runs, it already keeps every
+    // core busy across files: a multi-slice file's batch decodes
+    // sequentially on its worker instead of waking the rayon pool
+    // (whose idle spin cost more than the few slices it parallelised
+    // on the python tree). The single-group tree (one large file,
+    // e.g. taxi-csv) runs inline on this thread and keeps rayon for
+    // slice-parallel batches.
+    let slice_rayon = group_count == 1;
     let first_error: std::sync::Mutex<Option<CliError>> = std::sync::Mutex::new(None);
     let run_group = |gi: usize| {
         let range = &groups[gi];
@@ -3540,6 +3548,7 @@ fn extract(
                 raw_ref,
                 cached_ref,
                 &shared_drops,
+                slice_rayon,
             ) {
                 let mut slot = first_error.lock().expect("extract error lock");
                 if slot.is_none() {
@@ -3562,7 +3571,21 @@ fn extract(
             .filter(|&n| n > 0);
         let default_threads =
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let workers = configured.unwrap_or(default_threads).min(group_count);
+        // Many-small-file trees are syscall-bound: the four create /
+        // write / stamp / close calls per file contend in the kernel
+        // past a few concurrent writers (measured on the python and
+        // php trees: 4 workers beat 8-10 on both wall and CPU, whose
+        // sys time is 2-3x inflated by contention). Decode-heavy
+        // trees with larger files keep the full machine parallelism.
+        let total_len: u64 = tasks.iter().map(|(_, inode)| inode.file_len()).sum();
+        let small_file_tree =
+            tasks.len() >= 512 && total_len <= u64::try_from(tasks.len()).unwrap_or(0) * 64 * 1024;
+        let default_workers = if small_file_tree {
+            default_threads.min(4)
+        } else {
+            default_threads
+        };
+        let workers = configured.unwrap_or(default_workers).min(group_count);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| loop {
@@ -3629,6 +3652,7 @@ fn decode_batch<'a>(
     raw_store: &'a dyn limnifs_core::slab_source::SlabSource,
     cached_store: Option<&'a dyn limnifs_core::slab_source::SlabSource>,
     shared_drops: &HashSet<[u8; 32]>,
+    use_rayon: bool,
 ) -> Result<Vec<limnifs_core::slab_source::PlaintextSlice<'a>>, limnifs_core::CoreError> {
     let pick =
         |slice: &limnifs_core::inode::SliceRef| -> &'a dyn limnifs_core::slab_source::SlabSource {
@@ -3638,11 +3662,14 @@ fn decode_batch<'a>(
                 raw_store
             }
         };
-    // Single-slice batches (the common small-file shape) skip the
-    // rayon bridge: the caller is already on a pool worker and the
-    // outer per-file fan-out supplies the parallelism.
-    if chunk.len() == 1 {
-        return limnifs_core::live_tree::decode_slice(pick(&chunk[0]), &chunk[0]).map(|p| vec![p]);
+    // Single-slice batches (the common small-file shape) and batches
+    // decoded on a pool worker while other files run in parallel skip
+    // the rayon bridge and decode inline.
+    if chunk.len() == 1 || !use_rayon {
+        return chunk
+            .iter()
+            .map(|slice| limnifs_core::live_tree::decode_slice(pick(slice), slice))
+            .collect();
     }
     use rayon::prelude::*;
     chunk
@@ -3664,6 +3691,7 @@ fn extract_file(
     store: Option<&dyn limnifs_core::slab_source::SlabSource>,
     cached_store: Option<&dyn limnifs_core::slab_source::SlabSource>,
     shared_drops: &HashSet<[u8; 32]>,
+    slice_rayon: bool,
 ) -> Result<(), CliError> {
     if inode.is_regular() || inode.file_len() > 0 {
         use std::io::Write as _;
@@ -3696,6 +3724,7 @@ fn extract_file(
                 cached_store,
                 shared_drops,
                 path,
+                slice_rayon,
             )?,
             // Regular file with no content handle payload: leave the
             // created file empty (same as an empty slice map).
@@ -3716,11 +3745,42 @@ fn extract_file(
     Ok(())
 }
 
+/// Write a decoded slice to `file`. Large buffers (single-file
+/// images such as the FITS corpus: one multi-MiB drop per file) are
+/// split into disjoint positioned writes on the rayon pool so the
+/// kernel's copy into the page cache spreads across writer threads;
+/// small buffers and callers without a parallel pool use one write.
+#[cfg(unix)]
+fn write_large_parallel(file: &std::fs::File, data: &[u8]) -> std::io::Result<()> {
+    use rayon::prelude::*;
+    use std::os::unix::fs::FileExt as _;
+    let threads = rayon::current_num_threads();
+    if threads <= 1 || data.len() < (4 << 20) {
+        return file.write_all_at(data, 0);
+    }
+    let chunk = ((data.len() / threads).max(1 << 20)) & !0xfff;
+    data.chunks(chunk)
+        .enumerate()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .try_for_each(|(i, buf)| file.write_all_at(buf, (i * chunk) as u64))
+}
+
+/// Non-unix: no positioned-write surface in std without a seek; use
+/// one sequential write.
+#[cfg(not(unix))]
+fn write_large_parallel(file: &std::fs::File, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = file;
+    f.write_all(data)
+}
+
 /// Write a slice-backed file's plaintext to `file`, decoding in
 /// parallel batches. Large files run through a bounded-channel
 /// decode-ahead pipeline (writer thread + rayon decode), overlapping
 /// every batch's write with the next batch's decode; small files
 /// decode then write batch by batch inline.
+#[allow(clippy::too_many_arguments)]
 fn write_slices<'s>(
     file: std::fs::File,
     file_len: u64,
@@ -3729,6 +3789,7 @@ fn write_slices<'s>(
     cached_store: Option<&'s dyn limnifs_core::slab_source::SlabSource>,
     shared_drops: &HashSet<[u8; 32]>,
     path: &Path,
+    slice_rayon: bool,
 ) -> Result<std::fs::File, CliError> {
     use std::io::Write as _;
     let io_err = |source: std::io::Error| CliError::ReadFailed {
@@ -3756,15 +3817,17 @@ fn write_slices<'s>(
     // the bytes straight to the file — no BufWriter allocation, no
     // intermediate copy.
     if slices.len() == 1 {
-        let batch = decode_batch(&slices[..1], raw_store, cached_store, shared_drops).map_err(
-            |source| CliError::FormatFailed {
+        let batch = decode_batch(&slices[..1], raw_store, cached_store, shared_drops, false)
+            .map_err(|source| CliError::FormatFailed {
                 path: path.to_path_buf(),
                 source,
-            },
-        )?;
+            })?;
         let mut file = file;
-        for part in &batch {
-            file.write_all(part.as_slice()).map_err(io_err)?;
+        let part = batch.first().map_or(&[][..], |p| p.as_slice());
+        if slice_rayon {
+            write_large_parallel(&file, part).map_err(io_err)?;
+        } else {
+            file.write_all(part).map_err(io_err)?;
         }
         return Ok(file);
     }
@@ -3772,12 +3835,10 @@ fn write_slices<'s>(
     if slices.len() < PIPELINE_MIN_SLICES {
         let mut out = std::io::BufWriter::with_capacity(buf_cap, file);
         for chunk in slices.chunks(DECODE_BATCH) {
-            let batch =
-                decode_batch(chunk, raw_store, cached_store, shared_drops).map_err(|source| {
-                    CliError::FormatFailed {
-                        path: path.to_path_buf(),
-                        source,
-                    }
+            let batch = decode_batch(chunk, raw_store, cached_store, shared_drops, slice_rayon)
+                .map_err(|source| CliError::FormatFailed {
+                    path: path.to_path_buf(),
+                    source,
                 })?;
             for part in &batch {
                 out.write_all(part.as_slice()).map_err(io_err)?;
@@ -3820,7 +3881,7 @@ fn write_slices<'s>(
             out.into_inner().map_err(|e| io_err(e.into_error()))
         });
         for chunk in slices.chunks(batch_size) {
-            match decode_batch(chunk, raw_store, cached_store, shared_drops) {
+            match decode_batch(chunk, raw_store, cached_store, shared_drops, slice_rayon) {
                 Ok(batch) => {
                     if tx.send(Ok(batch)).is_err() {
                         break; // writer stopped on an I/O error; it reports it
@@ -5399,6 +5460,29 @@ mod tests {
             .expect("xattr present after extract");
         assert_eq!(back, b"restored");
 
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[test]
+    fn write_large_parallel_matches_single_write() {
+        let workdir = std::env::temp_dir().join(format!(
+            "limni-write-large-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos()),
+        ));
+        let _ = std::fs::remove_dir_all(&workdir);
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        // Above the parallel-write threshold (4 MiB), non-uniform bytes.
+        let data: Vec<u8> = (0..5_300_000u32)
+            .map(|i| (i.wrapping_mul(31) >> 7) as u8)
+            .collect();
+        let path = workdir.join("blob.bin");
+        let file = std::fs::File::create(&path).expect("create");
+        write_large_parallel(&file, &data).expect("write");
+        drop(file);
+        assert_eq!(std::fs::read(&path).expect("read"), data);
         let _ = std::fs::remove_dir_all(&workdir);
     }
 

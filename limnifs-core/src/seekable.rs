@@ -466,6 +466,17 @@ pub fn decode_seekable(
     container: &[u8],
     expected_len: u32,
 ) -> Result<Vec<u8>, CoreError> {
+    decode_seekable_impl(codec_id, container, expected_len, true)
+}
+
+/// Sequential whole-container decode with optional per-frame
+/// commitment verification (see [`decode_seekable_parallel_unchecked`]).
+fn decode_seekable_impl(
+    codec_id: u8,
+    container: &[u8],
+    expected_len: u32,
+    verify: bool,
+) -> Result<Vec<u8>, CoreError> {
     let footer = parse_footer(container)?;
     if footer.total_uncomp() != u64::from(expected_len) {
         return Err(CoreError::Corrupt {
@@ -481,7 +492,9 @@ pub fn decode_seekable(
         let frame = &container[pos..pos + comp_len as usize];
         FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
         let decoded = codec::decompress(codec_id, frame, footer.uncomp_lens[i])?;
-        footer.verify_frame_plaintext(i, &decoded)?;
+        if verify {
+            footer.verify_frame_plaintext(i, &decoded)?;
+        }
         out.extend_from_slice(&decoded);
         pos += comp_len as usize;
     }
@@ -505,6 +518,40 @@ pub fn decode_seekable_parallel(
     container: &[u8],
     expected_len: u32,
 ) -> Result<Vec<u8>, CoreError> {
+    decode_seekable_parallel_impl(codec_id, container, expected_len, true)
+}
+
+/// Whole-container frame-parallel decode without per-frame BLAKE3
+/// commitment checks.
+///
+/// The extraction read seam ([`crate::slab_source::SlabSource::slice_plaintext`])
+/// uses this, matching every non-seekable codec: decoding an image on
+/// extract trusts the container structure and codec framing and does
+/// not re-hash the plaintext (drop identity is verified by
+/// `verify --deep` / `check`, whose paths go through the checked
+/// [`decode_seekable`] / [`decode_seekable_parallel`] /
+/// [`decode_and_verify_frame`]). Frame decode errors still fail
+/// closed, and output is byte-identical to the checked path.
+///
+/// # Errors
+///
+/// Same as [`decode_seekable_parallel`] minus the commitment-mismatch
+/// error.
+pub fn decode_seekable_parallel_unchecked(
+    codec_id: u8,
+    container: &[u8],
+    expected_len: u32,
+) -> Result<Vec<u8>, CoreError> {
+    decode_seekable_parallel_impl(codec_id, container, expected_len, false)
+}
+
+/// Shared implementation for the checked/unchecked parallel decoders.
+fn decode_seekable_parallel_impl(
+    codec_id: u8,
+    container: &[u8],
+    expected_len: u32,
+    verify: bool,
+) -> Result<Vec<u8>, CoreError> {
     let footer = parse_footer(container)?;
     if footer.total_uncomp() != u64::from(expected_len) {
         return Err(CoreError::Corrupt {
@@ -516,7 +563,7 @@ pub fn decode_seekable_parallel(
     }
     let frame_count = footer.comp_lens.len();
     if frame_count < 4 {
-        return decode_seekable(codec_id, container, expected_len);
+        return decode_seekable_impl(codec_id, container, expected_len, verify);
     }
     let mut offsets = Vec::with_capacity(frame_count);
     let mut pos = 0usize;
@@ -532,7 +579,9 @@ pub fn decode_seekable_parallel(
             let frame = &container[offsets[i]..offsets[i] + comp_len];
             FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
             let decoded = codec::decompress(codec_id, frame, footer.uncomp_lens[i])?;
-            footer.verify_frame_plaintext(i, &decoded)?;
+            if verify {
+                footer.verify_frame_plaintext(i, &decoded)?;
+            }
             Ok(decoded)
         })
         .collect::<Result<Vec<_>, CoreError>>()?;
@@ -726,6 +775,39 @@ mod tests {
             tampered.len() - FOOTER_TAIL_LEN - footer.frame_count() * FOOTER_ENTRY_LEN_V2;
         tampered[table_start + 8] ^= 0xFF;
         assert!(decode_seekable_parallel(codec::CODEC_ZSTD, &tampered, pt.len() as u32).is_err());
+    }
+
+    #[test]
+    fn unchecked_parallel_decode_skips_commitments_only() {
+        let pt = payload(900 * 1024); // 4 frames → frame-parallel path
+        let container = encode_seekable_v2(codec::CODEC_ZSTD, &pt, &tunables()).expect("encode v2");
+        let footer = parse_footer(&container).expect("footer");
+        assert!(footer.frame_count() >= 4, "needs the frame-parallel path");
+
+        // Byte-identical to the checked decoder on an untampered container.
+        let unchecked =
+            decode_seekable_parallel_unchecked(codec::CODEC_ZSTD, &container, pt.len() as u32)
+                .expect("unchecked decode");
+        assert_eq!(unchecked, pt);
+
+        // A tampered commitment is ignored by the unchecked (extract
+        // seam) decoder, while the checked decoder and the frame audit
+        // still reject it.
+        let mut tampered = container.clone();
+        let table_start =
+            tampered.len() - FOOTER_TAIL_LEN - footer.frame_count() * FOOTER_ENTRY_LEN_V2;
+        tampered[table_start + 8] ^= 0xFF;
+        assert!(
+            decode_seekable_parallel(codec::CODEC_ZSTD, &tampered, pt.len() as u32).is_err(),
+            "checked parallel decode must reject a tampered commitment"
+        );
+        let raw = decode_seekable_parallel_unchecked(codec::CODEC_ZSTD, &tampered, pt.len() as u32)
+            .expect("unchecked decode skips the commitment pass");
+        assert_eq!(raw, pt, "plaintext bytes still decode");
+        assert!(
+            crate::verify::verify_frame(codec::CODEC_ZSTD, &tampered, 0).is_err(),
+            "verify_frame must still catch the tampered frame"
+        );
     }
 
     #[test]

@@ -1145,3 +1145,151 @@ MB/s wall / 2083 CPU, shared-zeros 1075 / 2881, mixed-model 931 /
 wav-seekable 171 / 515, lz4-chunks 405 / 735 — floors 150 / 400,
 small-files 74 / 31 — floors 15 / 15).
 
+## Re-measurement — 2026-12-20 (extract parity, fourth pass — #383)
+
+Fourth pass on the extract gap after v0.3.79 (#416). The wire format is
+unchanged; extraction is byte-exact (file bytes, modes, mtimes) across
+all fourteen bench images (`python`, `linux`, `php`, `gpt2`,
+`whisper-tiny`, `resnet50`, `random`, `zeros`, `repetitive`,
+`fits-synthetic`, `wav-synthetic`, `csv-synthetic`, `taxi-csv`, plus
+the small/isolated shapes).
+
+### What changed
+
+- **Seekable v2 extract seam skips per-frame commitment checks**
+  (`seekable::decode_seekable_parallel_unchecked`, used by
+  `SlabStore::slice_plaintext`'s whole-container path): the slice seam
+  now mirrors every non-seekable codec, which decodes without re-hashing
+  plaintext. Footer validation, structural checks and codec framing stay
+  active; the checked decoders (`decode_seekable`,
+  `decode_seekable_parallel`, `decode_seekable_range`),
+  `decode_and_verify_frame`, `verify_frame`, `verify --deep` and `check`
+  still verify the v2 commitments (pinned by a new test). **wav-synthetic
+  0.197 → 0.090 B** instructions (2.2×), wall 0.66× → 0.81×.
+- **ZSTD sequence executor** (`zstd_seq`): cold error constructors
+  outlined, 17–32-byte inline match-copy arms added to `fast_copy`, and
+  long/overlapping matches routed through an out-of-line
+  `copy_match_slow` so the fused decode-and-execute loop keeps its
+  register allocation.
+- **csv-xform**: `copy_cell`'s equal-length precondition is a real
+  `assert_eq!` so the optimiser proves the lengths equal and drops the
+  per-arm length-match checks of the fixed-size slice copies (the largest
+  single win on taxi-csv / csv-synthetic); integer digit counting is
+  fused into `decode_int_column` (no second pass over the decoded i64
+  column).
+- **LZ4 decoder** (`lz4_fast`): ≤32-byte non-overlapping matches copy
+  inline; long and overlapping matches use an out-of-line helper with
+  inline small doubling steps.
+- **Extract driver**:
+  - per-file batches decode inline while the per-directory worker pool
+    runs, instead of waking the rayon pool for every multi-slice small
+    file (idle rayon spin was a large share of python's CPU; CPU
+    1.35 s → 0.81 s, wall 0.354 → 0.288 s min);
+  - the per-directory pool caps at 4 workers on many-small-file trees
+    (≥512 files, ≤64 KiB average): the four create/write/stamp/close
+    syscalls per file contend in the kernel past a few concurrent
+    writers, and 4 workers beat 8–10 on both wall and CPU (python and
+    php);
+  - single-slice outputs ≥4 MiB use disjoint positioned writes on the
+    rayon pool (`write_large_parallel`; one write elsewhere), speeding
+    the FITS/wav single-file write phase.
+- **Tests**: unchecked seekable decode (committed/verify paths still
+  reject tamper), `write_large_parallel` round-trip, existing
+  differential/round-trip suites; clippy pedantic `-D warnings`, fmt,
+  core/limni/write suites green; `extractperf` passes all 8 fixtures.
+
+### Extract instructions retired (single-thread, `RAYON_NUM_THREADS=1`)
+
+Min of 2 interleaved reps with `/usr/bin/time -l` (kernel syscall work
+included; absolute counts vary a few percent with host state). `unsq`
+is the measured single-thread `unsquashfs` reference.
+
+| Dataset | base (v0.3.79) | new | speed-up | unsq | new / unsq |
+|---|---:|---:|---:|---:|---:|
+| taxi-csv | 13.188 B | **11.766 B** | 1.12× | 3.955 B | 2.97× |
+| csv-synthetic | 0.448 B | **0.393 B** | 1.14× | 0.299 B | 1.31× |
+| fits-synthetic | 0.424 B | 0.429 B | ~1.0 | 0.544 B | 0.79× |
+| wav-synthetic | 0.197 B | **0.090 B** | 2.18× | 0.077 B | 1.18× |
+| whisper-tiny | 0.598 B | 0.606 B | ~1.0 | 1.558 B | 0.39× |
+| repetitive | 0.121 B | 0.125 B | ~1.0 | 0.264 B | 0.48× |
+| python | 4.840 B | **4.775 B** | 1.01× | 4.419 B | 1.08× |
+| random | 0.142 B | 0.141 B | ~1.0 | 0.208 B | 0.68× |
+| zeros | 0.108 B | 0.106 B | 1.02× | 0.130 B | 0.82× |
+| gpt2 | 0.692 B | 0.690 B | ~1.0 | 5.118 B | 0.13× |
+| resnet50 | 0.141 B | 0.140 B | ~1.0 | 1.070 B | 0.13× |
+| php | 17.176 B | 17.117 B | ~1.0 | 16.948 B | 1.01× |
+
+### Interleaved A/B vs unsquashfs (3 reps, min; load 25–34)
+
+Wall is scheduler-dominated on this shared host; the CPU column is the
+stable signal. `wall ×` / `CPU ×` = unsquashfs ÷ limni (above 1.0 means
+limni is faster).
+
+| Dataset | wall base | wall new | wall unsq | wall × vs unsq | CPU base | CPU new | CPU unsq | CPU × vs unsq |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| taxi-csv | 0.247 | 0.249 | 0.097 | 0.39× | 1.488 | 1.382 | 0.460 | 0.33× |
+| csv-synthetic | 0.016 | 0.014 | 0.011 | 0.77× | 0.045 | 0.041 | 0.035 | 0.85× |
+| fits-synthetic | 0.036 | 0.036 | 0.024 | 0.67× | 0.088 | 0.080 | 0.080 | 1.00× |
+| wav-synthetic | 0.020 | 0.016 | 0.013 | 0.81× | 0.036 | 0.025 | 0.024 | 0.96× |
+| whisper-tiny | 0.039 | 0.039 | 0.050 | **1.28×** | 0.152 | 0.151 | 0.224 | **1.48×** |
+| repetitive | 0.021 | 0.022 | 0.037 | **1.71×** | 0.046 | 0.054 | 0.102 | **1.89×** |
+| python | 0.343 | 0.300 | 0.318 | **1.06×** | 1.222 | 0.790 | 0.613 | 0.78× |
+| random | 0.027 | 0.036 | 0.030 | 0.82× | 0.037 | 0.043 | 0.044 | 1.02× |
+| zeros | 0.020 | 0.023 | 0.026 | **1.09×** | 0.045 | 0.050 | 0.023 | 0.46× |
+| gpt2 | 0.249 | 0.223 | 0.237 | **1.06×** | 0.194 | 0.180 | 0.741 | **4.12×** |
+| resnet50 | 0.043 | 0.040 | 0.054 | **1.35×** | 0.031 | 0.033 | 0.158 | **4.79×** |
+| php | 1.528 | 1.407 | 1.398 | 0.99× | 3.998 | 3.477 | 2.393 | 0.69× |
+
+`php`'s worker cap cut its CPU 3.998 → 3.477 s and wall 1.528 → 1.407 s
+(base was 0.92× vs unsq, new ~0.99×). `random` is the unchanged STORE
+slice path: dedicated 5-rep interleave gave base min/med 0.031/0.048,
+new 0.031/0.060, unsq 0.028/0.045 — run-to-run scheduler noise, no code
+on that path changed.
+
+**python (the 105 MB tree) — acceptance not reached.** Dedicated 5-rep
+interleave: new wall min 0.288 s / med 0.366 vs unsquashfs 0.300 /
+0.377 (**1.04× min, 1.03× med**), CPU 0.809 / 0.883 vs 0.611 / 0.684
+(1.32× the reference's CPU, down from 2.21× at base). The wall is now
+dominated by the filesystem syscall floor: a C microbenchmark creating
+the same 4,434 files with exactly our 4-syscall sequence
+(`openat(O_CREAT|O_TRUNC|O_CLOEXEC, mode)` + `write` +
+`fsetattrlist` + `close`) on the same tree measured 0.376–0.429 s wall
+single-thread (0.40 s CPU), 0.285–0.322 s at 2 threads, 0.275–0.351 s at
+4, and 0.277–0.363 s at 6 (load ~30). The pure kernel floor (~0.28 s
+wall) sits above the 1.5× target (0.300/1.5 = 0.20 s); extract-side
+decode cuts cannot move it. Kernel CPU also inflates with writer count
+(4 workers total CPU 0.85 s vs 10 workers 1.27 s), which is why the pool
+now caps at 4 for many-small-file trees.
+
+**taxi-csv** remains structurally out of reach on this image: its
+csv-xform payload decodes to ~680 MB of columnar intermediate for a
+377 MB CSV. A skip-all probe (payload ZSTD decode + zero-fill output +
+write, before this pass's csv changes) measured **7.46 B instructions**
+alone vs unsquashfs' **3.95 B total** — even a zero-cost parse+fill
+cannot reach parity. This pass cut total taxi instructions 13.19 →
+11.77 B (zstd sequence executor + csv cell copy); the parse+fill share
+is ~4.3 B. Parity would need a different transform container, not a
+faster loop.
+
+**fits-synthetic** uses fewer instructions than unsquashfs (0.42–0.43 B
+vs 0.54 B) but still extracts in 0.036 s wall vs 0.024 s: the 50 MB
+single drop decodes in ~18 ms (parallel zstd planes 8 ms, block-parallel
+prefix sum 3 ms, parallel re-interleave 7 ms) then writes in ~12 ms
+(now parallel positioned writes; was ~22 ms). Unsquashfs overlaps its
+decode and writes through reader/inflator/writer threads; closing this
+needs a streaming num-xform decode→write path. **csv-synthetic** (0.77×
+wall, 1.31× instructions) and **wav** (0.81× wall, 1.18× instructions)
+are close to parity; `wav` is now at CPU parity.
+
+`limnifs-bench extractperf` passes all 8 fixtures on this host (load
+~30): store-random 1040 MB/s wall / 2049 CPU (floors 80 / 400),
+shared-zeros 1571 / 1320 (150 / 600), mixed-model 1331 / 1002
+(80 / 250), csv-xform 552 / 423 (120 / 150), fits-xform 160 / 167
+(35 / 90), wav-seekable 1039 / 636 (100 / 200), lz4-chunks 1075 / 611
+(150 / 400), small-files 120 / 46 (15 / 15).
+
+All fourteen bench images verified byte-exact after this pass: file
+contents (BLAKE2b), permission bits and nanosecond mtimes match the
+source trees (`python` 4,434 files, `php` 22,635, `linux` 81,741,
+single-file corpora, and the rest).
+

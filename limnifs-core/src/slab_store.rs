@@ -545,8 +545,14 @@ impl SlabStore {
             if avail == 0 {
                 return Some(Ok(PlaintextSlice::Owned(Vec::new())));
             }
+            // Whole-container decodes (the extract shape) skip the
+            // per-frame BLAKE3 commitment pass: the slice seam mirrors
+            // the non-seekable codecs, which decode without re-hashing
+            // the plaintext. Structural validation, footer checks, and
+            // codec framing stay active; `verify --deep` / `check` go
+            // through the checked `decode_seekable*` paths.
             let result = if off == 0 && avail as u64 == total {
-                crate::seekable::decode_seekable_parallel(
+                crate::seekable::decode_seekable_parallel_unchecked(
                     record.representation.codec,
                     raw,
                     record.plaintext_len,
