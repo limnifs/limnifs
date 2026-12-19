@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.79] — 2026-12-19
+
+Third extract-parity pass and the omnizip-lzma 0.21.133 bump (#383, #386).
+
+### Added
+
+- **`extractperf` small-files fixture** (#416) — 1,000 × 8 KiB files in 20
+  directories (the python corpus shape); csv-xform and lz4-chunks floors
+  raised.
+- **In-tree LZ4 block decoder** (`limnifs-core::codec::lz4_fast`) and shared
+  fixed-size copy helpers (`codec::fast_copy`) (#416).
+
+### Changed
+
+- **Extract fast paths, pass 3** (#416) — ZSTD decode: output capacity hint,
+  multi-frame single buffer, padded 512-entry sequence tables, in-tree
+  Huffman weight reader, local repeat offsets; csv-xform single-range
+  streaming fill + 3–4 digit fast path; per-directory `openat` grouping,
+  create-with-mode open and combined `fsetattrlist` identity stamp on macOS,
+  single-slice direct writes, scoped worker pool. Instructions retired:
+  taxi-csv 1.20×, csv-synthetic 1.15×, fits-synthetic 1.11×, whisper-tiny
+  1.66×, repetitive 2.57×, python 1.31×, gpt2 3.46×, resnet50 1.89×,
+  php 1.19×; extraction byte-exact.
+- **omnizip-lzma 0.21.133** (#415) — faster BT4 walk (byte-identical output,
+  omnizip-rs #858); linux max-ratio instructions 3.225e12 → 2.721e12
+  (1.19×), ratio 10.037% unchanged; adds opt-in `LzmaOptions::block_size` /
+  `depth` knobs.
+- **Scorecard** — v0.3.78 verification of the #385 100k-file create target
+  (median 1.93 s; mksquashfs 54–56× slower) (#414); extract pass-3 and
+  omnizip 0.21.133 re-measurement sections.
+
 ## [0.3.78] — 2026-12-19
 
 Second wave on the remaining SOTA gaps — extract decode and the
