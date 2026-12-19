@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.78] — 2026-12-19
+
+Second wave on the remaining SOTA gaps — extract decode and the
+many-small-file create path (#383, #385).
+
+### Added
+
+- **`extractperf` `lz4-chunks` fixture** (#412) — one file of ~64 KiB binary
+  LZ4 slices (the whisper-tiny shape), with raised csv-xform / fits-xform /
+  wav-seekable floors.
+- **`hash_section_parallel`** (#411) — BLAKE3 `update_rayon` above 1 MiB for
+  the metadata blob hash (same digest; wasm falls back to the serial hash).
+
+### Changed
+
+- **Extract decode fast paths** (#412) — in-tree zstd sequence decoder
+  (`zstd_seq`: fused decode + execute over flat tables with an inlined
+  reverse bit reader) and literal decoder (`zstd_lit`: compact Huffman
+  lookup), an unrolled XXH64 frame checksum, a single-pass csv-xform column
+  parse, and num-xform chunked re-interleave. Instructions retired:
+  taxi-csv 27.2B → 15.7B (1.73×), csv-synthetic 1.83×, fits-synthetic
+  3.10× (at instruction parity with unsquashfs), wav-synthetic 1.96×,
+  python 1.17×; extraction byte-exact.
+- **Small-file create path II** (#411) — macOS bulk directory survey via
+  `getattrlistbulk(2)` with `openat` inline prefetch (`read_dir` fallback);
+  zstd metadata blobs ≥ 16 MiB in the Fast quality band compress at
+  `Fastest` (2.0 s → 0.2 s CPU; 100k blob −3.3%, php balanced +0.47 pp).
+  100k-file/105 MB `balanced`: wall median 4.63 → 2.92 s, instructions
+  −55%, user CPU 2.52 → 0.66 s; sub-threshold trees byte-identical.
+- Scorecard 2026-12-19 re-measurement sections for #385 and #383 added.
+
 ## [0.3.77] — 2026-12-19
 
 Performance wave for the remaining SOTA gaps — extract parity, the
