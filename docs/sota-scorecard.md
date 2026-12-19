@@ -981,3 +981,35 @@ alone is larger than unsquashfs' whole extract.
 `limnifs-bench extractperf` passes all 7 fixtures (csv-xform 399 MB/s
 wall / 310 MB/s CPU, fits-xform 156 / 158, wav-seekable 879 / 559,
 lz4-chunks 1229 / 994 on the loaded host).
+
+## Re-measurement — 2026-12-19 (omnizip-lzma 0.21.133 — faster BT4 walk, #386)
+
+Bumps the LZMA chain of the omnizip dependency to 0.21.133
+(`omnizip-lzma`, `omnizip-codecs`, `omnizip-filters`;
+`omnizip-checksum`/`omnizip-crypto` follow in the lock), which carries
+omnizip-rs #858 (answering #856): one 8-byte XOR resolves match
+extension and tree direction in the BT4 walk, branchless left/right
+update, slice-windowed match lengths, and a boxed fixed `opts` table;
+plus two additive, opt-in `LzmaOptions` knobs — `block_size` (explicit
+XZ block split, default 0 = `3 × dict_size`) and `depth` (BT4 walk
+depth, default 0 = `16 + nice_match / 2`). Output is byte-identical to
+0.21.117: same slab hashes, same 121 drops, 139,880,050 B total; a
+4 MB group-20 slice compresses to identical bytes old vs new.
+
+| linux max-ratio (v0.3.78 + 0.21.133) | before (0.21.117) | after |
+|---|---:|---:|
+| instructions retired | 3.225e12 | **2.721e12** (1.19×) |
+| user+sys CPU | 545.6 s | 542.5 s (single runs, host-noisy) |
+| cycles elapsed | 1.579e12 | 1.562e12 |
+| total bytes / ratio | 139,880,050 B / 10.037% | 139,880,050 B / 10.037% |
+
+The upstream answer to #856 (omnizip-rs #858): no xz-class encoder is
+3× faster at ≤1 pp ratio cost — the BT4 optimal path is within ~10% of
+C `xz 5.8.4` on the same input and the remaining cost is the algorithm
+(one BT4 insert+walk per input byte, memory-latency bound: 7.13 walk
+steps/byte). The new knobs sit on the same frontier (block_size 16 MiB:
++0.24 pp / 1.06× user CPU, 8 MiB: +0.63 pp / 1.23×; depth 16:
++0.35 pp / 1.1×). With the 1.19× instruction cut the gap to balanced
+(2.38e11 instructions) is ~11.4×; the ≤3× acceptance still needs an
+algorithm-level change (#386 stays open).
+
