@@ -20,6 +20,8 @@
 #![deny(unsafe_code)]
 #![allow(warnings)]
 
+#[cfg(target_os = "macos")]
+mod attrlist;
 pub mod chunker;
 pub mod classifier;
 pub mod compaction;
@@ -52,10 +54,10 @@ use limnifs_core::codec::CODEC_REFERENCED;
 use limnifs_core::dictionary_section::parse_dictionary_section;
 use limnifs_core::slab_store::SlabStore;
 use limnifs_core::{
-    compute_merkle_root, hash_empty_section, hash_section, parse_manifest_header, parse_slab_index,
-    ManifestCursor, ManifestHeader, SectionHashes, FEATURE_FLAGS_SECTION_VERSION,
-    HISTORY_SECTION_VERSION, INODE_FLAG_INLINE_DATA, INODE_FLAG_SHARED_INLINE,
-    METADATA_REFERENCE_SECTION_VERSION_2, SLAB_INDEX_SECTION_VERSION,
+    compute_merkle_root, hash_empty_section, hash_section, hash_section_parallel,
+    parse_manifest_header, parse_slab_index, ManifestCursor, ManifestHeader, SectionHashes,
+    FEATURE_FLAGS_SECTION_VERSION, HISTORY_SECTION_VERSION, INODE_FLAG_INLINE_DATA,
+    INODE_FLAG_SHARED_INLINE, METADATA_REFERENCE_SECTION_VERSION_2, SLAB_INDEX_SECTION_VERSION,
 };
 use limnifs_format::{ManifestRoot, SlabId};
 
@@ -2581,11 +2583,18 @@ impl SurveyPrefetch {
 /// drained so the bytes match `std::fs::read` on the current file.
 /// A file that shrank simply yields the bytes that are there now.
 fn read_small_file(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
     let Ok(len) = usize::try_from(len) else {
         return std::fs::read(path);
     };
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path)?;
+    read_small_file_from(file, len)
+}
+
+/// Read an already-opened small file whose surveyed length is `len`,
+/// in one read syscall on the common path. Shared by the path-based
+/// [`read_small_file`] and the macOS `openat` variant.
+fn read_small_file_from(mut file: std::fs::File, len: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
     let mut buf = vec![0u8; len.saturating_add(1)];
     let mut filled = 0usize;
     while filled < buf.len() {
@@ -2611,6 +2620,27 @@ fn read_small_file(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
     }
     buf.truncate(filled);
     Ok(buf)
+}
+
+/// macOS bulk-survey variant of [`read_small_file`]: open the entry
+/// relative to its parent directory fd (`openat`), so the inline
+/// prefetch builds no path for the common case. Errors are returned
+/// exactly like the path-based read (the caller treats a failure as a
+/// prefetch miss and the fold falls back to a path read).
+#[cfg(target_os = "macos")]
+fn read_small_file_at(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+    len: u64,
+) -> std::io::Result<Vec<u8>> {
+    let Ok(len) = usize::try_from(len) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "file length does not fit usize",
+        ));
+    };
+    let file = crate::attrlist::open_at(dir_fd, name)?;
+    read_small_file_from(file, len)
 }
 
 /// Where a surveyed node came from.
@@ -2650,18 +2680,71 @@ fn survey_node(
     policy: &MetadataPolicy,
     prefetch: Option<&SurveyPrefetch>,
 ) -> Result<SurveyNode, WriteError> {
-    use rayon::prelude::*;
     let meta = src.metadata()?;
     let mut sm = survey_meta_of(&meta);
     policy.apply(&mut sm);
+    let node = match &src {
+        SurveyEntry::Path(p) => SurveyNodeRef::Path(p),
+        SurveyEntry::Dir(e) => SurveyNodeRef::Dir(e),
+    };
+    survey_known_node(node, sm, policy, prefetch)
+}
+
+/// A node whose stat data is already known. Carries enough to reach
+/// its path lazily (only branches that talk to the filesystem build
+/// one) and, on the macOS bulk path, the parent directory fd for an
+/// `openat` inline read that avoids building a path per file.
+enum SurveyNodeRef<'a> {
+    Path(&'a Path),
+    Dir(&'a std::fs::DirEntry),
+    #[cfg(target_os = "macos")]
+    Bulk {
+        dir: &'a Path,
+        raw_name: &'a std::ffi::OsStr,
+        dir_fd: std::os::unix::io::RawFd,
+    },
+}
+
+impl SurveyNodeRef<'_> {
+    fn path(&self) -> PathBuf {
+        match self {
+            Self::Path(p) => (*p).to_path_buf(),
+            Self::Dir(e) => e.path(),
+            #[cfg(target_os = "macos")]
+            Self::Bulk { dir, raw_name, .. } => dir.join(raw_name),
+        }
+    }
+
+    /// Read the inline payload of a small file (best-effort prefetch).
+    fn read_small(&self, len: u64) -> std::io::Result<Vec<u8>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Bulk {
+                raw_name, dir_fd, ..
+            } => read_small_file_at(*dir_fd, raw_name, len),
+            _ => read_small_file(&self.path(), len),
+        }
+    }
+}
+
+/// Common tail after a node's stat data is known (and the metadata
+/// policy applied): xattrs, extended metadata, symlink target, inline
+/// prefetch, directory enumeration.
+fn survey_known_node(
+    node: SurveyNodeRef<'_>,
+    mut sm: SurveyMeta,
+    policy: &MetadataPolicy,
+    prefetch: Option<&SurveyPrefetch>,
+) -> Result<SurveyNode, WriteError> {
+    use rayon::prelude::*;
     #[cfg(all(unix, feature = "xattr"))]
     {
         if !sm.is_symlink {
-            sm.xattrs = to_core_xattrs(&collect_xattrs(&src.path()));
+            sm.xattrs = to_core_xattrs(&collect_xattrs(&node.path()));
         }
     }
     if policy.capture_extended_metadata && !sm.is_symlink {
-        let path = src.path();
+        let path = node.path();
         let ext = limnifs_core::metadata_ext::capture_from_path(&path);
         if !ext.is_empty() {
             ext.merge_into_xattrs(&mut sm.xattrs);
@@ -2677,7 +2760,7 @@ fn survey_node(
         }
     }
     if sm.is_symlink {
-        let path = src.path();
+        let path = node.path();
         let target = std::fs::read_link(&path)?;
         let target = target
             .to_str()
@@ -2697,7 +2780,7 @@ fn survey_node(
         let inline_data = if sm.is_file {
             prefetch.and_then(|pf| {
                 if sm.len <= pf.inline_threshold && pf.try_claim(sm.len) {
-                    read_small_file(&src.path(), sm.len).ok()
+                    node.read_small(sm.len).ok()
                 } else {
                     None
                 }
@@ -2712,7 +2795,24 @@ fn survey_node(
             inline_data,
         });
     }
-    let dir_path = src.path();
+    let dir_path = node.path();
+    // macOS: enumerate the directory's entries (name + stat data) with
+    // bulk `getattrlistbulk` syscalls instead of one `fstatat` per
+    // entry. Any unsupported-filesystem / unexpected-layout condition
+    // falls through to the `read_dir` path below.
+    #[cfg(target_os = "macos")]
+    if let Some((handle, entries)) = crate::attrlist::read_dir_bulk(&dir_path, policy)? {
+        use std::os::unix::io::AsRawFd as _;
+        let dir_fd = handle.as_raw_fd();
+        let children = survey_bulk_children(&dir_path, dir_fd, entries, policy, prefetch)?;
+        drop(handle);
+        return Ok(SurveyNode {
+            meta: sm,
+            children,
+            symlink_target: None,
+            inline_data: None,
+        });
+    }
     let mut named: Vec<(String, std::fs::DirEntry)> = std::fs::read_dir(&dir_path)?
         .filter_map(|entry| {
             entry
@@ -2742,6 +2842,56 @@ fn survey_node(
         symlink_target: None,
         inline_data: None,
     })
+}
+
+/// macOS bulk-survey child: the entry's stat data arrived in the
+/// parent's `getattrlistbulk` buffer, so no per-entry stat syscall is
+/// issued. The split mirrors the `read_dir` branch (tiny directories
+/// stay serial; larger ones split across the worker budget).
+#[cfg(target_os = "macos")]
+fn survey_bulk_children(
+    dir_path: &Path,
+    dir_fd: std::os::unix::io::RawFd,
+    entries: Vec<crate::attrlist::BulkEntry>,
+    policy: &MetadataPolicy,
+    prefetch: Option<&SurveyPrefetch>,
+) -> Result<Vec<(String, SurveyNode)>, WriteError> {
+    use rayon::prelude::*;
+    let run = |entry: crate::attrlist::BulkEntry| -> Result<(String, SurveyNode), WriteError> {
+        survey_bulk_entry(dir_path, dir_fd, entry, policy, prefetch)
+    };
+    if entries.len() < 8 {
+        entries.into_iter().map(run).collect()
+    } else {
+        let min_len = entries.len().div_ceil(writer_cores());
+        entries
+            .into_par_iter()
+            .with_min_len(min_len)
+            .map(run)
+            .collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn survey_bulk_entry(
+    dir_path: &Path,
+    dir_fd: std::os::unix::io::RawFd,
+    entry: crate::attrlist::BulkEntry,
+    policy: &MetadataPolicy,
+    prefetch: Option<&SurveyPrefetch>,
+) -> Result<(String, SurveyNode), WriteError> {
+    let crate::attrlist::BulkEntry {
+        name,
+        raw_name,
+        meta,
+    } = entry;
+    let node = SurveyNodeRef::Bulk {
+        dir: dir_path,
+        raw_name: raw_name.as_os_str(),
+        dir_fd,
+    };
+    let surveyed = survey_known_node(node, meta, policy, prefetch)?;
+    Ok((name, surveyed))
 }
 
 /// Parallel tree survey: stats every node under `root` across
@@ -3101,6 +3251,37 @@ impl WriteContext {
         metadata_blob
     }
 
+    /// Metadata blobs at or above this size are dominated by bulk
+    /// inline file content, where metadata compression lands on the
+    /// create critical path. The ZSTD `Fast` quality band (3..=5)
+    /// costs ~10× the CPU and instructions of `Fastest` (quality 2)
+    /// for a content-dependent size delta — measured on the
+    /// 100k-file / 105 MB tree, the 112 MB blob compresses 10× faster
+    /// (0.20 s vs 2.03 s CPU, 2.6e9 vs 27.6e9 instructions) and is
+    /// actually smaller (1.94 MB vs 2.01 MB); on the 20 MB php source
+    /// blob the ratio cost is +0.67 MB (+0.47 pp of the balanced
+    /// image). Large blobs therefore take the `Fastest` tier; below
+    /// the threshold the profile's level is honored unchanged, so
+    /// ordinary trees stay byte-identical (#385).
+    const FASTEST_METADATA_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
+    /// (codec, tunables) for compressing a metadata blob of
+    /// `blob_len` bytes — the profile's configuration, with the
+    /// large-blob ZSTD `Fastest`-tier rule above applied.
+    fn metadata_compression_params(
+        &self,
+        blob_len: usize,
+    ) -> (u8, limnifs_core::codec::CodecTunables) {
+        let mut tunables = self.metadata_tunables.clone();
+        if blob_len >= Self::FASTEST_METADATA_BLOB_BYTES
+            && self.metadata_codec == limnifs_core::codec::CODEC_ZSTD
+            && (3..=5).contains(&tunables.zstd_quality)
+        {
+            tunables.zstd_quality = 2;
+        }
+        (self.metadata_codec, tunables)
+    }
+
     /// #380: build the shared inline table (idempotent), encode the
     /// metadata blob, and compress it on a worker thread so the
     /// metadata pass overlaps solid-group compression. The joined
@@ -3112,8 +3293,7 @@ impl WriteContext {
             self.build_shared_inline_table();
         }
         let metadata_blob = self.encode_metadata_blob();
-        let codec = self.metadata_codec;
-        let tunables = self.metadata_tunables.clone();
+        let (codec, tunables) = self.metadata_compression_params(metadata_blob.len());
         Some(std::thread::spawn(move || {
             let compressed =
                 limnifs_core::codec::compress_with_tunables(codec, &metadata_blob, &tunables)
@@ -4024,17 +4204,17 @@ impl WriteContext {
                 let blob = self.encode_metadata_blob();
                 Self::trace_phase("metadata_encode", t);
                 // Compress the metadata blob at the profile's declared
-                // `metadata_quality`. Metadata is highly compressible
-                // (sequential inode numbers, repeated modes, natural-language
-                // file names); a ratio profile asks for q11 and gets it, a
+                // `metadata_quality` (large blobs take the ZSTD
+                // `Fastest` tier — see `metadata_compression_params`).
+                // Metadata is highly compressible (sequential inode
+                // numbers, repeated modes, natural-language file
+                // names); a ratio profile asks for q11 and gets it, a
                 // speed profile asks for q1 and gets it.
                 let t = std::time::Instant::now();
-                let compressed = limnifs_core::codec::compress_with_tunables(
-                    self.metadata_codec,
-                    &blob,
-                    &self.metadata_tunables,
-                )
-                .unwrap_or_else(|_| blob.clone());
+                let (codec, tunables) = self.metadata_compression_params(blob.len());
+                let compressed =
+                    limnifs_core::codec::compress_with_tunables(codec, &blob, &tunables)
+                        .unwrap_or_else(|_| blob.clone());
                 Self::trace_phase("metadata_compress", t);
                 (blob, compressed)
             }
@@ -4048,7 +4228,10 @@ impl WriteContext {
         }
         let uncompressed_len =
             u32::try_from(metadata_blob.len()).expect("metadata blob length fits u32");
-        let metadata_hash = hash_section(&metadata_blob);
+        // The metadata blob is the largest single hash in the write
+        // path (inline content lives here); spread it across the
+        // rayon pool. BLAKE3's digest is identical to `hash_section`.
+        let metadata_hash = hash_section_parallel(&metadata_blob);
         let metadata_codec = self.metadata_codec;
         let (on_wire_codec, on_wire_blob) = if compressed_blob.len() < metadata_blob.len() {
             (metadata_codec, compressed_blob)
@@ -5247,6 +5430,37 @@ mod tests {
     }
 
     #[test]
+    fn large_metadata_blobs_take_the_zstd_fastest_tier_only_in_the_fast_band() {
+        let mut ctx = WriteContext::new();
+        ctx.metadata_codec = limnifs_core::codec::CODEC_ZSTD;
+        let mut tunables = limnifs_core::codec::CodecTunables::default();
+        tunables.zstd_quality = 3; // balanced's Fast-band setting
+        ctx.metadata_tunables = tunables;
+
+        // Below the threshold: the configured level is honored.
+        let (codec, small) =
+            ctx.metadata_compression_params(WriteContext::FASTEST_METADATA_BLOB_BYTES - 1);
+        assert_eq!(codec, limnifs_core::codec::CODEC_ZSTD);
+        assert_eq!(small.zstd_quality, 3, "small blob keeps profile level");
+
+        // At/above the threshold: Fast-band (3..=5) drops to Fastest.
+        let (_, large) = ctx.metadata_compression_params(WriteContext::FASTEST_METADATA_BLOB_BYTES);
+        assert_eq!(large.zstd_quality, 2, "large blob takes Fastest");
+
+        // Ratio-tier levels (Default and above) and other codecs are
+        // never downgraded.
+        ctx.metadata_tunables.zstd_quality = 11;
+        let (_, high) = ctx.metadata_compression_params(WriteContext::FASTEST_METADATA_BLOB_BYTES);
+        assert_eq!(high.zstd_quality, 11, "ratio profile keeps its level");
+        ctx.metadata_codec = limnifs_core::codec::CODEC_XZ;
+        ctx.metadata_tunables.zstd_quality = 3;
+        let (codec, other) =
+            ctx.metadata_compression_params(WriteContext::FASTEST_METADATA_BLOB_BYTES);
+        assert_eq!(codec, limnifs_core::codec::CODEC_XZ);
+        assert_eq!(other.zstd_quality, 3, "non-zstd codec untouched");
+    }
+
+    #[test]
     fn large_csv_takes_row_aligned_csv_xform_segments() {
         // A CSV above SEGMENTED_CSV_MIN_FILE must route to csv-xform
         // drops even in a profile whose max_drop_size would otherwise
@@ -5495,6 +5709,45 @@ mod tests {
         };
         let mixed = pack_survey_variant(&tree, Some(&partial));
         assert_eq!(baseline.bytes, mixed.bytes);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn survey_prefetches_inline_payloads_after_bulk_enumeration() {
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-survey-prefetch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let tree = temp.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("mkdir sub");
+        std::fs::create_dir_all(tree.join("empty")).expect("mkdir empty");
+        std::fs::write(tree.join("a.txt"), b"alpha").expect("write a");
+        std::fs::write(tree.join("sub").join("b.txt"), b"beta!").expect("write b");
+
+        // The prefetch hit must actually populate `inline_data` (not
+        // merely agree through the fold fallback): this exercises the
+        // macOS bulk enumeration + `openat` read path, and the std
+        // `read_dir` path on other platforms.
+        let prefetch = SurveyPrefetch::new(INLINE_THRESHOLD);
+        let survey =
+            survey_tree(&tree, &MetadataPolicy::default(), Some(&prefetch)).expect("survey");
+        let names: Vec<&str> = survey.children.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a.txt", "empty", "sub"]);
+        assert_eq!(
+            survey.children[0].1.inline_data.as_deref(),
+            Some(b"alpha".as_slice())
+        );
+        assert!(survey.children[1].1.meta.is_dir && survey.children[1].1.children.is_empty());
+        let sub = &survey.children[2].1;
+        assert_eq!(sub.children.len(), 1);
+        assert_eq!(sub.children[0].0, "b.txt");
+        assert_eq!(
+            sub.children[0].1.inline_data.as_deref(),
+            Some(b"beta!".as_slice())
+        );
         let _ = std::fs::remove_dir_all(&temp);
     }
 

@@ -38,5 +38,10 @@ workspace = true
 [target.'cfg(unix)'.dependencies]
 xattr = { version = "1", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Bulk directory survey (`getattrlistbulk`, `openat`) — every unsafe
+# call carries an audited SAFETY comment.
+libc = "0.2"
+
 [dev-dependencies]
 libc = "0.2"

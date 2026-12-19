@@ -134,8 +134,8 @@ pub use locator::{
     LOCATOR_LENGTH_PREFIX_LEN, MIN_LOCATOR_URI_BYTES,
 };
 pub use merkle::{
-    compute_merkle_root, hash_empty_section, hash_section, section_hashes_minimal, SectionHashes,
-    MERKLE_DOMAIN_SEPARATOR,
+    compute_merkle_root, hash_empty_section, hash_section, hash_section_parallel,
+    section_hashes_minimal, SectionHashes, MERKLE_DOMAIN_SEPARATOR,
 };
 pub use metadata::{
     dir_node_hash, parse_metadata_blob, parse_metadata_blob_with_ceiling, MetadataBlob,

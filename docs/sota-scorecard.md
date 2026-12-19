@@ -818,3 +818,81 @@ Investigated and not shipped: nice_match 64 → 19 (linux 11.024%,
 +0.99 pp, −34% CPU — loses the tar+xz-6 win), nice 16/32, BT4,
 zstd-19/22, lazy xz chain-4 — the ≤3× balanced target needs a faster
 xz-class encoder; #386 stays open with this frontier.
+
+## Re-measurement — 2026-12-19 (many-small-file create diet II — #385)
+
+Second wave on #385 after #406. Two changes: the macOS survey now
+enumerates directories with bulk `getattrlistbulk(2)` (name + lstat
+data per batch; `ATTR_CMN_FILEID` is the `st_ino`-matching field —
+`ATTR_CMN_OBJID` is per directory entry and differs for hard links)
+and reads inline payloads via `openat` relative to the directory fd,
+with `std::fs::read_dir` kept as the fallback on unsupported
+filesystems and other OSes; and ZSTD metadata blobs ≥ 16 MiB in the
+`Fast` quality band (3..=5) compress at `Fastest` (10× less CPU and
+instructions for a content-dependent size delta), while smaller blobs
+keep their configured level byte-for-byte. The metadata hash uses
+BLAKE3 `update_rayon` above 1 MiB (same digest).
+
+Host: macOS 14 arm64, 10 cores, shared machine at load average 60–130
+throughout. Interleaved base (v0.3.77 = `origin/main`) vs new, 5
+pairs, `balanced`, 100k-file / 105 MB synthesis tree:
+
+| pair | base wall | new wall | base user+sys | new user+sys | base instr | new instr |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 4.25 s | 2.79 s | 6.03 s | 5.74 s | 51.4e9 | 22.9e9 |
+| 2 | 3.04 s | 3.12 s | 8.14 s | 5.57 s | 50.0e9 | 27.4e9 |
+| 3 | 4.63 s | 2.92 s | 7.08 s | 5.13 s | 50.2e9 | 22.9e9 |
+| 4 | 6.70 s | 2.66 s | 7.22 s | 4.04 s | 57.2e9 | 23.3e9 |
+| 5 | 8.00 s | 3.48 s | 6.71 s | 3.70 s | 55.8e9 | 24.2e9 |
+| **median** | **4.63 s** | **2.92 s** | **7.08 s** | **5.13 s** | **51.4e9** | **23.3e9** |
+
+- **Wall target:** new wall 2.66–3.48 s on this loaded host (3 of 5
+  runs under 3 s), vs base 3.04–8.00 s; instructions retired −55%,
+  user CPU 2.52 → 0.66 s (sys CPU is syscall-bound and host-noisy,
+  4.5 s median both). The ≤ 2.5 s acceptance is a quiet-host wall
+  target and was not directly measurable here; from the CPU split the
+  quiet-host wall is estimated ~0.6–1.0 s (survey syscall CPU spread
+  over 10 workers plus ~0.35 s of serial/parallel tail work).
+- **Output:** deterministic (5/5 runs identical manifest sha256
+  `ad785d3addd0…`, metadata sidecar `7fd6a6d2b291…`, 1,939,760 B);
+  `limni verify --deep` clean. The uncompressed metadata blob is
+  unchanged (111,709,786 B); the merkle root changed
+  (`b3:ijkouw3akvz3a4kksafbobxh4eee2geh5bzltzer5ffvcpikuy3a`) because
+  the metadata compressed representation changed.
+- **Sub-threshold trees byte-identical:** tiny-files 50k balanced
+  manifest sha256 `2f5a24de021e…` identical to base, instructions
+  15.1e9 → 14.3e9; mixed-tree (empty, 1 B, 4 KiB boundary, nested
+  dirs, symlink, hardlink, duplicate inline) identical across
+  `balanced`, `max-speed`, `max-write`, `max-ratio`, `competitive`.
+- **Metadata tier ratio cost:** 100k tree 112 MB blob 2,005,591 →
+  1,939,760 B (−3.3%, smaller); php 20.4 MB blob 3,251,020 →
+  3,921,631 B (+20.6%, +0.67 MB ≈ +0.47 pp of the 27.9 MB balanced
+  image); sub-threshold blobs unchanged (tiny-files 414,796 B; Python
+  Lib 412,929 B; Include 67,357 B). PHP balanced ratio 19.48% → ~19.95%.
+- **Phase table** (instrumented single runs, user+sys getrusage; the
+  syscall-bound survey CPU varied 3.4–5.7 s across runs on this host):
+
+| Phase | before (ms CPU) | after (ms CPU) | after wall |
+|---|---:|---:|---:|
+| survey (stat + inline prefetch) | 3,272–3,710 | 3,360–5,721* | 1,640–2,110 ms |
+| shared_inline_table (hash) | 181 | 169–186 | 84–223 ms |
+| metadata encode | 29 | 20–33 | 20–46 ms |
+| metadata compress | 1,915–2,035 | 200–211 | 48–73 ms |
+| metadata hash | ~75 (serial tail) | 69–76 (parallel) | 18–199 ms |
+
+\* host-noise dominated: the survey's 100k × (openat + read + close)
+syscalls are the remaining kernel-CPU floor; the bulk path removes the
+100k `fstatat`s and `read_dir` per directory.
+
+- **createperf** (release binary, loaded host): pack 302 MB/s (gate
+  ≥ 50); many-small-files canary (5,000 × 1 KiB, balanced) 12.4 MB/s
+  wall, **8.4 MB/s CPU** (7.5…8.4, spread 11%; gate ≥ 2.0 CPU MB/s) —
+  up from 7.0 MB/s CPU at #406; 5,101 inodes, 0 slab bytes, 0 metadata
+  sidecar bytes. Whole `createperf` run 4.45 s wall.
+
+Levers evaluated and not shipped: overlapping metadata compression
+with the survey/fold is impossible (the blob needs every inode), and
+after the `Fastest` tier there is nothing left to overlap (211 ms CPU
+across 8 workers); hashing inline payloads inside the survey would
+not remove the 105 MB BLAKE3 work (170–186 ms CPU, already parallel)
+and only saves the ~0.1 s phase barrier.
