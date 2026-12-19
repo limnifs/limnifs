@@ -106,23 +106,36 @@ pub(crate) fn decompress_block(
 
 /// Copy `len` bytes from `start` back in `out`, repeating the period
 /// of length `offset` when the match overlaps itself (LZ4 semantics).
-#[inline]
+#[inline(always)]
 fn copy_match(out: &mut Vec<u8>, start: usize, offset: usize, len: usize) {
+    if offset >= len && len <= 32 {
+        super::fast_copy::copy_within_short(out, start, len);
+        return;
+    }
+    copy_match_slow(out, start, offset, len);
+}
+
+#[inline(never)]
+fn copy_match_slow(out: &mut Vec<u8>, start: usize, offset: usize, len: usize) {
     if offset >= len {
-        if len <= 16 {
-            super::fast_copy::copy_within_short(out, start, len);
-        } else {
-            out.extend_from_within(start..start + len);
-        }
+        out.extend_from_within(start..start + len);
+        return;
+    }
+    if offset <= 32 {
+        super::fast_copy::copy_within_short(out, start, offset);
     } else {
         out.extend_from_within(start..start + offset);
-        let mut written = offset;
-        while written < len {
-            let n = written.min(len - written);
-            let src = out.len() - written;
+    }
+    let mut written = offset;
+    while written < len {
+        let n = written.min(len - written);
+        let src = out.len() - written;
+        if n <= 32 {
+            super::fast_copy::copy_within_short(out, src, n);
+        } else {
             out.extend_from_within(src..src + n);
-            written += n;
         }
+        written += n;
     }
 }
 

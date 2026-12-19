@@ -48,6 +48,10 @@ pub(crate) fn copy_within_short(output: &mut Vec<u8>, start: usize, length: usiz
         }};
     }
     match length {
+        1 => {
+            let b = output[start];
+            output.push(b);
+        }
         2 => arm!(2),
         3 => arm!(3),
         4 => arm!(4),
@@ -63,6 +67,22 @@ pub(crate) fn copy_within_short(output: &mut Vec<u8>, start: usize, length: usiz
         14 => arm!(14),
         15 => arm!(15),
         16 => arm!(16),
+        17 => arm!(17),
+        18 => arm!(18),
+        19 => arm!(19),
+        20 => arm!(20),
+        21 => arm!(21),
+        22 => arm!(22),
+        23 => arm!(23),
+        24 => arm!(24),
+        25 => arm!(25),
+        26 => arm!(26),
+        27 => arm!(27),
+        28 => arm!(28),
+        29 => arm!(29),
+        30 => arm!(30),
+        31 => arm!(31),
+        32 => arm!(32),
         _ => output.extend_from_within(start..start + length),
     }
 }

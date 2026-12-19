@@ -153,12 +153,8 @@ impl Codec for CsvXformCodec {
                             reason: "csv-xform: column byte size overflow".into(),
                         })?;
                     let raw = read_slice(&payload, &mut pos, lane_bytes)?;
-                    let vals = decode_int_column(raw, row_count)?;
+                    let (vals, digits) = decode_int_column(raw, row_count)?;
                     if single_range {
-                        let mut digits = 0u64;
-                        for &v in &vals {
-                            digits += i64_len(v) as u64;
-                        }
                         single_total += digits;
                     } else {
                         for (rl, &v) in row_lens.iter_mut().zip(&vals) {
@@ -353,7 +349,7 @@ fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], 
 /// wrapping deltas, lane-major in the payload. Gathers the 8 delta
 /// bytes of 8 rows at a time from 8 lane u64 words (64 shifts per 8
 /// rows instead of a byte-at-a-time transpose into a scratch matrix).
-fn decode_int_column(raw: &[u8], rows: usize) -> Result<Vec<i64>, CoreError> {
+fn decode_int_column(raw: &[u8], rows: usize) -> Result<(Vec<i64>, u64), CoreError> {
     if raw.len() != rows * 8 {
         return Err(CoreError::Corrupt {
             reason: "csv-xform: truncated lane".into(),
@@ -361,6 +357,7 @@ fn decode_int_column(raw: &[u8], rows: usize) -> Result<Vec<i64>, CoreError> {
     }
     let mut vals = Vec::with_capacity(rows);
     let mut acc: i64 = 0;
+    let mut digits = 0u64;
     let lane_bytes = |lane: usize, r: usize| -> u8 { raw[lane * rows + r] };
     let mut r = 0usize;
     while r + 8 <= rows {
@@ -382,6 +379,7 @@ fn decode_int_column(raw: &[u8], rows: usize) -> Result<Vec<i64>, CoreError> {
                 (w[7] >> shift) as u8,
             ]);
             acc = acc.wrapping_add(delta as i64);
+            digits += i64_len(acc) as u64;
             vals.push(acc);
         }
         r += 8;
@@ -398,10 +396,11 @@ fn decode_int_column(raw: &[u8], rows: usize) -> Result<Vec<i64>, CoreError> {
             lane_bytes(7, r),
         ]);
         acc = acc.wrapping_add(delta as i64);
+        digits += i64_len(acc) as u64;
         vals.push(acc);
         r += 1;
     }
-    Ok(vals)
+    Ok((vals, digits))
 }
 
 /// Fill rows of range `ranges[range_idx]` into `chunk`, whose length
@@ -473,7 +472,11 @@ fn fill_rows(
 /// single-digit amounts, flags, timestamps) are checked first.
 #[inline]
 fn copy_cell(dst: &mut [u8], src: &[u8]) {
-    debug_assert_eq!(dst.len(), src.len());
+    // Callers slice both sides to the same cell length; keeping this as
+    // a real assert (not debug_assert) lets the optimiser prove the
+    // lengths equal and drop the per-arm length-match checks that the
+    // fixed-size slice copies would otherwise emit.
+    assert_eq!(dst.len(), src.len());
     let n = src.len();
     if n < 8 {
         if n >= 4 {

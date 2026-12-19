@@ -76,6 +76,34 @@ fn corrupt(reason: String) -> ZstdError {
     ZstdError::Corrupt { reason }
 }
 
+#[cold]
+#[inline(never)]
+fn corrupt_ml(ml: u32) -> ZstdError {
+    corrupt(format!("zstd: match length {ml} below minimum 3"))
+}
+
+#[cold]
+#[inline(never)]
+fn corrupt_budget(max_new_bytes: usize) -> ZstdError {
+    corrupt(format!(
+        "zstd: block output exceeds Block_Maximum_Size ({max_new_bytes})"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn corrupt_offset(offset: u32) -> ZstdError {
+    corrupt(format!("zstd: invalid match distance {offset}"))
+}
+
+#[cold]
+#[inline(never)]
+fn corrupt_distance(offset: u32, out_len: usize) -> ZstdError {
+    corrupt(format!(
+        "zstd: match distance {offset} exceeds output length {out_len}"
+    ))
+}
+
 /// Padded table length: the largest FSE accuracy table (`1 << 9`).
 ///
 /// Tables are padded with their last entry so that a constant-bounded
@@ -469,31 +497,50 @@ fn resolve_offset(
     }
 }
 
-/// Append `length` bytes copied from `distance` back in `output`,
-/// handling overlapping matches by copying one period and doubling.
-/// Short non-overlapping matches use an inline constant-size copy
-/// (see [`super::fast_copy`]); longer ones a single `extend_from_within`.
-#[inline]
+/// Append `length` bytes copied from `distance` back in `output`.
+/// Short non-overlapping matches (the overwhelming majority — 70% of
+/// the taxi corpus's matches are ≤ 16 bytes and 95% ≤ 32) use the
+/// inline fixed-size copy so the fused sequence loop stays small;
+/// long and overlapping runs go through an out-of-line helper so
+/// their branches and `memmove` paths do not bloat the hot loop's
+/// register allocation.
+#[inline(always)]
 fn copy_match(output: &mut Vec<u8>, distance: usize, length: usize) {
     if length == 0 {
         return;
     }
     let start = output.len() - distance;
+    if distance >= length && length <= 32 {
+        super::fast_copy::copy_within_short(output, start, length);
+        return;
+    }
+    copy_match_slow(output, start, distance, length);
+}
+
+#[inline(never)]
+fn copy_match_slow(output: &mut Vec<u8>, start: usize, distance: usize, length: usize) {
     if distance >= length {
-        if length <= 16 {
-            super::fast_copy::copy_within_short(output, start, length);
-        } else {
-            output.extend_from_within(start..start + length);
-        }
+        output.extend_from_within(start..start + length);
+        return;
+    }
+    // Overlapping run: repeat the period by doubling, using the inline
+    // fixed-size copy for the small leading doubling steps and
+    // `extend_from_within` for the large tail.
+    if distance <= 32 {
+        super::fast_copy::copy_within_short(output, start, distance);
     } else {
         output.extend_from_within(start..start + distance);
-        let mut written = distance;
-        while written < length {
-            let n = written.min(length - written);
-            let src = output.len() - written;
+    }
+    let mut written = distance;
+    while written < length {
+        let n = written.min(length - written);
+        let src = output.len() - written;
+        if n <= 32 {
+            super::fast_copy::copy_within_short(output, src, n);
+        } else {
             output.extend_from_within(src..src + n);
-            written += n;
         }
+        written += n;
     }
 }
 
@@ -630,18 +677,14 @@ pub(crate) fn decode_and_execute(
         // from an out-of-range FSE symbol on a corrupt stream; reject
         // it so a malformed count cannot spin without producing output.
         if match_length < 3 {
-            return Err(corrupt(format!(
-                "zstd: match length {match_length} below minimum 3"
-            )));
+            return Err(corrupt_ml(match_length));
         }
         let ll = literal_length as usize;
         let ml = match_length as usize;
         let take = ll.min(literals.len().saturating_sub(lit_pos));
         let need = take.saturating_add(ml);
         if need > remaining {
-            return Err(corrupt(format!(
-                "zstd: block output exceeds Block_Maximum_Size ({max_new_bytes})"
-            )));
+            return Err(corrupt_budget(max_new_bytes));
         }
         remaining -= need;
         if take != 0 {
@@ -650,15 +693,12 @@ pub(crate) fn decode_and_execute(
             super::fast_copy::append_short(output, src);
         }
         if offset == 0 || offset == u32::MAX {
-            return Err(corrupt(format!("zstd: invalid match distance {offset}")));
+            return Err(corrupt_offset(offset));
         }
         let distance_us = usize::try_from(offset)
             .map_err(|_| corrupt(format!("zstd: match distance {offset} exceeds usize")))?;
         if distance_us > output.len() - min_valid {
-            return Err(corrupt(format!(
-                "zstd: match distance {offset} exceeds output length {}",
-                output.len() - min_valid
-            )));
+            return Err(corrupt_distance(offset, output.len() - min_valid));
         }
         copy_match(output, distance_us, ml);
     }
