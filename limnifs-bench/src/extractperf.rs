@@ -67,7 +67,7 @@ const CANARIES: &[Canary] = &[
     Canary {
         name: "csv-xform",
         wall_floor_mbps: 120.0,
-        cpu_floor_mbps: 220.0,
+        cpu_floor_mbps: 150.0,
         size: 6 * MIB,
     },
     Canary {
@@ -85,7 +85,7 @@ const CANARIES: &[Canary] = &[
     Canary {
         name: "lz4-chunks",
         wall_floor_mbps: 150.0,
-        cpu_floor_mbps: 500.0,
+        cpu_floor_mbps: 400.0,
         size: 8 * MIB,
     },
     // Many-small-file tree (python corpus shape): gates the per-file

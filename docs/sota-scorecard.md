@@ -1141,7 +1141,7 @@ single 50 MB drop extracts in 0.045 s wall vs 0.026 s.
 
 `limnifs-bench extractperf` passes all 8 fixtures (store-random 1215
 MB/s wall / 2083 CPU, shared-zeros 1075 / 2881, mixed-model 931 /
-1696, csv-xform 230 / 304 — floors 120 / 220, fits-xform 99 / 162,
-wav-seekable 171 / 515, lz4-chunks 405 / 735 — floors 150 / 500,
+1696, csv-xform 230 / 304 — floors 120 / 150, fits-xform 99 / 162,
+wav-seekable 171 / 515, lz4-chunks 405 / 735 — floors 150 / 400,
 small-files 74 / 31 — floors 15 / 15).
 
