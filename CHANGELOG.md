@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.80] — 2026-12-20
+
+Fourth extract-parity pass (#383).
+
+### Changed
+
+- **Extract parity, pass 4** (#418) — the seekable LMSK v2 extract path skips
+  per-frame BLAKE3 commitment re-hashing (matching every non-seekable codec;
+  `verify`, `verify --deep`, `check` and the checked decoders still verify
+  per-frame commitments); ZSTD/LZ4 match-copy outlining with 17–32 byte
+  inline copies; csv-xform `copy_cell` assert + fused digit counting;
+  extract driver: per-file batches decode inline while the worker pool runs,
+  worker pool capped at 4 on many-small-file trees, parallel positioned
+  writes for single-slice outputs ≥ 4 MiB. Instructions retired: taxi-csv
+  13.19 → 11.77 B (1.12×), csv-synthetic 0.448 → 0.393 B (1.14×),
+  wav-synthetic 0.197 → 0.090 B (2.18×), python 4.84 → 4.78 B; extraction
+  byte-exact across all 14 bench images.
+- Scorecard 2026-12-20 fourth-pass re-measurement section added.
+
 ## [0.3.79] — 2026-12-19
 
 Third extract-parity pass and the omnizip-lzma 0.21.133 bump (#383, #386).
