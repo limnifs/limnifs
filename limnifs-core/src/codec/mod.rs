@@ -48,6 +48,8 @@ mod zpaq;
 mod zstd;
 pub mod zstd_dict;
 mod zstd_fast;
+mod zstd_lit;
+mod zstd_seq;
 
 use std::sync::OnceLock;
 

@@ -896,3 +896,86 @@ after the `Fastest` tier there is nothing left to overlap (211 ms CPU
 across 8 workers); hashing inline payloads inside the survey would
 not remove the 105 MB BLAKE3 work (170–186 ms CPU, already parallel)
 and only saves the ~0.1 s phase barrier.
+
+## Re-measurement — 2026-12-19 (extract parity, second wave — #383)
+
+Second pass on the extract gap after #408 (v0.3.77). The remaining gap
+was codec-side decode: `omnizip-zstd` sequence/literal decoding for
+csv-xform, the num-xform re-interleave/prefix sum for fits, and the
+zstd frame checksum / Huffman literals for wav. The wire format is
+unchanged; extraction is byte-exact (`cmp` against all six corpora).
+
+### What changed
+
+- **In-tree fast zstd decode** (`codec::zstd_fast` / `zstd_seq` /
+  `zstd_lit`) — the frame driver now replaces three hot paths with
+  in-tree equivalents pinned byte-for-byte against the reference
+  decoder by differential tests:
+  - XXH64 frame checksum: unrolled 4-accumulator implementation
+    bit-identical to `omnizip_zstd::xxhash::zstd_frame_checksum`
+    (was ~4 instructions/byte).
+  - Sequences (`zstd_seq`): one fused decode-and-execute loop over flat
+    `PredefEntry` tables with the same bit-read order as the reference
+    (OF → ML → conditional reload → LL, LL → ML → OF state updates
+    skipped for the last sequence); slice-copy match execution; short
+    matches copy byte-wise (LZ overlap semantics without a memmove call
+    per sequence — the columnar csv stream averages ~18 bytes per
+    sequence at ~33M sequences corpus-wide).
+  - Literals (`zstd_lit`): compact `1 << tableLog` Huffman lookup with
+    the inlined reverse bit reader, same 4-symbol-per-reload
+    orchestration as the reference.
+- **csv-xform decode** (`codec::transform_csv`) — single-pass column
+  parse (row lengths accumulated while scanning the length-prefixed
+  cells; per-range boundary cursors replace the per-row start vector);
+  small-cell fixed-size word copies; direct small-int rendering;
+  in-drop fill parallelism skipped when already on a rayon worker
+  (extract already parallelises across drops). On the single-thread
+  instruction measure the csv reassembly roughly halved.
+- **num-xform decode** (`codec::transform_num`) — re-interleave over
+  chunked iterators (no per-sample bounds checks/branches) and a
+  read-only block-sum pass feeding a single offset+prefix write pass
+  (was two write passes over the planes).
+- **Gates** (`limnifs-bench extractperf`) — added an `lz4-chunks`
+  fixture (one file, ~64 KiB binary LZ4 slices — the whisper-tiny
+  shape) and raised the csv-xform / fits-xform / wav-seekable floors.
+
+### Extract instructions retired (single-thread, min of 2; deterministic)
+
+| Dataset | before | after | speed-up | unsquashfs |
+|---|---:|---:|---:|---:|
+| taxi-csv | 27.19 B | **15.71 B** | 1.73× | 3.95 B |
+| csv-synthetic | 0.958 B | **0.523 B** | 1.83× | 0.299 B |
+| fits-synthetic | 1.548 B | **0.499 B** | 3.10× | 0.546 B |
+| wav-synthetic | 0.408 B | **0.208 B** | 1.96× | 0.073 B |
+| whisper-tiny | 0.941 B | **0.930 B** | 1.01× | 1.576 B |
+| repetitive | 0.329 B | **0.325 B** | 1.01× | 0.264 B |
+| python | 7.14 B | **6.12 B** | 1.17× | 4.72 B |
+
+`fits-synthetic` is now at instruction parity with unsquashfs
+(0.499 B vs 0.546 B); whisper-tiny and repetitive (LZ4, untouched
+decode) were already below unsquashfs. wav's remaining cost is mostly
+the mandatory per-frame BLAKE3 verification (~55% of its instructions).
+
+### Interleaved A/B vs unsquashfs (4 reps, min; shared host)
+
+| Dataset | CPU s before → after | CPU speed-up | wall vs unsquashfs (before → after) | CPU ratio after/unsq |
+|---|---:|---:|---:|---:|
+| taxi-csv | 2.906 → 1.642 | 1.77× | 0.19× → **0.29×** | 3.60× |
+| csv-synthetic | 0.094 → 0.055 | 1.70× | 0.52× → **0.59×** | 1.61× |
+| fits-synthetic | 0.127 → 0.095 | 1.34× | 0.43× → **0.53×** | 1.28× |
+| wav-synthetic | 0.047 → 0.033 | 1.42× | 0.63× → **0.70×** | 1.60× |
+| whisper-tiny | 0.235 → 0.220 | 1.07× | 1.00× → **0.98×** | 1.02× |
+| repetitive | 0.056 → 0.059 | ~1.0 | 1.72× → **1.33×** | 0.78× |
+| python | 1.344 → 1.140 | 1.18× | 0.69× → **1.29×** | 1.61× |
+
+Wall on this shared host is scheduler-dominated (load swings were large
+between runs; the cpu-s columns and instruction counts are the stable
+signals). Every dataset is still below unsquashfs wall except python,
+repetitive and whisper-tiny. #383 stays open: taxi-csv is ~4× the
+reference's instructions (csv-xform's 601 MB columnar payload vs the
+377 MB output, ~33M sequences), and wav's BLAKE3 frame verification
+alone is larger than unsquashfs' whole extract.
+
+`limnifs-bench extractperf` passes all 7 fixtures (csv-xform 399 MB/s
+wall / 310 MB/s CPU, fits-xform 156 / 158, wav-seekable 879 / 559,
+lz4-chunks 1229 / 994 on the loaded host).

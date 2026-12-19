@@ -87,11 +87,48 @@ impl Codec for CsvXformCodec {
         let row_count = read_u32(&payload, &mut pos)? as usize;
         let col_kinds = read_slice(&payload, &mut pos, col_count)?.to_vec();
 
+        let eol: &[u8] = if flags & FLAG_CRLF != 0 {
+            b"\r\n"
+        } else {
+            b"\n"
+        };
+        let trailing_nl = flags & FLAG_TRAILING_NL != 0;
+
+        // Row ranges for the fill phase. When decode runs on a rayon
+        // worker (the extract pipeline's parallel batch decode), the
+        // fill is already parallel across drops — splitting each drop
+        // again adds join/spin overhead without more parallelism.
+        // Single-threaded callers (cat, reads) keep the in-drop split.
+        let workers = if rayon::current_thread_index().is_some() {
+            1
+        } else {
+            rayon::current_num_threads().max(2)
+        };
+        let rows_per_range = if workers <= 1 {
+            row_count.max(1)
+        } else {
+            (row_count / workers).max(1)
+        };
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut r0 = 0usize;
+            while r0 < row_count {
+                let r1 = (r0 + rows_per_range).min(row_count);
+                ranges.push((r0, r1));
+                r0 = r1;
+            }
+        }
+
         // -- Column decode --------------------------------------------
-        // Integers become prefix-summed `i64`s (rendered directly into
-        // the output buffer during assembly); strings stay in the
-        // payload — `starts[r]` is the payload offset of row r's cell
-        // bytes and its u32 length sits in the 4 bytes before it.
+        // Integer columns are prefix-summed `i64`s; string cells stay in
+        // the payload as length-prefixed bytes. Both column kinds
+        // accumulate each row's rendered length into `row_lens` during
+        // the same pass, so no second per-row walk is needed. String
+        // columns record only the payload offset at each fill-range
+        // boundary; the fill phase then walks the cells sequentially
+        // instead of storing a per-row start vector.
+        let base_row_len = (eol.len() + col_count - 1) as u32;
+        let mut row_lens = vec![base_row_len; row_count];
         let mut cols: Vec<DecodedCol> = Vec::with_capacity(col_count);
         for &kind in &col_kinds {
             match kind {
@@ -101,28 +138,47 @@ impl Codec for CsvXformCodec {
                             reason: "csv-xform: column byte size overflow".into(),
                         })?;
                     let raw = read_slice(&payload, &mut pos, lane_bytes)?;
-                    cols.push(DecodedCol::Ints(decode_int_column(raw, row_count)?));
+                    let vals = decode_int_column(raw, row_count)?;
+                    for (rl, &v) in row_lens.iter_mut().zip(&vals) {
+                        *rl = rl.checked_add(i64_len(v) as u32).ok_or_else(|| {
+                            CoreError::Corrupt {
+                                reason: "csv-xform: row length overflow".into(),
+                            }
+                        })?;
+                    }
+                    cols.push(DecodedCol::Ints(vals));
                 }
                 COL_STRING => {
-                    let mut starts = Vec::with_capacity(row_count);
-                    for _ in 0..row_count {
-                        let slen = read_u32(&payload, &mut pos)? as usize;
-                        starts.push(u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                    let mut range_starts = Vec::with_capacity(ranges.len());
+                    let payload_len = payload.len();
+                    for &(r0, r1) in &ranges {
+                        range_starts.push(u32::try_from(pos).map_err(|_| CoreError::Corrupt {
                             reason: "csv-xform: payload exceeds u32".into(),
                         })?);
-                        // Bounds-check the cell body; the bytes remain in
-                        // the payload and are copied during assembly.
-                        let end = pos.checked_add(slen).ok_or_else(|| CoreError::Corrupt {
-                            reason: "csv-xform: offset overflow".into(),
-                        })?;
-                        if end > payload.len() {
-                            return Err(CoreError::Corrupt {
-                                reason: "csv-xform: truncated payload".into(),
-                            });
+                        for rl in &mut row_lens[r0..r1] {
+                            if payload_len - pos < 4 {
+                                return Err(CoreError::Corrupt {
+                                    reason: "csv-xform: truncated payload".into(),
+                                });
+                            }
+                            let slen = u32::from_le_bytes(
+                                payload[pos..pos + 4].try_into().expect("4 bytes"),
+                            ) as usize;
+                            pos += 4;
+                            if payload_len - pos < slen {
+                                return Err(CoreError::Corrupt {
+                                    reason: "csv-xform: truncated payload".into(),
+                                });
+                            }
+                            pos += slen;
+                            *rl =
+                                rl.checked_add(slen as u32)
+                                    .ok_or_else(|| CoreError::Corrupt {
+                                        reason: "csv-xform: row length overflow".into(),
+                                    })?;
                         }
-                        pos = end;
                     }
-                    cols.push(DecodedCol::Strings { starts });
+                    cols.push(DecodedCol::Strings { range_starts });
                 }
                 other => {
                     return Err(CoreError::Corrupt {
@@ -140,40 +196,15 @@ impl Codec for CsvXformCodec {
         // -- Row layout -----------------------------------------------
         // Row r is emitted as `eol` followed by its cells joined with
         // `delim`; a trailing `eol` follows the last row when the
-        // FLAG_TRAILING_NL bit is set. Compute each row's byte length,
-        // then its offset within the body.
-        let eol: &[u8] = if flags & FLAG_CRLF != 0 {
-            b"\r\n"
-        } else {
-            b"\n"
-        };
-        let trailing_nl = flags & FLAG_TRAILING_NL != 0;
-        let mut row_lens = vec![(eol.len() + col_count - 1) as u32; row_count];
-        for col in &cols {
-            match col {
-                DecodedCol::Ints(vals) => {
-                    for (r, &v) in vals.iter().enumerate() {
-                        row_lens[r] += i64_len(v) as u32;
-                    }
-                }
-                DecodedCol::Strings { starts } => {
-                    for (r, &s) in starts.iter().enumerate() {
-                        let s = s as usize;
-                        let len = u32::from_le_bytes(
-                            payload[s - 4..s]
-                                .try_into()
-                                .expect("validated length prefix"),
-                        );
-                        row_lens[r] += len;
-                    }
-                }
-            }
-        }
+        // FLAG_TRAILING_NL bit is set. Compute each row's offset within
+        // the body.
         let mut row_offsets: Vec<u32> = Vec::with_capacity(row_count + 1);
         let mut total = 0u32;
         for &len in &row_lens {
             row_offsets.push(total);
-            total += len;
+            total = total.checked_add(len).ok_or_else(|| CoreError::Corrupt {
+                reason: "csv-xform: decoded length overflow".into(),
+            })?;
         }
         row_offsets.push(total);
         let total_usize = header.len() + total as usize + if trailing_nl { eol.len() } else { 0 };
@@ -188,35 +219,28 @@ impl Codec for CsvXformCodec {
 
         // -- Assemble ---------------------------------------------------
         // Allocate the exact output, copy the header, then fill row
-        // ranges in parallel over disjoint byte slices of the body
-        // (no per-range scratch buffers, no final concatenation copy).
+        // ranges over disjoint byte slices of the body (no per-range
+        // scratch buffers, no final concatenation copy).
         let mut out = vec![0u8; total_usize];
         out[..header.len()].copy_from_slice(header);
         let body = &mut out[header.len()..header.len() + total as usize];
 
-        let workers = rayon::current_num_threads().max(2);
-        let rows_per_range = (row_count / workers).max(1);
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        {
-            let mut r0 = 0usize;
-            while r0 < row_count {
-                let r1 = (r0 + rows_per_range).min(row_count);
-                ranges.push((r0, r1));
-                r0 = r1;
+        if ranges.len() == 1 {
+            fill_rows(body, &payload, &cols, &ranges, 0, eol, delim);
+        } else if ranges.len() > 1 {
+            let mut parts: Vec<(&mut [u8], usize)> = Vec::with_capacity(ranges.len());
+            let mut rest = body;
+            for (ri, &(r0, r1)) in ranges.iter().enumerate() {
+                let len = (row_offsets[r1] - row_offsets[r0]) as usize;
+                let (chunk, tail) = rest.split_at_mut(len);
+                rest = tail;
+                parts.push((chunk, ri));
             }
+            use rayon::prelude::*;
+            parts.into_par_iter().for_each(|(chunk, ri)| {
+                fill_rows(chunk, &payload, &cols, &ranges, ri, eol, delim);
+            });
         }
-        let mut parts: Vec<(&mut [u8], usize, usize)> = Vec::with_capacity(ranges.len());
-        let mut rest = body;
-        for &(r0, r1) in &ranges {
-            let len = (row_offsets[r1] - row_offsets[r0]) as usize;
-            let (chunk, tail) = rest.split_at_mut(len);
-            rest = tail;
-            parts.push((chunk, r0, r1));
-        }
-        use rayon::prelude::*;
-        parts.into_par_iter().for_each(|(chunk, r0, r1)| {
-            fill_rows(chunk, &payload, &cols, r0, r1, eol, delim);
-        });
 
         if trailing_nl {
             out[total_usize - eol.len()..].copy_from_slice(eol);
@@ -301,39 +325,62 @@ fn decode_int_column(raw: &[u8], rows: usize) -> Result<Vec<i64>, CoreError> {
     Ok(vals)
 }
 
-/// Fill rows `r0..r1` into `chunk`, whose length is the exact sum of
-/// those rows' assembled lengths.
+/// Fill rows of range `ranges[range_idx]` into `chunk`, whose length
+/// is the exact sum of those rows' assembled lengths. String-column
+/// payload cursors start at the range boundary recorded during parsing
+/// and advance sequentially through the length-prefixed cells.
 fn fill_rows(
     chunk: &mut [u8],
     payload: &[u8],
     cols: &[DecodedCol],
-    r0: usize,
-    r1: usize,
+    ranges: &[(usize, usize)],
+    range_idx: usize,
     eol: &[u8],
     delim: u8,
 ) {
+    let (r0, r1) = ranges[range_idx];
+    // Per-column payload cursors for string columns (integer columns
+    // carry 0 and never read it). Zipping the columns with their
+    // cursors avoids an indexed bounds check per cell.
+    let mut cursors: Vec<usize> = cols
+        .iter()
+        .map(|col| match col {
+            DecodedCol::Ints(_) => 0,
+            DecodedCol::Strings { range_starts } => range_starts[range_idx] as usize,
+        })
+        .collect();
+    let eol_len = eol.len();
+    let eol0 = eol.first().copied().unwrap_or(b'\n');
+    let eol1 = eol.get(1).copied().unwrap_or(b'\n');
     let mut pos = 0usize;
     for r in r0..r1 {
-        chunk[pos..pos + eol.len()].copy_from_slice(eol);
-        pos += eol.len();
-        for (c, col) in cols.iter().enumerate() {
-            if c > 0 {
+        if eol_len == 1 {
+            chunk[pos] = eol0;
+            pos += 1;
+        } else {
+            chunk[pos] = eol0;
+            chunk[pos + 1] = eol1;
+            pos += 2;
+        }
+        let mut first = true;
+        for (col, cur_slot) in cols.iter().zip(cursors.iter_mut()) {
+            if !first {
                 chunk[pos] = delim;
                 pos += 1;
             }
+            first = false;
             match col {
                 DecodedCol::Ints(vals) => {
                     pos += write_i64_into(&mut chunk[pos..], vals[r]);
                 }
-                DecodedCol::Strings { starts } => {
-                    let s = starts[r] as usize;
-                    let len = u32::from_le_bytes(
-                        payload[s - 4..s]
-                            .try_into()
-                            .expect("validated length prefix"),
-                    ) as usize;
-                    chunk[pos..pos + len].copy_from_slice(&payload[s..s + len]);
+                DecodedCol::Strings { .. } => {
+                    let cur = *cur_slot;
+                    let len = u32::from_le_bytes(payload[cur..cur + 4].try_into().expect("4 bytes"))
+                        as usize;
+                    let s = cur + 4;
+                    copy_cell(&mut chunk[pos..pos + len], &payload[s..s + len]);
                     pos += len;
+                    *cur_slot = s + len;
                 }
             }
         }
@@ -341,22 +388,89 @@ fn fill_rows(
     debug_assert_eq!(pos, chunk.len());
 }
 
+/// Copy `src` into `dst` (`dst.len() == src.len()`), using fixed-size
+/// word moves for short cells so the hot fill loop does not pay a libc
+/// `memcpy` call per small string. Short lengths (the common case:
+/// single-digit amounts, flags, timestamps) are checked first.
+#[inline]
+fn copy_cell(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let n = src.len();
+    if n < 8 {
+        if n >= 4 {
+            dst[..4].copy_from_slice(&src[..4]);
+            dst[n - 4..].copy_from_slice(&src[n - 4..]);
+        } else if n >= 2 {
+            dst[..2].copy_from_slice(&src[..2]);
+            dst[n - 2..].copy_from_slice(&src[n - 2..]);
+        } else if n == 1 {
+            dst[0] = src[0];
+        }
+    } else if n <= 32 {
+        if n >= 16 {
+            dst[..16].copy_from_slice(&src[..16]);
+            dst[n - 16..].copy_from_slice(&src[n - 16..]);
+        } else {
+            dst[..8].copy_from_slice(&src[..8]);
+            dst[n - 8..].copy_from_slice(&src[n - 8..]);
+        }
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
 /// A decoded column.
 enum DecodedCol {
     /// Prefix-summed i64 values, one per row.
     Ints(Vec<i64>),
-    /// Payload offsets of each row's cell bytes (length prefix in the
-    /// 4 bytes before each offset).
-    Strings { starts: Vec<u32> },
+    /// Payload offsets of each fill range's first row cell (the cell's
+    /// u32 length prefix sits at that offset, the bytes right after).
+    Strings { range_starts: Vec<u32> },
 }
 
 /// Decimal digit count of `i64::to_string(v)`.
 fn i64_len(v: i64) -> usize {
     let mag = v.unsigned_abs();
-    let digits = if mag == 0 {
+    // Magnitude ladder: the common small magnitudes resolve in a couple
+    // of compares, unlike the full `ilog10` multiply chain.
+    let digits = if mag < 10 {
         1
+    } else if mag < 100 {
+        2
+    } else if mag < 1_000 {
+        3
+    } else if mag < 10_000 {
+        4
+    } else if mag < 100_000 {
+        5
+    } else if mag < 1_000_000 {
+        6
+    } else if mag < 10_000_000 {
+        7
+    } else if mag < 100_000_000 {
+        8
+    } else if mag < 1_000_000_000 {
+        9
+    } else if mag < 10_000_000_000 {
+        10
+    } else if mag < 100_000_000_000 {
+        11
+    } else if mag < 1_000_000_000_000 {
+        12
+    } else if mag < 10_000_000_000_000 {
+        13
+    } else if mag < 100_000_000_000_000 {
+        14
+    } else if mag < 1_000_000_000_000_000 {
+        15
+    } else if mag < 10_000_000_000_000_000 {
+        16
+    } else if mag < 100_000_000_000_000_000 {
+        17
+    } else if mag < 1_000_000_000_000_000_000 {
+        18
     } else {
-        mag.ilog10() as usize + 1
+        19
     };
     digits + usize::from(v < 0)
 }
@@ -365,33 +479,53 @@ const DEC_DIGITS: &[u8; 200] = b"00010203040506070809101112131415161718192021222
 
 /// Write the canonical decimal rendering of `v` (identical to
 /// `i64::to_string(v)`) into the start of `dst`; returns the number of
-/// bytes written (the caller sized `dst` from [`i64_len`]).
+/// bytes written. Digits are emitted into a stack buffer from the end
+/// so the length falls out of the loop without a separate digit-count
+/// pass, then copied out.
 fn write_i64_into(dst: &mut [u8], v: i64) -> usize {
-    let neg = v < 0;
     let mut n = v.unsigned_abs();
-    let len = i64_len(v);
-    let mut p = len;
+    // Common small magnitudes write directly into `dst` (no stack
+    // buffer round trip, no copy call): most CSV integer columns are
+    // tiny ids / counts.
+    if n < 100 {
+        let mut p = 0usize;
+        if v < 0 {
+            dst[0] = b'-';
+            p = 1;
+        }
+        if n < 10 {
+            dst[p] = b'0' + n as u8;
+            return p + 1;
+        }
+        let d = n as usize;
+        dst[p] = DEC_DIGITS[2 * d];
+        dst[p + 1] = DEC_DIGITS[2 * d + 1];
+        return p + 2;
+    }
+    let mut buf = [0u8; 20];
+    let mut p = 20usize;
     while n >= 100 {
         let d = (n % 100) as usize;
         n /= 100;
         p -= 2;
-        dst[p] = DEC_DIGITS[2 * d];
-        dst[p + 1] = DEC_DIGITS[2 * d + 1];
+        buf[p] = DEC_DIGITS[2 * d];
+        buf[p + 1] = DEC_DIGITS[2 * d + 1];
     }
     if n < 10 {
         p -= 1;
-        dst[p] = b'0' + n as u8;
+        buf[p] = b'0' + n as u8;
     } else {
         let d = n as usize;
         p -= 2;
-        dst[p] = DEC_DIGITS[2 * d];
-        dst[p + 1] = DEC_DIGITS[2 * d + 1];
+        buf[p] = DEC_DIGITS[2 * d];
+        buf[p + 1] = DEC_DIGITS[2 * d + 1];
     }
-    if neg {
+    if v < 0 {
         p -= 1;
-        dst[p] = b'-';
+        buf[p] = b'-';
     }
-    debug_assert_eq!(p, 0);
+    let len = 20 - p;
+    copy_cell(&mut dst[..len], &buf[p..]);
     len
 }
 
@@ -682,13 +816,30 @@ mod tests {
             i64::MIN + 1,
             1_000_000_000_000_000_000,
             -1_234_567_890,
-        ] {
+        ]
+        .into_iter()
+        .chain(-100i64..=100)
+        {
             let s = v.to_string();
             assert_eq!(i64_len(v), s.len(), "len of {v}");
             let mut buf = vec![b'\0'; s.len() + 4];
             let n = write_i64_into(&mut buf, v);
             assert_eq!(n, s.len(), "wrote len of {v}");
             assert_eq!(&buf[..n], s.as_bytes(), "rendering of {v}");
+        }
+    }
+
+    #[test]
+    fn copy_cell_matches_slice_copy_across_lengths() {
+        let src: Vec<u8> = (0..64u8).collect();
+        for n in 0..=48usize {
+            for offset in [0usize, 3, 19] {
+                let mut got = vec![0u8; n + offset];
+                let mut want = vec![0u8; n + offset];
+                copy_cell(&mut got[offset..], &src[..n]);
+                want[offset..].copy_from_slice(&src[..n]);
+                assert_eq!(got, want, "len {n} offset {offset}");
+            }
         }
     }
 
