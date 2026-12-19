@@ -49,6 +49,27 @@ pub fn hash_section(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Like [`hash_section`], but spreads large inputs across the rayon
+/// pool with BLAKE3's parallel `update_rayon`. BLAKE3's tree hash is
+/// split-independent, so the digest is identical to [`hash_section`]
+/// for every input; small inputs take the plain one-shot hash (the
+/// worker fan-out costs more than it saves below the threshold).
+#[must_use]
+pub fn hash_section_parallel(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const PARALLEL_MIN_BYTES: usize = 1 << 20;
+        if bytes.len() >= PARALLEL_MIN_BYTES {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_rayon(bytes);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(hasher.finalize().as_bytes());
+            return out;
+        }
+    }
+    hash_section(bytes)
+}
+
 /// Compute `BLAKE3(&[])` — the empty-section digest. Used for slots
 /// whose corresponding section is absent from this manifest.
 #[must_use]
@@ -183,6 +204,23 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, empty);
         assert_ne!(b, empty);
+    }
+
+    #[test]
+    fn hash_section_parallel_matches_sequential_above_threshold() {
+        // Over 1 MiB takes the parallel `update_rayon` path; the
+        // digest must be identical to the plain one-shot hash, and
+        // unchanged across calls (deterministic worker split).
+        let mut input = vec![0u8; 2 * 1024 * 1024 + 7];
+        for (i, byte) in input.iter_mut().enumerate() {
+            *byte = u8::try_from((i * 31 + 7) % 251).unwrap();
+        }
+        let fast = hash_section_parallel(&input);
+        let plain = hash_section(&input);
+        assert_eq!(fast, plain);
+        assert_eq!(hash_section_parallel(&input), fast);
+        // Small inputs go through the plain path.
+        assert_eq!(hash_section_parallel(b"small"), hash_section(b"small"));
     }
 
     #[test]
