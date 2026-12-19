@@ -127,13 +127,17 @@ impl Codec for ZstdCodec {
         // `zstd_fast` drives the same `omnizip-zstd` frame/block
         // decoder but replaces the reference byte-at-a-time match
         // copy with slice copies (~3–5× faster on match-heavy
-        // payloads; see the module docs).
-        let result = super::zstd_fast::decompress(compressed).map_err(|e| CoreError::Corrupt {
-            reason: format!("zstd decompress failed: {e}"),
-        })?;
+        // payloads; see the module docs). `expected_len` is the drop's
+        // plaintext size — using it as the output capacity hint avoids
+        // the doubling reallocations on streams without a frame
+        // content size.
         let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
             reason: format!("decompress: expected_len {expected_len} exceeds usize"),
         })?;
+        let result = super::zstd_fast::decompress_with_capacity(compressed, &[], expected_us)
+            .map_err(|e| CoreError::Corrupt {
+                reason: format!("zstd decompress failed: {e}"),
+            })?;
         if result.len() != expected_us {
             return Err(CoreError::Corrupt {
                 reason: format!(

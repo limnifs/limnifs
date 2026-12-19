@@ -158,6 +158,48 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, ZstdError> {
     decompress_with_prefix(compressed, &[])
 }
 
+/// Next frame kind in a concatenated ZSTD stream.
+enum FrameKind<'a> {
+    /// A real frame: the bytes after the 4-byte magic.
+    Frame(&'a [u8]),
+    /// A skippable frame: the bytes after it.
+    Skipped(&'a [u8]),
+    /// End of stream.
+    End,
+}
+
+/// Classify the head of `remaining` (4-byte magic, skippable bodies).
+fn next_frame(remaining: &[u8]) -> Result<FrameKind<'_>, ZstdError> {
+    if remaining.len() < 4 {
+        if remaining.is_empty() {
+            return Ok(FrameKind::End);
+        }
+        return Err(corrupt(format!(
+            "zstd: trailing {} bytes are not a complete magic",
+            remaining.len()
+        )));
+    }
+    let magic = u32::from_le_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]);
+    if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
+        if remaining.len() < 8 {
+            return Err(corrupt("zstd: truncated skippable frame".into()));
+        }
+        let size =
+            u32::from_le_bytes([remaining[4], remaining[5], remaining[6], remaining[7]]) as usize;
+        let end = 8usize
+            .checked_add(size)
+            .ok_or_else(|| corrupt(format!("zstd: skippable frame size {size} overflows")))?;
+        if remaining.len() < end {
+            return Err(corrupt("zstd: truncated skippable frame body".into()));
+        }
+        return Ok(FrameKind::Skipped(&remaining[end..]));
+    }
+    if magic != MAGIC_NUMBER {
+        return Err(corrupt(format!("zstd: invalid ZSTD magic 0x{magic:08X}")));
+    }
+    Ok(FrameKind::Frame(&remaining[4..]))
+}
+
 /// Decompress a ZSTD stream whose matches may back-reference a
 /// dictionary `prefix` (the raw dictionary content). The returned
 /// bytes exclude the prefix.
@@ -166,46 +208,134 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, ZstdError> {
 ///
 /// Returns [`ZstdError`] on any structural problem.
 pub fn decompress_with_prefix(compressed: &[u8], prefix: &[u8]) -> Result<Vec<u8>, ZstdError> {
-    let mut output: Vec<u8> = Vec::new();
+    decompress_with_capacity(compressed, prefix, 0)
+}
+
+/// Decompress with an output-size hint.
+///
+/// The hint only sizes the output buffer (avoiding repeated
+/// reallocation while the stream grows); the decoded length is
+/// whatever the frames declare. Without a prefix, every frame decodes
+/// straight into the single output buffer — a multi-frame stream
+/// (`compress_mt`) otherwise allocated a per-frame buffer and copied
+/// it in on top of the growth reallocation. Match distances are
+/// validated against the current frame's own output, so frames stay
+/// independent exactly as the reference decoder decodes them.
+///
+/// # Errors
+///
+/// Returns [`ZstdError`] on any structural problem.
+pub fn decompress_with_capacity(
+    compressed: &[u8],
+    prefix: &[u8],
+    capacity_hint: usize,
+) -> Result<Vec<u8>, ZstdError> {
+    if prefix.is_empty() {
+        let mut output: Vec<u8> = Vec::with_capacity(capacity_hint);
+        let mut remaining = compressed;
+        loop {
+            match next_frame(remaining)? {
+                FrameKind::End => return Ok(output),
+                FrameKind::Skipped(rest) => remaining = rest,
+                FrameKind::Frame(body) => {
+                    remaining = decode_frame_into(body, &mut output)?;
+                }
+            }
+        }
+    }
+    let mut output: Vec<u8> = Vec::with_capacity(capacity_hint.saturating_add(prefix.len()));
     let mut remaining = compressed;
     loop {
-        if remaining.len() < 4 {
-            if remaining.is_empty() {
-                break;
+        match next_frame(remaining)? {
+            FrameKind::End => break,
+            FrameKind::Skipped(rest) => remaining = rest,
+            FrameKind::Frame(body) => {
+                let (frame_out, rest) = decode_frame(body, prefix)?;
+                if output.is_empty() {
+                    output = frame_out;
+                } else {
+                    output.extend_from_slice(&frame_out);
+                }
+                remaining = rest;
             }
-            return Err(corrupt(format!(
-                "zstd: trailing {} bytes are not a complete magic",
-                remaining.len()
-            )));
         }
-        let magic = u32::from_le_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]);
-        if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
-            if remaining.len() < 8 {
-                return Err(corrupt("zstd: truncated skippable frame".into()));
-            }
-            let size = u32::from_le_bytes([remaining[4], remaining[5], remaining[6], remaining[7]])
-                as usize;
-            let end = 8usize
-                .checked_add(size)
-                .ok_or_else(|| corrupt(format!("zstd: skippable frame size {size} overflows")))?;
-            if remaining.len() < end {
-                return Err(corrupt("zstd: truncated skippable frame body".into()));
-            }
-            remaining = &remaining[end..];
-            continue;
-        }
-        if magic != MAGIC_NUMBER {
-            return Err(corrupt(format!("zstd: invalid ZSTD magic 0x{magic:08X}")));
-        }
-        let (frame_out, rest) = decode_frame(&remaining[4..], prefix)?;
-        if output.is_empty() {
-            output = frame_out;
-        } else {
-            output.extend_from_slice(&frame_out);
-        }
-        remaining = rest;
     }
     Ok(output)
+}
+
+/// Decode one frame (starting just past the 4-byte magic) straight
+/// into `output`. Returns the remaining input.
+///
+/// `output` may already hold earlier frames; matches are validated
+/// against the bytes this frame produced (`min_valid` = the output
+/// length at frame start), so a corrupt stream cannot reach across
+/// frame boundaries into earlier frames' bytes.
+fn decode_frame_into<'a>(input: &'a [u8], output: &mut Vec<u8>) -> Result<&'a [u8], ZstdError> {
+    let (header, mut remaining) = FrameHeader::parse(input)?;
+    let window_size = match (header.window_size, header.content_size) {
+        (Some(size), _) => size,
+        (None, Some(size)) => size,
+        (None, None) => 128 * 1024,
+    };
+    let block_max_size = window_size.min(128 * 1024) as usize;
+    if header.dictionary_id.is_some() {
+        return Err(corrupt(format!(
+            "zstd: frame requires dictionary 0x{:08X}",
+            header.dictionary_id.unwrap_or(0)
+        )));
+    }
+    if let Some(size) = header.content_size.and_then(|n| usize::try_from(n).ok()) {
+        // Size the buffer for this frame up front when the frame
+        // declares its content size; allocation still grows lazily if
+        // the declaration is short.
+        let free = output.capacity().saturating_sub(output.len());
+        if size > free {
+            output.reserve(size - free);
+        }
+    }
+    let frame_start = output.len();
+    let mut previous_huffman_table: Option<FastHuffman> = None;
+    let mut fse_state = FastSeqState::default();
+    let mut repeat_offsets = INITIAL_REPEAT_OFFSETS;
+
+    loop {
+        let (block, after_block) = BlockHeader::parse(remaining)?;
+        if block.is_reserved() {
+            return Err(corrupt(format!(
+                "zstd: reserved block type (raw=0x{:06X})",
+                block.raw
+            )));
+        }
+        remaining = decode_block(
+            block,
+            after_block,
+            output,
+            &mut previous_huffman_table,
+            &mut fse_state,
+            &mut repeat_offsets,
+            block_max_size,
+            frame_start,
+        )?;
+        if block.last_block {
+            break;
+        }
+    }
+
+    if header.checksum_flag {
+        if remaining.len() < 4 {
+            return Err(corrupt("zstd: truncated frame checksum".into()));
+        }
+        let expected = u32::from_le_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]);
+        let actual = zstd_frame_checksum(&output[frame_start..]);
+        if expected != actual {
+            return Err(corrupt(format!(
+                "zstd: frame checksum mismatch: stored {expected:#010X}, computed {actual:#010X}"
+            )));
+        }
+        remaining = &remaining[4..];
+    }
+
+    Ok(remaining)
 }
 
 /// Decode one frame (starting just past the 4-byte magic). Returns
@@ -257,6 +387,7 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
             &mut fse_state,
             &mut repeat_offsets,
             block_max_size,
+            0,
         )?;
         if block.last_block {
             break;
@@ -292,6 +423,7 @@ fn decode_block<'a>(
     fse_state: &mut FastSeqState,
     repeat_offsets: &mut [u32; 3],
     block_max_size: usize,
+    min_valid: usize,
 ) -> Result<&'a [u8], ZstdError> {
     if block.is_raw() {
         let size = block.block_size as usize;
@@ -321,6 +453,7 @@ fn decode_block<'a>(
             fse_state,
             repeat_offsets,
             block_max_size,
+            min_valid,
         )
     } else {
         Err(corrupt(format!(
@@ -338,6 +471,7 @@ fn decode_compressed_block<'a>(
     fse_state: &mut FastSeqState,
     repeat_offsets: &mut [u32; 3],
     block_max_size: usize,
+    min_valid: usize,
 ) -> Result<&'a [u8], ZstdError> {
     let block_end = block.block_size as usize;
     if input.len() < block_end {
@@ -366,6 +500,7 @@ fn decode_compressed_block<'a>(
         &literals,
         output,
         block_max_size,
+        min_valid,
         fse_state,
         repeat_offsets,
     )?;

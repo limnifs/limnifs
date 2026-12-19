@@ -554,22 +554,251 @@ pub fn apply_unix_identity(path: &Path, mode: u32, mtime_ns: u64) {
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
 }
 
+/// Process umask captured once by [`init_creation_umask`]; `u32::MAX`
+/// means "unknown — never skip a chmod".
+static CREATION_UMASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Capture the process umask for the create-with-mode fast path.
+///
+/// POSIX has no `getumask(2)`; the standard query is a `umask(0)` /
+/// restore pair. Call once from the main thread before any parallel
+/// worker starts (extract calls it before its rayon fan-out), so the
+/// temporary zero mask is never observable by another thread.
+#[cfg(unix)]
+pub fn init_creation_umask() {
+    // SAFETY: `umask(2)` is the only umask query on this platform;
+    // the old mask is restored immediately and the call runs before
+    // any concurrent file creation.
+    #[allow(unsafe_code)]
+    let old = unsafe { libc::umask(0) };
+    // SAFETY: restores the process mask read on the previous line.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::umask(old);
+    }
+    CREATION_UMASK.store(old as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Non-unix no-op: there is no umask or mode-on-create surface.
+#[cfg(not(unix))]
+pub fn init_creation_umask() {}
+
+/// Process-wide hint that extraction is already decoding drops in
+/// parallel across files. Typed-transform codecs use it to keep each
+/// drop's row fill single-range instead of splitting the drop again
+/// across rayon ranges (which would fight the outer parallelism).
+static PARALLEL_DECODE_HINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set the parallel-decode hint (see [`parallel_decode_hint`]).
+pub fn set_parallel_decode_hint(on: bool) {
+    PARALLEL_DECODE_HINT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the extract driver is decoding drops in parallel.
+#[must_use]
+pub fn parallel_decode_hint() -> bool {
+    PARALLEL_DECODE_HINT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Create a file for extraction with the target permission bits passed
+/// to `open(2)` so the kernel's umask applies at creation time.
+///
+/// When `dir` is supplied the file is created with `openat(2)` relative
+/// to that already-open directory handle (`path`'s final component is
+/// the name; the directory prefix needs no lookup). Returns the open
+/// file and whether the kernel's resulting mode already equals
+/// `mode & 0o7777`, in which case the caller can skip the chmod.
+///
+/// # Errors
+///
+/// Returns the underlying `open`/`openat` error.
+#[cfg(unix)]
+pub fn create_extract_file(
+    dir: Option<&std::fs::File>,
+    path: &Path,
+    mode: u32,
+) -> std::io::Result<(std::fs::File, bool)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    let want = mode & 0o7777;
+    let perm = want & 0o777;
+    let file = match dir {
+        Some(dir) => {
+            let name = path.file_name().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name")
+            })?;
+            let cname = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL")
+            })?;
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC;
+            // SAFETY: `dir` is an open directory descriptor alive for
+            // the call, `cname` is a NUL-terminated path valid for the
+            // call, and the returned descriptor is checked and taken
+            // ownership of immediately by `File::from_raw_fd`.
+            #[allow(unsafe_code)]
+            let fd = unsafe {
+                libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags, perm as libc::c_uint)
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fd` is a fresh descriptor returned by openat and
+            // owned by this function (no other handle refers to it).
+            #[allow(unsafe_code)]
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file
+        }
+        None => std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(perm)
+            .open(path)?,
+    };
+    let umask = CREATION_UMASK.load(std::sync::atomic::Ordering::Relaxed);
+    let exact = umask != u32::MAX && (perm & !umask) == want;
+    Ok((file, exact))
+}
+
+/// Non-unix fallback: plain create, no mode-on-open semantics.
+///
+/// # Errors
+///
+/// Returns the underlying `File::create` error.
+#[cfg(not(unix))]
+pub fn create_extract_file(
+    _dir: Option<&std::fs::File>,
+    path: &Path,
+    _mode: u32,
+) -> std::io::Result<(std::fs::File, bool)> {
+    std::fs::File::create(path).map(|file| (file, false))
+}
+
 /// Stamp an open file's mtime and permission bits through its handle
 /// (extract already holds the [`std::fs::File`] it wrote: this saves
 /// reopening by path for `set_times` and the path-based `chmod` on
 /// every extracted file).
 #[cfg(unix)]
 pub fn apply_unix_identity_file(file: &std::fs::File, mode: u32, mtime_ns: u64) {
-    use std::os::unix::fs::PermissionsExt as _;
+    apply_unix_identity_file_created(file, mode, mtime_ns, false);
+}
+
+/// Apply mtime and permission bits to a freshly created file.
+///
+/// `mode_applied` says the create call already used `mode` as its
+/// open mode and the kernel's umask left the file at exactly
+/// `mode & 0o7777` (see [`create_extract_file`]), so only the mtime
+/// needs a syscall. On macOS both attributes ride one `fsetattrlist(2)`
+/// call (attribute data in bitmap bit order: `ATTR_CMN_MODTIME` then
+/// `ATTR_CMN_ACCESSMASK`); on other unix the time and an optional
+/// `fchmod` are applied through the handle.
+#[cfg(unix)]
+pub fn apply_unix_identity_file_created(
+    file: &std::fs::File,
+    mode: u32,
+    mtime_ns: u64,
+    mode_applied: bool,
+) {
+    let want = mode & 0o7777;
+    #[cfg(target_vendor = "apple")]
+    {
+        set_identity_apple(file, mtime_ns, (!mode_applied).then_some(want));
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let secs = mtime_ns / 1_000_000_000;
+        let nanos = u32::try_from(mtime_ns % 1_000_000_000).unwrap_or(0);
+        if let Some(t) =
+            std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+        {
+            let times = std::fs::FileTimes::new().set_modified(t);
+            let _ = file.set_times(times);
+        }
+        if !mode_applied {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(want));
+        }
+    }
+}
+
+/// macOS: stamp mtime (and optionally the permission bits) in one
+/// `fsetattrlist(2)` call.
+#[cfg(target_vendor = "apple")]
+fn set_identity_apple(file: &std::fs::File, mtime_ns: u64, mode: Option<u32>) {
+    use std::os::unix::io::AsRawFd as _;
+
     let secs = mtime_ns / 1_000_000_000;
     let nanos = u32::try_from(mtime_ns % 1_000_000_000).unwrap_or(0);
-    if let Some(t) =
-        std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
-    {
-        let times = std::fs::FileTimes::new().set_modified(t);
-        let _ = file.set_times(times);
+    let time_ok = std::time::SystemTime::UNIX_EPOCH
+        .checked_add(std::time::Duration::new(secs, nanos))
+        .is_some();
+
+    // Attribute values are packed in bitmap bit order: MODTIME
+    // (0x400) precedes ACCESSMASK (0x20000).
+    #[repr(C)]
+    struct ModTimeAndMode {
+        ts: libc::timespec,
+        mode: u32,
     }
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777));
+
+    if time_ok {
+        let mut attrlist = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_MODTIME,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut buf = ModTimeAndMode {
+            ts: libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: nanos as libc::c_long,
+            },
+            mode: 0,
+        };
+        let buf_size = if let Some(want) = mode {
+            attrlist.commonattr |= libc::ATTR_CMN_ACCESSMASK;
+            buf.mode = want;
+            std::mem::offset_of!(ModTimeAndMode, mode) + std::mem::size_of::<u32>()
+        } else {
+            std::mem::size_of::<libc::timespec>()
+        };
+        // SAFETY: `file` holds an open descriptor for the duration of
+        // the call; `attrlist` is a valid `struct attrlist` with
+        // bitmapcount set; `buf` is a stack buffer 8-byte aligned for
+        // `timespec` whose declared size `buf_size` covers exactly the
+        // packed attribute data (`timespec`, then `u32` mode when
+        // requested).
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::fsetattrlist(
+                file.as_raw_fd(),
+                (&mut attrlist as *mut libc::attrlist).cast::<std::ffi::c_void>(),
+                (&mut buf as *mut ModTimeAndMode).cast::<std::ffi::c_void>(),
+                buf_size,
+                0,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        // Unexpected failure: fall through to the separate syscalls
+        // so identity is still applied best-effort.
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    if time_ok {
+        let t = std::time::SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::new(secs, nanos))
+            .expect("time_ok checked above");
+        let _ = file.set_times(std::fs::FileTimes::new().set_modified(t));
+    }
+    if let Some(want) = mode {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(want));
+    }
 }
 
 #[cfg(not(unix))]
@@ -581,6 +810,18 @@ pub fn apply_unix_identity_file(file: &std::fs::File, _mode: u32, mtime_ns: u64)
     {
         let _ = file.set_modified(t);
     }
+}
+
+/// Non-unix mirror of [`apply_unix_identity_file_created`]: mode is a
+/// unix concept; only the mtime is stamped.
+#[cfg(not(unix))]
+pub fn apply_unix_identity_file_created(
+    file: &std::fs::File,
+    _mode: u32,
+    mtime_ns: u64,
+    _mode_applied: bool,
+) {
+    apply_unix_identity_file(file, 0, mtime_ns);
 }
 
 #[cfg(not(unix))]
@@ -1195,5 +1436,104 @@ mod tests {
         if cfg!(windows) {
             assert!(validate_tree_name(r"\\evil\share").is_err());
         }
+    }
+
+    #[cfg(unix)]
+    fn identity_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "limnifs-identity-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_extract_file_sets_mode_and_identity() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        init_creation_umask();
+        let root = identity_test_dir("create");
+        let mtime_ns = 1_700_000_123_456_789_000u64;
+
+        // A mode the umask leaves intact: open(2) sets it, so the
+        // identity call only stamps the mtime.
+        let p1 = root.join("u.bin");
+        let (mut f1, exact1) = create_extract_file(None, &p1, 0o600).expect("create 600");
+        f1.write_all(b"hello").expect("write");
+        apply_unix_identity_file_created(&f1, 0o600, mtime_ns, exact1);
+        drop(f1);
+        let m1 = std::fs::metadata(&p1).expect("meta");
+        assert_eq!(m1.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(m1.len(), 5);
+        let got1 = m1
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("post-epoch")
+            .as_nanos() as u64;
+        assert!(
+            got1.abs_diff(mtime_ns) < 1_000_000,
+            "mtime {got1} vs {mtime_ns}"
+        );
+
+        // A mode the umask would strip (0o666): the identity call must
+        // apply the combined attrlist / chmod path.
+        let p2 = root.join("v.bin");
+        let (f2, exact2) = create_extract_file(None, &p2, 0o666).expect("create 666");
+        apply_unix_identity_file_created(&f2, 0o666, mtime_ns, exact2);
+        drop(f2);
+        let m2 = std::fs::metadata(&p2).expect("meta");
+        assert_eq!(m2.permissions().mode() & 0o7777, 0o666);
+        let got2 = m2
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("post-epoch")
+            .as_nanos() as u64;
+        assert!(
+            got2.abs_diff(mtime_ns) < 1_000_000,
+            "mtime {got2} vs {mtime_ns}"
+        );
+
+        // `mode_applied == false` with a non-default mode forces the
+        // access-mask attribute alongside the timestamp.
+        let p3 = root.join("w.bin");
+        let (f3, _) = create_extract_file(None, &p3, 0o644).expect("create 644");
+        apply_unix_identity_file_created(&f3, 0o640, mtime_ns, false);
+        drop(f3);
+        let m3 = std::fs::metadata(&p3).expect("meta");
+        assert_eq!(m3.permissions().mode() & 0o7777, 0o640);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_extract_file_in_dir_uses_openat_handle() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        init_creation_umask();
+        let root = identity_test_dir("openat");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("subdir");
+        let dir = std::fs::File::open(&sub).expect("open dir");
+        let path = sub.join("nested.txt");
+        let (mut file, applied) =
+            create_extract_file(Some(&dir), &path, 0o700).expect("openat create");
+        file.write_all(b"payload").expect("write");
+        apply_unix_identity_file_created(&file, 0o700, 0, applied);
+        drop(file);
+        assert_eq!(std::fs::read(&path).expect("read"), b"payload");
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").permissions().mode() & 0o7777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

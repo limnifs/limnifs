@@ -45,9 +45,39 @@ impl Codec for Lz4Codec {
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        let codec = omnizip_lz4::Lz4FastCodec;
-        omnizip_codecs::Codec::decompress(&codec, compressed, expected_len).map_err(lz4_fast_err)
+        // In-tree fast block decoder (slice match copies, see
+        // `codec::lz4_fast`), pinned against omnizip-lz4's decoder.
+        decompress_fast(compressed, expected_len).map_err(lz4_fast_err)
     }
+}
+
+/// Size-prefixed LZ4 fast block decode (4-byte LE length then block),
+/// the same wire shape as `omnizip_lz4::Lz4FastCodec`'s `compress`.
+fn decompress_fast(
+    compressed: &[u8],
+    expected_len: u32,
+) -> Result<Vec<u8>, omnizip_codecs::OmnizipError> {
+    let fail = |reason: String| omnizip_codecs::OmnizipError::DecodeFailed {
+        codec: omnizip_codecs::CodecId::LZ4,
+        reason,
+    };
+    if compressed.len() < 4 {
+        return Err(fail("input too short for size prefix".into()));
+    }
+    let stored_len =
+        u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]) as usize;
+    let decoded = super::lz4_fast::decompress_block(&compressed[4..], stored_len)
+        .map_err(|reason| fail(format!("lz4 block decode failed: {reason}")))?;
+    let expected_us = usize::try_from(expected_len)
+        .map_err(|_| fail(format!("expected_len {expected_len} exceeds usize")))?;
+    if decoded.len() != expected_us {
+        return Err(omnizip_codecs::OmnizipError::LengthMismatch {
+            codec: omnizip_codecs::CodecId::LZ4,
+            expected: expected_len,
+            actual: decoded.len(),
+        });
+    }
+    Ok(decoded)
 }
 
 fn lz4_fast_err(e: omnizip_codecs::OmnizipError) -> CoreError {
@@ -85,8 +115,7 @@ impl Codec for Lz4HcCodec {
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         // Same wire format as fast LZ4.
-        let fast = omnizip_lz4::Lz4FastCodec;
-        omnizip_codecs::Codec::decompress(&fast, compressed, expected_len).map_err(lz4_hc_err)
+        decompress_fast(compressed, expected_len).map_err(lz4_hc_err)
     }
 }
 

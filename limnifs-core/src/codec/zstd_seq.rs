@@ -20,6 +20,12 @@
 //! the 64-bit window; state updates run LL → ML → OF and are skipped
 //! for the last sequence.
 //!
+//! Tables are padded to a fixed 512 entries so each per-sequence
+//! lookup is a constant-bounded index (no per-sequence slice-length
+//! clamp/bounds check), and post-sequence copies use inline
+//! fixed-size copies for short literals and matches instead of a
+//! `memmove` call per sequence.
+//!
 //! Output is byte-identical to the reference path (`zstd_fast`'s
 //! differential tests pin it against `omnizip_zstd::decompress`).
 
@@ -70,8 +76,55 @@ fn corrupt(reason: String) -> ZstdError {
     ZstdError::Corrupt { reason }
 }
 
-/// One sequence table: predefined (borrowed from the RFC constants),
-/// a dynamically-built FSE table, or a single-entry RLE table.
+/// Padded table length: the largest FSE accuracy table (`1 << 9`).
+///
+/// Tables are padded with their last entry so that a constant-bounded
+/// index `state.min(PAD_LEN - 1)` reproduces the reference's
+/// `state.min(table_len - 1)` clamp for any state, while the fixed
+/// array type lets the hot loop index without a slice-length bounds
+/// check or a dynamic clamp per sequence.
+const PAD_LEN: usize = 512;
+
+type PaddedTable = [PredefEntry; PAD_LEN];
+
+const ZERO_ENTRY: PredefEntry = PredefEntry {
+    next_state: 0,
+    nb_add_bits: 0,
+    nb_bits: 0,
+    base_val: 0,
+};
+
+fn pad_table(src: &[PredefEntry]) -> PaddedTable {
+    let mut out = [ZERO_ENTRY; PAD_LEN];
+    let n = src.len().min(PAD_LEN);
+    out[..n].copy_from_slice(&src[..n]);
+    let last = if n > 0 { out[n - 1] } else { ZERO_ENTRY };
+    for slot in &mut out[n..] {
+        *slot = last;
+    }
+    out
+}
+
+/// Padded tables for the three RFC 8878 predefined distributions,
+/// built once per process.
+fn predef_ll_padded() -> &'static PaddedTable {
+    static TABLE: std::sync::OnceLock<PaddedTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| pad_table(&LL_PREDEF))
+}
+
+fn predef_of_padded() -> &'static PaddedTable {
+    static TABLE: std::sync::OnceLock<PaddedTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| pad_table(&OF_PREDEF))
+}
+
+fn predef_ml_padded() -> &'static PaddedTable {
+    static TABLE: std::sync::OnceLock<PaddedTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| pad_table(&ML_PREDEF))
+}
+
+/// One sequence table: predefined (process-wide padded table),
+/// a dynamically-built FSE table, or a single-entry RLE table (both
+/// padded to [`PAD_LEN`]).
 #[derive(Clone)]
 struct SeqTable {
     entries: SeqEntries,
@@ -80,18 +133,16 @@ struct SeqTable {
 
 #[derive(Clone)]
 enum SeqEntries {
-    Predef(&'static [PredefEntry]),
-    Owned(Rc<[PredefEntry]>),
-    Rle([PredefEntry; 1]),
+    Static(&'static PaddedTable),
+    Shared(Rc<PaddedTable>),
 }
 
 impl SeqTable {
     #[inline]
-    fn entries(&self) -> &[PredefEntry] {
+    fn entries(&self) -> &PaddedTable {
         match &self.entries {
-            SeqEntries::Predef(entries) => entries,
-            SeqEntries::Owned(entries) => entries,
-            SeqEntries::Rle(entry) => entry,
+            SeqEntries::Static(entries) => entries,
+            SeqEntries::Shared(entries) => entries,
         }
     }
 }
@@ -106,13 +157,21 @@ pub(crate) struct FastSeqState {
     ml: Option<SeqTable>,
 }
 
+/// Which of the three predefined distributions a table uses.
+#[derive(Clone, Copy)]
+pub(crate) enum PredefKind {
+    Ll,
+    Of,
+    Ml,
+}
+
 /// Build a table for `mode`, recording it in `previous` for a later
 /// `MODE_REPEAT`. Mirrors the reference `get_table` exactly, including
 /// the RLE symbol range checks and the FSE-table symbol → code-table
 /// mapping (out-of-range symbols clamp to base 0 / 0 extra bits).
 fn get_table(
     mode: u8,
-    predef: &'static [PredefEntry],
+    predef: PredefKind,
     accuracy_log: u8,
     cursor: &mut &[u8],
     base_table: &[u32],
@@ -121,7 +180,11 @@ fn get_table(
 ) -> Result<SeqTable, ZstdError> {
     let table = match mode {
         MODE_PREDEFINED => SeqTable {
-            entries: SeqEntries::Predef(predef),
+            entries: SeqEntries::Static(match predef {
+                PredefKind::Ll => predef_ll_padded(),
+                PredefKind::Of => predef_of_padded(),
+                PredefKind::Ml => predef_ml_padded(),
+            }),
             log: accuracy_log,
         },
         MODE_RLE => {
@@ -134,13 +197,14 @@ fn get_table(
             if symbol_us >= base_table.len() || symbol_us >= bits_table.len() {
                 return Err(corrupt(format!("RLE mode: symbol {symbol} out of range")));
             }
+            let entry = PredefEntry {
+                next_state: 0,
+                nb_add_bits: bits_table[symbol_us],
+                nb_bits: 0,
+                base_val: base_table[symbol_us],
+            };
             SeqTable {
-                entries: SeqEntries::Rle([PredefEntry {
-                    next_state: 0,
-                    nb_add_bits: bits_table[symbol_us],
-                    nb_bits: 0,
-                    base_val: base_table[symbol_us],
-                }]),
+                entries: SeqEntries::Shared(Rc::new([entry; PAD_LEN])),
                 log: 0,
             }
         }
@@ -148,11 +212,16 @@ fn get_table(
             let (dtable, consumed) = omnizip_zstd::fse::read_fse_table(cursor)?;
             *cursor = &cursor[consumed..];
             let size = dtable.size();
-            let mut entries = Vec::with_capacity(size);
-            for i in 0..size {
+            if size > PAD_LEN {
+                return Err(corrupt(format!(
+                    "FSE table size {size} exceeds maximum {PAD_LEN}"
+                )));
+            }
+            let mut table = [ZERO_ENTRY; PAD_LEN];
+            for (i, slot) in table.iter_mut().take(size).enumerate() {
                 let fs = dtable.state(i);
                 let sym = usize::from(fs.symbol);
-                entries.push(PredefEntry {
+                *slot = PredefEntry {
                     next_state: fs.baseline as u16,
                     nb_add_bits: if sym < bits_table.len() {
                         bits_table[sym]
@@ -165,10 +234,16 @@ fn get_table(
                     } else {
                         0
                     },
-                });
+                };
+            }
+            if size < PAD_LEN {
+                let last = table[size.saturating_sub(1)];
+                for slot in table.iter_mut().skip(size) {
+                    *slot = last;
+                }
             }
             SeqTable {
-                entries: SeqEntries::Owned(entries.into_boxed_slice().into()),
+                entries: SeqEntries::Shared(Rc::new(table)),
                 log: dtable.accuracy_log(),
             }
         }
@@ -396,22 +471,20 @@ fn resolve_offset(
 
 /// Append `length` bytes copied from `distance` back in `output`,
 /// handling overlapping matches by copying one period and doubling.
-/// Short matches copy byte-by-byte (which also implements the LZ
-/// overlap semantics directly) to avoid a libc memmove call per
-/// sequence — the columnar csv stream averages ~18 bytes per match.
+/// Short non-overlapping matches use an inline constant-size copy
+/// (see [`super::fast_copy`]); longer ones a single `extend_from_within`.
 #[inline]
 fn copy_match(output: &mut Vec<u8>, distance: usize, length: usize) {
     if length == 0 {
         return;
     }
     let start = output.len() - distance;
-    if length <= 8 {
-        for i in 0..length {
-            let b = output[start + i];
-            output.push(b);
+    if distance >= length {
+        if length <= 16 {
+            super::fast_copy::copy_within_short(output, start, length);
+        } else {
+            output.extend_from_within(start..start + length);
         }
-    } else if distance >= length {
-        output.extend_from_within(start..start + length);
     } else {
         output.extend_from_within(start..start + distance);
         let mut written = distance;
@@ -430,18 +503,23 @@ fn copy_match(output: &mut Vec<u8>, distance: usize, length: usize) {
 /// `state` carries the repeat-mode FSE tables across blocks in the
 /// same frame; `repeat_offsets` carries the three repeat-offset slots
 /// (initialised to `[1, 4, 8]` at frame start). `max_new_bytes` bounds
-/// the bytes this block may append (`Block_Maximum_Size`).
+/// the bytes this block may append (`Block_Maximum_Size`). Match
+/// distances may only reach back to `min_valid` within `output` (the
+/// start of the current frame, or 0 when a dictionary prefix sits at
+/// the front of `output`).
 ///
 /// # Errors
 ///
 /// Returns [`ZstdError::Corrupt`] on any structural problem, matching
 /// the reference decoder's contract.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_and_execute(
     input: &[u8],
     literals: &[u8],
     output: &mut Vec<u8>,
     max_new_bytes: usize,
+    min_valid: usize,
     state: &mut FastSeqState,
     repeat_offsets: &mut [u32; 3],
 ) -> Result<(), ZstdError> {
@@ -470,7 +548,7 @@ pub(crate) fn decode_and_execute(
 
     let ll_tbl = get_table(
         ll_mode,
-        &LL_PREDEF,
+        PredefKind::Ll,
         LL_ACCURACY_LOG,
         &mut cursor,
         &LL_BASE,
@@ -479,7 +557,7 @@ pub(crate) fn decode_and_execute(
     )?;
     let of_tbl = get_table(
         of_mode,
-        &OF_PREDEF,
+        PredefKind::Of,
         OF_ACCURACY_LOG,
         &mut cursor,
         &OF_BASE,
@@ -488,7 +566,7 @@ pub(crate) fn decode_and_execute(
     )?;
     let ml_tbl = get_table(
         ml_mode,
-        &ML_PREDEF,
+        PredefKind::Ml,
         ML_ACCURACY_LOG,
         &mut cursor,
         &ML_BASE,
@@ -500,9 +578,9 @@ pub(crate) fn decode_and_execute(
     let ll_entries = ll_tbl.entries();
     let of_entries = of_tbl.entries();
     let ml_entries = ml_tbl.entries();
-    let ll_last = ll_entries.len() - 1;
-    let of_last = of_entries.len() - 1;
-    let ml_last = ml_entries.len() - 1;
+    // Padded tables: any state past the real table clamps to the
+    // padded last entry, matching the reference's `state.min(last)`.
+    const MAX_STATE: u32 = (PAD_LEN - 1) as u32;
 
     // Init FSE states in the reference order LL, OF, ML.
     let mut ll_state = bs.read_bits(u32::from(ll_tbl.log));
@@ -514,18 +592,20 @@ pub(crate) fn decode_and_execute(
 
     let mut lit_pos = 0usize;
     let mut remaining = max_new_bytes;
-    let prev = repeat_offsets;
+    // Keep the three repeat offsets in a local array across the loop;
+    // the caller's slice stays untouched until the block succeeds.
+    let mut prev = *repeat_offsets;
     for seq_idx in 0..num_sequences {
         let is_last = seq_idx == num_sequences - 1;
 
         // (a) Symbol lookups — no bits consumed.
-        let ll_e = ll_entries[(ll_state as usize).min(ll_last)];
-        let of_e = of_entries[(of_state as usize).min(of_last)];
-        let ml_e = ml_entries[(ml_state as usize).min(ml_last)];
+        let ll_e = ll_entries[ll_state.min(MAX_STATE) as usize];
+        let of_e = of_entries[of_state.min(MAX_STATE) as usize];
+        let ml_e = ml_entries[ml_state.min(MAX_STATE) as usize];
 
         // (b) Offset resolution (may read 0, 1 or nb_add_bits bits).
         let ll0 = ll_e.base_val == 0;
-        let offset = resolve_offset(prev, of_e.base_val, of_e.nb_add_bits, ll0, &mut bs);
+        let offset = resolve_offset(&mut prev, of_e.base_val, of_e.nb_add_bits, ll0, &mut bs);
 
         // (c) ML extra bits, then (conditional reload), then LL extra.
         let match_length = ml_e.base_val + bs.read_bits(u32::from(ml_e.nb_add_bits));
@@ -564,22 +644,20 @@ pub(crate) fn decode_and_execute(
             )));
         }
         remaining -= need;
-        if take == 1 {
-            output.push(literals[lit_pos]);
-            lit_pos += 1;
-        } else if take > 1 {
-            output.extend_from_slice(&literals[lit_pos..lit_pos + take]);
+        if take != 0 {
+            let src = &literals[lit_pos..lit_pos + take];
             lit_pos += take;
+            super::fast_copy::append_short(output, src);
         }
         if offset == 0 || offset == u32::MAX {
             return Err(corrupt(format!("zstd: invalid match distance {offset}")));
         }
         let distance_us = usize::try_from(offset)
             .map_err(|_| corrupt(format!("zstd: match distance {offset} exceeds usize")))?;
-        if distance_us > output.len() {
+        if distance_us > output.len() - min_valid {
             return Err(corrupt(format!(
                 "zstd: match distance {offset} exceeds output length {}",
-                output.len()
+                output.len() - min_valid
             )));
         }
         copy_match(output, distance_us, ml);
@@ -595,6 +673,7 @@ pub(crate) fn decode_and_execute(
         }
         output.extend_from_slice(&literals[lit_pos..]);
     }
+    *repeat_offsets = prev;
     Ok(())
 }
 

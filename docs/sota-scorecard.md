@@ -1013,3 +1013,135 @@ steps/byte). The new knobs sit on the same frontier (block_size 16 MiB:
 (2.38e11 instructions) is ~11.4×; the ≤3× acceptance still needs an
 algorithm-level change (#386 stays open).
 
+## Re-measurement — 2026-12-20 (extract parity, third pass — #383)
+
+Third pass on the extract gap after v0.3.78 (#408/#412). The residual
+cost sat in per-file syscalls (python), the shared LZ4 / small-drop
+ZSTD decode paths, and the csv-xform row fill. The wire format is
+unchanged; extraction is byte-exact (file bytes + modes + mtimes)
+across all twelve catalog datasets.
+
+### What changed
+
+- **In-tree fast LZ4 block decoder** (`codec::lz4_fast`): the
+  reference `omnizip-lz4` decoder copies match bytes one at a time
+  through `Vec::push`; the in-tree decoder uses slice copies plus
+  inline fixed-size copies for literals and short matches, pinned
+  byte-for-byte against the reference by differential tests. This is
+  where the catalog's binary/model corpora (gpt2/resnet50/whisper) and
+  60% of python's plaintext live.
+- **Shared fixed-size copy helpers** (`codec::fast_copy`): constant-
+  length `extend_from_slice`/`extend_from_within` for literals and
+  non-overlapping matches (2–16 bytes) so short runs compile to a few
+  loads/stores instead of a `memmove` call per run (the columnar csv
+  stream: 72% of sequences have zero literals, 99.8% of literals are
+  ≤ 8 bytes, 52% of matches are 4–8 bytes).
+- **ZSTD decode**:
+  - output-capacity hint from the drop's `plaintext_len`, multi-frame
+    streams decoded directly into one buffer (no per-frame buffer +
+    copy / growth realloc), frame-boundary distance validation kept;
+  - sequence tables padded to a fixed 512 entries (constant-bounded
+    lookup index, no per-sequence slice-length clamp/bounds check) and
+    the three repeat offsets kept in locals;
+  - the Huffman literals path reads weights in-tree instead of
+    building `omnizip-zstd`'s full `1 << 11` table per block, builds
+    the compact lookup with a counting sort + slice fills, and uses a
+    packed `u16` lookup entry.
+- **csv-xform**: the extract shape (decode already on a parallel
+  worker) uses a single-range streaming fill — no per-row `row_lens`
+  table and no `row_offsets` prefix sum, body total accumulated while
+  scanning columns; `write_i64_into` gains a 3–4 digit fast path
+  (location ids etc.).
+- **Extract driver**:
+  - files grouped by parent directory (sorted, chunks of 64): the
+    parent directory handle is opened once per group and files are
+    created with `openat(2)` relative to it; a create-with-mode open
+    lets the kernel's umask decide whether a chmod is needed at all,
+    and on macOS mtime (+ mode when needed) ride one `fsetattrlist(2)`
+    call instead of `set_times` + `fchmod`;
+  - single-slice files decode and write directly (no `BufWriter`
+    allocation/copy); reserved-meta xattr parsing skipped off Linux;
+  - the many-group file phase runs on a scoped worker pool with a
+    shared work counter instead of rayon's idle-spinning par_iter
+    (honours `RAYON_NUM_THREADS`, so single-thread measurements stay
+    single-thread); the decode-ahead pipeline uses a wider batch for
+    small slices (~40 KiB LZ4 chunks) to amortise dispatch/channel
+    handoff.
+- **Gates** (`limnifs-bench extractperf`): added a `small-files`
+  fixture (1,000 × 8 KiB files in 20 directories — the python shape);
+  raised the csv-xform and lz4-chunks floors to lock in the gains.
+
+### Extract instructions retired (single-thread, `RAYON_NUM_THREADS=1`)
+
+| Dataset | base (v0.3.78) | new | speed-up |
+|---|---:|---:|---:|
+| taxi-csv | 15.823 B | **13.192 B** | 1.20× |
+| csv-synthetic | 0.526 B | **0.456 B** | 1.15× |
+| fits-synthetic | 0.508 B | **0.456 B** | 1.11× |
+| wav-synthetic | 0.205 B | **0.202 B** | 1.01× |
+| whisper-tiny | 1.003 B | **0.604 B** | 1.66× |
+| repetitive | 0.326 B | **0.127 B** | 2.57× |
+| python | 6.686 B | **5.087 B** | 1.31× |
+| random | 0.329 B | **0.145 B** | 2.27× |
+| zeros | 0.110 B | **0.111 B** | 1.00× |
+| gpt2 | 2.486 B | **0.718 B** | 3.46× |
+| resnet50 | 0.270 B | **0.143 B** | 1.89× |
+| php | 20.736 B | **17.456 B** | 1.19× |
+
+(`/usr/bin/time -l`; the retired-instruction counter includes kernel
+syscall work and varied a few percent between runs on this shared
+host, so treat the ratios as ±5%.)
+
+### Interleaved A/B vs unsquashfs (2 reps, min; load 42–70)
+
+Wall is scheduler-dominated on this shared host (some rows swing 30%+
+across runs); CPU and instruction columns are the stable signals.
+
+| Dataset | wall base | wall new | wall unsq | wall × vs unsq | CPU base | CPU new | CPU unsq | CPU × vs unsq |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| taxi-csv | 0.503 | 0.495 | 0.161 | 0.32× | 1.663 | 1.529 | 0.482 | 0.32× |
+| csv-synthetic | 0.026 | 0.020 | 0.014 | 0.70× | 0.059 | 0.049 | 0.033 | 0.67× |
+| fits-synthetic | 0.058 | 0.045 | 0.026 | 0.59× | 0.076 | 0.071 | 0.079 | 1.11× |
+| wav-synthetic | 0.017 | 0.019 | 0.012 | 0.65× | 0.035 | 0.035 | 0.019 | 0.54× |
+| whisper-tiny | 0.100 | 0.045 | 0.059 | **1.30×** | 0.186 | 0.130 | 0.228 | **1.76×** |
+| repetitive | 0.025 | 0.022 | 0.035 | **1.60×** | 0.046 | 0.041 | 0.061 | **1.47×** |
+| python | 0.477 | 0.521 | 0.575 | 1.10× | 1.079 | 1.066 | 0.689 | 0.65× |
+| random | 0.086 | 0.050 | 0.034 | 0.69× | 0.042 | 0.030 | 0.044 | **1.48×** |
+| zeros | 0.069 | 0.041 | 0.052 | **1.26×** | 0.022 | 0.023 | 0.023 | 0.97× |
+| gpt2 | 0.277 | 0.150 | 0.245 | **1.63×** | 0.291 | 0.171 | 0.733 | **4.28×** |
+| resnet50 | 0.067 | 0.033 | 0.049 | **1.46×** | 0.053 | 0.031 | 0.154 | **4.96×** |
+| php | 1.927 | 1.978 | 2.755 | **1.39×** | 4.250 | 3.854 | 2.671 | 0.69× |
+
+`wall ×` / `CPU ×` = unsquashfs ÷ limni (above 1.0 means limni is
+faster). All of whisper-tiny, repetitive, zeros, gpt2, resnet50 and
+php are now at or above unsquashfs wall; fits-synthetic and random
+use less CPU than unsquashfs.
+
+**python (the 105 MB tree) — acceptance not reached.** A dedicated
+randomized 8-rep interleave measured new wall min 0.410 s (med 0.486)
+vs unsquashfs 0.462 s (med 0.532) — **1.13× wall**, CPU 0.896 vs
+0.577 (1.55× the reference's CPU). The remaining CPU is the 4-syscall
+per-file floor (openat + write + fsetattrlist + close: 4,434 files;
+single-thread sys time 0.44 s ≈ unsquashfs' 0.52 s for its 5-syscall
+path), the decode of 58 MB LZ4 + 36 MB ZSTD of small drops, and
+kernel contention when the worker pool issues those syscalls across
+10 threads (multi-thread sys time inflates to ~0.7 s). The 1.5× wall
+bar is not met; closing it likely needs fewer/cheaper per-file kernel
+operations (not available through POSIX) rather than further decode
+work.
+
+**taxi-csv** remains the big gap: 0.32× wall / 0.32× CPU (cpu 1.529 s
+vs 0.482 s). Its csv-xform columnar payload is 601 MB (vs 377 MB
+output) with ~33M sequences; zstd sequence decode + Huffman literals
+is ~65% of the drop decode time and the csv fill the rest. **wav**
+is essentially unchanged (0.202 B instructions): per-frame BLAKE3
+commitments (LMSK v2) are ~55% of its instructions and were kept
+intact. **fits-synthetic** uses 11% less CPU than unsquashfs but its
+single 50 MB drop extracts in 0.045 s wall vs 0.026 s.
+
+`limnifs-bench extractperf` passes all 8 fixtures (store-random 1215
+MB/s wall / 2083 CPU, shared-zeros 1075 / 2881, mixed-model 931 /
+1696, csv-xform 230 / 304 — floors 120 / 220, fits-xform 99 / 162,
+wav-seekable 171 / 515, lz4-chunks 405 / 735 — floors 150 / 500,
+small-files 74 / 31 — floors 15 / 15).
+

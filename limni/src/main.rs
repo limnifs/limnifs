@@ -3434,6 +3434,10 @@ fn extract(
         path: dest.to_path_buf(),
         source,
     })?;
+    // Query the process umask once while still single-threaded: the
+    // file-create path passes each inode's mode to open(2), so the
+    // kernel applies the umask and a matching result skips the chmod.
+    limnifs_core::live_tree::init_creation_umask();
 
     // Phase 1: walk the tree SEQUENTIALLY. Directory creation must
     // be ordered (parents before children) to avoid races; the
@@ -3480,12 +3484,99 @@ fn extract(
 
     let file_count = sink.tasks.len();
     let dir_count = sink.dir_count;
-    let write_errors: Vec<Option<CliError>> = sink
-        .tasks
-        .par_iter()
-        .map(|(path, inode)| extract_file(path, inode, raw_ref, cached_ref, &shared_drops).err())
-        .collect();
-    if let Some(Some(err)) = write_errors.into_iter().next() {
+    // Group file tasks by parent directory (sorted, then chunked) so
+    // each rayon task opens its directory once and creates its files
+    // with openat(2) relative to that handle: one path resolution per
+    // directory instead of one per file (python trees are deep and
+    // syscall-bound). Sorting keeps a parent's tasks adjacent; the
+    // chunk bound limits work-stealing tails for very large
+    // directories.
+    const DIR_GROUP_MAX: usize = 64;
+    let tasks = &sink.tasks;
+    let mut order: Vec<usize> = (0..tasks.len()).collect();
+    if tasks.len() > 1 {
+        order.sort_unstable_by(|&a, &b| tasks[a].0.parent().cmp(&tasks[b].0.parent()));
+    }
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    {
+        let mut start = 0usize;
+        while start < order.len() {
+            let parent = tasks[order[start]].0.parent();
+            let mut end = start + 1;
+            while end < order.len()
+                && end - start < DIR_GROUP_MAX
+                && tasks[order[end]].0.parent() == parent
+            {
+                end += 1;
+            }
+            groups.push(start..end);
+            start = end;
+        }
+    }
+    // Run the per-directory groups on a scoped worker pool with a
+    // shared work counter: workers do not spin-wait for work between
+    // tasks (rayon's idle spin is a large share of a syscall-bound
+    // many-small-file extract on a busy host), and each worker owns its
+    // current directory handle. A single group (one large file) runs
+    // inline on this thread.
+    let group_count = groups.len();
+    let first_error: std::sync::Mutex<Option<CliError>> = std::sync::Mutex::new(None);
+    let run_group = |gi: usize| {
+        let range = &groups[gi];
+        let idxs = &order[range.clone()];
+        #[cfg(unix)]
+        let dir = idxs
+            .first()
+            .and_then(|&i| tasks[i].0.parent())
+            .and_then(|p| std::fs::File::open(p).ok());
+        #[cfg(not(unix))]
+        let dir: Option<std::fs::File> = None;
+        for &i in idxs {
+            let (path, inode) = &tasks[i];
+            if let Err(err) = extract_file(
+                dir.as_ref(),
+                path,
+                inode,
+                raw_ref,
+                cached_ref,
+                &shared_drops,
+            ) {
+                let mut slot = first_error.lock().expect("extract error lock");
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+            }
+        }
+    };
+    limnifs_core::live_tree::set_parallel_decode_hint(true);
+    if group_count == 1 {
+        run_group(0);
+    } else if group_count > 1 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        // Honor RAYON_NUM_THREADS (the conventional parallelism knob
+        // used by deterministic single-thread measurements), else the
+        // machine's parallelism; never more workers than groups.
+        let configured = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        let default_threads =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let workers = configured.unwrap_or(default_threads).min(group_count);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let gi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if gi >= group_count {
+                        break;
+                    }
+                    run_group(gi);
+                });
+            }
+        });
+    }
+    limnifs_core::live_tree::set_parallel_decode_hint(false);
+    if let Some(err) = first_error.into_inner().expect("extract error lock") {
         return Err(err);
     }
     if verbose {
@@ -3561,7 +3652,13 @@ fn decode_batch<'a>(
 }
 
 /// Write a single file to disk. Called from a rayon worker thread.
+///
+/// `dir` is the already-open parent directory handle when the caller
+/// grouped this file with its siblings (unix): the file is created
+/// with `openat(2)` relative to it, avoiding a full path walk per
+/// file. `None` falls back to a path-based create.
 fn extract_file(
+    dir: Option<&std::fs::File>,
     path: &Path,
     inode: &limnifs_core::Inode,
     store: Option<&dyn limnifs_core::slab_source::SlabSource>,
@@ -3571,7 +3668,13 @@ fn extract_file(
     if inode.is_regular() || inode.file_len() > 0 {
         use std::io::Write as _;
         let file_len = inode.file_len();
-        let file = std::fs::File::create(path).map_err(|source| CliError::ReadFailed {
+        // Pass the inode's permission bits as the open mode: the kernel
+        // applies the umask, and when the result already equals the
+        // target mode no chmod is needed afterwards.
+        let (file, mode_applied) = limnifs_core::live_tree::create_extract_file(
+            dir, path, inode.mode,
+        )
+        .map_err(|source| CliError::ReadFailed {
             path: path.to_path_buf(),
             source,
         })?;
@@ -3600,8 +3703,13 @@ fn extract_file(
         };
         apply_xattrs(path, &inode.xattrs);
         // Stamp identity through the open handle (no reopen/chmod
-        // path lookup per file).
-        limnifs_core::live_tree::apply_unix_identity_file(&file, inode.mode, inode.mtime_ns);
+        // path lookup per file); on macOS one fsetattrlist call.
+        limnifs_core::live_tree::apply_unix_identity_file_created(
+            &file,
+            inode.mode,
+            inode.mtime_ns,
+            mode_applied,
+        );
         apply_extended_metadata(path, inode);
         drop(file);
     }
@@ -3644,6 +3752,23 @@ fn write_slices<'s>(
         });
     };
 
+    // Single-slice files (the common small-file shape): decode and hand
+    // the bytes straight to the file — no BufWriter allocation, no
+    // intermediate copy.
+    if slices.len() == 1 {
+        let batch = decode_batch(&slices[..1], raw_store, cached_store, shared_drops).map_err(
+            |source| CliError::FormatFailed {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+        let mut file = file;
+        for part in &batch {
+            file.write_all(part.as_slice()).map_err(io_err)?;
+        }
+        return Ok(file);
+    }
+
     if slices.len() < PIPELINE_MIN_SLICES {
         let mut out = std::io::BufWriter::with_capacity(buf_cap, file);
         for chunk in slices.chunks(DECODE_BATCH) {
@@ -3667,10 +3792,17 @@ fn write_slices<'s>(
     // writer thread, so decode and write overlap.
     type Batch<'a> =
         Result<Vec<limnifs_core::slab_source::PlaintextSlice<'a>>, limnifs_core::CoreError>;
-    // Batch = rayon pool width: one full parallel wave per batch keeps
-    // the pool evenly loaded when slice costs are uniform (a fixed 16
-    // on a 10-thread pool leaves a 6-slice tail every batch).
-    let batch_size = rayon::current_num_threads().clamp(4, 32);
+    // Batch = rayon pool width for large slices (one full wave, evenly
+    // loaded); many tiny slices (e.g. ~40 KiB LZ4 chunks) get a wider
+    // batch so the per-batch parallel dispatch and channel handoff
+    // overhead is amortised over a larger chunk of work.
+    let pool_width = rayon::current_num_threads();
+    let avg_slice = file_len / u64::try_from(slices.len()).unwrap_or(u64::MAX).max(1);
+    let batch_size = if avg_slice <= 128 * 1024 {
+        pool_width.saturating_mul(16).clamp(64, 512)
+    } else {
+        pool_width.clamp(4, 32)
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel::<Batch<'s>>(2);
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || -> Result<std::fs::File, CliError> {
@@ -3717,13 +3849,18 @@ fn write_slices<'s>(
 /// the target OS supports it (best-effort; currently Linux inode
 /// flags via `FS_IOC_SETFLAGS`).
 fn apply_extended_metadata(path: &Path, inode: &limnifs_core::Inode) {
-    let ext = limnifs_core::metadata_ext::ExtendedMetadata::from_inode(inode);
+    // Only Linux has a native extended-metadata surface to restore
+    // (inode flags); don't parse the reserved meta xattrs on other
+    // platforms — that was per-file work with no effect.
     #[cfg(target_os = "linux")]
-    if let Some(flags) = ext.linux_flags {
-        let _ = limnifs_core::metadata_ext::restore_linux_flags(path, flags);
+    {
+        let ext = limnifs_core::metadata_ext::ExtendedMetadata::from_inode(inode);
+        if let Some(flags) = ext.linux_flags {
+            let _ = limnifs_core::metadata_ext::restore_linux_flags(path, flags);
+        }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (path, ext);
+    let _ = (path, inode);
 }
 
 /// Extraction fidelity is best-effort and shared with the RW
