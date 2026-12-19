@@ -849,10 +849,12 @@ pairs, `balanced`, 100k-file / 105 MB synthesis tree:
 - **Wall target:** new wall 2.66–3.48 s on this loaded host (3 of 5
   runs under 3 s), vs base 3.04–8.00 s; instructions retired −55%,
   user CPU 2.52 → 0.66 s (sys CPU is syscall-bound and host-noisy,
-  4.5 s median both). The ≤ 2.5 s acceptance is a quiet-host wall
-  target and was not directly measurable here; from the CPU split the
-  quiet-host wall is estimated ~0.6–1.0 s (survey syscall CPU spread
-  over 10 workers plus ~0.35 s of serial/parallel tail work).
+  4.5 s median both). The ≤ 2.5 s acceptance was a quiet-host wall
+  target; **verified 2026-12-19 with the official v0.3.78 release
+  binary on the same 100k-file / 105 MB tree**: five runs at load
+  average 86 → wall **1.83–2.06 s, median 1.93 s** (CPU 6.07 s
+  median). `mksquashfs` on the same tree: 104.7–108.4 s wall → 54–56×
+  faster (the ≤ mksquashfs/7 bar is met by a wide margin).
 - **Output:** deterministic (5/5 runs identical manifest sha256
   `ad785d3addd0…`, metadata sidecar `7fd6a6d2b291…`, 1,939,760 B);
   `limni verify --deep` clean. The uncompressed metadata blob is
