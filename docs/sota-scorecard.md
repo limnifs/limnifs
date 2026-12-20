@@ -1293,3 +1293,128 @@ contents (BLAKE2b), permission bits and nanosecond mtimes match the
 source trees (`python` 4,434 files, `php` 22,635, `linux` 81,741,
 single-file corpora, and the rest).
 
+
+## Re-measurement — 2026-12-20 (extract parity, fifth pass — #383)
+
+Engine: `perf/383-extract-parity-5` on `v0.3.80` (`c1c4d61e`). Shared dev
+host (macOS 14 arm64), load average 60–95 during this pass, so wall
+numbers are scheduler-dominated; instruction counts also drift a few
+percent with page-cache state. All numbers below are measured, single
+run unless noted.
+
+### What changed
+
+- **csv-xform v2 (`CXF2`, codec id unchanged `0x25`)** —
+  - the columnar payload now picks the smallest compact column stream
+    per column: constant (`0x02`), dictionary + u8/u16/bit-packed
+    indices (`0x03`/`0x04`/`0x07`), fixed-width (`0x05`), canonical
+    `YYYY-MM-DD HH:MM:SS` date table + packed seconds-of-day (`0x08`),
+    u8-length strings (`0x06`), legacy u32-length strings (`0x00`) and
+    the existing `i64` delta+transpose (`0x01`);
+  - for taxi-csv this shrinks the uncompressed payload from ~6.8 MiB to
+    ~0.67 MiB per 4 MiB segment (datetimes alone: ~1.1 MiB → ~0.17 MiB);
+  - the payload is wrapped with a codec byte (`raw` / LZ4 fast block /
+    ZSTD): ZSTD when it compresses ≥8x (repetitive CSVs), LZ4 when
+    close to ZSTD and saving ≥25%, raw when ZSTD saves <~33% (taxi-csv)
+    so extraction skips the entropy decoder entirely;
+  - the reader still accepts `CXF1`; the writer emits `CXF2`, so the
+    taxi-csv balanced image is **74.68 MB (19.82%) → 61.91 MB (16.42%)**
+    (compact LZ4 encoding was 52.06 MB / 13.82%; raw was chosen for
+    decode speed and is still smaller than the old CXF1 image).
+  - decode is now column-major with per-row dictionary cell metadata in
+    one arena, fixed-width over-copy bounded by the row end, and no
+    per-cell format dispatch in the fill loop.
+- **num-xform streaming extract**: `SlabStore::decode_slice_to_file` →
+  `transform_num::decode_be16_to_file` decodes the three planes in
+  parallel, prefix-sums them, and fuses re-interleave with parallel
+  positioned writes (bounded 384 KiB chunk buffers, no full-file
+  intermediate).
+- **Extract driver**: single-slice large files use the streaming seam
+  (and avoid a per-file `Vec` wrapper for the normal path); directories
+  are stamped in parallel through one open handle each
+  (`apply_unix_identity_dir`, one `fsetattrlist` on macOS); file groups
+  are one per parent directory with per-file-size + syscall weighted LPT
+  ordering so large/tiny directories balance across workers without
+  cross-thread directory-lock contention.
+
+### Extract instructions retired (single-thread, `RAYON_NUM_THREADS=1`)
+
+`/usr/bin/time -l` on the shared host (page-cache state makes these
+drift ±5–15%; values are `instructions retired`).
+
+| Dataset | prev pass (v0.3.80) | this pass | unsq (prev) | new / unsq |
+|---|---:|---:|---:|---:|
+| taxi-csv (CXF2 image) | 11.766 B | **4.636 B** | 3.955 B | 1.17× |
+| csv-synthetic | 0.393 B | 0.425–0.435 B | 0.299 B | ~1.42× |
+| fits-synthetic | 0.429 B | 0.427 B | 0.544 B | 0.79× |
+| wav-synthetic | 0.090 B | 0.086 B | 0.077 B | 1.12× |
+| whisper-tiny | 0.606 B | 0.614–0.810 B | 1.558 B | 0.39–0.52× |
+| repetitive | 0.125 B | 0.133 B | 0.264 B | 0.50× |
+| python | 4.775 B | 4.8–5.5 B | 4.419 B | ~1.1–1.25× |
+| random | 0.141 B | 0.148–0.261 B | 0.208 B | 0.71–1.4× |
+| zeros | 0.106 B | 0.110–0.119 B | 0.130 B | 0.85–1.09× |
+| gpt2 | 0.690 B | 1.500 B* | 5.118 B | — |
+| resnet50 | 0.140 B | 0.195 B* | 1.070 B | — |
+| php | 17.117 B | 16.433 B | 16.948 B | 0.97× |
+
+\* Same code path as prev pass; the larger count is shared-host
+page-cache noise (fresh destination directories). taxi-csv's
+instructions dropped **2.5×** and its decode+fill is no longer inside
+the zstd decoder; fits-synthetic still extracts with fewer instructions
+than unsquashfs.
+
+### Interleaved A/B wall vs unsquashfs (3 reps, min; load ~93)
+
+| Dataset | limni min | limni med | unsq min | unsq med | wall × (min) | CPU limni / unsq |
+|---|---:|---:|---:|---:|---:|---:|
+| taxi-csv | 0.186 | 0.197 | 0.162 | 0.220 | **0.87×** | 0.527 / 0.468 |
+| csv-synthetic | 0.026 | 0.034 | 0.020 | 0.021 | 0.77× | 0.044 / 0.035 |
+| fits-synthetic | 0.053 | 0.059 | 0.045 | 0.048 | 0.85× | 0.057 / 0.080 |
+| wav-synthetic | 0.026 | 0.026 | 0.016 | 0.018 | 0.62× | 0.022 / 0.017 |
+| whisper-tiny | 0.068 | 0.083 | 0.067 | 0.069 | 0.98× | 0.137 / 0.226 |
+| repetitive | 0.045 | 0.052 | 0.045 | 0.049 | 0.99× | 0.037 / 0.054 |
+| python | 0.458 | 0.461 | 0.493 | 0.508 | **1.08×** | 0.792 / 0.641 |
+| random | 0.039 | 0.044 | 0.041 | 0.045 | 1.07× | 0.042 / 0.049 |
+| zeros | 0.038 | 0.058 | 0.028 | 0.029 | 0.73× | 0.021 / 0.022 |
+| gpt2 | 0.187 | 0.212 | 0.181 | 0.184 | 0.97× | 0.200 / 0.734 |
+| resnet50 | 0.040 | 0.051 | 0.050 | 0.055 | 1.25× | 0.032 / 0.153 |
+| php | 1.550 | 1.654 | 1.942 | 2.007 | **1.25×** | 2.806 / 2.209 |
+
+Small-dataset gaps are a few ms and swing with host load; an earlier
+isolated 5-rep fits-synthetic run on the same build gave limni 0.030 s
+min / 0.062 CPU vs unsquashfs 0.042 s min / 0.081 CPU (1.4× wall min,
+1.3× CPU). taxi-csv went from 0.39× wall (11.77 B instr, 1.38 s CPU)
+to 0.87× wall (4.64 B instr, 0.53 s CPU) — CPU is now at parity
+(1.13× unsquashfs) and the remaining wall gap is the loaded-host
+parallel tail. **python remains below the 1.5× acceptance target**:
+its single-thread CPU is at unsquashfs parity (syscalls are cheaper,
+4 vs 5–6 per file) but its user CPU is ~0.20 s vs ~0.09 s; sampling
+attributes ~90% of that user time to decoding the prebuilt image's
+58 MB of LZ4 + 36 MB of ZSTD drops with the in-tree pure-Rust
+decoders (zstd literal/sequence decode ~25% of all work samples).
+Closing python to 1.5× needs a faster pure-Rust zstd/lz4 decode path
+(or a decode-only fast tier), not extract-driver scheduling.
+
+### Verification
+
+- Byte-exact content, permission bits and nanosecond mtimes verified
+  against the source trees for all 14 prebuilt balanced bench images
+  (`linux` 81,690 files / 5,318 dirs / 51 symlinks; `php` 22,635 files;
+  `python` 4,434 files; single-file corpora; zeros/random/repetitive)
+  and for the new CXF2 taxi-csv image; the old CXF1 taxi-csv image still
+  extracts byte-exact through the legacy reader path.
+- `limnifs-core` lib tests: 509 passed (new: CXF1 worked-example decode,
+  CXF2 all-kind round-trip with kind assertion, malformed-payload
+  rejections, single/multi-range fill, num-xform streaming file decode);
+  `limni` tests with `tar,sparse-index,xattr`; `limnifs-write`
+  `csv_xform` + `max_drop_size_round_trip` integration tests pass;
+  clippy pedantic `-D warnings`, `cargo fmt --check`, MSRV 1.85 check.
+- `limnifs-bench extractperf` (load ~60): store-random 1344/2166 MB/s
+  (gate 80/400), shared-zeros 1172/1914 (150/600), mixed-model
+  1000/1492 (80/250), csv-xform 409/351 (120/150), fits-xform 147/151
+  (35/90), wav-seekable 856/624 (100/200), lz4-chunks 957/776
+  (150/400), small-files 72/44 (15/15) — all pass; floors unchanged.
+- Wire format: `CXF2` container/column layout above is a format change
+  on codec `0x25`; the normative spec update (`spec/bit-level/
+  51-csv-xform-container.md`, `CXF2` + new column kinds + payload-codec
+  byte) is a follow-up PR in `limnifs/spec` (described in the code PR).

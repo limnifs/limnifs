@@ -713,6 +713,15 @@ impl crate::slab_source::SlabSource for CachedSlabStore {
     ) -> Option<Result<usize, crate::CoreError>> {
         CachedSlabStore::decoded_range_into(self, drop_id, off, buf)
     }
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, crate::CoreError>> {
+        self.inner.decode_slice_to_file(drop_id, off, len, file)
+    }
     fn slab_count(&self) -> usize {
         self.slab_count()
     }

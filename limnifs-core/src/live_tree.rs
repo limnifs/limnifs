@@ -801,6 +801,24 @@ fn set_identity_apple(file: &std::fs::File, mtime_ns: u64, mode: Option<u32>) {
     }
 }
 
+/// Stamp a directory through one read-only handle: open it once and
+/// ride the same handle-based identity path used for regular files
+/// (one `fsetattrlist` on macOS, futimens + fchmod elsewhere) instead
+/// of the two-open + path-based chmod/utime sequence.
+#[cfg(unix)]
+pub fn apply_unix_identity_dir(path: &Path, mode: u32, mtime_ns: u64) {
+    match std::fs::File::open(path) {
+        Ok(file) => apply_unix_identity_file_created(&file, mode, mtime_ns, false),
+        Err(_) => apply_unix_identity(path, mode, mtime_ns),
+    }
+}
+
+/// Non-unix mirror: directories have no open-for-identity surface.
+#[cfg(not(unix))]
+pub fn apply_unix_identity_dir(path: &Path, mode: u32, mtime_ns: u64) {
+    apply_unix_identity(path, mode, mtime_ns);
+}
+
 #[cfg(not(unix))]
 pub fn apply_unix_identity_file(file: &std::fs::File, _mode: u32, mtime_ns: u64) {
     let secs = mtime_ns / 1_000_000_000;

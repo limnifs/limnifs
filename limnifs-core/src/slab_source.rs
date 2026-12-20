@@ -144,6 +144,25 @@ pub trait SlabSource: Send + Sync {
         }
     }
 
+    /// Optional extract fast path: decode the whole slice `[off,
+    /// off + len)` of `drop_id` straight into `file` at its final
+    /// offsets (the file is freshly created at offset 0). Sources and
+    /// codecs with no streaming decoder return `None` so the caller
+    /// falls back to [`Self::slice_plaintext`]; `Some(Ok(true))` means
+    /// the file now holds the bytes, `Some(Ok(false))` means nothing
+    /// was written (fallback), `Some(Err(..))` reports corruption.
+    #[must_use]
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        let _ = (drop_id, off, len, file);
+        None
+    }
+
     /// Number of slabs in the source.
     #[must_use]
     fn slab_count(&self) -> usize;
@@ -279,6 +298,17 @@ impl SlabSource for OwnedSlabChain {
             .iter()
             .find_map(|s| s.decoded_range_into(drop_id, off, buf))
     }
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        self.sources
+            .iter()
+            .find_map(|s| s.decode_slice_to_file(drop_id, off, len, file))
+    }
     fn slab_count(&self) -> usize {
         self.sources.iter().map(|s| s.slab_count()).sum()
     }
@@ -311,6 +341,17 @@ impl SlabSource for ChainedSlabSource<'_> {
             .iter()
             .find_map(|s| s.decoded_range_into(drop_id, off, buf))
     }
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        self.chain
+            .iter()
+            .find_map(|s| s.decode_slice_to_file(drop_id, off, len, file))
+    }
     fn slab_count(&self) -> usize {
         self.chain.iter().map(|s| s.slab_count()).sum()
     }
@@ -330,6 +371,16 @@ impl SlabSource for MmapSlabSource {
         len: usize,
     ) -> Option<Result<PlaintextSlice<'a>, CoreError>> {
         self.inner.slice_plaintext(drop_id, off, len)
+    }
+
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        self.inner.decode_slice_to_file(drop_id, off, len, file)
     }
 
     fn slab_count(&self) -> usize {

@@ -3484,35 +3484,48 @@ fn extract(
 
     let file_count = sink.tasks.len();
     let dir_count = sink.dir_count;
-    // Group file tasks by parent directory (sorted, then chunked) so
-    // each rayon task opens its directory once and creates its files
-    // with openat(2) relative to that handle: one path resolution per
+    // Group file tasks by parent directory (sorted) so each worker
+    // task opens its directory once and creates its files with
+    // openat(2) relative to that handle: one path resolution per
     // directory instead of one per file (python trees are deep and
-    // syscall-bound). Sorting keeps a parent's tasks adjacent; the
-    // chunk bound limits work-stealing tails for very large
-    // directories.
-    const DIR_GROUP_MAX: usize = 64;
+    // syscall-bound). Whole-directory groups keep a directory's creates
+    // on one worker and are scheduled longest-processing-time first by
+    // estimated cost (bytes plus a per-file syscall term).
     let tasks = &sink.tasks;
     let mut order: Vec<usize> = (0..tasks.len()).collect();
     if tasks.len() > 1 {
         order.sort_unstable_by(|&a, &b| tasks[a].0.parent().cmp(&tasks[b].0.parent()));
     }
-    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut weighted_groups: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
     {
         let mut start = 0usize;
         while start < order.len() {
             let parent = tasks[order[start]].0.parent();
             let mut end = start + 1;
-            while end < order.len()
-                && end - start < DIR_GROUP_MAX
-                && tasks[order[end]].0.parent() == parent
-            {
+            while end < order.len() && tasks[order[end]].0.parent() == parent {
                 end += 1;
             }
-            groups.push(start..end);
+            // One group per parent directory keeps a directory's
+            // creates on one worker (no cross-thread directory-lock
+            // contention). Weight by bytes plus a fixed per-file
+            // syscall estimate so tiny-file directories are scheduled
+            // alongside large-file ones.
+            let weight: u64 = order[start..end].iter().fold(0u64, |acc, &i| {
+                acc.saturating_add(tasks[i].1.file_len())
+                    .saturating_add(64 * 1024)
+            });
+            weighted_groups.push((weight, start..end));
             start = end;
         }
     }
+    // Longest-processing-time order: hand out the heaviest groups first
+    // so the tail of a syscall-bound many-file extract is filled with
+    // small groups instead of one straggler.
+    weighted_groups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.start.cmp(&b.1.start)));
+    let groups: Vec<std::ops::Range<usize>> = weighted_groups
+        .into_iter()
+        .map(|(_, range)| range)
+        .collect();
     // Run the per-directory groups on a scoped worker pool with a
     // shared work counter: workers do not spin-wait for work between
     // tasks (rayon's idle spin is a large share of a syscall-bound
@@ -3619,10 +3632,15 @@ fn extract(
 
     // Directory identity last: a directory stamped read-only before
     // its files are written would block its own children. Xattrs
-    // before the permission bits for the same reason.
-    for dir in &sink.dirs {
-        apply_xattrs(&dir.path, &dir.xattrs);
-        apply_unix_identity(&dir.path, dir.mode, dir.mtime_ns);
+    // before the permission bits for the same reason; directories are
+    // independent, so stamp them in parallel through one open handle
+    // each.
+    {
+        use rayon::prelude::*;
+        sink.dirs.par_iter().for_each(|dir| {
+            apply_xattrs(&dir.path, &dir.xattrs);
+            limnifs_core::live_tree::apply_unix_identity_dir(&dir.path, dir.mode, dir.mtime_ns);
+        });
     }
 
     println!(
@@ -3817,17 +3835,45 @@ fn write_slices<'s>(
     // the bytes straight to the file — no BufWriter allocation, no
     // intermediate copy.
     if slices.len() == 1 {
-        let batch = decode_batch(&slices[..1], raw_store, cached_store, shared_drops, false)
-            .map_err(|source| CliError::FormatFailed {
+        let slice = &slices[0];
+        let shared = shared_drops.contains(slice.drop_id.as_bytes());
+        // Large whole-drop slices try the streaming decode-to-file
+        // seam first (small files skip the extra lookup).
+        if !shared && file_len >= (1 << 20) {
+            if let Some(streamed) = raw_store.decode_slice_to_file(
+                slice.drop_id.as_bytes(),
+                u64::from(slice.drop_byte_start),
+                slice.drop_byte_len as usize,
+                &file,
+            ) {
+                match streamed {
+                    Ok(true) => return Ok(file),
+                    Ok(false) => {}
+                    Err(source) => {
+                        return Err(CliError::FormatFailed {
+                            path: path.to_path_buf(),
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+        let part_store = if shared {
+            cached_store.unwrap_or(raw_store)
+        } else {
+            raw_store
+        };
+        let part = limnifs_core::live_tree::decode_slice(part_store, slice).map_err(|source| {
+            CliError::FormatFailed {
                 path: path.to_path_buf(),
                 source,
-            })?;
+            }
+        })?;
         let mut file = file;
-        let part = batch.first().map_or(&[][..], |p| p.as_slice());
         if slice_rayon {
-            write_large_parallel(&file, part).map_err(io_err)?;
+            write_large_parallel(&file, part.as_slice()).map_err(io_err)?;
         } else {
-            file.write_all(part).map_err(io_err)?;
+            file.write_all(part.as_slice()).map_err(io_err)?;
         }
         return Ok(file);
     }

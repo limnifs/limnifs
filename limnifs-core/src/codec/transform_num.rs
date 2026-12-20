@@ -380,6 +380,164 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
     Ok(out)
 }
 
+/// Stream a BE16 `NXF1` container straight into `file`: decode the
+/// three byte planes in parallel, prefix-sum them, then fuse the
+/// re-interleave with parallel positioned writes (bounded buffers, no
+/// full-file intermediate). Returns `Ok(false)` (having written
+/// nothing) when the container is not the 3-plane BE16 shape so the
+/// caller falls back to the regular decode path.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Corrupt`] on a malformed container or write
+/// failure.
+#[cfg(unix)]
+pub fn decode_be16_to_file(
+    compressed: &[u8],
+    expected_len: u32,
+    file: &std::fs::File,
+) -> Result<bool, CoreError> {
+    use std::os::unix::fs::FileExt as _;
+    if compressed.len() < 10 || &compressed[..4] != MAGIC {
+        return Err(CoreError::Corrupt {
+            reason: "num-xform: bad magic or truncated header".into(),
+        });
+    }
+    if u16::from(compressed[4]) != FORMAT_BE16 {
+        return Ok(false);
+    }
+    let mut pos = 5usize;
+    let mut take = |n: usize| -> Result<&[u8], CoreError> {
+        let end = pos.checked_add(n).ok_or_else(|| CoreError::Corrupt {
+            reason: "num-xform: offset overflow".into(),
+        })?;
+        let s = compressed.get(pos..end).ok_or_else(|| CoreError::Corrupt {
+            reason: "num-xform: truncated container".into(),
+        })?;
+        pos = end;
+        Ok(s)
+    };
+    let header_raw_len = u32::from_le_bytes(take(4)?.try_into().expect("4")) as usize;
+    let header_zstd_len = u32::from_le_bytes(take(4)?.try_into().expect("4")) as usize;
+    let header_zstd = take(header_zstd_len)?;
+    let sample_count = u32::from_le_bytes(take(4)?.try_into().expect("4")) as usize;
+    let tail = usize::from(take(1)?[0]);
+    let tail_bytes = take(tail)?;
+    let plane_count = usize::from(u16::from_le_bytes(take(2)?.try_into().expect("2")));
+    if plane_count != 3 {
+        return Ok(false);
+    }
+    let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
+        reason: "num-xform: expected length overflow".into(),
+    })?;
+    let data_bytes = sample_count
+        .checked_mul(2)
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: "num-xform: sample count overflow".into(),
+        })?;
+    if header_raw_len + data_bytes + tail != expected_us {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "num-xform: header {} + {} samples + tail {} != expected {expected_us}",
+                header_raw_len, sample_count, tail
+            ),
+        });
+    }
+    let pairs = sample_count.div_ceil(2);
+    let bounds = [sample_count, pairs, pairs];
+    let mut specs: Vec<(&[u8], u32)> = Vec::with_capacity(3);
+    for &bound in &bounds {
+        let plane_len = u32::from_le_bytes(take(4)?.try_into().expect("4")) as usize;
+        let zstd = take(plane_len)?;
+        specs.push((
+            zstd,
+            u32::try_from(bound).map_err(|_| CoreError::Corrupt {
+                reason: "num-xform: sample count overflow".into(),
+            })?,
+        ));
+    }
+    if pos != compressed.len() {
+        return Err(CoreError::Corrupt {
+            reason: "num-xform: trailing bytes after planes".into(),
+        });
+    }
+    let header = crate::codec::decompress(
+        crate::codec::CODEC_ZSTD,
+        header_zstd,
+        u32::try_from(header_raw_len).map_err(|_| CoreError::Corrupt {
+            reason: "num-xform: header length overflow".into(),
+        })?,
+    )?;
+    use rayon::prelude::*;
+    let planes: Vec<Vec<u8>> = specs
+        .into_par_iter()
+        .map(|(zstd, bound)| crate::codec::decompress(crate::codec::CODEC_ZSTD, zstd, bound))
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    if header.len() != header_raw_len
+        || planes[0].len() != sample_count
+        || planes[1].len() != pairs
+        || planes[2].len() != pairs
+    {
+        return Err(CoreError::Corrupt {
+            reason: "num-xform: plane layout does not match format".into(),
+        });
+    }
+    let mut planes = planes;
+    planes
+        .par_iter_mut()
+        .for_each(|plane| prefix_sum_plane(plane));
+    let mut it = planes.into_iter();
+    let high = it.next().expect("3 planes");
+    let low_hi = it.next().expect("3 planes");
+    let low_lo = it.next().expect("3 planes");
+    let io_err = |e: std::io::Error| CoreError::Corrupt {
+        reason: format!("num-xform: write failed: {e}"),
+    };
+    if !header.is_empty() {
+        file.write_all_at(&header, 0).map_err(&io_err)?;
+    }
+    let base_offset = header.len() as u64;
+    const CHUNK_SAMPLES: usize = 192 * 1024;
+    let chunks = sample_count.div_ceil(CHUNK_SAMPLES);
+    (0..chunks)
+        .into_par_iter()
+        .try_for_each(|ci| -> Result<(), CoreError> {
+            let s0 = ci * CHUNK_SAMPLES;
+            let n = (sample_count - s0).min(CHUNK_SAMPLES);
+            let mut buf = vec![0u8; n * 2];
+            let full_pairs = n / 2;
+            let hi_pairs = &high[s0..s0 + full_pairs * 2];
+            let lo_hi_s = &low_hi[s0 / 2..s0 / 2 + full_pairs];
+            let lo_lo_s = &low_lo[s0 / 2..s0 / 2 + full_pairs];
+            for (((o4, h2), &ph), &pl) in buf[..full_pairs * 4]
+                .chunks_exact_mut(4)
+                .zip(hi_pairs.chunks_exact(2))
+                .zip(lo_hi_s.iter())
+                .zip(lo_lo_s.iter())
+            {
+                o4[0] = h2[0];
+                o4[1] = ((ph & 0x0F) << 4) | (pl & 0x0F);
+                o4[2] = h2[1];
+                o4[3] = (ph & 0xF0) | (pl >> 4);
+            }
+            if n % 2 == 1 {
+                let j = n - 1;
+                let pair = s0 / 2 + full_pairs;
+                let ph = low_hi[pair];
+                let pl = low_lo[pair];
+                buf[j * 2] = high[s0 + j];
+                buf[j * 2 + 1] = ((ph & 0x0F) << 4) | (pl & 0x0F);
+            }
+            file.write_all_at(&buf, base_offset + (s0 as u64) * 2)
+                .map_err(&io_err)
+        })?;
+    if tail > 0 {
+        file.write_all_at(tail_bytes, base_offset + (sample_count as u64) * 2)
+            .map_err(&io_err)?;
+    }
+    Ok(true)
+}
+
 /// Derive the container parameters from a FITS header scan: returns
 /// `(header_len, format)` when the file is a supported FITS image
 /// (`BITPIX` 8 or 16; FITS samples are big-endian).
@@ -550,5 +708,35 @@ mod tests {
     fn bad_magic_is_rejected() {
         assert!(decode_inner(b"NOPE!", 0).is_err());
         assert!(decode_inner(b"", 10).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_be16_to_file_matches_full_decode() {
+        let data = fits_buffer(64 * 64);
+        let (header_len, format) = layout_of(&data);
+        let enc = compress_with_layout(&data, format, header_len).expect("compress");
+        let path = std::env::temp_dir().join(format!(
+            "limnifs-numxform-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let file = std::fs::File::create(&path).expect("create");
+        let handled = decode_be16_to_file(&enc, data.len() as u32, &file).expect("stream");
+        assert!(handled, "BE16 container handled");
+        drop(file);
+        let got = std::fs::read(&path).expect("read");
+        assert_eq!(got, data, "streamed output byte-exact");
+        let _ = std::fs::remove_file(&path);
+
+        // Non-BE16 containers decline the fast path (fallback).
+        let u8_enc = encode_inner(&[0u8; 64], FORMAT_U8, 0).expect("u8 encode");
+        let file = std::fs::File::create(&path).expect("create");
+        let handled = decode_be16_to_file(&u8_enc, 64, &file).expect("u8 stream");
+        assert!(!handled, "U8 container falls back");
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }
