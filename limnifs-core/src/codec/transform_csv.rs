@@ -1605,11 +1605,92 @@ fn encode_datetime_body(cells: &[&str]) -> Option<Result<Vec<u8>, CoreError>> {
     Some(Ok(body))
 }
 
+/// Delta + byte-transpose body of a canonical-integer column.
+fn build_i64_delta_body(vals: &[i64]) -> Vec<u8> {
+    let mut deltas = Vec::with_capacity(vals.len());
+    let mut prev = 0i64;
+    for &v in vals {
+        deltas.push(v.wrapping_sub(prev));
+        prev = v;
+    }
+    let mut body = Vec::with_capacity(vals.len() * 8);
+    for lane in 0..8 {
+        for &d in &deltas {
+            body.push(d.to_le_bytes()[lane]);
+        }
+    }
+    body
+}
+
+/// Fixed-width body: `u16 width`, then every cell verbatim.
+fn build_fixed_body(cells: &[&str], first_len: usize) -> Result<Vec<u8>, CoreError> {
+    let width = u16::try_from(first_len).map_err(|_| CoreError::Corrupt {
+        reason: "csv-xform: fixed width exceeds u16".into(),
+    })?;
+    let mut body = Vec::with_capacity(2 + cells.len() * first_len);
+    body.extend_from_slice(&width.to_le_bytes());
+    for &cell in cells {
+        body.extend_from_slice(cell.as_bytes());
+    }
+    Ok(body)
+}
+
+/// Dictionary body (`u32 n`, entry lengths, entry bytes, indices) for
+/// the `dict u8` / `dict u16` / `dict packed` kinds.
+fn build_dict_body(
+    kind: u8,
+    entries: &[&str],
+    dict_indices: &[u32],
+    dict_bits: u8,
+) -> Result<Vec<u8>, CoreError> {
+    let mut body = Vec::new();
+    let n = u32::try_from(entries.len()).expect("dict <= 65536");
+    body.extend_from_slice(&n.to_le_bytes());
+    for entry in entries {
+        let l = u32::try_from(entry.len()).map_err(|_| CoreError::Corrupt {
+            reason: "csv-xform: cell length exceeds u32".into(),
+        })?;
+        body.extend_from_slice(&l.to_le_bytes());
+    }
+    for entry in entries {
+        body.extend_from_slice(entry.as_bytes());
+    }
+    match kind {
+        COL_DICT_U8 => {
+            for &idx in dict_indices {
+                body.push(u8::try_from(idx).expect("index < 256"));
+            }
+        }
+        COL_DICT_U16 => {
+            for &idx in dict_indices {
+                body.extend_from_slice(&u16::try_from(idx).expect("index < 65536").to_le_bytes());
+            }
+        }
+        _ => {
+            body.push(dict_bits);
+            let packed = pack_bitstream(
+                dict_indices.iter().map(|&i| u64::from(i)),
+                dict_indices.len(),
+                dict_bits,
+            )?;
+            body.extend_from_slice(&packed);
+        }
+    }
+    Ok(body)
+}
+
 /// Encode one column as the compact stream with the smallest raw byte
 /// footprint (decode work tracks the decompressed payload size):
 /// constant cell, packed fixed-width rows, compact datetime, dictionary
 /// (+ byte/bit-packed indices), delta + byte-transpose `i64`, u8-length
 /// strings, or u32-length strings.
+///
+/// Canonical-integer columns are picked by a trial compression instead:
+/// their raw size is a poor predictor of the final payload size — the
+/// 8-byte delta lanes compress far better than their width suggests,
+/// while a decimal text stream (e.g. a fixed-width 6-digit counter) can
+/// be the smaller stream raw and still compress far worse (csv-synthetic
+/// balanced regressed 0.074% -> 6.74% when `fixed` won on raw size).
 fn encode_column_stream(
     cells: &[&str],
     parsed_i64: Option<&[i64]>,
@@ -1662,7 +1743,6 @@ fn encode_column_stream(
 
     let string_size = 4 * row_count + total_cell_bytes;
     let len8_size = row_count + total_cell_bytes;
-    let i64_size = row_count * 8;
     let fixed_size = row_count * first_len;
     let dict_bits = bits_for(entries.len());
     let dict_index_bytes = if dict_bits == 8 {
@@ -1681,101 +1761,63 @@ fn encode_column_stream(
         COL_DICT_PACKED
     };
 
-    let mut candidates: Vec<(usize, u8, u8)> = Vec::new();
-    if parsed_i64.is_some() {
-        // Canonical-integer columns keep delta+transpose (or a
-        // dictionary/fixed stream): decimal text sequences compress
-        // far worse than the delta lanes.
-        candidates.push((i64_size, 4, COL_I64_DELTA_TRANSPOSE));
+    let trial_len = |body: &[u8]| -> Result<usize, CoreError> {
+        Ok(super::zstd::compress_at_quality(body, 0)?.len())
+    };
+
+    let chosen = if let Some(vals) = parsed_i64 {
+        let mut best_kind = COL_I64_DELTA_TRANSPOSE;
+        let mut best_len = trial_len(&build_i64_delta_body(vals))?;
+        if dict_ok {
+            let len = trial_len(&build_dict_body(
+                dict_kind,
+                &entries,
+                &dict_indices,
+                dict_bits,
+            )?)?;
+            if len < best_len {
+                best_kind = dict_kind;
+                best_len = len;
+            }
+        }
+        if same_len && first_len > 0 && first_len <= usize::from(u16::MAX) {
+            let len = trial_len(&build_fixed_body(cells, first_len)?)?;
+            if len < best_len {
+                best_kind = COL_FIXED;
+            }
+        }
+        best_kind
     } else {
-        candidates.push((string_size, 6, COL_STRING));
+        let mut candidates: Vec<(usize, u8, u8)> = vec![(string_size, 6, COL_STRING)];
         if max_len <= usize::from(u8::MAX) {
             candidates.push((len8_size, 5, COL_LEN8));
         }
-    }
-    if let Some(ref dt) = datetime_body {
-        candidates.push((dt.len(), 1, COL_DATETIME_SEC));
-    }
-    if same_len && first_len > 0 && first_len <= usize::from(u16::MAX) {
-        candidates.push((fixed_size, 2, COL_FIXED));
-    }
-    if dict_ok {
-        candidates.push((dict_size, 3, dict_kind));
-    }
-    candidates.sort_unstable_by_key(|&(size, prio, _)| (size, prio));
-    let chosen = candidates[0].2;
+        if let Some(ref dt) = datetime_body {
+            candidates.push((dt.len(), 1, COL_DATETIME_SEC));
+        }
+        if same_len && first_len > 0 && first_len <= usize::from(u16::MAX) {
+            candidates.push((fixed_size, 2, COL_FIXED));
+        }
+        if dict_ok {
+            candidates.push((dict_size, 3, dict_kind));
+        }
+        candidates.sort_unstable_by_key(|&(size, prio, _)| (size, prio));
+        candidates[0].2
+    };
 
     let body = match chosen {
         COL_DATETIME_SEC => datetime_body.ok_or_else(|| CoreError::Corrupt {
             reason: "csv-xform: datetime body missing".into(),
         })?,
-        COL_FIXED => {
-            let mut body = Vec::with_capacity(2 + row_count * first_len);
-            body.extend_from_slice(
-                &u16::try_from(first_len)
-                    .expect("width <= u16")
-                    .to_le_bytes(),
-            );
-            for &cell in cells {
-                body.extend_from_slice(cell.as_bytes());
-            }
-            body
-        }
+        COL_FIXED => build_fixed_body(cells, first_len)?,
         COL_DICT_U8 | COL_DICT_U16 | COL_DICT_PACKED => {
-            let mut body = Vec::with_capacity(dict_size);
-            let n = u32::try_from(entries.len()).expect("dict <= 65536");
-            body.extend_from_slice(&n.to_le_bytes());
-            for entry in &entries {
-                let l = u32::try_from(entry.len()).map_err(|_| CoreError::Corrupt {
-                    reason: "csv-xform: cell length exceeds u32".into(),
-                })?;
-                body.extend_from_slice(&l.to_le_bytes());
-            }
-            for entry in &entries {
-                body.extend_from_slice(entry.as_bytes());
-            }
-            match chosen {
-                COL_DICT_U8 => {
-                    for &idx in &dict_indices {
-                        body.push(u8::try_from(idx).expect("index < 256"));
-                    }
-                }
-                COL_DICT_U16 => {
-                    for &idx in &dict_indices {
-                        body.extend_from_slice(
-                            &u16::try_from(idx).expect("index < 65536").to_le_bytes(),
-                        );
-                    }
-                }
-                _ => {
-                    body.push(dict_bits);
-                    let packed = pack_bitstream(
-                        dict_indices.iter().map(|&i| u64::from(i)),
-                        row_count,
-                        dict_bits,
-                    )?;
-                    body.extend_from_slice(&packed);
-                }
-            }
-            body
+            build_dict_body(chosen, &entries, &dict_indices, dict_bits)?
         }
         COL_I64_DELTA_TRANSPOSE => {
             let vals = parsed_i64.ok_or_else(|| CoreError::Corrupt {
                 reason: "csv-xform: integer column lost its parse".into(),
             })?;
-            let mut deltas = Vec::with_capacity(row_count);
-            let mut prev = 0i64;
-            for &v in vals {
-                deltas.push(v.wrapping_sub(prev));
-                prev = v;
-            }
-            let mut body = Vec::with_capacity(row_count * 8);
-            for lane in 0..8 {
-                for &d in &deltas {
-                    body.push(d.to_le_bytes()[lane]);
-                }
-            }
-            body
+            build_i64_delta_body(vals)
         }
         COL_LEN8 => {
             let mut body = Vec::with_capacity(len8_size);
@@ -2062,6 +2104,34 @@ mod tests {
             .expect("decompress single-range");
         crate::live_tree::set_parallel_decode_hint(false);
         assert_eq!(dec, raw, "single-range byte-exact");
+    }
+
+    #[test]
+    fn cxf2_int_column_kind_is_chosen_by_trial_compression() {
+        // csv-synthetic shape: a 6-digit counter id (fixed-width decimal
+        // text is smaller raw than the 8-byte delta lanes but compresses
+        // far worse), plus a random 1..=200 id (taxi-csv PULocationID
+        // shape, where the dictionary stream wins).
+        let mut csv = String::from("id,loc\n");
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in 0..20_000usize {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            csv.push_str(&format!("{},{}\n", 100_000 + i, 1 + (state % 200)));
+        }
+        let raw = csv.into_bytes();
+        let enc = crate::codec::compress(CODEC_CSV_XFORM, &raw).expect("compress");
+        let payload = decode_cxf2_payload(&enc);
+        let kinds_off = 12 + "id,loc".len();
+        assert_eq!(
+            &payload[kinds_off..kinds_off + 2],
+            &[COL_I64_DELTA_TRANSPOSE, COL_DICT_U8],
+            "selected integer column kinds"
+        );
+        let dec =
+            crate::codec::decompress(CODEC_CSV_XFORM, &enc, raw.len() as u32).expect("decompress");
+        assert_eq!(dec, raw, "byte-exact");
     }
 
     fn wrap_v2_raw(payload: &[u8], expected_len: u32) -> Vec<u8> {
