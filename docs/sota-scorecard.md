@@ -1418,3 +1418,33 @@ Closing python to 1.5× needs a faster pure-Rust zstd/lz4 decode path
   on codec `0x25`; the normative spec update (`spec/bit-level/
   51-csv-xform-container.md`, `CXF2` + new column kinds + payload-codec
   byte) is a follow-up PR in `limnifs/spec` (described in the code PR).
+
+## Re-measurement — 2026-12-20 (omnizip-lzma 0.21.135 — optimal-parser knobs, #386)
+
+Bumps the omnizip LZMA chain to 0.21.135, which carries omnizip-rs #863:
+two additive, opt-in `LzmaOptions` knobs for the optimal parser —
+`greedy_match_len` (short-circuit the DP to a greedy decision once the
+longest match/rep at the decision position reaches N bytes; 0 =
+`nice_match`) and `skip_insert_stride` (insert every Nth skipped
+position into the BT4 finder during `mf_skip`; 0/1 = every position).
+Defaults reproduce the 0.21.133 parse byte-for-byte.
+
+Both knobs are wired through `CodecTunables` and the `XzTunables` config
+(`xz_greedy_match_len`, `xz_skip_insert_stride`), and `max-ratio` enables
+`greedy_match_len = 40`, `skip_insert_stride = 2` alongside preset 5,
+`nice_match 64`, `lc 4`, `pb 0`.
+
+4 MiB linux-source slice (single-thread, `xz_compress_with_options`,
+16 MiB dict, lc 4, pb 0, nice_match 64):
+
+| knobs | ratio | delta vs base | wall (interleaved pairs, shared host) |
+|---|---:|---:|---:|
+| base (0, 0) | 13.3608% | — | 46.7 / 34.9 s |
+| greedy 40, stride 2 | 13.5662% | +0.205 pp | 32.5 / 31.6 s |
+
+Round-trip decoded and identical to the base bytes on re-encode. The
+ratio cost is inside the #386 ≤1 pp budget; the ≤3× balanced target
+itself is not reachable with this encoder (upstream's frontier note:
+the optimal parse alone is several times the balanced instruction
+budget even with a free match finder), so the acceptance remains open
+with the upstream #856 answer on record.

@@ -178,11 +178,20 @@ pub fn max_ratio() -> WriteConfig {
             // change output), lc 4 and pb 0 (literal context 4, no
             // position alignment: 16 MiB linux source sample 15.458%
             // -> 15.284%, -1.1% relative).
+            // #386: omnizip-lzma 0.21.135 optimal-parser knobs. The
+            // DP lookahead short-circuits to greedy once a match/rep
+            // reaches 40 bytes (`greedy_match_len`), and skipped
+            // positions insert every 2nd byte into the BT4 finder
+            // (`skip_insert_stride`). On the 4 MiB linux-source slice:
+            // ratio 13.3608% → 13.5662% (+0.205 pp), wall ~1.2× faster
+            // (interleaved pairs, shared host).
             xz: crate::config::XzTunables {
                 preset: 5,
                 nice_match: 64,
                 lc: Some(4),
                 pb: Some(0),
+                greedy_match_len: 40,
+                skip_insert_stride: 2,
             },
         },
         encryption: EncryptionConfig {
@@ -981,6 +990,14 @@ mod tests {
         );
         assert_eq!(mr.codec_tunables.xz.lc, Some(4));
         assert_eq!(mr.codec_tunables.xz.pb, Some(0));
+        assert_eq!(
+            mr.codec_tunables.xz.greedy_match_len, 40,
+            "max-ratio enables the 0.21.135 optimal-parser greedy short-circuit (#386)"
+        );
+        assert_eq!(
+            mr.codec_tunables.xz.skip_insert_stride, 2,
+            "max-ratio thins skip-side BT4 insertions (#386)"
+        );
         // max-ratio-fast closes the zstd-15 ladder rung with a single
         // ZSTD-19 encoder over 8 MiB solid groups (#384) — no per-chunk
         // xz pass (that is max-ratio's 3× slower path).
