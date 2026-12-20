@@ -2157,6 +2157,34 @@ mod tests {
     }
 
     #[test]
+    fn fixed_width_small_delta_integer_column_keeps_delta_stream() {
+        // #383: a fixed-width numeric column with small deltas used to
+        // pick COL_FIXED on raw size (6 bytes/row < 8-byte delta) and
+        // drop the near-zero transposed delta lanes: csv-synthetic's
+        // balanced image grew from ~15 KiB to ~1.4 MiB and decode
+        // slowed. Small deltas keep delta+transpose.
+        let mut csv = String::from("id,label\n");
+        for i in 0..600usize {
+            csv.push_str(&format!(
+                "{},{}\n",
+                150_000 + i,
+                if i % 2 == 0 { "a" } else { "b" }
+            ));
+        }
+        let raw = csv.into_bytes();
+        let enc = crate::codec::compress(CODEC_CSV_XFORM, &raw).expect("compress");
+        let payload = decode_cxf2_payload(&enc);
+        let kinds_off = 12 + "id,label".len();
+        assert_eq!(
+            payload[kinds_off], COL_I64_DELTA_TRANSPOSE,
+            "small-delta fixed-width integer column keeps the delta stream"
+        );
+        let dec =
+            crate::codec::decompress(CODEC_CSV_XFORM, &enc, raw.len() as u32).expect("decompress");
+        assert_eq!(dec, raw);
+    }
+
+    #[test]
     fn non_csv_and_text_only_csv_fail_fast() {
         assert!(crate::codec::compress(CODEC_CSV_XFORM, &[0xFF, 0xFE, 0x00, 0x01]).is_err());
         let no_ints = "a,b\nfoo,bar\n".repeat(20);
