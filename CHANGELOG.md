@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.81] — 2026-12-20
+
+Fifth extract-parity pass: compact CXF2 csv-xform payload and streaming
+num-xform extract (#383).
+
+### Changed
+
+- **csv-xform v2 (`CXF2`, codec `0x25`)** (#420) — compact per-column
+  streams (const; dictionary u8/u16/bit-packed; fixed-width; u8-length
+  strings; canonical datetime with packed day index + seconds-of-day) and
+  a selectable payload codec byte (raw / LZ4 / ZSTD); the reader accepts
+  CXF1 + CXF2. Taxi-csv balanced image 74.68 MB (19.82%) → 61.91 MB
+  (16.42%). Extract instructions: taxi-csv 11.77 → 4.64 B; wall 0.39× →
+  0.87× vs unsquashfs.
+- **num-xform streaming extract** (#420) — `decode_be16_to_file` fuses
+  plane decode, prefix sum, re-interleave and parallel positioned writes;
+  fits-synthetic 1.4× faster than unsquashfs.
+- **Extract driver** (#420) — single-slice streaming seam, parallel
+  directory identity stamps, per-parent-directory LPT file groups.
+- Spec: CXF2 container documented in limnifs/spec (#38).
+- Scorecard: 2026-12-20 fifth-pass re-measurement section.
+
 ## [0.3.80] — 2026-12-20
 
 Fourth extract-parity pass (#383).
