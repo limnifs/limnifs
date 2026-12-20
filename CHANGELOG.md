@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.82] — 2026-12-20
+
+`max-ratio` enables the omnizip-lzma 0.21.135 optimal-parser knobs (#386).
+
+### Changed
+
+- **omnizip-lzma 0.21.135** (#422) — adds `greedy_match_len` (the optimal
+  parser's DP short-circuits to a greedy decision once the longest match/rep
+  reaches N bytes) and `skip_insert_stride` (every Nth skipped position is
+  inserted into the BT4 finder); both are wired through `CodecTunables` and
+  `XzTunables` (`xz_greedy_match_len`, `xz_skip_insert_stride`). `max-ratio`
+  sets `greedy_match_len 40`, `skip_insert_stride 2` alongside preset 5,
+  `nice_match 64`, `lc 4`, `pb 0`. 4 MiB linux-source slice: ratio 13.3608%
+  → 13.5662% (+0.205 pp), wall ~1.2× faster.
+- Scorecard 2026-12-20 omnizip-lzma 0.21.135 section; `docs/configuration.md`
+  max-ratio row.
+
 ## [0.3.81] — 2026-12-20
 
 Fifth extract-parity pass: compact CXF2 csv-xform payload and streaming
