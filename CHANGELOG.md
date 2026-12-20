@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.84] — 2026-12-20
+
+Sixth extract-parity pass: zstd seq/lit hot loop and extract worker/pwrite tuning (#383).
+
+### Changed
+
+- **zstd sequence / literal decoders** (#428) — per-block FSE tables built
+  inline into exact-size entries (`read_fse_table_mapped` with stack
+  scratch), static predefined table slices, inline single-entry RLE
+  tables, a 2-state interleaved FSE weight decoder, a fixed `1 << 11`
+  Huffman lookup table, and a shifted-window 4-symbol decode loop with one
+  miss check per group.
+- **Extract driver** (#428) — small-file trees use up to 8 workers (was
+  4); `LIMNI_TIMING` env-gated phase timing.
+- Local A/B: python extract 1.33 s → 0.81 s minwall (1.64×) in a quiet
+  run, php neutral; 8 bench images extract byte/mode/mtime-exact;
+  extractperf gates all ok.
+
 ## [0.3.83] — 2026-12-20
 
 CSV xform: choose integer column encodings by trial compression (#383).
