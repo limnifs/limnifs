@@ -263,6 +263,31 @@ pub fn decompress_with_capacity(
     Ok(output)
 }
 
+/// Decode a complete zstd stream, appending its plaintext to
+/// `output` (which may already hold an earlier frame's bytes: each
+/// frame's matches stay inside its own appended range). Returns the
+/// number of bytes appended.
+///
+/// # Errors
+///
+/// Returns [`ZstdError`] on any structural problem.
+pub(crate) fn decompress_append(
+    compressed: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<usize, ZstdError> {
+    let before = output.len();
+    let mut remaining = compressed;
+    loop {
+        match next_frame(remaining)? {
+            FrameKind::End => return Ok(output.len() - before),
+            FrameKind::Skipped(rest) => remaining = rest,
+            FrameKind::Frame(body) => {
+                remaining = decode_frame_into(body, output)?;
+            }
+        }
+    }
+}
+
 /// Decode one frame (starting just past the 4-byte magic) straight
 /// into `output`. Returns the remaining input.
 ///

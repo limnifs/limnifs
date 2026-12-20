@@ -587,8 +587,9 @@ impl SlabStore {
     }
 
     /// Streaming decode fast path for a whole-drop slice: codecs with
-    /// a fused decode→write implementation (currently num-xform BE16)
-    /// write directly into `file`; everything else returns `None`.
+    /// a decode→write implementation (num-xform BE16, seekable
+    /// containers) write directly into `file`; everything else
+    /// returns `None`.
     #[must_use]
     pub fn decode_slice_to_file(
         &self,
@@ -603,10 +604,8 @@ impl SlabStore {
         {
             let (bytes, record, (start, end), _slab_id) = self.locate_window(drop_id)?;
             if record.representation.aead != 0
-                || record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
                 || record.solid_window_index != 0
                 || record.dict_id != crate::drop_record::NO_DICT
-                || record.representation.codec != crate::codec::CODEC_NUM_XFORM
             {
                 return None;
             }
@@ -614,6 +613,17 @@ impl SlabStore {
                 return None;
             }
             let raw = &bytes[start..end];
+            if record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0 {
+                return Some(crate::seekable::decode_seekable_to_file(
+                    record.representation.codec,
+                    raw,
+                    record.plaintext_len,
+                    file,
+                ));
+            }
+            if record.representation.codec != crate::codec::CODEC_NUM_XFORM {
+                return None;
+            }
             Some(crate::codec::transform_num::decode_be16_to_file(
                 raw,
                 record.plaintext_len,

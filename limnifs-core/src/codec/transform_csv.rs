@@ -244,10 +244,7 @@ impl Codec for CsvXformCodec {
                             reason: "csv-xform: column byte size overflow".into(),
                         })?;
                     let raw = read_slice(payload, &mut pos, lane_bytes)?;
-                    let vals = decode_int_column(raw, row_count)?;
-                    for (rl, &v) in row_lens.iter_mut().zip(&vals) {
-                        *rl += i64_len(v) as u64;
-                    }
+                    let vals = decode_int_column(raw, row_count, &mut row_lens)?;
                     cols.push(DecodedCol::Ints(vals));
                 }
                 COL_STRING => {
@@ -447,14 +444,35 @@ impl Codec for CsvXformCodec {
                         .map(|&m| (m & 0xFFFF_FFFF) as u32)
                         .max()
                         .unwrap_or(0);
+                    // Entry starts are monotonically increasing, so the
+                    // last entry's start is the largest offset a fixed
+                    // width `W` read can reach from.
+                    let last_start = metas.last().map_or(0, |&m| (m >> 32) as usize);
+                    let room_for = |w: usize| {
+                        last_start
+                            .checked_add(w)
+                            .is_some_and(|end| end <= payload.len())
+                    };
                     let col = if max_cell <= 4 {
-                        DecodedCol::Dict4 { row_off }
+                        DecodedCol::Dict4 {
+                            row_off,
+                            room: room_for(4),
+                        }
                     } else if max_cell <= 8 {
-                        DecodedCol::Dict8 { row_off }
+                        DecodedCol::Dict8 {
+                            row_off,
+                            room: room_for(8),
+                        }
                     } else if max_cell <= 16 {
-                        DecodedCol::Dict16 { row_off }
+                        DecodedCol::Dict16 {
+                            row_off,
+                            room: room_for(16),
+                        }
                     } else if max_cell <= 32 {
-                        DecodedCol::Dict32 { row_off }
+                        DecodedCol::Dict32 {
+                            row_off,
+                            room: room_for(32),
+                        }
                     } else {
                         DecodedCol::Dict { row_off }
                     };
@@ -689,54 +707,101 @@ fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], 
 /// Prefix-sum one `COL_I64_DELTA_TRANSPOSE` column: 8 byte lanes of
 /// wrapping deltas, lane-major in the payload. Gathers the 8 delta
 /// bytes of 8 rows at a time from 8 lane u64 words (64 shifts per 8
-/// rows instead of a byte-at-a-time transpose into a scratch matrix).
-fn decode_int_column(raw: &[u8], rows: usize) -> Result<Vec<i64>, CoreError> {
+/// rows instead of a byte-at-a-time transpose into a scratch matrix)
+/// and folds each value's rendered decimal length into `row_lens` in
+/// the same pass.
+fn decode_int_column(raw: &[u8], rows: usize, row_lens: &mut [u64]) -> Result<Vec<i64>, CoreError> {
     if raw.len() != rows * 8 {
         return Err(CoreError::Corrupt {
             reason: "csv-xform: truncated lane".into(),
         });
     }
-    let mut vals = Vec::with_capacity(rows);
+    debug_assert_eq!(row_lens.len(), rows);
+    let mut vals: Vec<i64> = Vec::with_capacity(rows);
     let mut acc: i64 = 0;
-    let lane_bytes = |lane: usize, r: usize| -> u8 { raw[lane * rows + r] };
-    let mut r = 0usize;
-    while r + 8 <= rows {
-        let mut w = [0u64; 8];
-        for (lane, word) in w.iter_mut().enumerate() {
-            let off = lane * rows + r;
-            *word = u64::from_le_bytes(raw[off..off + 8].try_into().expect("8 bytes"));
+    // SAFETY: `raw` holds exactly `rows * 8` bytes (checked above), so
+    // every lane access at `lane * rows + r` for `r + 8 <= rows` (or
+    // `r < rows` in the tail) is in bounds; `vals` has capacity
+    // `rows` and `row_lens` has length `rows`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let base = raw.as_ptr();
+        let out = vals.as_mut_ptr();
+        let rl_ptr = row_lens.as_mut_ptr();
+        let mut r = 0usize;
+        while r + 8 <= rows {
+            let mut w = [0u64; 8];
+            let mut lane = 0usize;
+            while lane < 8 {
+                w[lane] = u64::from_le(std::ptr::read_unaligned(
+                    base.add(lane * rows + r).cast::<u64>(),
+                ));
+                lane += 1;
+            }
+            // 8x8 byte transpose (three mask/shift stages): after the
+            // swaps `w[k]` byte `lane` is the lane-`lane` byte of row
+            // `r + k`, i.e. the full delta word for row `r + k`.
+            const M1: u64 = 0x00ff_00ff_00ff_00ff;
+            const M2: u64 = 0x0000_ffff_0000_ffff;
+            const M3: u64 = 0x0000_0000_ffff_ffff;
+            let t = ((w[0] >> 8) ^ w[1]) & M1;
+            w[1] ^= t;
+            w[0] ^= t << 8;
+            let t = ((w[2] >> 8) ^ w[3]) & M1;
+            w[3] ^= t;
+            w[2] ^= t << 8;
+            let t = ((w[4] >> 8) ^ w[5]) & M1;
+            w[5] ^= t;
+            w[4] ^= t << 8;
+            let t = ((w[6] >> 8) ^ w[7]) & M1;
+            w[7] ^= t;
+            w[6] ^= t << 8;
+            let t = ((w[0] >> 16) ^ w[2]) & M2;
+            w[2] ^= t;
+            w[0] ^= t << 16;
+            let t = ((w[1] >> 16) ^ w[3]) & M2;
+            w[3] ^= t;
+            w[1] ^= t << 16;
+            let t = ((w[4] >> 16) ^ w[6]) & M2;
+            w[6] ^= t;
+            w[4] ^= t << 16;
+            let t = ((w[5] >> 16) ^ w[7]) & M2;
+            w[7] ^= t;
+            w[5] ^= t << 16;
+            let t = ((w[0] >> 32) ^ w[4]) & M3;
+            w[4] ^= t;
+            w[0] ^= t << 32;
+            let t = ((w[1] >> 32) ^ w[5]) & M3;
+            w[5] ^= t;
+            w[1] ^= t << 32;
+            let t = ((w[2] >> 32) ^ w[6]) & M3;
+            w[6] ^= t;
+            w[2] ^= t << 32;
+            let t = ((w[3] >> 32) ^ w[7]) & M3;
+            w[7] ^= t;
+            w[3] ^= t << 32;
+            let mut k = 0usize;
+            while k < 8 {
+                acc = acc.wrapping_add(w[k] as i64);
+                *out.add(r + k) = acc;
+                *rl_ptr.add(r + k) += i64_len(acc) as u64;
+                k += 1;
+            }
+            r += 8;
         }
-        for k in 0..8 {
-            let shift = k * 8;
-            let delta = u64::from_le_bytes([
-                (w[0] >> shift) as u8,
-                (w[1] >> shift) as u8,
-                (w[2] >> shift) as u8,
-                (w[3] >> shift) as u8,
-                (w[4] >> shift) as u8,
-                (w[5] >> shift) as u8,
-                (w[6] >> shift) as u8,
-                (w[7] >> shift) as u8,
-            ]);
+        while r < rows {
+            let mut delta = 0u64;
+            let mut lane = 0usize;
+            while lane < 8 {
+                delta |= u64::from(*base.add(lane * rows + r)) << (lane * 8);
+                lane += 1;
+            }
             acc = acc.wrapping_add(delta as i64);
-            vals.push(acc);
+            *out.add(r) = acc;
+            *rl_ptr.add(r) += i64_len(acc) as u64;
+            r += 1;
         }
-        r += 8;
-    }
-    while r < rows {
-        let delta = u64::from_le_bytes([
-            lane_bytes(0, r),
-            lane_bytes(1, r),
-            lane_bytes(2, r),
-            lane_bytes(3, r),
-            lane_bytes(4, r),
-            lane_bytes(5, r),
-            lane_bytes(6, r),
-            lane_bytes(7, r),
-        ]);
-        acc = acc.wrapping_add(delta as i64);
-        vals.push(acc);
-        r += 1;
+        vals.set_len(rows);
     }
     Ok(vals)
 }
@@ -782,29 +847,19 @@ fn fill_range(
         let dlen = if ci == last_ci { 0 } else { 1 };
         match col {
             DecodedCol::Ints(vals) => {
-                for (i, pos_slot) in positions.iter_mut().enumerate() {
-                    let v = vals[r0 + i];
-                    let p = *pos_slot;
-                    let written = write_i64_into(&mut chunk[p..], v);
-                    if dlen == 1 {
-                        chunk[p + written] = delim;
-                    }
-                    *pos_slot = p + written + dlen;
+                let rows = &vals[r0..r1];
+                if dlen == 1 {
+                    fill_ints::<1>(chunk, rows, &mut positions, delim);
+                } else {
+                    fill_ints::<0>(chunk, rows, &mut positions, delim);
                 }
             }
             DecodedCol::Strings { range_starts } => {
-                let mut cur = range_starts[range_idx] as usize;
-                for pos_slot in &mut positions {
-                    let len = u32::from_le_bytes(payload[cur..cur + 4].try_into().expect("4 bytes"))
-                        as usize;
-                    let s = cur + 4;
-                    let p = *pos_slot;
-                    copy_cell(&mut chunk[p..p + len], &payload[s..s + len]);
-                    if dlen == 1 {
-                        chunk[p + len] = delim;
-                    }
-                    *pos_slot = p + len + dlen;
-                    cur = s + len;
+                let cur = range_starts[range_idx] as usize;
+                if dlen == 1 {
+                    fill_strings::<1>(chunk, payload, &mut positions, cur, delim);
+                } else {
+                    fill_strings::<0>(chunk, payload, &mut positions, cur, delim);
                 }
             }
             DecodedCol::Const { start, len } => {
@@ -832,46 +887,110 @@ fn fill_range(
                     *pos_slot = p + width + dlen;
                 }
             }
-            DecodedCol::Dict4 { row_off } => fill_dict::<4>(
-                chunk,
-                payload,
-                &arena[row_off + r0..row_off + r1],
-                &mut positions,
-                ends,
-                base,
-                delim,
-                dlen,
-            ),
-            DecodedCol::Dict8 { row_off } => fill_dict::<8>(
-                chunk,
-                payload,
-                &arena[row_off + r0..row_off + r1],
-                &mut positions,
-                ends,
-                base,
-                delim,
-                dlen,
-            ),
-            DecodedCol::Dict16 { row_off } => fill_dict::<16>(
-                chunk,
-                payload,
-                &arena[row_off + r0..row_off + r1],
-                &mut positions,
-                ends,
-                base,
-                delim,
-                dlen,
-            ),
-            DecodedCol::Dict32 { row_off } => fill_dict::<32>(
-                chunk,
-                payload,
-                &arena[row_off + r0..row_off + r1],
-                &mut positions,
-                ends,
-                base,
-                delim,
-                dlen,
-            ),
+            DecodedCol::Dict4 { row_off, room } => {
+                let rows = &arena[row_off + r0..row_off + r1];
+                if dlen == 1 {
+                    fill_dict::<4, 1>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                } else {
+                    fill_dict::<4, 0>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                }
+            }
+            DecodedCol::Dict8 { row_off, room } => {
+                let rows = &arena[row_off + r0..row_off + r1];
+                if dlen == 1 {
+                    fill_dict::<8, 1>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                } else {
+                    fill_dict::<8, 0>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                }
+            }
+            DecodedCol::Dict16 { row_off, room } => {
+                let rows = &arena[row_off + r0..row_off + r1];
+                if dlen == 1 {
+                    fill_dict::<16, 1>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                } else {
+                    fill_dict::<16, 0>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                }
+            }
+            DecodedCol::Dict32 { row_off, room } => {
+                let rows = &arena[row_off + r0..row_off + r1];
+                if dlen == 1 {
+                    fill_dict::<32, 1>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                } else {
+                    fill_dict::<32, 0>(
+                        chunk,
+                        payload,
+                        rows,
+                        &mut positions,
+                        ends,
+                        base,
+                        delim,
+                        *room,
+                    );
+                }
+            }
             DecodedCol::Dict { row_off } => {
                 for ((&meta, pos_slot), &end_abs) in arena[row_off + r0..row_off + r1]
                     .iter()
@@ -915,45 +1034,30 @@ fn fill_range(
                 packed_start,
                 bits,
             } => {
-                let bits_u = usize::from(*bits);
-                let days_start = *days_start as usize;
-                let packed_start = *packed_start as usize;
-                let mask = (1u64 << bits_u) - 1;
-                for (i, pos_slot) in positions.iter_mut().enumerate() {
-                    let r = r0 + i;
-                    let bitpos = r * bits_u;
-                    let off = packed_start + (bitpos >> 3);
-                    let shift = (bitpos & 7) as u32;
-                    let word =
-                        u64::from_le_bytes(payload[off..off + 8].try_into().expect("8 bytes"));
-                    let val = (word >> shift) & mask;
-                    let sod = (val & 0x1FFFF) as usize;
-                    let day = usize::try_from(val >> 17).unwrap_or(usize::MAX);
-                    if day >= *n_days || sod >= 86_400 {
-                        return Err(CoreError::Corrupt {
-                            reason: "csv-xform: invalid datetime value".into(),
-                        });
-                    }
-                    let p = *pos_slot;
-                    let ds = days_start + day * 10;
-                    chunk[p..p + 10].copy_from_slice(&payload[ds..ds + 10]);
-                    chunk[p + 10] = b' ';
-                    let h = sod / 3600;
-                    let m = (sod % 3600) / 60;
-                    let s = sod % 60;
-                    let o = p + 11;
-                    chunk[o] = DEC_DIGITS[2 * h];
-                    chunk[o + 1] = DEC_DIGITS[2 * h + 1];
-                    chunk[o + 2] = b':';
-                    chunk[o + 3] = DEC_DIGITS[2 * m];
-                    chunk[o + 4] = DEC_DIGITS[2 * m + 1];
-                    chunk[o + 5] = b':';
-                    chunk[o + 6] = DEC_DIGITS[2 * s];
-                    chunk[o + 7] = DEC_DIGITS[2 * s + 1];
-                    if dlen == 1 {
-                        chunk[p + 19] = delim;
-                    }
-                    *pos_slot = p + 19 + dlen;
+                if dlen == 1 {
+                    fill_datetime::<1>(
+                        chunk,
+                        payload,
+                        &mut positions,
+                        *days_start as usize,
+                        *n_days,
+                        *packed_start as usize,
+                        usize::from(*bits),
+                        r0,
+                        delim,
+                    )?;
+                } else {
+                    fill_datetime::<0>(
+                        chunk,
+                        payload,
+                        &mut positions,
+                        *days_start as usize,
+                        *n_days,
+                        *packed_start as usize,
+                        usize::from(*bits),
+                        r0,
+                        delim,
+                    )?;
                 }
             }
         }
@@ -964,9 +1068,12 @@ fn fill_range(
 /// Write dictionary cells of a column whose entries are at most `W`
 /// bytes with a fixed `W`-byte move when the overhang stays inside
 /// the current row (later columns overwrite it); fall back to an
-/// exact copy near the row end or the payload tail.
-#[inline]
-fn fill_dict<const W: usize>(
+/// exact copy near the row end. `D` is the trailing delimiter width
+/// (0 for the last column, 1 otherwise) so the delimiter branch is
+/// resolved at compile time.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_dict<const W: usize, const D: usize>(
     chunk: &mut [u8],
     payload: &[u8],
     rows: &[u64],
@@ -974,8 +1081,45 @@ fn fill_dict<const W: usize>(
     ends: &[u32],
     base: usize,
     delim: u8,
-    dlen: usize,
+    room: bool,
 ) {
+    if room {
+        // Fast path: `room` was computed at parse time from the
+        // monotonically increasing dictionary entry starts, so every
+        // `s + W` fixed-width read is in bounds. `p + W <= end <=
+        // chunk.len()` guards the write; the exact-copy fallback
+        // reads/writes `len <= W` bytes within the validated
+        // dictionary entry and row range (positions advance by the
+        // same lengths the row layout was summed from).
+        #[allow(unsafe_code)]
+        unsafe {
+            let n = rows.len();
+            let meta_ptr = rows.as_ptr();
+            let pos_ptr = positions.as_mut_ptr();
+            let end_ptr = ends.as_ptr();
+            let chunk_ptr = chunk.as_mut_ptr();
+            let payload_ptr = payload.as_ptr();
+            let mut i = 0usize;
+            while i < n {
+                let meta = *meta_ptr.add(i);
+                let s = (meta >> 32) as usize;
+                let len = (meta & 0xFFFF_FFFF) as usize;
+                let p = *pos_ptr.add(i);
+                let end = (*end_ptr.add(i) as usize) - base;
+                if p + W <= end {
+                    std::ptr::copy_nonoverlapping(payload_ptr.add(s), chunk_ptr.add(p), W);
+                } else {
+                    copy_cell_raw(chunk_ptr.add(p), payload_ptr.add(s), len);
+                }
+                if D == 1 {
+                    *chunk_ptr.add(p + len) = delim;
+                }
+                *pos_ptr.add(i) = p + len + D;
+                i += 1;
+            }
+        }
+        return;
+    }
     for ((&meta, pos_slot), &end_abs) in rows.iter().zip(positions.iter_mut()).zip(ends.iter()) {
         let s = (meta >> 32) as usize;
         let len = (meta & 0xFFFF_FFFF) as usize;
@@ -986,10 +1130,176 @@ fn fill_dict<const W: usize>(
         } else {
             copy_cell(&mut chunk[p..p + len], &payload[s..s + len]);
         }
-        if dlen == 1 {
+        if D == 1 {
             chunk[p + len] = delim;
         }
-        *pos_slot = p + len + dlen;
+        *pos_slot = p + len + D;
+    }
+}
+
+/// Fill one length-prefixed string column over a row range. `D` is
+/// the trailing delimiter width (0 for the last column, 1 otherwise).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_strings<const D: usize>(
+    chunk: &mut [u8],
+    payload: &[u8],
+    positions: &mut [usize],
+    mut cur: usize,
+    delim: u8,
+) {
+    let n = positions.len();
+    // SAFETY: the parse pass validated every 4-byte length prefix and
+    // cell byte range in the payload (read_slice), so `cur` and
+    // `cur + 4 .. cur + 4 + len` stay inside `payload`; positions
+    // advance by the same lengths the row layout was summed from, so
+    // `p + len + D` stays inside the row and `chunk`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let payload_ptr = payload.as_ptr();
+        let chunk_ptr = chunk.as_mut_ptr();
+        let pos_ptr = positions.as_mut_ptr();
+        let mut i = 0usize;
+        while i < n {
+            let len =
+                u32::from_le(std::ptr::read_unaligned(payload_ptr.add(cur).cast::<u32>())) as usize;
+            let s = cur + 4;
+            let p = *pos_ptr.add(i);
+            copy_cell_raw(chunk_ptr.add(p), payload_ptr.add(s), len);
+            if D == 1 {
+                *chunk_ptr.add(p + len) = delim;
+            }
+            *pos_ptr.add(i) = p + len + D;
+            cur = s + len;
+            i += 1;
+        }
+    }
+}
+
+/// `"HH:MM"` (5 LE bytes) for each minute of the day, padded to 2048
+/// entries so the masked lookup needs no bounds check.
+const fn build_time_hm() -> [u64; 2048] {
+    let mut t = [0u64; 2048];
+    let mut m = 0usize;
+    while m < 1440 {
+        let h = (m / 60) as u8;
+        let mm = (m % 60) as u8;
+        t[m] = (b'0' + h / 10) as u64
+            | (((b'0' + h % 10) as u64) << 8)
+            | ((b':' as u64) << 16)
+            | (((b'0' + mm / 10) as u64) << 24)
+            | (((b'0' + mm % 10) as u64) << 32);
+        m += 1;
+    }
+    t
+}
+const TIME_HM: [u64; 2048] = build_time_hm();
+
+/// `":SS"` (3 LE bytes at offset 0) for each second of the minute,
+/// padded to 64 entries for a bounds-check-free masked lookup.
+const fn build_time_ss() -> [u64; 64] {
+    let mut t = [0u64; 64];
+    let mut s = 0usize;
+    while s < 60 {
+        t[s] = (b':' as u64)
+            | (((b'0' + (s / 10) as u8) as u64) << 8)
+            | (((b'0' + (s % 10) as u8) as u64) << 16);
+        s += 1;
+    }
+    t
+}
+const TIME_SS: [u64; 64] = build_time_ss();
+
+/// Fill one `YYYY-MM-DD HH:MM:SS` column over a row range. `D` is the
+/// trailing delimiter width (0 for the last column, 1 otherwise).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_datetime<const D: usize>(
+    chunk: &mut [u8],
+    payload: &[u8],
+    positions: &mut [usize],
+    days_start: usize,
+    n_days: usize,
+    packed_start: usize,
+    bits: usize,
+    r0: usize,
+    delim: u8,
+) -> Result<(), CoreError> {
+    let mask = (1u64 << bits) - 1;
+    let days = &payload[days_start..days_start + n_days * 10];
+    // Sliding 64-bit window over the LSB-first packed values: each
+    // value is <= 20 bits and a fresh window starts at < 8 bits, so
+    // one unaligned load covers every extraction; the window moves
+    // only when the next value would cross its end. The parse step
+    // validated `packed_len + 8` bytes, so the 8-byte loads stay in
+    // bounds (the last value starts below `packed_len`).
+    let start_bit = r0 * bits;
+    let mut byte = packed_start + (start_bit >> 3);
+    let mut shift = (start_bit & 7) as u32;
+    let mut word = u64::from_le_bytes(payload[byte..byte + 8].try_into().expect("8 bytes"));
+    let bits_u = bits as u32;
+    for pos_slot in positions.iter_mut() {
+        if shift as usize + bits > 64 {
+            byte += (shift >> 3) as usize;
+            shift &= 7;
+            word = u64::from_le_bytes(payload[byte..byte + 8].try_into().expect("8 bytes"));
+        }
+        let val = (word >> shift) & mask;
+        shift += bits_u;
+        let sod = (val & 0x1FFFF) as usize;
+        let day = (val >> 17) as usize;
+        if day >= n_days || sod >= 86_400 {
+            return Err(CoreError::Corrupt {
+                reason: "csv-xform: invalid datetime value".into(),
+            });
+        }
+        let p = *pos_slot;
+        let cell = &mut chunk[p..p + 19 + D];
+        let ds = day * 10;
+        cell[..10].copy_from_slice(&days[ds..ds + 10]);
+        cell[10] = b' ';
+        let m = sod / 60;
+        let s = sod - m * 60;
+        let digits = TIME_HM[m & 2047] | (TIME_SS[s & 63] << 40);
+        cell[11..19].copy_from_slice(&digits.to_le_bytes());
+        if D == 1 {
+            cell[19] = delim;
+        }
+        *pos_slot = p + 19 + D;
+    }
+    Ok(())
+}
+
+/// Fixed-size-move cell copy over raw pointers (mirror of
+/// [`copy_cell`] for the hot `fill_dict` fast path).
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of `n` bytes, `src` for reads of
+/// `n` bytes, and the two ranges must not overlap.
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn copy_cell_raw(dst: *mut u8, src: *const u8, n: usize) {
+    if n < 8 {
+        if n >= 4 {
+            std::ptr::copy_nonoverlapping(src, dst, 4);
+            std::ptr::copy_nonoverlapping(src.add(n - 4), dst.add(n - 4), 4);
+        } else if n >= 2 {
+            std::ptr::copy_nonoverlapping(src, dst, 2);
+            std::ptr::copy_nonoverlapping(src.add(n - 2), dst.add(n - 2), 2);
+        } else if n == 1 {
+            *dst = *src;
+        }
+    } else if n <= 32 {
+        if n >= 16 {
+            std::ptr::copy_nonoverlapping(src, dst, 16);
+            std::ptr::copy_nonoverlapping(src.add(n - 16), dst.add(n - 16), 16);
+        } else {
+            std::ptr::copy_nonoverlapping(src, dst, 8);
+            std::ptr::copy_nonoverlapping(src.add(n - 8), dst.add(n - 8), 8);
+        }
+    } else {
+        std::ptr::copy_nonoverlapping(src, dst, n);
     }
 }
 
@@ -1060,64 +1370,110 @@ fn collect_dict_rows(
 ) -> Result<usize, CoreError> {
     let row_count = row_lens.len();
     let row_off = arena.len();
+    if arena.capacity() - row_off < row_count {
+        arena.reserve(row_count);
+    }
     let n = metas.len();
+    let metas_ptr = metas.as_ptr();
+    // The caller reserves `row_count * dict_cols` arena slots; the
+    // raw writes below fill the column's slice and the length is only
+    // advanced on success (a mid-column error leaves the Vec exactly
+    // as it was).
+    #[allow(unsafe_code)]
+    let out_ptr = unsafe { arena.as_mut_ptr().add(row_off) };
     match kind {
         DictIndexKind::U8 => {
             let bytes = &payload[index_start..index_start + row_count];
-            for (&b, rl) in bytes.iter().zip(row_lens.iter_mut()) {
-                let idx = usize::from(b);
-                if idx >= n {
-                    return Err(CoreError::Corrupt {
-                        reason: "csv-xform: dictionary index out of range".into(),
-                    });
+            #[allow(unsafe_code)]
+            unsafe {
+                let rl_ptr = row_lens.as_mut_ptr();
+                let mut i = 0usize;
+                while i < row_count {
+                    let idx = usize::from(*bytes.get_unchecked(i));
+                    if idx >= n {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: dictionary index out of range".into(),
+                        });
+                    }
+                    let meta = *metas_ptr.add(idx);
+                    *rl_ptr.add(i) += meta & 0xFFFF_FFFF;
+                    *out_ptr.add(i) = meta;
+                    i += 1;
                 }
-                let meta = metas[idx];
-                *rl += meta & 0xFFFF_FFFF;
-                arena.push(meta);
             }
         }
         DictIndexKind::U16 => {
             let bytes = &payload[index_start..index_start + row_count * 2];
-            for (ch, rl) in bytes.chunks_exact(2).zip(row_lens.iter_mut()) {
-                let idx = usize::from(u16::from_le_bytes([ch[0], ch[1]]));
-                if idx >= n {
-                    return Err(CoreError::Corrupt {
-                        reason: "csv-xform: dictionary index out of range".into(),
-                    });
+            #[allow(unsafe_code)]
+            unsafe {
+                let rl_ptr = row_lens.as_mut_ptr();
+                let mut i = 0usize;
+                while i < row_count {
+                    let idx = usize::from(u16::from_le_bytes([
+                        *bytes.get_unchecked(i * 2),
+                        *bytes.get_unchecked(i * 2 + 1),
+                    ]));
+                    if idx >= n {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: dictionary index out of range".into(),
+                        });
+                    }
+                    let meta = *metas_ptr.add(idx);
+                    *rl_ptr.add(i) += meta & 0xFFFF_FFFF;
+                    *out_ptr.add(i) = meta;
+                    i += 1;
                 }
-                let meta = metas[idx];
-                *rl += meta & 0xFFFF_FFFF;
-                arena.push(meta);
             }
         }
         DictIndexKind::Packed { bits } => {
             let bits_u = u32::from(bits);
             let mask = (1u64 << bits) - 1;
-            let mut byte_pos = index_start;
-            let mut buf = 0u64;
-            let mut nbits = 0u32;
-            for rl in row_lens.iter_mut() {
-                if nbits < bits_u {
-                    let word = u32::from_le_bytes(
-                        payload[byte_pos..byte_pos + 4].try_into().expect("4 bytes"),
-                    );
-                    buf |= u64::from(word) << nbits;
-                    byte_pos += 4;
-                    nbits += 32;
+            let packed_len = row_count
+                .checked_mul(usize::from(bits))
+                .ok_or_else(|| CoreError::Corrupt {
+                    reason: "csv-xform: column byte size overflow".into(),
+                })?
+                .div_ceil(8);
+            // The parse step validated `packed_len + 8` bytes starting
+            // at `index_start`; the 4-byte reloads stay inside the
+            // first `packed_len + 4` of that window.
+            let bytes = &payload[index_start..index_start + packed_len + 8];
+            #[allow(unsafe_code)]
+            unsafe {
+                let base = bytes.as_ptr();
+                let rl_ptr = row_lens.as_mut_ptr();
+                let mut byte_pos = 0usize;
+                let mut buf = 0u64;
+                let mut nbits = 0u32;
+                let mut i = 0usize;
+                while i < row_count {
+                    if nbits < bits_u {
+                        let word = u32::from_le(std::ptr::read_unaligned(
+                            base.add(byte_pos).cast::<u32>(),
+                        ));
+                        buf |= u64::from(word) << nbits;
+                        byte_pos += 4;
+                        nbits += 32;
+                    }
+                    let idx = (buf & mask) as usize;
+                    buf >>= bits_u;
+                    nbits -= bits_u;
+                    if idx >= n {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: dictionary index out of range".into(),
+                        });
+                    }
+                    let meta = *metas_ptr.add(idx);
+                    *rl_ptr.add(i) += meta & 0xFFFF_FFFF;
+                    *out_ptr.add(i) = meta;
+                    i += 1;
                 }
-                let idx = (buf & mask) as usize;
-                buf >>= bits_u;
-                nbits -= bits_u;
-                if idx >= n {
-                    return Err(CoreError::Corrupt {
-                        reason: "csv-xform: dictionary index out of range".into(),
-                    });
-                }
-                let meta = metas[idx];
-                *rl += meta & 0xFFFF_FFFF;
-                arena.push(meta);
             }
         }
+    }
+    #[allow(unsafe_code)]
+    unsafe {
+        arena.set_len(row_off + row_count);
     }
     Ok(row_off)
 }
@@ -1153,13 +1509,15 @@ enum DecodedCol {
     /// metadata in the shared `arena` at `row_off` (long cells).
     Dict { row_off: usize },
     /// Dictionary-coded cells whose entries are at most 4 bytes.
-    Dict4 { row_off: usize },
+    /// `room` = the last dictionary entry starts at least 4 bytes
+    /// before the payload end (fixed-width reads cannot overrun).
+    Dict4 { row_off: usize, room: bool },
     /// Dictionary-coded cells whose entries are at most 8 bytes.
-    Dict8 { row_off: usize },
+    Dict8 { row_off: usize, room: bool },
     /// Dictionary-coded cells whose entries are at most 16 bytes.
-    Dict16 { row_off: usize },
+    Dict16 { row_off: usize, room: bool },
     /// Dictionary-coded cells whose entries are at most 32 bytes.
-    Dict32 { row_off: usize },
+    Dict32 { row_off: usize, room: bool },
     /// u8-length strings: `row_count` length bytes at `lens_start`,
     /// then the cell bytes starting at each range's `range_starts`.
     Len8 {
@@ -1177,127 +1535,257 @@ enum DecodedCol {
     },
 }
 
+/// Powers of ten (10^0 .. 10^19), padded to 32 entries so the masked
+/// lookup in [`i64_len`] carries no bounds check.
+const POW10: [u64; 32] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// `BIT_DIGITS[b]` = decimal digits in `(1 << b) - 1`; a magnitude of
+/// bit length `b` therefore has `BIT_DIGITS[b]` or one fewer digits.
+/// Index 0 is the zero magnitude (`k = 2`, threshold 10, so 0 < 10
+/// yields one digit). Padded to 128 entries for a masked lookup.
+const fn build_bit_digits() -> [u8; 128] {
+    let mut t = [0u8; 128];
+    t[0] = 2;
+    let mut b = 1usize;
+    while b <= 64 {
+        let mut x = (1u128 << b) - 1;
+        let mut d = 0u8;
+        while x > 0 {
+            x /= 10;
+            d += 1;
+        }
+        t[b] = d;
+        b += 1;
+    }
+    t
+}
+const BIT_DIGITS: [u8; 128] = build_bit_digits();
+
 /// Decimal digit count of `i64::to_string(v)`.
 fn i64_len(v: i64) -> usize {
     let mag = v.unsigned_abs();
-    // Magnitude ladder: the common small magnitudes resolve in a couple
-    // of compares, unlike the full `ilog10` multiply chain.
-    let digits = if mag < 10 {
-        1
-    } else if mag < 100 {
-        2
-    } else if mag < 1_000 {
-        3
-    } else if mag < 10_000 {
-        4
-    } else if mag < 100_000 {
-        5
-    } else if mag < 1_000_000 {
-        6
-    } else if mag < 10_000_000 {
-        7
-    } else if mag < 100_000_000 {
-        8
-    } else if mag < 1_000_000_000 {
-        9
-    } else if mag < 10_000_000_000 {
-        10
-    } else if mag < 100_000_000_000 {
-        11
-    } else if mag < 1_000_000_000_000 {
-        12
-    } else if mag < 10_000_000_000_000 {
-        13
-    } else if mag < 100_000_000_000_000 {
-        14
-    } else if mag < 1_000_000_000_000_000 {
-        15
-    } else if mag < 10_000_000_000_000_000 {
-        16
-    } else if mag < 100_000_000_000_000_000 {
-        17
-    } else if mag < 1_000_000_000_000_000_000 {
-        18
-    } else {
-        19
-    };
+    let bits = (64 - mag.leading_zeros()) as usize;
+    let k = usize::from(BIT_DIGITS[bits & 127]);
+    let digits = k - usize::from(mag < POW10[(k - 1) & 31]);
     digits + usize::from(v < 0)
 }
 
 const DEC_DIGITS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
-/// Write the canonical decimal rendering of `v` (identical to
-/// `i64::to_string(v)`) into the start of `dst`; returns the number of
-/// bytes written. Digits are emitted into a stack buffer from the end
-/// so the length falls out of the loop without a separate digit-count
-/// pass, then copied out.
-fn write_i64_into(dst: &mut [u8], v: i64) -> usize {
-    let mut n = v.unsigned_abs();
-    // Common small magnitudes write directly into `dst` (no stack
-    // buffer round trip, no copy call): most CSV integer columns are
-    // tiny ids / counts.
-    if n < 100 {
-        let mut p = 0usize;
-        if v < 0 {
-            dst[0] = b'-';
-            p = 1;
+/// Fill one `COL_I64_DELTA_TRANSPOSE` column over a row range,
+/// rendering each value's canonical decimal text. `D` is the trailing
+/// delimiter width (0 for the last column, 1 otherwise).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_ints<const D: usize>(chunk: &mut [u8], vals: &[i64], positions: &mut [usize], delim: u8) {
+    let n = vals.len();
+    debug_assert_eq!(positions.len(), n);
+    // SAFETY: the row layout was summed from `i64_len(v)` for every
+    // value, so `p + written + D` never passes the row end (and the
+    // end never passes `chunk.len()`); `positions` and `vals` have
+    // length `n`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let chunk_ptr = chunk.as_mut_ptr();
+        let pos_ptr = positions.as_mut_ptr();
+        let mut i = 0usize;
+        while i < n {
+            let v = *vals.get_unchecked(i);
+            let p = *pos_ptr.add(i);
+            let written = write_i64_raw(chunk_ptr.add(p), v);
+            if D == 1 {
+                *chunk_ptr.add(p + written) = delim;
+            }
+            *pos_ptr.add(i) = p + written + D;
+            i += 1;
         }
-        if n < 10 {
-            dst[p] = b'0' + n as u8;
-            return p + 1;
-        }
-        let d = n as usize;
-        dst[p] = DEC_DIGITS[2 * d];
-        dst[p + 1] = DEC_DIGITS[2 * d + 1];
-        return p + 2;
     }
-    // 3–4 digit magnitudes (location ids, counts) without the stack
-    // buffer round trip: two-digit table lookups only.
+}
+
+/// Write the canonical decimal rendering of `v` at `dst` (exactly
+/// the bytes of `i64::to_string(v)`); returns the byte count.
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of `i64_len(v)` bytes.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn write_i64_raw(dst: *mut u8, v: i64) -> usize {
+    if v < 0 {
+        *dst = b'-';
+        write_u64_raw(dst.add(1), v.unsigned_abs()) + 1
+    } else {
+        write_u64_raw(dst, v as u64)
+    }
+}
+
+/// Write 1..=4 digits of `hi` (no leading zeros) at `dst`; returns
+/// the digit count.
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of 4 bytes.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn write_u64_prefix4(dst: *mut u8, hi: usize) -> usize {
+    if hi < 10 {
+        *dst = b'0' + hi as u8;
+        return 1;
+    }
+    if hi < 100 {
+        let d = hi * 2;
+        *dst = *DEC_DIGITS.get_unchecked(d);
+        *dst.add(1) = *DEC_DIGITS.get_unchecked(d + 1);
+        return 2;
+    }
+    if hi < 1000 {
+        let l = (hi % 100) * 2;
+        *dst = b'0' + (hi / 100) as u8;
+        *dst.add(1) = *DEC_DIGITS.get_unchecked(l);
+        *dst.add(2) = *DEC_DIGITS.get_unchecked(l + 1);
+        return 3;
+    }
+    let h = (hi / 100) * 2;
+    let l = (hi % 100) * 2;
+    *dst = *DEC_DIGITS.get_unchecked(h);
+    *dst.add(1) = *DEC_DIGITS.get_unchecked(h + 1);
+    *dst.add(2) = *DEC_DIGITS.get_unchecked(l);
+    *dst.add(3) = *DEC_DIGITS.get_unchecked(l + 1);
+    4
+}
+
+/// Render `n` without leading zeros; returns the digit count.
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of `i64_len(n as i64)` bytes.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn write_u64_raw(dst: *mut u8, n: u64) -> usize {
+    if n < 10 {
+        *dst = b'0' + n as u8;
+        return 1;
+    }
+    if n < 100 {
+        let d = n as usize * 2;
+        *dst = *DEC_DIGITS.get_unchecked(d);
+        *dst.add(1) = *DEC_DIGITS.get_unchecked(d + 1);
+        return 2;
+    }
     if n < 10_000 {
         let hi = (n / 100) as usize;
-        let lo = (n % 100) as usize;
-        let mut p = 0usize;
-        if v < 0 {
-            dst[0] = b'-';
-            p = 1;
-        }
+        let lo = (n % 100) as usize * 2;
         if hi >= 10 {
-            dst[p] = DEC_DIGITS[2 * hi];
-            dst[p + 1] = DEC_DIGITS[2 * hi + 1];
-            p += 2;
-        } else if hi > 0 {
-            dst[p] = b'0' + hi as u8;
-            p += 1;
+            let h = hi * 2;
+            *dst = *DEC_DIGITS.get_unchecked(h);
+            *dst.add(1) = *DEC_DIGITS.get_unchecked(h + 1);
+            *dst.add(2) = *DEC_DIGITS.get_unchecked(lo);
+            *dst.add(3) = *DEC_DIGITS.get_unchecked(lo + 1);
+            return 4;
         }
-        dst[p] = DEC_DIGITS[2 * lo];
-        dst[p + 1] = DEC_DIGITS[2 * lo + 1];
-        return p + 2;
+        *dst = b'0' + hi as u8;
+        *dst.add(1) = *DEC_DIGITS.get_unchecked(lo);
+        *dst.add(2) = *DEC_DIGITS.get_unchecked(lo + 1);
+        return 3;
     }
+    if n < 100_000_000 {
+        // 5..8 digits: high part (1..4 digits) followed by the low four
+        // digits zero-padded from the two-digit table.
+        let hi = (n / 10_000) as usize;
+        let lo = (n % 10_000) as usize;
+        let p = write_u64_prefix4(dst, hi);
+        let a = (lo / 100) * 2;
+        let b = (lo % 100) * 2;
+        *dst.add(p) = *DEC_DIGITS.get_unchecked(a);
+        *dst.add(p + 1) = *DEC_DIGITS.get_unchecked(a + 1);
+        *dst.add(p + 2) = *DEC_DIGITS.get_unchecked(b);
+        *dst.add(p + 3) = *DEC_DIGITS.get_unchecked(b + 1);
+        return p + 4;
+    }
+    write_u64_long(dst, n)
+}
+
+/// 9..=19 digit magnitudes (rare): render two digits at a time into a
+/// stack buffer from the end, then copy out the exact length.
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of `i64_len(n as i64)` bytes.
+#[allow(unsafe_code)]
+#[cold]
+#[inline(never)]
+unsafe fn write_u64_long(dst: *mut u8, n: u64) -> usize {
     let mut buf = [0u8; 20];
-    let mut p = 20usize;
-    while n >= 100 {
-        let d = (n % 100) as usize;
-        n /= 100;
-        p -= 2;
-        buf[p] = DEC_DIGITS[2 * d];
-        buf[p + 1] = DEC_DIGITS[2 * d + 1];
+    let mut q = 20usize;
+    let mut x = n;
+    while x >= 100 {
+        let d = (x % 100) as usize * 2;
+        x /= 100;
+        q -= 2;
+        buf[q] = *DEC_DIGITS.get_unchecked(d);
+        buf[q + 1] = *DEC_DIGITS.get_unchecked(d + 1);
     }
-    if n < 10 {
-        p -= 1;
-        buf[p] = b'0' + n as u8;
+    if x < 10 {
+        q -= 1;
+        buf[q] = b'0' + x as u8;
     } else {
-        let d = n as usize;
-        p -= 2;
-        buf[p] = DEC_DIGITS[2 * d];
-        buf[p + 1] = DEC_DIGITS[2 * d + 1];
+        let d = x as usize * 2;
+        q -= 2;
+        buf[q] = *DEC_DIGITS.get_unchecked(d);
+        buf[q + 1] = *DEC_DIGITS.get_unchecked(d + 1);
     }
-    if v < 0 {
-        p -= 1;
-        buf[p] = b'-';
-    }
-    let len = 20 - p;
-    copy_cell(&mut dst[..len], &buf[p..]);
+    let len = 20 - q;
+    copy_cell_raw(dst, buf.as_ptr().add(q), len);
     len
+}
+
+/// Test-only slice wrapper over [`write_i64_raw`] (the production
+/// rendering path) for the exhaustive rendering tests.
+#[cfg(test)]
+fn write_i64_into(dst: &mut [u8], v: i64) -> usize {
+    assert!(
+        dst.len() >= i64_len(v),
+        "buffer too small for the rendering of {v}"
+    );
+    // SAFETY: the length check above guarantees the buffer covers
+    // exactly the bytes `write_i64_raw` writes.
+    #[allow(unsafe_code)]
+    unsafe {
+        write_i64_raw(dst.as_mut_ptr(), v)
+    }
 }
 
 /// Encode `plaintext` as a CXF2 container. The payload is compressed
@@ -1962,6 +2450,20 @@ mod tests {
             i64::MIN + 1,
             1_000_000_000_000_000_000,
             -1_234_567_890,
+            10_000,
+            12_345,
+            99_999,
+            100_000,
+            999_999,
+            1_000_000,
+            7_654_321,
+            99_999_999,
+            100_000_000,
+            123_456_789,
+            1_234_567_890_123,
+            99_999_999_999_999_999,
+            -10_000,
+            -99_999_999,
         ]
         .into_iter()
         .chain(-100i64..=100)

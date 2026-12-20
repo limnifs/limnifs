@@ -626,6 +626,69 @@ pub fn decompress(
     default_registry().decompress(codec_id, compressed, expected_len)
 }
 
+/// Append one compressed stream's plaintext to `output`, returning
+/// the number of bytes appended. ZSTD frames decode straight into the
+/// existing buffer (the seekable-container decode path assembles all
+/// frames in one allocation this way); other codecs fall back to a
+/// per-frame decode plus copy.
+///
+/// # Errors
+///
+/// Same as [`decompress`], plus a frame-length mismatch error. On
+/// error `output` is left as it was before the call.
+pub(crate) fn decompress_append(
+    codec_id: u8,
+    compressed: &[u8],
+    expected_len: u32,
+    output: &mut Vec<u8>,
+) -> Result<usize, CoreError> {
+    if codec_id != CODEC_ZSTD {
+        let decoded = decompress(codec_id, compressed, expected_len)?;
+        output.extend_from_slice(&decoded);
+        return Ok(decoded.len());
+    }
+    let before = output.len();
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        zstd_fast::decompress_append(compressed, output)
+    })) {
+        Ok(r) => r,
+        Err(payload) => {
+            output.truncate(before);
+            let reason = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic payload".into()
+            };
+            return Err(CoreError::Corrupt {
+                reason: format!("codec panicked: {reason}"),
+            });
+        }
+    };
+    let appended = match result {
+        Ok(n) => n,
+        Err(e) => {
+            output.truncate(before);
+            return Err(CoreError::Corrupt {
+                reason: format!("zstd decompress failed: {e}"),
+            });
+        }
+    };
+    let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
+        reason: format!("decompress: expected_len {expected_len} exceeds usize"),
+    })?;
+    if appended != expected_us {
+        output.truncate(before);
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "zstd decompress: result length {appended} does not match plaintext_len {expected_len}"
+            ),
+        });
+    }
+    Ok(appended)
+}
+
 /// Compress with LZ4, prepending the original size as a 4-byte LE
 /// header. Routes through `omnizip-lz4::Lz4FastCodec` so callers stay
 /// first-party (omnizip) for the codec implementation.

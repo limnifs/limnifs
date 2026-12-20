@@ -77,6 +77,10 @@ pub const FOOTER_ENTRY_LEN_V2: usize = 40;
 /// the frame count up front — same trick as zstd's seekable footer.
 const FOOTER_TAIL_LEN: usize = 10;
 
+/// Containers up to this plaintext size decode sequentially into one
+/// output buffer even on a multi-threaded pool.
+const SEQUENTIAL_APPEND_MAX: usize = 64 * 1024 * 1024;
+
 /// Target uncompressed frame size. Matches the zstd seekable format's
 /// recommended frame size: large enough that per-frame codec overhead
 /// is amortised, small enough that a cold random read stays cheap.
@@ -565,6 +569,29 @@ fn decode_seekable_parallel_impl(
     if frame_count < 4 {
         return decode_seekable_impl(codec_id, container, expected_len, verify);
     }
+    // Single-threaded callers — and small containers on any pool —
+    // decode frame after frame straight into the one output buffer
+    // (zstd frames append in place): no per-frame Vec allocation, no
+    // concatenation copy. Below the threshold the per-frame vector
+    // and copy overhead of the parallel path outweighs the frame
+    // parallelism (measured: a 25 MiB 96-frame drop extracts faster
+    // through this path than through the rayon fan-out).
+    if rayon::current_num_threads() <= 1 || expected_len as usize <= SEQUENTIAL_APPEND_MAX {
+        let mut out: Vec<u8> = Vec::with_capacity(expected_len as usize);
+        let mut pos = 0usize;
+        for i in 0..frame_count {
+            let comp_len = footer.comp_lens[i] as usize;
+            let frame = &container[pos..pos + comp_len];
+            FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
+            let start = out.len();
+            crate::codec::decompress_append(codec_id, frame, footer.uncomp_lens[i], &mut out)?;
+            if verify {
+                footer.verify_frame_plaintext(i, &out[start..])?;
+            }
+            pos += comp_len;
+        }
+        return Ok(out);
+    }
     let mut offsets = Vec::with_capacity(frame_count);
     let mut pos = 0usize;
     for &comp_len in &footer.comp_lens {
@@ -590,6 +617,61 @@ fn decode_seekable_parallel_impl(
         out.extend_from_slice(&frame);
     }
     Ok(out)
+}
+
+/// Streaming decode of a whole seekable container straight into
+/// `file` (sequential `write`s from one reused frame buffer),
+/// avoiding materialising the full plaintext for a whole-file drop.
+/// Frame structure is validated exactly as in
+/// [`decode_seekable_parallel_unchecked`]: codec framing (including
+/// any zstd frame checksum) is checked; the per-frame BLAKE3
+/// commitments are not (extract's seam trusts container structure and
+/// drop identity, like every other codec's extract read).
+///
+/// Returns `Ok(true)` when the container was decoded and written.
+///
+/// # Errors
+///
+/// Same as [`decode_seekable_parallel_unchecked`], plus an I/O error
+/// reported as [`CoreError::Corrupt`].
+pub fn decode_seekable_to_file(
+    codec_id: u8,
+    container: &[u8],
+    expected_len: u32,
+    file: &std::fs::File,
+) -> Result<bool, CoreError> {
+    use std::io::Write as _;
+    let footer = parse_footer(container)?;
+    if footer.total_uncomp() != u64::from(expected_len) {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: frames cover {} plaintext bytes, drop record says {expected_len}",
+                footer.total_uncomp()
+            ),
+        });
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    let mut written = 0u64;
+    let mut out = file;
+    for i in 0..footer.comp_lens.len() {
+        let comp_len = footer.comp_lens[i] as usize;
+        let frame = &container[pos..pos + comp_len];
+        FRAMES_DECODED.fetch_add(1, Ordering::Relaxed);
+        buf.clear();
+        crate::codec::decompress_append(codec_id, frame, footer.uncomp_lens[i], &mut buf)?;
+        out.write_all(&buf).map_err(|e| CoreError::Corrupt {
+            reason: format!("seekable: write failed: {e}"),
+        })?;
+        written += buf.len() as u64;
+        pos += comp_len;
+    }
+    if written != u64::from(expected_len) {
+        return Err(CoreError::Corrupt {
+            reason: format!("seekable container: wrote {written} bytes, expected {expected_len}"),
+        });
+    }
+    Ok(true)
 }
 
 /// Decompress only the frames covering `[off, off+len)` of the
@@ -673,6 +755,21 @@ mod tests {
         let footer = parse_footer(&container).expect("footer");
         assert_eq!(footer.uncomp_lens.len(), 3);
         assert_eq!(footer.uncomp_lens[0] as usize, SEEKABLE_FRAME_SIZE);
+    }
+
+    #[test]
+    fn stream_to_file_matches_container_plaintext() {
+        let pt = payload(1200 * 1024); // 5 frames
+        let container = encode_seekable(codec::CODEC_ZSTD, &pt, &tunables()).expect("encode");
+        let tmp = tempfile::NamedTempFile::new().expect("temp file");
+        let file = tmp.reopen().expect("reopen");
+        let handled =
+            decode_seekable_to_file(codec::CODEC_ZSTD, &container, pt.len() as u32, &file)
+                .expect("stream to file");
+        assert!(handled);
+        drop(file);
+        let got = std::fs::read(tmp.path()).expect("read back");
+        assert_eq!(got, pt);
     }
 
     #[test]
