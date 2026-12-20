@@ -3896,25 +3896,7 @@ fn write_slices<'s>(
         return Ok(file);
     }
 
-    // Multi-slice file decoded on the rayon pool (the single-group tree
-    // shape: one file covering the whole image — whisper/gpt2 in
-    // thousands of ~40–50 KiB chunks, zeros in 400 repeated 256 KiB
-    // slices, repetitive in 46 ~260 KiB slices): fuse each slice's
-    // decode with a positioned write on the pool instead of handing
-    // decoded batches to one writer thread. Concurrent pwrite(2) calls
-    // spread the kernel's page-cache copy across writers and let many
-    // small slices progress in parallel; batching bounds in-flight
-    // decoded memory. Large-slice files (e.g. taxi-csv's 90 × 4 MiB
-    // slices) keep the decode-ahead writer pipeline: concurrent
-    // same-file 4 MiB pwrites contend in APFS and run slower than one
-    // sequential writer fed by the parallel decode loop.
-    let avg_slice = file_len / u64::try_from(slices.len()).unwrap_or(u64::MAX).max(1);
-    #[cfg(unix)]
-    let fused_parallel = slice_rayon && avg_slice <= (1 << 20);
-    #[cfg(not(unix))]
-    let fused_parallel = false;
-
-    if slices.len() < PIPELINE_MIN_SLICES && !fused_parallel {
+    if slices.len() < PIPELINE_MIN_SLICES {
         let mut out = std::io::BufWriter::with_capacity(buf_cap, file);
         for chunk in slices.chunks(DECODE_BATCH) {
             let batch = decode_batch(chunk, raw_store, cached_store, shared_drops, slice_rayon)
@@ -3930,42 +3912,6 @@ fn write_slices<'s>(
         return out.into_inner().map_err(|e| io_err(e.into_error()));
     }
 
-    #[cfg(unix)]
-    if fused_parallel {
-        use rayon::prelude::*;
-        use std::os::unix::fs::FileExt as _;
-        let pool_width = rayon::current_num_threads().max(1);
-        let batch_size = if avg_slice <= 256 * 1024 {
-            pool_width.saturating_mul(16).clamp(64, 512)
-        } else {
-            pool_width.clamp(4, 32)
-        };
-        for chunk in slices.chunks(batch_size) {
-            chunk
-                .par_iter()
-                .try_for_each(|slice| -> Result<(), CliError> {
-                    let store = if shared_drops.contains(slice.drop_id.as_bytes()) {
-                        cached_store.unwrap_or(raw_store)
-                    } else {
-                        raw_store
-                    };
-                    let part =
-                        limnifs_core::live_tree::decode_slice(store, slice).map_err(|source| {
-                            CliError::FormatFailed {
-                                path: path.to_path_buf(),
-                                source,
-                            }
-                        })?;
-                    file.write_all_at(part.as_slice(), slice.file_byte_start)
-                        .map_err(|source| CliError::ReadFailed {
-                            path: path.to_path_buf(),
-                            source,
-                        })
-                })?;
-        }
-        return Ok(file);
-    }
-
     // Decode-ahead pipeline: batches travel through a bounded channel
     // (at most two batches in flight) from the rayon decode loop to a
     // writer thread, so decode and write overlap.
@@ -3976,6 +3922,7 @@ fn write_slices<'s>(
     // batch so the per-batch parallel dispatch and channel handoff
     // overhead is amortised over a larger chunk of work.
     let pool_width = rayon::current_num_threads();
+    let avg_slice = file_len / u64::try_from(slices.len()).unwrap_or(u64::MAX).max(1);
     let batch_size = if avg_slice <= 128 * 1024 {
         pool_width.saturating_mul(16).clamp(64, 512)
     } else {

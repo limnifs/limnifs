@@ -20,8 +20,7 @@ Sixth extract-parity pass: zstd seq/lit hot loop and extract worker/pwrite tunin
   Huffman lookup table, and a shifted-window 4-symbol decode loop with one
   miss check per group.
 - **Extract driver** (#428) — small-file trees use up to 8 workers (was
-  4); multi-slice files with <= 1 MiB slices decode fused with positioned
-  writes on the rayon pool; `LIMNI_TIMING` env-gated phase timing.
+  4); `LIMNI_TIMING` env-gated phase timing.
 - Local A/B: python extract 1.33 s → 0.81 s minwall (1.64×) in a quiet
   run, php neutral; 8 bench images extract byte/mode/mtime-exact;
   extractperf gates all ok.
