@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.85] — 2026-12-21
+
+Eighth extract-parity pass: csv-xform decode and seekable-drop streaming (#383).
+
+### Changed
+
+- **csv-xform decode** (#433) — outlined per-column fill helpers (ints,
+  strings, dict, datetime) with compile-time delimiter width and a hoisted
+  dictionary-room check; raw-pointer fill loops; i64 delta-transpose 8x8
+  byte transpose with fused row-length accounting and bit-length digit
+  counting; table-driven datetime rendering; pre-reserved dictionary row
+  arena. taxi-csv instructions 4.643 B → 2.970 B (0.74× unsquashfs),
+  csv-synthetic fresh CXF2 0.413 B → 0.264 B (0.89×).
+- **seekable drop streaming** (#433) — `decompress_append` decodes zstd
+  frames straight into the output buffer; sequential append path for
+  single-thread callers and containers ≤ 64 MiB; `decode_seekable_to_file`
+  streams whole-drop seekable slices to the file. wav-synthetic
+  instructions 0.093 B → 0.072 B (0.97× unsquashfs), wall 0.015 → 0.013 s
+  min vs unsquashfs 0.016 s.
+- All 12 catalog datasets are now at or below unsquashfs single-thread
+  instruction counts; byte/mode/mtime-exact round-trips preserved.
+
 ## [0.3.84] — 2026-12-20
 
 Sixth extract-parity pass: zstd seq/lit hot loop and extract worker/pwrite tuning (#383).
