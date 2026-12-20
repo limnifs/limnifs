@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.83] — 2026-12-20
+
+CSV xform: choose integer column encodings by trial compression (#383).
+
+### Fixed
+
+- **csv-xform CXF2 integer column selection** (#425) — canonical-integer
+  columns now choose between delta+transpose, the dictionary stream and
+  fixed-width by a Fastest-band ZSTD trial compression of each candidate
+  body instead of raw byte size. Fixes the nightly SOTA ratio gate
+  regression on csv-synthetic: balanced/competitive 6.74% → 0.0742%,
+  max-ratio-fast 2.23% → 0.031% (baselines 0.074%). Taxi-csv balanced
+  unchanged at 61,916,327 bytes (16.43%) — its random location-id
+  columns keep `dict u8`.
+
 ## [0.3.82] — 2026-12-20
 
 `max-ratio` enables the omnizip-lzma 0.21.135 optimal-parser knobs (#386).
