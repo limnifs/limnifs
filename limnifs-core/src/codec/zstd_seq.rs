@@ -20,16 +20,13 @@
 //! the 64-bit window; state updates run LL → ML → OF and are skipped
 //! for the last sequence.
 //!
-//! Tables are padded to a fixed 512 entries so each per-sequence
-//! lookup is a constant-bounded index (no per-sequence slice-length
-//! clamp/bounds check), and post-sequence copies use inline
-//! fixed-size copies for short literals and matches instead of a
-//! `memmove` call per sequence.
+//! Per-block tables are exact-size (no padding, no per-table heap fill
+//! beyond the entries themselves; RLE tables are a single inline
+//! entry) and post-sequence copies use inline fixed-size copies for
+//! short literals and matches instead of a `memmove` call per sequence.
 //!
 //! Output is byte-identical to the reference path (`zstd_fast`'s
 //! differential tests pin it against `omnizip_zstd::decompress`).
-
-use std::rc::Rc;
 
 use omnizip_zstd::constants::{
     DEFAULT_REPEAT_OFFSETS, MODE_FSE, MODE_PREDEFINED, MODE_REPEAT, MODE_RLE,
@@ -72,6 +69,43 @@ const OF_BITS: [u8; 32] = [
     26, 27, 28, 29, 30, 31,
 ];
 
+/// Zero-padded 256-entry copies of the base/bits tables so FSE table
+/// construction maps any u8 symbol with one constant-bounded load (no
+/// per-cell range branch); out-of-range symbols map to base 0 / 0 extra
+/// bits, matching the reference clamp.
+const fn pad_base(src: &[u32]) -> [u32; 256] {
+    let mut out = [0u32; 256];
+    let mut i = 0;
+    while i < src.len() {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+const fn pad_bits(src: &[u8]) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    let mut i = 0;
+    while i < src.len() {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+const LL_BASE_PAD: [u32; 256] = pad_base(&LL_BASE);
+const LL_BITS_PAD: [u8; 256] = pad_bits(&LL_BITS);
+const ML_BASE_PAD: [u32; 256] = pad_base(&ML_BASE);
+const ML_BITS_PAD: [u8; 256] = pad_bits(&ML_BITS);
+const OF_BASE_PAD: [u32; 256] = pad_base(&OF_BASE);
+const OF_BITS_PAD: [u8; 256] = pad_bits(&OF_BITS);
+
+fn padded_tables(kind: PredefKind) -> (&'static [u32; 256], &'static [u8; 256]) {
+    match kind {
+        PredefKind::Ll => (&LL_BASE_PAD, &LL_BITS_PAD),
+        PredefKind::Of => (&OF_BASE_PAD, &OF_BITS_PAD),
+        PredefKind::Ml => (&ML_BASE_PAD, &ML_BITS_PAD),
+    }
+}
+
 fn corrupt(reason: String) -> ZstdError {
     ZstdError::Corrupt { reason }
 }
@@ -104,81 +138,302 @@ fn corrupt_distance(offset: u32, out_len: usize) -> ZstdError {
     ))
 }
 
-/// Padded table length: the largest FSE accuracy table (`1 << 9`).
+/// Maximum FSE decode table size for ZSTD sequence and Huffman-weight
+/// tables (accuracy log 9 → 512 entries).
+const MAX_TABLE_SIZE: usize = 512;
+
+/// One FSE decode-table entry (symbol, bits to read for the next state,
+/// state baseline).
+#[derive(Clone, Copy)]
+pub(crate) struct FseDecodedEntry {
+    pub(crate) symbol: u8,
+    pub(crate) num_bits: u8,
+    pub(crate) baseline: u32,
+}
+
+/// Parse an FSE table header from `src` (RFC 8878 §3.1.1.3.2.1
+/// normalized-counts format) and build its decode table inline:
+/// `map(symbol, baseline, num_bits)` turns each table cell into the
+/// caller's entry type in table order.
 ///
-/// Tables are padded with their last entry so that a constant-bounded
-/// index `state.min(PAD_LEN - 1)` reproduces the reference's
-/// `state.min(table_len - 1)` clamp for any state, while the fixed
-/// array type lets the hot loop index without a slice-length bounds
-/// check or a dynamic clamp per sequence.
-const PAD_LEN: usize = 512;
-
-type PaddedTable = [PredefEntry; PAD_LEN];
-
-const ZERO_ENTRY: PredefEntry = PredefEntry {
-    next_state: 0,
-    nb_add_bits: 0,
-    nb_bits: 0,
-    base_val: 0,
-};
-
-fn pad_table(src: &[PredefEntry]) -> PaddedTable {
-    let mut out = [ZERO_ENTRY; PAD_LEN];
-    let n = src.len().min(PAD_LEN);
-    out[..n].copy_from_slice(&src[..n]);
-    let last = if n > 0 { out[n - 1] } else { ZERO_ENTRY };
-    for slot in &mut out[n..] {
-        *slot = last;
+/// Same algorithm and error contract as `omnizip_zstd::fse::read_fse_table`
+/// + `Table::build`, but with stack scratch arrays and a single output
+/// allocation instead of intermediate `counts` / `table_symbol` /
+/// `states` vectors, so the per-block fixed cost on small frames drops
+/// sharply.
+#[allow(clippy::items_after_statements)]
+fn read_fse_table_mapped<T, F>(src: &[u8], map: F) -> Result<(Vec<T>, usize, u8), ZstdError>
+where
+    F: Fn(u8, u32, u8) -> T,
+{
+    if src.len() < 4 {
+        return Err(corrupt("FSE bitstream needs at least 4 bytes".into()));
     }
-    out
+    // Inline bit reader for the normalized-counts header, mirroring the
+    // reference `FSE_readNCount_body` refill semantics.
+    struct HeaderReader<'a> {
+        src: &'a [u8],
+        byte_pos: usize,
+        bit_window: u32,
+        bit_count: u32,
+    }
+    impl HeaderReader<'_> {
+        fn refill(&mut self, extra_bits: u32) -> Result<(), ZstdError> {
+            self.bit_count += extra_bits;
+            let advance = (self.bit_count >> 3) as usize;
+            if self.byte_pos + advance + 4 > self.src.len() {
+                // Trailing run: clamp to the last 4 bytes (C reference).
+                if self.src.len() < 4 {
+                    return Err(corrupt("FSE bitstream truncated mid-refill".into()));
+                }
+                let new_pos = self.src.len() - 4;
+                let consumed = (new_pos as i64 - self.byte_pos as i64) * 8;
+                self.bit_count = (self.bit_count as i64 - consumed) as u32 & 31;
+                self.byte_pos = new_pos;
+            } else {
+                self.byte_pos += advance;
+                self.bit_count &= 7;
+            }
+            let b = &self.src[self.byte_pos..self.byte_pos + 4];
+            self.bit_window = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> self.bit_count;
+            Ok(())
+        }
+
+        #[inline]
+        fn skip_bits(&mut self, n: u32) -> Result<(), ZstdError> {
+            if n == 0 {
+                Ok(())
+            } else {
+                self.refill(n)
+            }
+        }
+
+        #[inline]
+        const fn peek(&self) -> u32 {
+            self.bit_window
+        }
+
+        fn bytes_consumed(&self) -> usize {
+            self.byte_pos + ((self.bit_count + 7) >> 3) as usize
+        }
+    }
+
+    let mut br = HeaderReader {
+        src,
+        byte_pos: 0,
+        bit_window: u32::from_le_bytes([src[0], src[1], src[2], src[3]]),
+        bit_count: 0,
+    };
+
+    // tableLog: 4-bit field, biased by FSE_MIN_ACCURACY_LOG (5).
+    let table_log_raw = (br.peek() & 0xF) as u8;
+    let table_log = table_log_raw
+        .checked_add(5)
+        .ok_or_else(|| corrupt("FSE tableLog overflow".into()))?;
+    if table_log > 9 {
+        return Err(corrupt(format!("FSE tableLog {table_log} exceeds max 9")));
+    }
+    br.skip_bits(4)?;
+
+    let mut remaining: i32 = (1 << table_log) + 1;
+    let mut threshold: i32 = 1 << table_log;
+    let mut nb_bits: u32 = u32::from(table_log) + 1;
+
+    let mut counts = [0i16; 256];
+    let mut charnum: usize = 0;
+    let mut previous0 = false;
+
+    loop {
+        if previous0 {
+            // Count 2-bit repeat codes (0b11 = "skip 3 more zeros").
+            let inverted = !br.peek() | 0x8000_0000;
+            let mut repeats = inverted.trailing_zeros() >> 1;
+            while repeats >= 12 {
+                charnum = charnum.saturating_add(3 * 12).min(256);
+                br.skip_bits(2 * 12)?;
+                repeats = (!br.peek() | 0x8000_0000).trailing_zeros() >> 1;
+            }
+            charnum = charnum.saturating_add(3 * repeats as usize).min(256);
+            br.skip_bits(2 * repeats)?;
+
+            // Final repeat which isn't 0b11.
+            let tail = br.peek() & 3;
+            charnum = charnum.saturating_add(tail as usize).min(256);
+            br.skip_bits(2)?;
+
+            if charnum > 255 {
+                return Err(corrupt(format!(
+                    "FSE table: charnum {charnum} exceeds alphabet"
+                )));
+            }
+            previous0 = false;
+            continue;
+        }
+
+        let max = (2 * threshold - 1) - remaining;
+        let masked = br.peek() as i32 & (threshold - 1);
+        let count: i32;
+        if masked < max {
+            count = masked;
+            br.skip_bits(nb_bits - 1)?;
+        } else {
+            let raw = br.peek() as i32 & (2 * threshold - 1);
+            let mut c = raw;
+            if c >= threshold {
+                c -= max;
+            }
+            count = c;
+            br.skip_bits(nb_bits)?;
+        }
+
+        let actual_count = count - 1;
+        if actual_count >= 0 {
+            remaining -= actual_count;
+        } else {
+            remaining += actual_count; // actual_count == -1
+        }
+        if charnum < counts.len() {
+            counts[charnum] = actual_count as i16;
+        }
+        charnum += 1;
+        previous0 = actual_count == 0;
+
+        if remaining < threshold {
+            if remaining <= 1 {
+                break;
+            }
+            let high = (remaining as u32).ilog2();
+            nb_bits = high + 1;
+            threshold = 1 << high;
+        }
+        if charnum > 255 {
+            break;
+        }
+    }
+
+    if remaining != 1 {
+        return Err(corrupt(format!(
+            "FSE table: remaining={remaining} (expected 1)"
+        )));
+    }
+    if charnum == 0 {
+        return Err(corrupt("FSE table: empty alphabet".into()));
+    }
+    let distribution = &counts[..charnum.min(counts.len())];
+
+    // Build the decode table (same spread/state algorithm as the
+    // reference `FSE_buildDTable_internal` / `Table::build`).
+    let table_size = 1usize << table_log;
+    let step = (table_size >> 1) + (table_size >> 3) + 3;
+    let mask = table_size - 1;
+
+    let mut table_symbol = [0xFFFFu16; MAX_TABLE_SIZE];
+    let mut high_threshold = table_size - 1;
+    for (symbol, &freq) in distribution.iter().enumerate() {
+        if freq == -1 {
+            table_symbol[high_threshold] = symbol as u16;
+            if high_threshold == 0 {
+                return Err(corrupt("FSE high_threshold underflow".into()));
+            }
+            high_threshold -= 1;
+        }
+    }
+    let mut position = 0usize;
+    for (symbol, &freq) in distribution.iter().enumerate() {
+        if freq <= 0 {
+            continue;
+        }
+        for _ in 0..freq {
+            table_symbol[position] = symbol as u16;
+            position = (position + step) & mask;
+            while position > high_threshold {
+                position = (position + step) & mask;
+            }
+        }
+    }
+
+    let mut symbol_next = [0u32; 256];
+    for (symbol, &freq) in distribution.iter().enumerate() {
+        if freq == 0 {
+            continue;
+        }
+        symbol_next[symbol] = if freq == -1 || freq == 1 {
+            1
+        } else {
+            freq as u32
+        };
+    }
+
+    let mut entries = Vec::with_capacity(table_size);
+    for &symbol_u16 in &table_symbol[..table_size] {
+        let symbol = u8::try_from(symbol_u16).unwrap_or(0);
+        let next_state = symbol_next[usize::from(symbol)];
+        symbol_next[usize::from(symbol)] += 1;
+        let highbit = if next_state == 0 {
+            0
+        } else {
+            next_state.ilog2()
+        };
+        let nb = u32::from(table_log) - highbit;
+        let baseline = (next_state << nb).wrapping_sub(table_size as u32);
+        entries.push(map(symbol, baseline, nb as u8));
+    }
+    let consumed = br.bytes_consumed().min(src.len());
+    Ok((entries, consumed, table_log))
 }
 
-/// Padded tables for the three RFC 8878 predefined distributions,
-/// built once per process.
-fn predef_ll_padded() -> &'static PaddedTable {
-    static TABLE: std::sync::OnceLock<PaddedTable> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| pad_table(&LL_PREDEF))
+/// Build the Huffman-weights FSE decode table from its header at the
+/// head of `src` (used by [`super::zstd_lit`]). Returns the table
+/// entries, the header bytes consumed, and the table's accuracy log.
+pub(crate) fn read_fse_weight_table(
+    src: &[u8],
+) -> Result<(Vec<FseDecodedEntry>, usize, u8), ZstdError> {
+    read_fse_table_mapped(src, |symbol, baseline, num_bits| FseDecodedEntry {
+        symbol,
+        num_bits,
+        baseline,
+    })
 }
 
-fn predef_of_padded() -> &'static PaddedTable {
-    static TABLE: std::sync::OnceLock<PaddedTable> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| pad_table(&OF_PREDEF))
-}
-
-fn predef_ml_padded() -> &'static PaddedTable {
-    static TABLE: std::sync::OnceLock<PaddedTable> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| pad_table(&ML_PREDEF))
-}
-
-/// One sequence table: predefined (process-wide padded table),
-/// a dynamically-built FSE table, or a single-entry RLE table (both
-/// padded to [`PAD_LEN`]).
-#[derive(Clone)]
+/// One sequence table: predefined (static `'static` slice),
+/// a single-entry RLE (inline, no allocation), or a dynamically-built
+/// FSE table (exact-size entries).
 struct SeqTable {
     entries: SeqEntries,
     log: u8,
 }
 
-#[derive(Clone)]
 enum SeqEntries {
-    Static(&'static PaddedTable),
-    Shared(Rc<PaddedTable>),
+    Static(&'static [PredefEntry]),
+    Rle(PredefEntry),
+    Owned(Vec<PredefEntry>),
 }
 
 impl SeqTable {
+    /// Table entries and the largest valid index (the reference clamps
+    /// out-of-range states to the last entry).
     #[inline]
-    fn entries(&self) -> &PaddedTable {
+    fn view(&self) -> (&[PredefEntry], u32) {
         match &self.entries {
-            SeqEntries::Static(entries) => entries,
-            SeqEntries::Shared(entries) => entries,
+            SeqEntries::Static(entries) => (entries, (entries.len() - 1) as u32),
+            SeqEntries::Owned(entries) => (entries, (entries.len().saturating_sub(1)) as u32),
+            SeqEntries::Rle(entry) => (std::slice::from_ref(entry), 0),
         }
+    }
+}
+
+fn predef_slice(kind: PredefKind) -> &'static [PredefEntry] {
+    match kind {
+        PredefKind::Ll => &LL_PREDEF,
+        PredefKind::Of => &OF_PREDEF,
+        PredefKind::Ml => &ML_PREDEF,
     }
 }
 
 /// Per-frame sequence-table state for `Repeat_Mode` (RFC 8878
 /// §3.1.1.3.2): the last table each symbol type used in a compressed
 /// block with sequences. Reset at frame start.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub(crate) struct FastSeqState {
     ll: Option<SeqTable>,
     of: Option<SeqTable>,
@@ -193,7 +448,7 @@ pub(crate) enum PredefKind {
     Ml,
 }
 
-/// Build a table for `mode`, recording it in `previous` for a later
+/// Build the table for `mode` into `slot`, keeping it for a later
 /// `MODE_REPEAT`. Mirrors the reference `get_table` exactly, including
 /// the RLE symbol range checks and the FSE-table symbol → code-table
 /// mapping (out-of-range symbols clamp to base 0 / 0 extra bits).
@@ -204,17 +459,15 @@ fn get_table(
     cursor: &mut &[u8],
     base_table: &[u32],
     bits_table: &[u8],
-    previous: &mut Option<SeqTable>,
-) -> Result<SeqTable, ZstdError> {
-    let table = match mode {
-        MODE_PREDEFINED => SeqTable {
-            entries: SeqEntries::Static(match predef {
-                PredefKind::Ll => predef_ll_padded(),
-                PredefKind::Of => predef_of_padded(),
-                PredefKind::Ml => predef_ml_padded(),
-            }),
-            log: accuracy_log,
-        },
+    slot: &mut Option<SeqTable>,
+) -> Result<(), ZstdError> {
+    match mode {
+        MODE_PREDEFINED => {
+            *slot = Some(SeqTable {
+                entries: SeqEntries::Static(predef_slice(predef)),
+                log: accuracy_log,
+            });
+        }
         MODE_RLE => {
             if cursor.is_empty() {
                 return Err(corrupt("RLE mode: missing symbol byte".into()));
@@ -231,62 +484,109 @@ fn get_table(
                 nb_bits: 0,
                 base_val: base_table[symbol_us],
             };
-            SeqTable {
-                entries: SeqEntries::Shared(Rc::new([entry; PAD_LEN])),
+            *slot = Some(SeqTable {
+                entries: SeqEntries::Rle(entry),
                 log: 0,
-            }
+            });
         }
         MODE_FSE => {
-            let (dtable, consumed) = omnizip_zstd::fse::read_fse_table(cursor)?;
-            *cursor = &cursor[consumed..];
-            let size = dtable.size();
-            if size > PAD_LEN {
-                return Err(corrupt(format!(
-                    "FSE table size {size} exceeds maximum {PAD_LEN}"
-                )));
-            }
-            let mut table = [ZERO_ENTRY; PAD_LEN];
-            for (i, slot) in table.iter_mut().take(size).enumerate() {
-                let fs = dtable.state(i);
-                let sym = usize::from(fs.symbol);
-                *slot = PredefEntry {
-                    next_state: fs.baseline as u16,
-                    nb_add_bits: if sym < bits_table.len() {
-                        bits_table[sym]
-                    } else {
-                        0
-                    },
-                    nb_bits: fs.num_bits,
-                    base_val: if sym < base_table.len() {
-                        base_table[sym]
-                    } else {
-                        0
-                    },
-                };
-            }
-            if size < PAD_LEN {
-                let last = table[size.saturating_sub(1)];
-                for slot in table.iter_mut().skip(size) {
-                    *slot = last;
+            let (base_pad, bits_pad) = padded_tables(predef);
+            let (entries, consumed, log) = read_fse_table_mapped(cursor, |sym, baseline, nb| {
+                let sym_us = usize::from(sym);
+                PredefEntry {
+                    next_state: baseline as u16,
+                    nb_add_bits: bits_pad[sym_us],
+                    nb_bits: nb,
+                    base_val: base_pad[sym_us],
                 }
-            }
-            SeqTable {
-                entries: SeqEntries::Shared(Rc::new(table)),
-                log: dtable.accuracy_log(),
-            }
+            })?;
+            *cursor = &cursor[consumed..];
+            *slot = Some(SeqTable {
+                entries: SeqEntries::Owned(entries),
+                log,
+            });
         }
-        MODE_REPEAT => match previous {
-            Some(table) => table.clone(),
-            None => {
+        MODE_REPEAT => {
+            if slot.is_none() {
                 return Err(corrupt(
                     "repeat mode without a previous sequence table".into(),
-                ))
+                ));
             }
-        },
+        }
         _ => return Err(corrupt(format!("invalid sequence table mode: {mode}"))),
     };
-    *previous = Some(table.clone());
-    Ok(table)
+    Ok(())
+}
+
+/// Decode a 2-state interleaved FSE stream (Huffman-weights encoding,
+/// RFC 8878 §4.1.1) with the reference termination semantics: decode
+/// pairs of states until the reverse bit reader reports overflow, then
+/// emit one final symbol from the other state. `max_output` bounds the
+/// output on corrupt input.
+pub(crate) fn decode_fse_weights(
+    table: &[FseDecodedEntry],
+    accuracy_log: u8,
+    bitstream: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, ZstdError> {
+    let mut br = RevBitStream::new(bitstream);
+    let log = u32::from(accuracy_log);
+    let mut s1 = br.read_bits(log);
+    br.reload();
+    let mut s2 = br.read_bits(log);
+    br.reload();
+    let mut out: Vec<u8> = Vec::with_capacity(max_output);
+    let last = table.len().saturating_sub(1) as u32;
+    let entry = |s: u32| -> Result<FseDecodedEntry, ZstdError> {
+        table
+            .get((s.min(last)) as usize)
+            .copied()
+            .ok_or_else(|| corrupt("FSE weight table is empty".into()))
+    };
+    loop {
+        if out.len() >= max_output {
+            return Err(corrupt(format!(
+                "FSE decode exceeded max_output {max_output}"
+            )));
+        }
+        let e1 = entry(s1)?;
+        let extra1 = br.read_bits(u32::from(e1.num_bits));
+        out.push(e1.symbol);
+        s1 = e1.baseline + extra1;
+
+        if br.reload_overflow() {
+            if out.len() >= max_output {
+                return Err(corrupt(format!(
+                    "FSE decode exceeded max_output {max_output}"
+                )));
+            }
+            let e2 = entry(s2)?;
+            out.push(e2.symbol);
+            break;
+        }
+
+        if out.len() >= max_output {
+            return Err(corrupt(format!(
+                "FSE decode exceeded max_output {max_output}"
+            )));
+        }
+        let e2 = entry(s2)?;
+        let extra2 = br.read_bits(u32::from(e2.num_bits));
+        out.push(e2.symbol);
+        s2 = e2.baseline + extra2;
+
+        if br.reload_overflow() {
+            if out.len() >= max_output {
+                return Err(corrupt(format!(
+                    "FSE decode exceeded max_output {max_output}"
+                )));
+            }
+            let e1b = entry(s1)?;
+            out.push(e1b.symbol);
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Decode the sequence count (1–3 bytes per RFC §3.1.1.3.2.1).
@@ -353,15 +653,14 @@ impl<'a> RevBitStream<'a> {
     }
 
     /// Read `count` bits (`count <= 63`; callers pass 0 for "no bits").
+    /// Branchless for `count == 0` (the common case for LL/ML extra
+    /// bits): the zero count masks the result to 0 and consumes nothing.
     #[inline(always)]
     fn read_bits(&mut self, count: u32) -> u32 {
-        if count == 0 {
-            return 0;
-        }
         let shift_left = self.bits_consumed & 63;
-        let value = (self.container << shift_left) >> (64 - count);
+        let value = (self.container << shift_left) >> ((64 - count) & 63);
         self.bits_consumed += count;
-        value as u32
+        (value as u32) & 0u32.wrapping_sub(u32::from(count != 0))
     }
 
     /// Peek the top `bits` bits of the unread stream without consuming
@@ -375,6 +674,25 @@ impl<'a> RevBitStream<'a> {
     /// Consume `count` bits without reading them.
     #[inline(always)]
     pub(crate) fn skip_bits(&mut self, count: u32) {
+        self.bits_consumed += count;
+    }
+
+    /// Container shifted so its next unread bit sits at the top: the
+    /// Huffman fast loop peeks `container_shifted() >> (64 - table_log)`
+    /// and shifts the value left as it consumes codes, saving the
+    /// per-symbol shift recomputation. Callers guarantee
+    /// `bits_consumed + consumed_bits < 64` while using the shifted
+    /// value (the four-symbol loop reloads after at most 44 bits from a
+    /// sub-8-bit remainder), so no wrap-around is possible.
+    #[inline(always)]
+    pub(crate) fn container_shifted(&self) -> u64 {
+        self.container << (self.bits_consumed & 63)
+    }
+
+    /// Account for bits consumed via [`Self::container_shifted`] without
+    /// re-reading the container.
+    #[inline(always)]
+    pub(crate) fn add_bits_consumed(&mut self, count: u32) {
         self.bits_consumed += count;
     }
 
@@ -415,6 +733,33 @@ impl<'a> RevBitStream<'a> {
             }
             self.container = c;
         }
+    }
+
+    /// Full reload mirroring `BitStream::reload_status` for the
+    /// `Overflow` / non-`Overflow` split used by the interleaved FSE
+    /// stream decoder (Huffman weights): overflow happens only when
+    /// more than 64 bits were consumed from the current container.
+    #[inline]
+    pub(crate) fn reload_overflow(&mut self) -> bool {
+        if self.bits_consumed > 64 {
+            return true;
+        }
+        if self.ptr >= 8 {
+            let bytes_consumed = (self.bits_consumed >> 3) as usize;
+            self.ptr = self.ptr.saturating_sub(bytes_consumed);
+            self.bits_consumed &= 7;
+            self.load_container();
+            return false;
+        }
+        if self.ptr == 0 {
+            return false;
+        }
+        let nb_bytes = (self.bits_consumed >> 3) as usize;
+        let actual = nb_bytes.min(self.ptr);
+        self.ptr -= actual;
+        self.bits_consumed -= (actual as u32) * 8;
+        self.load_container();
+        false
     }
 
     /// Full reload returning whether the reference `BIT_reloadDStream`
@@ -593,7 +938,7 @@ pub(crate) fn decode_and_execute(
     let ml_mode = (modes >> 2) & 0x03;
     let mut cursor = &after_count[1..];
 
-    let ll_tbl = get_table(
+    get_table(
         ll_mode,
         PredefKind::Ll,
         LL_ACCURACY_LOG,
@@ -602,7 +947,7 @@ pub(crate) fn decode_and_execute(
         &LL_BITS,
         &mut state.ll,
     )?;
-    let of_tbl = get_table(
+    get_table(
         of_mode,
         PredefKind::Of,
         OF_ACCURACY_LOG,
@@ -611,7 +956,7 @@ pub(crate) fn decode_and_execute(
         &OF_BITS,
         &mut state.of,
     )?;
-    let ml_tbl = get_table(
+    get_table(
         ml_mode,
         PredefKind::Ml,
         ML_ACCURACY_LOG,
@@ -622,12 +967,12 @@ pub(crate) fn decode_and_execute(
     )?;
 
     let mut bs = RevBitStream::new(cursor);
-    let ll_entries = ll_tbl.entries();
-    let of_entries = of_tbl.entries();
-    let ml_entries = ml_tbl.entries();
-    // Padded tables: any state past the real table clamps to the
-    // padded last entry, matching the reference's `state.min(last)`.
-    const MAX_STATE: u32 = (PAD_LEN - 1) as u32;
+    let ll_tbl = state.ll.as_ref().expect("ll table set by get_table");
+    let of_tbl = state.of.as_ref().expect("of table set by get_table");
+    let ml_tbl = state.ml.as_ref().expect("ml table set by get_table");
+    let (ll_entries, ll_max) = ll_tbl.view();
+    let (of_entries, of_max) = of_tbl.view();
+    let (ml_entries, ml_max) = ml_tbl.view();
 
     // Init FSE states in the reference order LL, OF, ML.
     let mut ll_state = bs.read_bits(u32::from(ll_tbl.log));
@@ -645,10 +990,12 @@ pub(crate) fn decode_and_execute(
     for seq_idx in 0..num_sequences {
         let is_last = seq_idx == num_sequences - 1;
 
-        // (a) Symbol lookups — no bits consumed.
-        let ll_e = ll_entries[ll_state.min(MAX_STATE) as usize];
-        let of_e = of_entries[of_state.min(MAX_STATE) as usize];
-        let ml_e = ml_entries[ml_state.min(MAX_STATE) as usize];
+        // (a) Symbol lookups — no bits consumed. Out-of-range states
+        // clamp to the last entry, matching the reference's
+        // `state.min(table_len - 1)`.
+        let ll_e = ll_entries[ll_state.min(ll_max) as usize];
+        let of_e = of_entries[of_state.min(of_max) as usize];
+        let ml_e = ml_entries[ml_state.min(ml_max) as usize];
 
         // (b) Offset resolution (may read 0, 1 or nb_add_bits bits).
         let ll0 = ll_e.base_val == 0;

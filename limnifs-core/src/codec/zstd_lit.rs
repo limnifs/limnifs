@@ -30,13 +30,17 @@ use super::zstd_seq::RevBitStream;
 const HUF_SYMBOLVALUE_MAX: usize = 255;
 /// Maximum Huffman code length ZSTD permits (`MAX_BITS`).
 const HUF_TABLELOG_MAX: u8 = 11;
+/// Fixed lookup array capacity (`1 << 11`): indexing a constant-size
+/// array with the top-bits value (`& (LEN - 1)` is a no-op for any
+/// `table_log <= 11`) lets the bounds check disappear from the symbol
+/// loop, and keeps the table inline with no separate length field.
+const HUF_LOOKUP_LEN: usize = 1 << 11;
 
 /// A Huffman decode table: `1 << table_log` packed entries indexed by
 /// the top `table_log` bits of the stream. Entry layout: low byte =
 /// symbol, high byte = code length (0 = unassigned prefix).
-#[derive(Clone)]
 pub(crate) struct FastHuffman {
-    lookup: Vec<u16>,
+    lookup: Box<[u16; HUF_LOOKUP_LEN]>,
     table_log: u32,
 }
 
@@ -93,7 +97,7 @@ impl FastHuffman {
                 cursor[wu] += 1;
             }
         }
-        let mut lookup = vec![0u16; table_size];
+        let mut lookup = Box::new([0u16; HUF_LOOKUP_LEN]);
         let mut pos = 0usize;
         for w in 1..=max_weight {
             let length = (table_log + 1 - u32::try_from(w).expect("w <= 11")) as u16;
@@ -113,7 +117,7 @@ impl FastHuffman {
     /// Decode one symbol from `bs` (advances by the code length).
     #[inline(always)]
     fn decode(&self, bs: &mut RevBitStream<'_>) -> Result<u8, ZstdError> {
-        let peek = bs.peek_top(self.table_log) as usize;
+        let peek = (bs.peek_top(self.table_log) as usize) & (HUF_LOOKUP_LEN - 1);
         let entry = self.lookup[peek];
         let length = entry >> 8;
         if length == 0 {
@@ -215,9 +219,10 @@ fn read_huffman_weights(src: &[u8]) -> Result<(Vec<u8>, usize), ZstdError> {
             });
         }
         let ts = &src[1..=i_size];
-        let (table, tb) = omnizip_zstd::fse::read_fse_table(ts)?;
+        let (table, tb, log) = super::zstd_seq::read_fse_weight_table(ts)?;
         let bs = &ts[tb..];
-        let mut weights = omnizip_zstd::fse::decode_stream(&table, bs, HUF_SYMBOLVALUE_MAX)?;
+        let mut weights =
+            super::zstd_seq::decode_fse_weights(&table, log, bs, HUF_SYMBOLVALUE_MAX)?;
         let implied = implied_last_weight(&weights)?;
         weights.push(implied);
         Ok((weights, 1 + i_size))
@@ -405,14 +410,53 @@ fn decode_compressed(
 /// the reference `HuffmanDecoder::decode_into`: four symbols per full
 /// reload while the stream reports `Unfinished`, then one symbol per
 /// reload.
+///
+/// The four-symbol loop keeps the bit window in a locally shifted
+/// register (`shifted = container << bits_consumed`, updated by a left
+/// shift per symbol) and checks all four decoded lengths for a lookup
+/// miss once, so each symbol costs a shift, a masked lookup and a
+/// length add rather than a Result-returning call with per-symbol
+/// bounds and miss branches.
 fn decode_stream(table: &FastHuffman, src: &[u8], out: &mut [u8]) -> Result<(), ZstdError> {
+    #[inline(always)]
+    fn miss(peek: usize) -> ZstdError {
+        ZstdError::Corrupt {
+            reason: format!(
+                "huffman lookup miss: peek={peek:#012b} (table has no code for this prefix)"
+            ),
+        }
+    }
     let mut bs = RevBitStream::new(src);
+    let lookup: &[u16; HUF_LOOKUP_LEN] = &table.lookup;
+    let shift = 64 - table.table_log;
+    let mask = HUF_LOOKUP_LEN - 1;
     let mut i = 0usize;
     while i + 4 <= out.len() && bs.reload_unfinished() {
-        out[i] = table.decode(&mut bs)?;
-        out[i + 1] = table.decode(&mut bs)?;
-        out[i + 2] = table.decode(&mut bs)?;
-        out[i + 3] = table.decode(&mut bs)?;
+        let mut cur = bs.container_shifted();
+        let peek0 = ((cur >> shift) as usize) & mask;
+        let e0 = lookup[peek0];
+        cur <<= u32::from(e0 >> 8);
+        let peek1 = ((cur >> shift) as usize) & mask;
+        let e1 = lookup[peek1];
+        cur <<= u32::from(e1 >> 8);
+        let peek2 = ((cur >> shift) as usize) & mask;
+        let e2 = lookup[peek2];
+        cur <<= u32::from(e2 >> 8);
+        let peek3 = ((cur >> shift) as usize) & mask;
+        let e3 = lookup[peek3];
+        if e0 < 256 || e1 < 256 || e2 < 256 || e3 < 256 {
+            let entries = [e0, e1, e2, e3];
+            let peeks = [peek0, peek1, peek2, peek3];
+            let k = entries.iter().position(|&e| e < 256).unwrap_or(0);
+            return Err(miss(peeks[k]));
+        }
+        out[i] = e0 as u8;
+        out[i + 1] = e1 as u8;
+        out[i + 2] = e2 as u8;
+        out[i + 3] = e3 as u8;
+        let total =
+            u32::from(e0 >> 8) + u32::from(e1 >> 8) + u32::from(e2 >> 8) + u32::from(e3 >> 8);
+        bs.add_bits_consumed(total);
         i += 4;
     }
     while i < out.len() {

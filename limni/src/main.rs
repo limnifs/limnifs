@@ -3408,6 +3408,8 @@ fn extract(
     verbose: bool,
 ) -> Result<(), CliError> {
     use rayon::prelude::*;
+    let timing = std::env::var_os("LIMNI_TIMING").is_some();
+    let t_start = std::time::Instant::now();
     // Progress rides the write side's global sink: same 250 ms
     // rate limiter, same verbose gating, stderr-only.
     let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3430,6 +3432,9 @@ fn extract(
     };
     let (blob, root_inode_number, slab_index, _dict_section) =
         load_image(&manifest_bytes, image, map_err)?;
+    if timing {
+        eprintln!("timing load_image {:?}", t_start.elapsed());
+    }
     std::fs::create_dir_all(dest).map_err(|source| CliError::ReadFailed {
         path: dest.to_path_buf(),
         source,
@@ -3447,6 +3452,9 @@ fn extract(
     limnifs_core::live_tree::walk_live_tree(&blob, root_inode_number, &mut sink)
         .map_err(map_err)?;
     drop(blob); // release the metadata borrow before parallel phase
+    if timing {
+        eprintln!("timing walk {:?}", t_start.elapsed());
+    }
 
     // Phase 2: load the slab store chains and write files IN PARALLEL.
     // Drops referenced by more than one slice across the tree (dedup
@@ -3484,6 +3492,9 @@ fn extract(
 
     let file_count = sink.tasks.len();
     let dir_count = sink.dir_count;
+    if timing {
+        eprintln!("timing chains {:?}", t_start.elapsed());
+    }
     // Group file tasks by parent directory (sorted) so each worker
     // task opens its directory once and creates its files with
     // openat(2) relative to that handle: one path resolution per
@@ -3587,14 +3598,15 @@ fn extract(
         // Many-small-file trees are syscall-bound: the four create /
         // write / stamp / close calls per file contend in the kernel
         // past a few concurrent writers (measured on the python and
-        // php trees: 4 workers beat 8-10 on both wall and CPU, whose
-        // sys time is 2-3x inflated by contention). Decode-heavy
-        // trees with larger files keep the full machine parallelism.
+        // php trees: past 8 workers sys time is 2-3x inflated by
+        // contention, while 8 workers overlap the per-file syscall
+        // waits and beat 4 on wall under load). Decode-heavy trees
+        // with larger files keep the full machine parallelism.
         let total_len: u64 = tasks.iter().map(|(_, inode)| inode.file_len()).sum();
         let small_file_tree =
             tasks.len() >= 512 && total_len <= u64::try_from(tasks.len()).unwrap_or(0) * 64 * 1024;
         let default_workers = if small_file_tree {
-            default_threads.min(4)
+            default_threads.min(8)
         } else {
             default_threads
         };
@@ -3612,6 +3624,9 @@ fn extract(
         });
     }
     limnifs_core::live_tree::set_parallel_decode_hint(false);
+    if timing {
+        eprintln!("timing pool {:?}", t_start.elapsed());
+    }
     if let Some(err) = first_error.into_inner().expect("extract error lock") {
         return Err(err);
     }
@@ -3641,6 +3656,9 @@ fn extract(
             apply_xattrs(&dir.path, &dir.xattrs);
             limnifs_core::live_tree::apply_unix_identity_dir(&dir.path, dir.mode, dir.mtime_ns);
         });
+        if timing {
+            eprintln!("timing dirs {:?}", t_start.elapsed());
+        }
     }
 
     println!(
@@ -3798,7 +3816,7 @@ fn write_large_parallel(file: &std::fs::File, data: &[u8]) -> std::io::Result<()
 /// decode-ahead pipeline (writer thread + rayon decode), overlapping
 /// every batch's write with the next batch's decode; small files
 /// decode then write batch by batch inline.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn write_slices<'s>(
     file: std::fs::File,
     file_len: u64,
@@ -3878,7 +3896,25 @@ fn write_slices<'s>(
         return Ok(file);
     }
 
-    if slices.len() < PIPELINE_MIN_SLICES {
+    // Multi-slice file decoded on the rayon pool (the single-group tree
+    // shape: one file covering the whole image — whisper/gpt2 in
+    // thousands of ~40–50 KiB chunks, zeros in 400 repeated 256 KiB
+    // slices, repetitive in 46 ~260 KiB slices): fuse each slice's
+    // decode with a positioned write on the pool instead of handing
+    // decoded batches to one writer thread. Concurrent pwrite(2) calls
+    // spread the kernel's page-cache copy across writers and let many
+    // small slices progress in parallel; batching bounds in-flight
+    // decoded memory. Large-slice files (e.g. taxi-csv's 90 × 4 MiB
+    // slices) keep the decode-ahead writer pipeline: concurrent
+    // same-file 4 MiB pwrites contend in APFS and run slower than one
+    // sequential writer fed by the parallel decode loop.
+    let avg_slice = file_len / u64::try_from(slices.len()).unwrap_or(u64::MAX).max(1);
+    #[cfg(unix)]
+    let fused_parallel = slice_rayon && avg_slice <= (1 << 20);
+    #[cfg(not(unix))]
+    let fused_parallel = false;
+
+    if slices.len() < PIPELINE_MIN_SLICES && !fused_parallel {
         let mut out = std::io::BufWriter::with_capacity(buf_cap, file);
         for chunk in slices.chunks(DECODE_BATCH) {
             let batch = decode_batch(chunk, raw_store, cached_store, shared_drops, slice_rayon)
@@ -3894,6 +3930,42 @@ fn write_slices<'s>(
         return out.into_inner().map_err(|e| io_err(e.into_error()));
     }
 
+    #[cfg(unix)]
+    if fused_parallel {
+        use rayon::prelude::*;
+        use std::os::unix::fs::FileExt as _;
+        let pool_width = rayon::current_num_threads().max(1);
+        let batch_size = if avg_slice <= 256 * 1024 {
+            pool_width.saturating_mul(16).clamp(64, 512)
+        } else {
+            pool_width.clamp(4, 32)
+        };
+        for chunk in slices.chunks(batch_size) {
+            chunk
+                .par_iter()
+                .try_for_each(|slice| -> Result<(), CliError> {
+                    let store = if shared_drops.contains(slice.drop_id.as_bytes()) {
+                        cached_store.unwrap_or(raw_store)
+                    } else {
+                        raw_store
+                    };
+                    let part =
+                        limnifs_core::live_tree::decode_slice(store, slice).map_err(|source| {
+                            CliError::FormatFailed {
+                                path: path.to_path_buf(),
+                                source,
+                            }
+                        })?;
+                    file.write_all_at(part.as_slice(), slice.file_byte_start)
+                        .map_err(|source| CliError::ReadFailed {
+                            path: path.to_path_buf(),
+                            source,
+                        })
+                })?;
+        }
+        return Ok(file);
+    }
+
     // Decode-ahead pipeline: batches travel through a bounded channel
     // (at most two batches in flight) from the rayon decode loop to a
     // writer thread, so decode and write overlap.
@@ -3904,15 +3976,18 @@ fn write_slices<'s>(
     // batch so the per-batch parallel dispatch and channel handoff
     // overhead is amortised over a larger chunk of work.
     let pool_width = rayon::current_num_threads();
-    let avg_slice = file_len / u64::try_from(slices.len()).unwrap_or(u64::MAX).max(1);
     let batch_size = if avg_slice <= 128 * 1024 {
         pool_width.saturating_mul(16).clamp(64, 512)
     } else {
         pool_width.clamp(4, 32)
     };
     let (tx, rx) = std::sync::mpsc::sync_channel::<Batch<'s>>(2);
+    let wtiming = std::env::var_os("LIMNI_TIMING").is_some();
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || -> Result<std::fs::File, CliError> {
+            let w0 = std::time::Instant::now();
+            let mut write_time = std::time::Duration::ZERO;
+            let mut parts = 0usize;
             let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
             for batch in rx {
                 let batch = batch.map_err(|source| CliError::FormatFailed {
@@ -3920,27 +3995,53 @@ fn write_slices<'s>(
                     source,
                 })?;
                 for part in &batch {
+                    let t = std::time::Instant::now();
                     out.write_all(part.as_slice()).map_err(io_err)?;
+                    write_time += t.elapsed();
+                    parts += 1;
                 }
             }
             out.flush().map_err(io_err)?;
+            if wtiming {
+                eprintln!(
+                    "timing writer total {:?} write {:?} parts {parts}",
+                    w0.elapsed(),
+                    write_time
+                );
+            }
             out.into_inner().map_err(|e| io_err(e.into_error()))
         });
+        let mut decode_time = std::time::Duration::ZERO;
+        let mut send_time = std::time::Duration::ZERO;
+        let d0 = std::time::Instant::now();
         for chunk in slices.chunks(batch_size) {
-            match decode_batch(chunk, raw_store, cached_store, shared_drops, slice_rayon) {
-                Ok(batch) => {
-                    if tx.send(Ok(batch)).is_err() {
-                        break; // writer stopped on an I/O error; it reports it
-                    }
-                }
+            let t = std::time::Instant::now();
+            let decoded = decode_batch(chunk, raw_store, cached_store, shared_drops, slice_rayon);
+            decode_time += t.elapsed();
+            let ts = std::time::Instant::now();
+            let sent = match decoded {
+                Ok(batch) => tx.send(Ok(batch)),
                 Err(e) => {
                     let _ = tx.send(Err(e));
                     break;
                 }
+            };
+            send_time += ts.elapsed();
+            if sent.is_err() {
+                break; // writer stopped on an I/O error; it reports it
             }
         }
         drop(tx);
-        match writer.join() {
+        let join_result = writer.join();
+        if wtiming {
+            eprintln!(
+                "timing decode loop {:?} decode {:?} send {:?}",
+                d0.elapsed(),
+                decode_time,
+                send_time
+            );
+        }
+        match join_result {
             Ok(result) => result,
             Err(_) => Err(CliError::FormatFailed {
                 path: path.to_path_buf(),
