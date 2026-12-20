@@ -1529,3 +1529,33 @@ base-like on wall with lower CPU — kept cap-8 for wall.
 - Extract round-trip byte/mode/mtime-exact on 8 bench images: python,
   php, fits-synthetic, wav-synthetic, gpt2, whisper-tiny, resnet50,
   taxi-v4.
+
+### Instructions retired after pass 6 (single-thread, v0.3.84 vs unsquashfs)
+
+`/usr/bin/time -l` with `RAYON_NUM_THREADS=1`, v0.3.84 release binary
+(`/usr/bin/time` real times were inflated by a busy shared host, so the
+instruction counts are the signal — they are load-insensitive):
+
+| dataset | v0.3.84 | unsquashfs | new / unsq |
+|---|---:|---:|---:|
+| python | 4.769 B | 4.826 B | 0.99× |
+| php | 17.309 B | 18.924 B | 0.91× |
+| taxi-csv (CXF2 image) | 4.663 B | 4.017 B | 1.16× |
+| csv-synthetic (CXF1 image) | 0.436 B | 0.302 B | 1.44× |
+| fits-synthetic | 0.437 B | 0.539 B | 0.81× |
+| wav-synthetic | 0.088 B | 0.072 B | 1.22× |
+| whisper-tiny | 0.825 B | 1.574 B | 0.52× |
+| gpt2 | 1.571 B | 5.237 B | 0.30× |
+| resnet50 | 0.197 B | 1.070 B | 0.18× |
+| zeros | 0.099 B | 0.129 B | 0.77× |
+| random | 0.202 B | 0.226 B | 0.89× |
+| repetitive | 0.114 B | 0.246 B | 0.46× |
+
+Nine of twelve datasets are at or below unsquashfs instruction counts
+(python reached parity with the pass-6 zstd hot loop; it was 1.1–1.25×
+at pass 5). The remaining gaps are the three typed-transform /
+entropy-decode datasets: taxi-csv (CXF2 fill, 1.16×), csv-synthetic
+(CXF1 decode on the prebuilt image, 1.44×) and wav-synthetic (zstd
+decode, 1.22×). Note the csv-synthetic bench image predates CXF2 — a
+v0.3.84 writer produces a CXF2 payload with a ZSTD (or raw) codec
+choice, so that row partially measures the legacy CXF1 decode path.
