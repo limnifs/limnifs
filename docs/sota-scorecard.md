@@ -1473,3 +1473,59 @@ accounting = manifest + slabs + metadata sidecar):
   stride 2 13.4277% (+0.067 pp) / 974 ms. The ratio cost is dominated by
   `greedy_match_len`; `skip_insert_stride 2` alone is nearly free in
   ratio but loses most of the speed.
+
+## Re-measurement — 2026-12-20 (extract parity, sixth pass — #383)
+
+Engine: `perf/383-extract-parity-7` (#428) shipped as v0.3.84; the fused
+per-slice pwrite path from #428 was reverted before release (commit
+`9f50c53`) after a single-file regression.
+
+### What changed
+
+- **zstd sequence / literal hot loop** — per-block FSE tables built
+  inline into exact-size entries (`read_fse_table_mapped`, stack
+  scratch), static predefined table slices, inline single-entry RLE
+  tables, 2-state interleaved FSE weight decoder; `zstd_lit` fixed
+  `1 << 11` Huffman lookup table and a shifted-window 4-symbol decode
+  loop with one miss check per group; `RevBitStream` branchless
+  `read_bits(0)`, `container_shifted` / `add_bits_consumed`,
+  `reload_overflow`.
+- **Extract driver** — small-file trees use up to 8 workers (was 4);
+  `LIMNI_TIMING` env-gated phase timing.
+- **Reverted** — fused per-slice pwrite (average slice <= 1 MiB):
+  regressed the single-file corpora on a quiet host (gpt2 0.23 -> 0.77 s
+  with sys CPU 0.11 -> 0.27 s, resnet50 0.054 -> 0.128 s, whisper-tiny
+  0.24 -> 0.33 s, wav-synthetic 0.028 -> 0.040 s) — one pwrite per small
+  slice replaces the decode-ahead pipeline's coalesced 1 MiB BufWriter
+  writes.
+
+### Interleaved A/B wall (min, shared host)
+
+| dataset | base | v0.3.84 | notes |
+|---|---:|---:|---|
+| python | 1.328 s | **0.811 s** | quiet run (load ~34): 1.64×; unsquashfs 1.437 s → 1.77× |
+| python (8-rep) | 0.504 / 0.607 s | **0.364 / 0.521 s** | min / med, load ~65 |
+| gpt2 | 0.41 s | 0.23 s | revert restores base |
+| resnet50 | 0.051 s | 0.043 s | revert |
+| whisper-tiny | 0.23 s | 0.21 s | revert |
+| random | 0.062 s | 0.051 s | revert |
+| taxi-csv | 0.145 s | 0.152 s | unsquashfs 0.151 s (4-rep) → parity |
+| csv-synthetic | 0.022 s | 0.018 s | unsquashfs 0.015 s |
+| wav-synthetic | 0.015 s | 0.013 s | unsquashfs 0.011 s |
+| php | 2.43–2.46 s min | 1.98–2.72 s | host noise; sys CPU +25% (8 workers) |
+
+Worker-cap check on python (`RAYON_NUM_THREADS=4` / cap-4 build vs
+cap-8): cap-8 wall best (8-rep min 0.364 s vs base 0.504 s); cap-4 is
+base-like on wall with lower CPU — kept cap-8 for wall.
+
+### Verification
+
+- `limnifs-core` lib tests 510 passed; `limni` `extract_differential` and
+  `extract_fastpaths` pass; clippy lib/bin clean; fmt clean.
+- `limnifs-bench extractperf` all 8 gates ok (wall/CPU MB/s): store-random
+  366/945, shared-zeros 1113/2358, mixed-model 621/1027, csv-xform
+  567/437, fits-xform 135/154, wav-seekable 847/793, lz4-chunks
+  1286/643, small-files 57/30.
+- Extract round-trip byte/mode/mtime-exact on 8 bench images: python,
+  php, fits-synthetic, wav-synthetic, gpt2, whisper-tiny, resnet50,
+  taxi-v4.
