@@ -1682,11 +1682,26 @@ fn encode_column_stream(
     };
 
     let mut candidates: Vec<(usize, u8, u8)> = Vec::new();
-    if parsed_i64.is_some() {
+    if let Some(vals) = parsed_i64 {
         // Canonical-integer columns keep delta+transpose (or a
         // dictionary/fixed stream): decimal text sequences compress
-        // far worse than the delta lanes.
-        candidates.push((i64_size, 4, COL_I64_DELTA_TRANSPOSE));
+        // far worse than the delta lanes. When the deltas are small
+        // (the common id / counter / timestamp shape), the transposed
+        // lanes are near-all-zero and compress far below their raw
+        // size: prefer the delta stream over a same-width fixed stream
+        // that only looks smaller before entropy coding (#383).
+        let mut small = 0usize;
+        let mut prev = 0i64;
+        for &v in vals {
+            let d = v.wrapping_sub(prev);
+            prev = v;
+            if (-128..=127).contains(&d) {
+                small += 1;
+            }
+        }
+        let small_delta = small * 10 >= row_count * 9;
+        let delta_size = if small_delta { row_count } else { i64_size };
+        candidates.push((delta_size, 4, COL_I64_DELTA_TRANSPOSE));
     } else {
         candidates.push((string_size, 6, COL_STRING));
         if max_len <= usize::from(u8::MAX) {
