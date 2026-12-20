@@ -1448,3 +1448,28 @@ itself is not reachable with this encoder (upstream's frontier note:
 the optimal parse alone is several times the balanced instruction
 budget even with a free match finder), so the acceptance remains open
 with the upstream #856 answer on record.
+
+## Re-measurement — 2026-12-20 (full-corpus max-ratio after the 0.21.135 knobs, #380/#386)
+
+The 0.3.82 `max-ratio` knobs (`greedy_match_len 40`, `skip_insert_stride 2`)
+above were measured on the 4 MiB linux slice only. Full-corpus re-measurement
+with the v0.3.83 release binary (`limni limn --profile max-ratio`,
+accounting = manifest + slabs + metadata sidecar):
+
+| corpus | 2026-12-18 (knobs off) | 2026-12-20 (knobs on) | delta | tar+xz-6 | verdict |
+|---|---:|---:|---:|---:|---|
+| php | 8.608% | 8.7705% | +0.163 pp | 8.80% | WIN −0.03 pp |
+| linux | 10.037% | 10.2771% | +0.240 pp | 10.35% | WIN −0.07 pp |
+| python | 20.617% | 20.8238% | +0.207 pp | 20.67% | LOSS +0.15 pp |
+
+- **python no longer beats tar+xz-6 at max-ratio** (20.824% vs 20.67%);
+  the php / linux margins have shrunk to 0.03 / 0.07 pp. The 2026-12-18
+  ratio acceptance ("all three source corpora beat tar+xz-6") does not
+  hold with the 0.3.82 knobs.
+- Knob probe on the 4 MiB linux slice (16 MiB dict, nice 64, lc 4, pb 0;
+  interleaved 5-rep min ms): base 13.3608% / 1071 ms; greedy 40 stride 2
+  13.5662% (+0.205 pp) / 869 ms; stride 2 only 13.3917% (+0.031 pp) /
+  1032 ms; greedy 40 only 13.4879% (+0.127 pp) / 951 ms; greedy 56
+  stride 2 13.4277% (+0.067 pp) / 974 ms. The ratio cost is dominated by
+  `greedy_match_len`; `skip_insert_stride 2` alone is nearly free in
+  ratio but loses most of the speed.
