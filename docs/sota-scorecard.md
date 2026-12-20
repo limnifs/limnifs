@@ -1559,3 +1559,82 @@ entropy-decode datasets: taxi-csv (CXF2 fill, 1.16×), csv-synthetic
 decode, 1.22×). Note the csv-synthetic bench image predates CXF2 — a
 v0.3.84 writer produces a CXF2 payload with a ZSTD (or raw) codec
 choice, so that row partially measures the legacy CXF1 decode path.
+
+## Re-measurement — 2026-12-21 (extract parity, eighth pass — #383)
+
+Engine: `perf/383-extract-parity-8` (#433), shipped as v0.3.85.
+
+### What changed
+
+- **csv-xform CXF2 decode** — outlined per-column fill helpers
+  (`fill_ints` / `fill_strings` / `fill_dict` / `fill_datetime`),
+  raw-pointer loops with a compile-time delimiter width and a hoisted
+  dictionary-room flag, 8×8 byte transpose for i64 delta columns
+  (fused row-length accounting, bit-length `i64_len`, inlined integer
+  renderer), sliding-window + table-driven datetime rendering,
+  pre-reserved dictionary row arena.
+- **seekable-drop streaming** — `codec::decompress_append` /
+  `zstd_fast::decompress_append` decode zstd frames straight into the
+  existing output buffer; sequential append path for single-thread
+  callers and containers ≤ 64 MiB; `decode_seekable_to_file` streams a
+  whole-drop seekable container straight to the extract file (one
+  reused 256 KiB frame buffer), wired into
+  `SlabStore::decode_slice_to_file`.
+
+### Single-thread instructions retired (min of 3 interleaved runs)
+
+`/usr/bin/time -l`, `RAYON_NUM_THREADS=1`:
+
+| dataset | v0.3.84 | v0.3.85 | unsquashfs | new / unsq |
+|---|---:|---:|---:|---:|
+| taxi-csv (CXF2 image) | 4.643 B | **2.970 B** | 3.995 B | **0.74×** |
+| csv-synthetic (fresh CXF2) | 0.413 B | **0.264 B** | 0.298 B | **0.89×** |
+| csv-synthetic (prebuilt CXF1) | 0.429 B | **0.283 B** | 0.301 B | **0.94×** |
+| wav-synthetic | 0.093 B | **0.072 B** | 0.074 B | **0.97×** |
+
+Spot checks (unchanged paths; host noise): python 4.539 → 4.566 B
+(1.01×), php 16.746 → 16.881 B (1.01×), fits-synthetic 0.432 → 0.432 B,
+whisper-tiny 0.657 → 0.631 B (0.96×), gpt2 0.814 → 0.767 B (0.94×),
+resnet50 0.167 → 0.160 B (0.96×), zeros 0.137 → 0.136 B (0.99×),
+random 0.164 → 0.160 B (0.98×), repetitive 0.141 → 0.135 B (0.96×).
+
+All 12 catalog datasets are now at or below unsquashfs instruction
+counts.
+
+### Interleaved wall A/B (official v0.3.85 binary, 5 reps, host load ~30)
+
+| dataset | limni min / med (s) | unsquashfs min / med (s) | limni / unsq (min) |
+|---|---:|---:|---:|
+| python | 0.330 / 0.361 | 0.314 / 0.349 | 1.05 |
+| php | 1.318 / 1.369 | 1.265 / 1.332 | 1.04 |
+| taxi-csv | 0.110 / 0.130 | 0.104 / 0.109 | 1.06 |
+| csv-synthetic | 0.016 / 0.017 | 0.013 / 0.013 | 1.23 |
+| fits-synthetic | 0.026 / 0.028 | 0.024 / 0.026 | 1.08 |
+| wav-synthetic | 0.010 / 0.011 | 0.010 / 0.011 | 1.00 |
+| whisper-tiny | 0.037 / 0.048 | 0.053 / 0.055 | **0.70** |
+| gpt2 | 0.122 / 0.130 | 0.168 / 0.178 | **0.73** |
+| resnet50 | 0.027 / 0.031 | 0.035 / 0.038 | **0.77** |
+| zeros | 0.019 / 0.023 | 0.020 / 0.023 | **0.95** |
+| random | 0.026 / 0.032 | 0.025 / 0.027 | 1.04 |
+| repetitive | 0.019 / 0.020 | 0.028 / 0.030 | **0.68** |
+
+Wins: whisper-tiny (1.43×), gpt2 (1.38×), resnet50 (1.30×),
+repetitive (1.47×), zeros (1.05×); parity on wav (1.00); slightly
+behind on python (1.05), php (1.04), taxi (1.06), fits (1.08), random
+(1.04); csv-synthetic 1.23 (3 ms gap).
+
+**Correction to the pass-6 reading:** the pass-6 section above reported
+python 0.811 s vs unsquashfs 1.437 s (1.77×) from one quiet run. That
+ratio is not reproducible at host load ~30: the 5-rep interleaved sweep
+above measures 0.330 vs 0.314 s (1.05×; limni CPU 0.93 s vs 0.57 s —
+the 8-worker small-file pool spends more kernel time than unsquashfs at
+quiet load). The pass-6 python wall ratio should be read as parity, not
+1.5×; python's ≥1.5× acceptance target remains open.
+
+### Verification
+
+- `limnifs-core` lib tests 512 passed, 1 ignored; `limni`
+  `extract_differential` + `extract_fastpaths` pass; clippy and fmt clean.
+- `limnifs-bench extractperf` all gates ok; extract round-trip
+  byte/mode/mtime-exact on 8 bench images (python, php, taxi-v4,
+  csv-synthetic, wav-synthetic, gpt2, whisper-tiny, zeros).
