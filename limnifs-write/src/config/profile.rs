@@ -183,6 +183,8 @@ pub fn max_ratio() -> WriteConfig {
                 nice_match: 64,
                 lc: Some(4),
                 pb: Some(0),
+                greedy_match_len: 0,
+                skip_insert_stride: 0,
             },
         },
         encryption: EncryptionConfig {

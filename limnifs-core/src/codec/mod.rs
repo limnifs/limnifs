@@ -188,6 +188,14 @@ pub struct CodecTunables {
     pub xz_lc: Option<u8>,
     /// XZ position bits override (None = 2, the LZMA default).
     pub xz_pb: Option<u8>,
+    /// XZ optimal-parser greedy-match threshold (`greedy_match_len`;
+    /// 0 = `nice_match`, the reference behaviour). A value below
+    /// `nice_match` short-circuits the DP to a greedy decision once
+    /// the longest match reaches this length.
+    pub xz_greedy_match_len: u32,
+    /// XZ BT4 skip-insert stride (`skip_insert_stride`; 0/1 = insert
+    /// every skipped position, 2 = every other one).
+    pub xz_skip_insert_stride: u32,
 }
 
 impl CodecTunables {
@@ -208,6 +216,8 @@ impl CodecTunables {
             xz_nice_match: 0,
             xz_lc: None,
             xz_pb: None,
+            xz_greedy_match_len: 0,
+            xz_skip_insert_stride: 0,
         }
     }
 }
@@ -226,6 +236,8 @@ impl Default for CodecTunables {
             xz_nice_match: 0,
             xz_lc: None,
             xz_pb: None,
+            xz_greedy_match_len: 0,
+            xz_skip_insert_stride: 0,
         }
     }
 }
@@ -738,6 +750,8 @@ mod tests {
             xz_nice_match: 0,
             xz_lc: None,
             xz_pb: None,
+            xz_greedy_match_len: 0,
+            xz_skip_insert_stride: 0,
         };
         let big = CodecTunables {
             ppmd7_budget: 256 * 1024 * 1024,

@@ -1418,3 +1418,27 @@ Closing python to 1.5× needs a faster pure-Rust zstd/lz4 decode path
   on codec `0x25`; the normative spec update (`spec/bit-level/
   51-csv-xform-container.md`, `CXF2` + new column kinds + payload-codec
   byte) is a follow-up PR in `limnifs/spec` (described in the code PR).
+
+## Re-measurement — 2026-12-20 (omnizip-lzma 0.21.135 — knob wiring, #386)
+
+Bumps the LZMA chain (`omnizip-lzma`/`omnizip-codecs`/`omnizip-filters`;
+checksum/crypto follow in the lock) 0.21.133 → 0.21.135: upstream adds two
+opt-in optimal-parser knobs (omnizip-rs #863) — `greedy_match_len`
+(short-circuit the DP to a greedy decision once the longest match/rep
+reaches the threshold; 0 = `nice_match`) and `skip_insert_stride`
+(insert every Nth skipped position in the BT4 skip; 0/1 = every
+position) — and raises the block-parallel worker cap to 16 with
+work-stealing blocks (0.21.134).
+
+Wires both knobs through `XzTunables.greedy_match_len` /
+`skip_insert_stride` → `CodecTunables.xz_greedy_match_len` /
+`xz_skip_insert_stride` → `LzmaOptions`. Defaults stay 0 = reference
+behaviour: a 4 MB group-20 slice compresses byte-identically to 0.21.133
+and 0.21.117 at the max-ratio settings (nice 64 / lc 4 / pb 0)
+(`cmp` verified).
+
+Upstream's measured frontier move (4 MB slice): nice 19 + greedy 16 +
+stride 2 → 14.892% at 2.81 G instructions vs 3.08 G at the same ratio
+(−8.8%); on group-20 the stack moves ~7–9%. A frontier shift, not a fix:
+the instruction gap to balanced is ~11.4× at defaults, and the knob stack
+at the ~11.0% ratio point lands ~6× balanced. #386 stays open.

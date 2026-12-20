@@ -163,7 +163,8 @@ fn compress_at_level(plaintext: &[u8], level: u8) -> Result<Vec<u8>, CoreError> 
 }
 
 /// Compress at a level with optional LZMA option overrides
-/// (`xz_nice_match`, `xz_lc`, `xz_pb`). With none set, keeps the preset
+/// (`xz_nice_match`, `xz_lc`, `xz_pb`, `xz_greedy_match_len`,
+/// `xz_skip_insert_stride`). With none set, keeps the preset
 /// tuning table (the thread-local `LzmaCompressor` path); any override
 /// rebuilds `LzmaOptions` with the level's parser/chain settings and the
 /// requested overrides, the rest at the compressor's defaults (lc 3,
@@ -175,7 +176,12 @@ fn compress_at_level_nice(
     level: u8,
     t: &CodecTunables,
 ) -> Result<Vec<u8>, CoreError> {
-    if t.xz_nice_match == 0 && t.xz_lc.is_none() && t.xz_pb.is_none() {
+    if t.xz_nice_match == 0
+        && t.xz_lc.is_none()
+        && t.xz_pb.is_none()
+        && t.xz_greedy_match_len == 0
+        && t.xz_skip_insert_stride == 0
+    {
         return compress_at_level(plaintext, level);
     }
     let lv = level.clamp(1, 9);
@@ -191,6 +197,8 @@ fn compress_at_level_nice(
         nice_match,
         lc: u32::from(t.xz_lc.unwrap_or(3)),
         pb: u32::from(t.xz_pb.unwrap_or(2)),
+        greedy_match_len: t.xz_greedy_match_len,
+        skip_insert_stride: t.xz_skip_insert_stride,
         ..omnizip_lzma::LzmaOptions::default()
     };
     omnizip_lzma::xz_compress_with_options(plaintext, &opts).map_err(|e| CoreError::Corrupt {
