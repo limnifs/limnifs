@@ -4,28 +4,70 @@
 //! Self-describing columnar transform DAG (OpenZL-style, arXiv 2510.03203):
 //!
 //! 1. Split UTF-8 CSV/TSV into header + uniform-width rows.
-//! 2. Classify every column: a column whose every cell parses as `i64`
-//!    AND formats back identically (`v.to_string() == cell`, guaranteeing
-//!    byte-exactness with zero `-0` or leading-zero drift) becomes a
-//!    **delta + 8-lane byte-transpose** stream; every other column stays
-//!    a length-prefixed per-column string stream.
-//! 3. Compress the self-describing columnar payload with ZSTD.
+//! 2. Classify every column and encode it with the cheapest compact
+//!    column stream:
+//!    - a canonical `i64` column (round-trips through `to_string()`)
+//!      as a delta + 8-lane byte-transpose stream (`0x01`);
+//!    - a constant column as one stored cell (`0x02`);
+//!    - a low-cardinality column as a dictionary + u8/u16 or
+//!      bit-packed index stream (`0x03` / `0x04` / `0x07`);
+//!    - a fixed-width column as packed rows (`0x05`);
+//!    - a canonical `YYYY-MM-DD HH:MM:SS` column as date strings +
+//!      17-bit packed seconds-of-day (`0x08`);
+//!    - a variable string column as u8 lengths + bytes (`0x06`) or
+//!      u32 length prefixes (`0x00`) when a cell exceeds 255 bytes.
+//! 3. Compress the self-describing columnar payload with the chosen
+//!    payload codec byte (raw, LZ4 fast block, or ZSTD).
+//!
+//! The writer emits the `CXF2` container (magic `CXF2`, `payload_len`
+//! u32, payload codec u8, stream); the reader accepts both `CXF1`
+//! (integer + length-prefixed string only, kept for existing images)
+//! and `CXF2`.
 //!
 //! Non-CSV or non-numeric inputs are rejected quickly so the writer's
 //! tournament falls through to general codecs without overhead.
 
+use std::collections::HashMap;
+
 use crate::codec::{Codec, CODEC_CSV_XFORM, CODEC_ZSTD};
 use crate::error::CoreError;
 
-const MAGIC: &[u8; 4] = b"CXF1";
+const MAGIC_V1: &[u8; 4] = b"CXF1";
+const MAGIC_V2: &[u8; 4] = b"CXF2";
+/// CXF2 payload compression selector (byte 8 of the container).
+const PAYLOAD_RAW: u8 = 0x00;
+const PAYLOAD_LZ4: u8 = 0x01;
+const PAYLOAD_ZSTD: u8 = 0x02;
 const FLAG_CRLF: u8 = 0x01;
 const FLAG_TRAILING_NL: u8 = 0x02;
 const COL_STRING: u8 = 0x00;
 const COL_I64_DELTA_TRANSPOSE: u8 = 0x01;
+/// One cell repeated for every row: `u32 len | bytes`.
+const COL_CONST: u8 = 0x02;
+/// Dictionary + u8 indices: `u32 n (1..=256) | n×u32 len | bytes |
+/// row_count×u8 index`.
+const COL_DICT_U8: u8 = 0x03;
+/// Dictionary + u16 indices: `u32 n (1..=65536) | n×u32 len | bytes |
+/// row_count×u16 index`.
+const COL_DICT_U16: u8 = 0x04;
+/// Fixed-width cells: `u16 width (>= 1) | row_count×width bytes`.
+const COL_FIXED: u8 = 0x05;
+/// Variable strings, u8 lengths: `row_count×u8 len | bytes`.
+const COL_LEN8: u8 = 0x06;
+/// Dictionary + bit-packed indices: `u32 n (1..=65536) | n×u32 len |
+/// bytes | u8 bits (1..=16) | ceil(row_count×bits/8) packed LSB-first |
+/// 8 zero padding bytes`.
+const COL_DICT_PACKED: u8 = 0x07;
+/// Canonical `YYYY-MM-DD HH:MM:SS` timestamps: `u32 n_days |
+/// n_days×10 date bytes | u8 bits (=17+day_bits) | ceil(row_count×bits/8)
+/// packed (day_index<<17 | seconds_of_day) | 8 zero padding bytes`.
+const COL_DATETIME_SEC: u8 = 0x08;
 /// Fewest data rows a container may hold; writers that segment CSVs
 /// must not produce a smaller tail segment.
 pub const MIN_ROWS: usize = 8;
 const MAX_COLS: usize = 256;
+/// Largest dictionary the u16-index representation can address.
+const MAX_DICT_U16: usize = 65_536;
 
 /// Typed CSV/TSV columnar transform graph codec (`0x25`).
 pub struct CsvXformCodec;
@@ -58,13 +100,57 @@ impl Codec for CsvXformCodec {
         compress_inner(plaintext, tunables.zstd_quality)
     }
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        if compressed.len() < 8 || &compressed[..4] != MAGIC {
+        if compressed.len() < 8 {
             return Err(CoreError::Corrupt {
                 reason: "csv-xform: bad magic or truncated header".into(),
             });
         }
+        let (is_v2, payload_codec, payload_off) = if &compressed[..4] == MAGIC_V2 {
+            if compressed.len() < 9 {
+                return Err(CoreError::Corrupt {
+                    reason: "csv-xform: bad magic or truncated header".into(),
+                });
+            }
+            (true, compressed[8], 9usize)
+        } else if &compressed[..4] == MAGIC_V1 {
+            (false, PAYLOAD_ZSTD, 8usize)
+        } else {
+            return Err(CoreError::Corrupt {
+                reason: "csv-xform: bad magic or truncated header".into(),
+            });
+        };
         let payload_len = u32::from_le_bytes(compressed[4..8].try_into().expect("4 bytes"));
-        let payload = crate::codec::decompress(CODEC_ZSTD, &compressed[8..], payload_len)?;
+        let stream = &compressed[payload_off..];
+        let decoded_payload: Vec<u8>;
+        let payload: &[u8] = if is_v2 {
+            match payload_codec {
+                PAYLOAD_RAW => {
+                    if stream.len() != payload_len as usize {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: raw payload length mismatch".into(),
+                        });
+                    }
+                    stream
+                }
+                PAYLOAD_LZ4 => {
+                    decoded_payload =
+                        crate::codec::decompress(crate::codec::CODEC_LZ4, stream, payload_len)?;
+                    &decoded_payload
+                }
+                PAYLOAD_ZSTD => {
+                    decoded_payload = crate::codec::decompress(CODEC_ZSTD, stream, payload_len)?;
+                    &decoded_payload
+                }
+                other => {
+                    return Err(CoreError::Corrupt {
+                        reason: format!("csv-xform: unknown payload codec 0x{other:02X}"),
+                    });
+                }
+            }
+        } else {
+            decoded_payload = crate::codec::decompress(CODEC_ZSTD, stream, payload_len)?;
+            &decoded_payload
+        };
 
         // -- Header + column layout -----------------------------------
         let mut pos = 0usize;
@@ -76,16 +162,16 @@ impl Codec for CsvXformCodec {
             reason: "csv-xform: truncated payload".into(),
         })?;
         pos += 1;
-        let hlen = read_u32(&payload, &mut pos)? as usize;
-        let header = read_slice(&payload, &mut pos, hlen)?;
-        let col_count = read_u16(&payload, &mut pos)? as usize;
+        let hlen = read_u32(payload, &mut pos)? as usize;
+        let header = read_slice(payload, &mut pos, hlen)?;
+        let col_count = read_u16(payload, &mut pos)? as usize;
         if col_count == 0 || col_count > MAX_COLS {
             return Err(CoreError::Corrupt {
                 reason: format!("csv-xform: invalid column count {col_count}"),
             });
         }
-        let row_count = read_u32(&payload, &mut pos)? as usize;
-        let col_kinds = read_slice(&payload, &mut pos, col_count)?.to_vec();
+        let row_count = read_u32(payload, &mut pos)? as usize;
+        let col_kinds = read_slice(payload, &mut pos, col_count)?.to_vec();
 
         let eol: &[u8] = if flags & FLAG_CRLF != 0 {
             b"\r\n"
@@ -123,28 +209,33 @@ impl Codec for CsvXformCodec {
         }
 
         // -- Column decode --------------------------------------------
-        // Integer columns are prefix-summed `i64`s; string cells stay in
-        // the payload as length-prefixed bytes. The fill phase walks the
-        // cells sequentially instead of storing a per-row start vector.
-        //
-        // Single-range fill (the extract shape: decode already runs on a
-        // rayon worker, so the fill is one contiguous body): only the
-        // body total is accumulated — no per-row `row_lens` table and no
-        // `row_offsets` prefix sum. Multi-range (single-threaded callers)
-        // keeps per-row lengths to split the body across ranges.
-        let single_range = workers <= 1;
-        let base_row_len = (eol.len() + col_count - 1) as u32;
-        let mut row_lens = if single_range {
-            Vec::new()
-        } else {
-            vec![base_row_len; row_count]
-        };
-        let mut single_total: u64 = if single_range {
-            u64::from(base_row_len) * row_count as u64
-        } else {
-            0
-        };
+        // Every column stream is parsed once into compact per-row
+        // descriptors (dictionary cell ranges, timestamp bit positions,
+        // etc.) and the per-row output length is accumulated as we go;
+        // the fill phase then writes each column with a tight
+        // specialized loop (no per-cell format dispatch).
+        let base_row_len = (eol.len() + col_count - 1) as u64;
+        let mut row_lens = vec![base_row_len; row_count];
+        if !is_v2 {
+            for &kind in &col_kinds {
+                if kind != COL_STRING && kind != COL_I64_DELTA_TRANSPOSE {
+                    return Err(CoreError::Corrupt {
+                        reason: format!("csv-xform: unknown column kind 0x{kind:02X}"),
+                    });
+                }
+            }
+        }
         let mut cols: Vec<DecodedCol> = Vec::with_capacity(col_count);
+        let dict_cols = col_kinds
+            .iter()
+            .filter(|&&k| matches!(k, COL_DICT_U8 | COL_DICT_U16 | COL_DICT_PACKED))
+            .count();
+        let mut arena: Vec<u64> =
+            Vec::with_capacity(row_count.checked_mul(dict_cols).ok_or_else(|| {
+                CoreError::Corrupt {
+                    reason: "csv-xform: decoded length overflow".into(),
+                }
+            })?);
         for &kind in &col_kinds {
             match kind {
                 COL_I64_DELTA_TRANSPOSE => {
@@ -152,29 +243,21 @@ impl Codec for CsvXformCodec {
                         row_count.checked_mul(8).ok_or_else(|| CoreError::Corrupt {
                             reason: "csv-xform: column byte size overflow".into(),
                         })?;
-                    let raw = read_slice(&payload, &mut pos, lane_bytes)?;
-                    let (vals, digits) = decode_int_column(raw, row_count)?;
-                    if single_range {
-                        single_total += digits;
-                    } else {
-                        for (rl, &v) in row_lens.iter_mut().zip(&vals) {
-                            *rl = rl.checked_add(i64_len(v) as u32).ok_or_else(|| {
-                                CoreError::Corrupt {
-                                    reason: "csv-xform: row length overflow".into(),
-                                }
-                            })?;
-                        }
+                    let raw = read_slice(payload, &mut pos, lane_bytes)?;
+                    let vals = decode_int_column(raw, row_count)?;
+                    for (rl, &v) in row_lens.iter_mut().zip(&vals) {
+                        *rl += i64_len(v) as u64;
                     }
                     cols.push(DecodedCol::Ints(vals));
                 }
                 COL_STRING => {
                     let payload_len = payload.len();
-                    if single_range {
-                        let start = u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                    let mut range_starts = Vec::with_capacity(ranges.len());
+                    for &(r0, r1) in &ranges {
+                        range_starts.push(u32::try_from(pos).map_err(|_| CoreError::Corrupt {
                             reason: "csv-xform: payload exceeds u32".into(),
-                        })?;
-                        let mut skipped = 0u64;
-                        for _ in 0..row_count {
+                        })?);
+                        for rl in &mut row_lens[r0..r1] {
                             if payload_len - pos < 4 {
                                 return Err(CoreError::Corrupt {
                                     reason: "csv-xform: truncated payload".into(),
@@ -190,45 +273,250 @@ impl Codec for CsvXformCodec {
                                 });
                             }
                             pos += slen;
-                            skipped += slen as u64;
+                            *rl += slen as u64;
                         }
-                        single_total += skipped;
-                        cols.push(DecodedCol::Strings {
-                            range_starts: vec![start],
-                        });
-                    } else {
-                        let mut range_starts = Vec::with_capacity(ranges.len());
-                        for &(r0, r1) in &ranges {
-                            range_starts.push(u32::try_from(pos).map_err(|_| {
-                                CoreError::Corrupt {
-                                    reason: "csv-xform: payload exceeds u32".into(),
-                                }
-                            })?);
-                            for rl in &mut row_lens[r0..r1] {
-                                if payload_len - pos < 4 {
-                                    return Err(CoreError::Corrupt {
-                                        reason: "csv-xform: truncated payload".into(),
-                                    });
-                                }
-                                let slen = u32::from_le_bytes(
-                                    payload[pos..pos + 4].try_into().expect("4 bytes"),
-                                ) as usize;
-                                pos += 4;
-                                if payload_len - pos < slen {
-                                    return Err(CoreError::Corrupt {
-                                        reason: "csv-xform: truncated payload".into(),
-                                    });
-                                }
-                                pos += slen;
-                                *rl = rl.checked_add(slen as u32).ok_or_else(|| {
-                                    CoreError::Corrupt {
-                                        reason: "csv-xform: row length overflow".into(),
-                                    }
-                                })?;
-                            }
-                        }
-                        cols.push(DecodedCol::Strings { range_starts });
                     }
+                    cols.push(DecodedCol::Strings { range_starts });
+                }
+                COL_CONST => {
+                    let cell_len = read_u32(payload, &mut pos)? as usize;
+                    let start = u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                        reason: "csv-xform: payload exceeds u32".into(),
+                    })?;
+                    read_slice(payload, &mut pos, cell_len)?;
+                    let cell_len_u64 = cell_len as u64;
+                    for rl in &mut row_lens {
+                        *rl += cell_len_u64;
+                    }
+                    cols.push(DecodedCol::Const {
+                        start,
+                        len: cell_len as u32,
+                    });
+                }
+                COL_FIXED => {
+                    let width = usize::from(read_u16(payload, &mut pos)?);
+                    if width == 0 {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: zero fixed width".into(),
+                        });
+                    }
+                    let start = u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                        reason: "csv-xform: payload exceeds u32".into(),
+                    })?;
+                    let column_bytes =
+                        row_count
+                            .checked_mul(width)
+                            .ok_or_else(|| CoreError::Corrupt {
+                                reason: "csv-xform: column byte size overflow".into(),
+                            })?;
+                    read_slice(payload, &mut pos, column_bytes)?;
+                    for rl in &mut row_lens {
+                        *rl += width as u64;
+                    }
+                    cols.push(DecodedCol::Fixed { start, width });
+                }
+                COL_LEN8 => {
+                    let lens_start = u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                        reason: "csv-xform: payload exceeds u32".into(),
+                    })?;
+                    let lens = read_slice(payload, &mut pos, row_count)?;
+                    let data_start = pos;
+                    let mut range_starts = Vec::with_capacity(ranges.len());
+                    let mut prefix = 0u64;
+                    for &(r0, r1) in &ranges {
+                        let at = data_start
+                            .checked_add(usize::try_from(prefix).map_err(|_| {
+                                CoreError::Corrupt {
+                                    reason: "csv-xform: decoded length overflow".into(),
+                                }
+                            })?)
+                            .ok_or_else(|| CoreError::Corrupt {
+                                reason: "csv-xform: decoded length overflow".into(),
+                            })?;
+                        range_starts.push(u32::try_from(at).map_err(|_| CoreError::Corrupt {
+                            reason: "csv-xform: payload exceeds u32".into(),
+                        })?);
+                        for (r, rl) in row_lens[r0..r1].iter_mut().enumerate() {
+                            let slen = usize::from(lens[r0 + r]);
+                            *rl += slen as u64;
+                            prefix += slen as u64;
+                        }
+                    }
+                    let data_len = usize::try_from(prefix).map_err(|_| CoreError::Corrupt {
+                        reason: "csv-xform: decoded length overflow".into(),
+                    })?;
+                    let end =
+                        data_start
+                            .checked_add(data_len)
+                            .ok_or_else(|| CoreError::Corrupt {
+                                reason: "csv-xform: payload offset overflow".into(),
+                            })?;
+                    if end > payload.len() {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: truncated payload".into(),
+                        });
+                    }
+                    pos = end;
+                    cols.push(DecodedCol::Len8 {
+                        lens_start,
+                        range_starts,
+                    });
+                }
+                COL_DICT_U8 | COL_DICT_U16 | COL_DICT_PACKED => {
+                    let (_n, metas, index_start, index_kind) = match kind {
+                        COL_DICT_U8 => {
+                            let n = read_u32(payload, &mut pos)? as usize;
+                            if n == 0 || n > 256 {
+                                return Err(CoreError::Corrupt {
+                                    reason: format!("csv-xform: invalid dictionary size {n}"),
+                                });
+                            }
+                            let metas = read_dict_metas(payload, &mut pos, n)?;
+                            let index_start =
+                                u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                                    reason: "csv-xform: payload exceeds u32".into(),
+                                })?;
+                            read_slice(payload, &mut pos, row_count)?;
+                            (n, metas, index_start, DictIndexKind::U8)
+                        }
+                        COL_DICT_U16 => {
+                            let n = read_u32(payload, &mut pos)? as usize;
+                            if n == 0 || n > MAX_DICT_U16 {
+                                return Err(CoreError::Corrupt {
+                                    reason: format!("csv-xform: invalid dictionary size {n}"),
+                                });
+                            }
+                            let metas = read_dict_metas(payload, &mut pos, n)?;
+                            let index_start =
+                                u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                                    reason: "csv-xform: payload exceeds u32".into(),
+                                })?;
+                            let bytes =
+                                row_count.checked_mul(2).ok_or_else(|| CoreError::Corrupt {
+                                    reason: "csv-xform: column byte size overflow".into(),
+                                })?;
+                            read_slice(payload, &mut pos, bytes)?;
+                            (n, metas, index_start, DictIndexKind::U16)
+                        }
+                        _ => {
+                            let n = read_u32(payload, &mut pos)? as usize;
+                            if n == 0 || n > MAX_DICT_U16 {
+                                return Err(CoreError::Corrupt {
+                                    reason: format!("csv-xform: invalid dictionary size {n}"),
+                                });
+                            }
+                            let metas = read_dict_metas(payload, &mut pos, n)?;
+                            let bits = read_slice(payload, &mut pos, 1)?[0];
+                            if bits == 0 || bits > 16 || n > (1usize << usize::from(bits)) {
+                                return Err(CoreError::Corrupt {
+                                    reason: format!(
+                                        "csv-xform: invalid packed dictionary bits {bits}"
+                                    ),
+                                });
+                            }
+                            let packed_len = row_count
+                                .checked_mul(usize::from(bits))
+                                .ok_or_else(|| CoreError::Corrupt {
+                                    reason: "csv-xform: column byte size overflow".into(),
+                                })?
+                                .div_ceil(8);
+                            let index_start =
+                                u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                                    reason: "csv-xform: payload exceeds u32".into(),
+                                })?;
+                            let bytes =
+                                packed_len
+                                    .checked_add(8)
+                                    .ok_or_else(|| CoreError::Corrupt {
+                                        reason: "csv-xform: column byte size overflow".into(),
+                                    })?;
+                            read_slice(payload, &mut pos, bytes)?;
+                            (n, metas, index_start, DictIndexKind::Packed { bits })
+                        }
+                    };
+                    let row_off = collect_dict_rows(
+                        payload,
+                        index_start as usize,
+                        index_kind,
+                        &metas,
+                        &mut row_lens,
+                        &mut arena,
+                    )?;
+                    let max_cell = metas
+                        .iter()
+                        .map(|&m| (m & 0xFFFF_FFFF) as u32)
+                        .max()
+                        .unwrap_or(0);
+                    let col = if max_cell <= 4 {
+                        DecodedCol::Dict4 { row_off }
+                    } else if max_cell <= 8 {
+                        DecodedCol::Dict8 { row_off }
+                    } else if max_cell <= 16 {
+                        DecodedCol::Dict16 { row_off }
+                    } else if max_cell <= 32 {
+                        DecodedCol::Dict32 { row_off }
+                    } else {
+                        DecodedCol::Dict { row_off }
+                    };
+                    cols.push(col);
+                }
+                COL_DATETIME_SEC => {
+                    let n_days = read_u32(payload, &mut pos)? as usize;
+                    if n_days == 0 || n_days > MAX_DICT_U16 {
+                        return Err(CoreError::Corrupt {
+                            reason: format!("csv-xform: invalid datetime day count {n_days}"),
+                        });
+                    }
+                    let days_start = u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                        reason: "csv-xform: payload exceeds u32".into(),
+                    })?;
+                    let days = read_slice(payload, &mut pos, n_days * 10)?;
+                    for day in days.chunks_exact(10) {
+                        if day[4] != b'-' || day[7] != b'-' || !is_date_digits(day) {
+                            return Err(CoreError::Corrupt {
+                                reason: "csv-xform: invalid datetime date entry".into(),
+                            });
+                        }
+                    }
+                    let bits = read_slice(payload, &mut pos, 1)?[0];
+                    if !(17..=33).contains(&bits) {
+                        return Err(CoreError::Corrupt {
+                            reason: format!("csv-xform: invalid datetime width {bits}"),
+                        });
+                    }
+                    let day_bits = bits - 17;
+                    if n_days > (1usize << usize::from(day_bits)) {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: datetime day index does not fit".into(),
+                        });
+                    }
+                    let packed_len = row_count
+                        .checked_mul(usize::from(bits))
+                        .ok_or_else(|| CoreError::Corrupt {
+                            reason: "csv-xform: column byte size overflow".into(),
+                        })?
+                        .div_ceil(8);
+                    let packed_start = u32::try_from(pos).map_err(|_| CoreError::Corrupt {
+                        reason: "csv-xform: payload exceeds u32".into(),
+                    })?;
+                    read_slice(
+                        &payload,
+                        &mut pos,
+                        packed_len
+                            .checked_add(8)
+                            .ok_or_else(|| CoreError::Corrupt {
+                                reason: "csv-xform: column byte size overflow".into(),
+                            })?,
+                    )?;
+                    for rl in &mut row_lens {
+                        *rl += 19;
+                    }
+                    cols.push(DecodedCol::DateTime {
+                        days_start,
+                        n_days,
+                        packed_start,
+                        bits,
+                    });
                 }
                 other => {
                     return Err(CoreError::Corrupt {
@@ -243,65 +531,54 @@ impl Codec for CsvXformCodec {
             });
         }
 
-        if single_range {
-            let total = u32::try_from(single_total).map_err(|_| CoreError::Corrupt {
-                reason: "csv-xform: decoded length overflow".into(),
-            })?;
-            let total_usize =
-                header.len() + total as usize + if trailing_nl { eol.len() } else { 0 };
-            if total_usize != expected_len as usize {
-                return Err(CoreError::Corrupt {
-                    reason: format!(
-                        "csv-xform: decoded length {} does not match expected {expected_len}",
-                        total_usize
-                    ),
-                });
-            }
-            let mut out = vec![0u8; total_usize];
-            out[..header.len()].copy_from_slice(header);
-            let body = &mut out[header.len()..header.len() + total as usize];
-            let single = [(0usize, row_count)];
-            fill_rows(body, &payload, &cols, &single, 0, eol, delim);
-            if trailing_nl {
-                out[total_usize - eol.len()..].copy_from_slice(eol);
-            }
-            return Ok(out);
-        }
-
         // -- Row layout -----------------------------------------------
         // Row r is emitted as `eol` followed by its cells joined with
         // `delim`; a trailing `eol` follows the last row when the
         // FLAG_TRAILING_NL bit is set. Compute each row's offset within
-        // the body.
+        // the body and validate the reconstructed length.
         let mut row_offsets: Vec<u32> = Vec::with_capacity(row_count + 1);
-        let mut total = 0u32;
+        let mut total = 0u64;
         for &len in &row_lens {
-            row_offsets.push(total);
+            row_offsets.push(u32::try_from(total).map_err(|_| CoreError::Corrupt {
+                reason: "csv-xform: decoded length overflow".into(),
+            })?);
             total = total.checked_add(len).ok_or_else(|| CoreError::Corrupt {
                 reason: "csv-xform: decoded length overflow".into(),
             })?;
         }
-        row_offsets.push(total);
+        row_offsets.push(u32::try_from(total).map_err(|_| CoreError::Corrupt {
+            reason: "csv-xform: decoded length overflow".into(),
+        })?);
         let total_usize = header.len() + total as usize + if trailing_nl { eol.len() } else { 0 };
         if total_usize != expected_len as usize {
             return Err(CoreError::Corrupt {
                 reason: format!(
                     "csv-xform: decoded length {} does not match expected {expected_len}",
-                    total_usize
+                    header.len() + total as usize + if trailing_nl { eol.len() } else { 0 }
                 ),
             });
         }
 
         // -- Assemble ---------------------------------------------------
         // Allocate the exact output, copy the header, then fill row
-        // ranges over disjoint byte slices of the body (no per-range
-        // scratch buffers, no final concatenation copy).
+        // ranges over disjoint byte slices of the body (column-major:
+        // one specialized loop per column).
         let mut out = vec![0u8; total_usize];
         out[..header.len()].copy_from_slice(header);
         let body = &mut out[header.len()..header.len() + total as usize];
 
         if ranges.len() == 1 {
-            fill_rows(body, &payload, &cols, &ranges, 0, eol, delim);
+            fill_range(
+                body,
+                &payload,
+                &arena,
+                &cols,
+                &row_offsets,
+                &ranges,
+                0,
+                eol,
+                delim,
+            )?;
         } else if ranges.len() > 1 {
             let mut parts: Vec<(&mut [u8], usize)> = Vec::with_capacity(ranges.len());
             let mut rest = body;
@@ -312,9 +589,19 @@ impl Codec for CsvXformCodec {
                 parts.push((chunk, ri));
             }
             use rayon::prelude::*;
-            parts.into_par_iter().for_each(|(chunk, ri)| {
-                fill_rows(chunk, &payload, &cols, &ranges, ri, eol, delim);
-            });
+            parts.into_par_iter().try_for_each(|(chunk, ri)| {
+                fill_range(
+                    chunk,
+                    payload,
+                    &arena,
+                    &cols,
+                    &row_offsets,
+                    &ranges,
+                    ri,
+                    eol,
+                    delim,
+                )
+            })?;
         }
 
         if trailing_nl {
@@ -322,6 +609,60 @@ impl Codec for CsvXformCodec {
         }
         Ok(out)
     }
+}
+
+/// Validate the fixed `YYYY-MM-DD` date byte layout (digits plus `-`).
+fn is_date_digits(day: &[u8]) -> bool {
+    day.iter().enumerate().all(|(i, &b)| {
+        if i == 4 || i == 7 {
+            b == b'-'
+        } else {
+            b.is_ascii_digit()
+        }
+    })
+}
+
+/// Read a dictionary's `n` u32 lengths and build packed
+/// `(start << 32) | len` metadata for each entry, validating that the
+/// dictionary byte area starting at `data_start` fits in the payload.
+fn build_dict_metas(
+    payload_len: usize,
+    data_start: usize,
+    lens_bytes: &[u8],
+    n: usize,
+) -> Result<(Vec<u64>, usize), CoreError> {
+    let mut metas = Vec::with_capacity(n);
+    let mut acc = 0u64;
+    for i in 0..n {
+        let len = u64::from(u32::from_le_bytes(
+            lens_bytes[i * 4..i * 4 + 4].try_into().expect("4 bytes"),
+        ));
+        let start = u64::try_from(data_start)
+            .unwrap_or(u64::MAX)
+            .checked_add(acc)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| CoreError::Corrupt {
+                reason: "csv-xform: payload exceeds u32".into(),
+            })?;
+        metas.push((u64::from(start) << 32) | len);
+        acc = acc.checked_add(len).ok_or_else(|| CoreError::Corrupt {
+            reason: "csv-xform: dictionary size overflow".into(),
+        })?;
+    }
+    let data_len = usize::try_from(acc).map_err(|_| CoreError::Corrupt {
+        reason: "csv-xform: dictionary size overflow".into(),
+    })?;
+    let data_end = data_start
+        .checked_add(data_len)
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: "csv-xform: payload offset overflow".into(),
+        })?;
+    if data_end > payload_len {
+        return Err(CoreError::Corrupt {
+            reason: "csv-xform: truncated payload".into(),
+        });
+    }
+    Ok((metas, data_end))
 }
 
 fn read_u16(buf: &[u8], pos: &mut usize) -> Result<u16, CoreError> {
@@ -349,7 +690,7 @@ fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], 
 /// wrapping deltas, lane-major in the payload. Gathers the 8 delta
 /// bytes of 8 rows at a time from 8 lane u64 words (64 shifts per 8
 /// rows instead of a byte-at-a-time transpose into a scratch matrix).
-fn decode_int_column(raw: &[u8], rows: usize) -> Result<(Vec<i64>, u64), CoreError> {
+fn decode_int_column(raw: &[u8], rows: usize) -> Result<Vec<i64>, CoreError> {
     if raw.len() != rows * 8 {
         return Err(CoreError::Corrupt {
             reason: "csv-xform: truncated lane".into(),
@@ -357,7 +698,6 @@ fn decode_int_column(raw: &[u8], rows: usize) -> Result<(Vec<i64>, u64), CoreErr
     }
     let mut vals = Vec::with_capacity(rows);
     let mut acc: i64 = 0;
-    let mut digits = 0u64;
     let lane_bytes = |lane: usize, r: usize| -> u8 { raw[lane * rows + r] };
     let mut r = 0usize;
     while r + 8 <= rows {
@@ -379,7 +719,6 @@ fn decode_int_column(raw: &[u8], rows: usize) -> Result<(Vec<i64>, u64), CoreErr
                 (w[7] >> shift) as u8,
             ]);
             acc = acc.wrapping_add(delta as i64);
-            digits += i64_len(acc) as u64;
             vals.push(acc);
         }
         r += 8;
@@ -396,74 +735,268 @@ fn decode_int_column(raw: &[u8], rows: usize) -> Result<(Vec<i64>, u64), CoreErr
             lane_bytes(7, r),
         ]);
         acc = acc.wrapping_add(delta as i64);
-        digits += i64_len(acc) as u64;
         vals.push(acc);
         r += 1;
     }
-    Ok((vals, digits))
+    Ok(vals)
 }
 
-/// Fill rows of range `ranges[range_idx]` into `chunk`, whose length
-/// is the exact sum of those rows' assembled lengths. String-column
-/// payload cursors start at the range boundary recorded during parsing
-/// and advance sequentially through the length-prefixed cells.
-fn fill_rows(
+/// Fill rows of one range into `chunk` (column-major: one specialized
+/// loop per column). Row starts/ends come from `row_offsets`
+/// (body-relative); each row's cells are written left to right with
+/// the delimiter between columns. Short dictionary cells use a fixed
+/// width move bounded by the row end so the overhang stays within the
+/// row (later columns overwrite it).
+#[allow(clippy::too_many_lines)]
+fn fill_range(
     chunk: &mut [u8],
     payload: &[u8],
+    arena: &[u64],
     cols: &[DecodedCol],
+    row_offsets: &[u32],
     ranges: &[(usize, usize)],
     range_idx: usize,
     eol: &[u8],
     delim: u8,
-) {
+) -> Result<(), CoreError> {
     let (r0, r1) = ranges[range_idx];
-    // Per-column payload cursors for string columns (integer columns
-    // carry 0 and never read it). Zipping the columns with their
-    // cursors avoids an indexed bounds check per cell.
-    let mut cursors: Vec<usize> = cols
-        .iter()
-        .map(|col| match col {
-            DecodedCol::Ints(_) => 0,
-            DecodedCol::Strings { range_starts } => range_starts[range_idx] as usize,
-        })
-        .collect();
+    let base = row_offsets[r0] as usize;
+    let nr = r1 - r0;
     let eol_len = eol.len();
     let eol0 = eol.first().copied().unwrap_or(b'\n');
     let eol1 = eol.get(1).copied().unwrap_or(b'\n');
-    let mut pos = 0usize;
-    for r in r0..r1 {
+    let mut positions: Vec<usize> = Vec::with_capacity(nr);
+    for &off in &row_offsets[r0..r1] {
+        let start = off as usize - base;
         if eol_len == 1 {
-            chunk[pos] = eol0;
-            pos += 1;
+            chunk[start] = eol0;
         } else {
-            chunk[pos] = eol0;
-            chunk[pos + 1] = eol1;
-            pos += 2;
+            chunk[start] = eol0;
+            chunk[start + 1] = eol1;
         }
-        let mut first = true;
-        for (col, cur_slot) in cols.iter().zip(cursors.iter_mut()) {
-            if !first {
-                chunk[pos] = delim;
-                pos += 1;
-            }
-            first = false;
-            match col {
-                DecodedCol::Ints(vals) => {
-                    pos += write_i64_into(&mut chunk[pos..], vals[r]);
+        positions.push(start + eol_len);
+    }
+    let ends = &row_offsets[r0 + 1..=r1];
+    let last_ci = cols.len().saturating_sub(1);
+    for (ci, col) in cols.iter().enumerate() {
+        let dlen = if ci == last_ci { 0 } else { 1 };
+        match col {
+            DecodedCol::Ints(vals) => {
+                for (i, pos_slot) in positions.iter_mut().enumerate() {
+                    let v = vals[r0 + i];
+                    let p = *pos_slot;
+                    let written = write_i64_into(&mut chunk[p..], v);
+                    if dlen == 1 {
+                        chunk[p + written] = delim;
+                    }
+                    *pos_slot = p + written + dlen;
                 }
-                DecodedCol::Strings { .. } => {
-                    let cur = *cur_slot;
+            }
+            DecodedCol::Strings { range_starts } => {
+                let mut cur = range_starts[range_idx] as usize;
+                for pos_slot in &mut positions {
                     let len = u32::from_le_bytes(payload[cur..cur + 4].try_into().expect("4 bytes"))
                         as usize;
                     let s = cur + 4;
-                    copy_cell(&mut chunk[pos..pos + len], &payload[s..s + len]);
-                    pos += len;
-                    *cur_slot = s + len;
+                    let p = *pos_slot;
+                    copy_cell(&mut chunk[p..p + len], &payload[s..s + len]);
+                    if dlen == 1 {
+                        chunk[p + len] = delim;
+                    }
+                    *pos_slot = p + len + dlen;
+                    cur = s + len;
+                }
+            }
+            DecodedCol::Const { start, len } => {
+                let len = *len as usize;
+                let s = *start as usize;
+                for pos_slot in &mut positions {
+                    let p = *pos_slot;
+                    copy_cell(&mut chunk[p..p + len], &payload[s..s + len]);
+                    if dlen == 1 {
+                        chunk[p + len] = delim;
+                    }
+                    *pos_slot = p + len + dlen;
+                }
+            }
+            DecodedCol::Fixed { start, width } => {
+                let width = *width;
+                let start = *start as usize;
+                for (i, pos_slot) in positions.iter_mut().enumerate() {
+                    let s = start + (r0 + i) * width;
+                    let p = *pos_slot;
+                    copy_cell(&mut chunk[p..p + width], &payload[s..s + width]);
+                    if dlen == 1 {
+                        chunk[p + width] = delim;
+                    }
+                    *pos_slot = p + width + dlen;
+                }
+            }
+            DecodedCol::Dict4 { row_off } => fill_dict::<4>(
+                chunk,
+                payload,
+                &arena[row_off + r0..row_off + r1],
+                &mut positions,
+                ends,
+                base,
+                delim,
+                dlen,
+            ),
+            DecodedCol::Dict8 { row_off } => fill_dict::<8>(
+                chunk,
+                payload,
+                &arena[row_off + r0..row_off + r1],
+                &mut positions,
+                ends,
+                base,
+                delim,
+                dlen,
+            ),
+            DecodedCol::Dict16 { row_off } => fill_dict::<16>(
+                chunk,
+                payload,
+                &arena[row_off + r0..row_off + r1],
+                &mut positions,
+                ends,
+                base,
+                delim,
+                dlen,
+            ),
+            DecodedCol::Dict32 { row_off } => fill_dict::<32>(
+                chunk,
+                payload,
+                &arena[row_off + r0..row_off + r1],
+                &mut positions,
+                ends,
+                base,
+                delim,
+                dlen,
+            ),
+            DecodedCol::Dict { row_off } => {
+                for ((&meta, pos_slot), &end_abs) in arena[row_off + r0..row_off + r1]
+                    .iter()
+                    .zip(positions.iter_mut())
+                    .zip(ends.iter())
+                {
+                    let s = (meta >> 32) as usize;
+                    let len = (meta & 0xFFFF_FFFF) as usize;
+                    let p = *pos_slot;
+                    let end = end_abs as usize - base;
+                    if p + len > end {
+                        return Err(len_mismatch());
+                    }
+                    copy_cell(&mut chunk[p..p + len], &payload[s..s + len]);
+                    if dlen == 1 {
+                        chunk[p + len] = delim;
+                    }
+                    *pos_slot = p + len + dlen;
+                }
+            }
+            DecodedCol::Len8 {
+                lens_start,
+                range_starts,
+            } => {
+                let mut cur = range_starts[range_idx] as usize;
+                let lens_start = *lens_start as usize;
+                for (i, pos_slot) in positions.iter_mut().enumerate() {
+                    let len = usize::from(payload[lens_start + r0 + i]);
+                    let p = *pos_slot;
+                    copy_cell(&mut chunk[p..p + len], &payload[cur..cur + len]);
+                    if dlen == 1 {
+                        chunk[p + len] = delim;
+                    }
+                    *pos_slot = p + len + dlen;
+                    cur += len;
+                }
+            }
+            DecodedCol::DateTime {
+                days_start,
+                n_days,
+                packed_start,
+                bits,
+            } => {
+                let bits_u = usize::from(*bits);
+                let days_start = *days_start as usize;
+                let packed_start = *packed_start as usize;
+                let mask = (1u64 << bits_u) - 1;
+                for (i, pos_slot) in positions.iter_mut().enumerate() {
+                    let r = r0 + i;
+                    let bitpos = r * bits_u;
+                    let off = packed_start + (bitpos >> 3);
+                    let shift = (bitpos & 7) as u32;
+                    let word =
+                        u64::from_le_bytes(payload[off..off + 8].try_into().expect("8 bytes"));
+                    let val = (word >> shift) & mask;
+                    let sod = (val & 0x1FFFF) as usize;
+                    let day = usize::try_from(val >> 17).unwrap_or(usize::MAX);
+                    if day >= *n_days || sod >= 86_400 {
+                        return Err(CoreError::Corrupt {
+                            reason: "csv-xform: invalid datetime value".into(),
+                        });
+                    }
+                    let p = *pos_slot;
+                    let ds = days_start + day * 10;
+                    chunk[p..p + 10].copy_from_slice(&payload[ds..ds + 10]);
+                    chunk[p + 10] = b' ';
+                    let h = sod / 3600;
+                    let m = (sod % 3600) / 60;
+                    let s = sod % 60;
+                    let o = p + 11;
+                    chunk[o] = DEC_DIGITS[2 * h];
+                    chunk[o + 1] = DEC_DIGITS[2 * h + 1];
+                    chunk[o + 2] = b':';
+                    chunk[o + 3] = DEC_DIGITS[2 * m];
+                    chunk[o + 4] = DEC_DIGITS[2 * m + 1];
+                    chunk[o + 5] = b':';
+                    chunk[o + 6] = DEC_DIGITS[2 * s];
+                    chunk[o + 7] = DEC_DIGITS[2 * s + 1];
+                    if dlen == 1 {
+                        chunk[p + 19] = delim;
+                    }
+                    *pos_slot = p + 19 + dlen;
                 }
             }
         }
     }
-    debug_assert_eq!(pos, chunk.len());
+    Ok(())
+}
+
+/// Write dictionary cells of a column whose entries are at most `W`
+/// bytes with a fixed `W`-byte move when the overhang stays inside
+/// the current row (later columns overwrite it); fall back to an
+/// exact copy near the row end or the payload tail.
+#[inline]
+fn fill_dict<const W: usize>(
+    chunk: &mut [u8],
+    payload: &[u8],
+    rows: &[u64],
+    positions: &mut [usize],
+    ends: &[u32],
+    base: usize,
+    delim: u8,
+    dlen: usize,
+) {
+    for ((&meta, pos_slot), &end_abs) in rows.iter().zip(positions.iter_mut()).zip(ends.iter()) {
+        let s = (meta >> 32) as usize;
+        let len = (meta & 0xFFFF_FFFF) as usize;
+        let p = *pos_slot;
+        let end = end_abs as usize - base;
+        if p + W <= end && s + W <= payload.len() {
+            chunk[p..p + W].copy_from_slice(&payload[s..s + W]);
+        } else {
+            copy_cell(&mut chunk[p..p + len], &payload[s..s + len]);
+        }
+        if dlen == 1 {
+            chunk[p + len] = delim;
+        }
+        *pos_slot = p + len + dlen;
+    }
+}
+
+fn len_mismatch() -> CoreError {
+    CoreError::Corrupt {
+        reason: "csv-xform: row layout does not match decoded length".into(),
+    }
 }
 
 /// Copy `src` into `dst` (`dst.len() == src.len()`), using fixed-size
@@ -501,6 +1034,110 @@ fn copy_cell(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Index representation for a dictionary column while parsing.
+#[derive(Clone, Copy)]
+enum DictIndexKind {
+    /// `row_count` u8 indices.
+    U8,
+    /// `row_count` u16 LE indices.
+    U16,
+    /// `row_count` LSB-first packed indices (`bits` wide), followed by
+    /// 8 zero padding bytes.
+    Packed { bits: u8 },
+}
+
+/// Resolve a dictionary column's per-row indices into per-row
+/// `(start << 32) | len` metadata appended to the shared `arena`,
+/// adding each cell's length to the row totals. Returns the arena
+/// offset of the column's first row.
+fn collect_dict_rows(
+    payload: &[u8],
+    index_start: usize,
+    kind: DictIndexKind,
+    metas: &[u64],
+    row_lens: &mut [u64],
+    arena: &mut Vec<u64>,
+) -> Result<usize, CoreError> {
+    let row_count = row_lens.len();
+    let row_off = arena.len();
+    let n = metas.len();
+    match kind {
+        DictIndexKind::U8 => {
+            let bytes = &payload[index_start..index_start + row_count];
+            for (&b, rl) in bytes.iter().zip(row_lens.iter_mut()) {
+                let idx = usize::from(b);
+                if idx >= n {
+                    return Err(CoreError::Corrupt {
+                        reason: "csv-xform: dictionary index out of range".into(),
+                    });
+                }
+                let meta = metas[idx];
+                *rl += meta & 0xFFFF_FFFF;
+                arena.push(meta);
+            }
+        }
+        DictIndexKind::U16 => {
+            let bytes = &payload[index_start..index_start + row_count * 2];
+            for (ch, rl) in bytes.chunks_exact(2).zip(row_lens.iter_mut()) {
+                let idx = usize::from(u16::from_le_bytes([ch[0], ch[1]]));
+                if idx >= n {
+                    return Err(CoreError::Corrupt {
+                        reason: "csv-xform: dictionary index out of range".into(),
+                    });
+                }
+                let meta = metas[idx];
+                *rl += meta & 0xFFFF_FFFF;
+                arena.push(meta);
+            }
+        }
+        DictIndexKind::Packed { bits } => {
+            let bits_u = u32::from(bits);
+            let mask = (1u64 << bits) - 1;
+            let mut byte_pos = index_start;
+            let mut buf = 0u64;
+            let mut nbits = 0u32;
+            for rl in row_lens.iter_mut() {
+                if nbits < bits_u {
+                    let word = u32::from_le_bytes(
+                        payload[byte_pos..byte_pos + 4].try_into().expect("4 bytes"),
+                    );
+                    buf |= u64::from(word) << nbits;
+                    byte_pos += 4;
+                    nbits += 32;
+                }
+                let idx = (buf & mask) as usize;
+                buf >>= bits_u;
+                nbits -= bits_u;
+                if idx >= n {
+                    return Err(CoreError::Corrupt {
+                        reason: "csv-xform: dictionary index out of range".into(),
+                    });
+                }
+                let meta = metas[idx];
+                *rl += meta & 0xFFFF_FFFF;
+                arena.push(meta);
+            }
+        }
+    }
+    Ok(row_off)
+}
+
+/// Read a dictionary's `n` u32 lengths, its byte area, and return the
+/// packed per-entry `(start << 32) | len` metadata.
+fn read_dict_metas(payload: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>, CoreError> {
+    let lens_bytes = read_slice(
+        payload,
+        pos,
+        n.checked_mul(4).ok_or_else(|| CoreError::Corrupt {
+            reason: "csv-xform: dictionary size overflow".into(),
+        })?,
+    )?;
+    let data_start = *pos;
+    let (metas, data_end) = build_dict_metas(payload.len(), data_start, lens_bytes, n)?;
+    *pos = data_end;
+    Ok(metas)
+}
+
 /// A decoded column.
 enum DecodedCol {
     /// Prefix-summed i64 values, one per row.
@@ -508,6 +1145,36 @@ enum DecodedCol {
     /// Payload offsets of each fill range's first row cell (the cell's
     /// u32 length prefix sits at that offset, the bytes right after).
     Strings { range_starts: Vec<u32> },
+    /// One repeated cell (`start`/`len` into the payload).
+    Const { start: u32, len: u32 },
+    /// `row_count` packed fixed-width cells starting at `start`.
+    Fixed { start: u32, width: usize },
+    /// Dictionary-coded cells resolved to per-row `(start << 32) | len`
+    /// metadata in the shared `arena` at `row_off` (long cells).
+    Dict { row_off: usize },
+    /// Dictionary-coded cells whose entries are at most 4 bytes.
+    Dict4 { row_off: usize },
+    /// Dictionary-coded cells whose entries are at most 8 bytes.
+    Dict8 { row_off: usize },
+    /// Dictionary-coded cells whose entries are at most 16 bytes.
+    Dict16 { row_off: usize },
+    /// Dictionary-coded cells whose entries are at most 32 bytes.
+    Dict32 { row_off: usize },
+    /// u8-length strings: `row_count` length bytes at `lens_start`,
+    /// then the cell bytes starting at each range's `range_starts`.
+    Len8 {
+        lens_start: u32,
+        range_starts: Vec<u32>,
+    },
+    /// Packed `YYYY-MM-DD HH:MM:SS` timestamps: date strings at
+    /// `days_start` (`n_days` × 10 bytes), packed `(day << 17) |
+    /// seconds_of_day` values (`bits` wide) at `packed_start`.
+    DateTime {
+        days_start: u32,
+        n_days: usize,
+        packed_start: u32,
+        bits: u8,
+    },
 }
 
 /// Decimal digit count of `i64::to_string(v)`.
@@ -633,8 +1300,11 @@ fn write_i64_into(dst: &mut [u8], v: i64) -> usize {
     len
 }
 
-/// Encode `plaintext` as a CXF1 container with the payload ZSTD at the
-/// given tunables-band quality (0 = the Fastest default band).
+/// Encode `plaintext` as a CXF2 container. The payload is compressed
+/// with LZ4 (fast in-tree decode) when it is within 25% of ZSTD's
+/// size, with ZSTD when the payload is highly compressible (ratio
+/// profiles / repetitive CSVs), or stored raw when compression does
+/// not shrink it.
 fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreError> {
     let text = std::str::from_utf8(plaintext).map_err(|_| CoreError::Corrupt {
         reason: "csv-xform: input is not UTF-8".into(),
@@ -705,10 +1375,9 @@ fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreErr
 
     // Classify each column: canonical i64 (round-trips through
     // `to_string()` byte-for-byte) vs raw string column.
-    let mut col_kinds = vec![COL_STRING; col_count];
     let mut parsed_i64: Vec<Option<Vec<i64>>> = Vec::with_capacity(col_count);
     let mut numeric_cols = 0usize;
-    for (c, cells) in columns.iter().enumerate() {
+    for cells in &columns {
         let mut vals = Vec::with_capacity(row_count);
         let mut all_canonical = true;
         for &cell in cells {
@@ -721,7 +1390,6 @@ fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreErr
             }
         }
         if all_canonical {
-            col_kinds[c] = COL_I64_DELTA_TRANSPOSE;
             parsed_i64.push(Some(vals));
             numeric_cols += 1;
         } else {
@@ -734,8 +1402,17 @@ fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreErr
         });
     }
 
+    // Encode each column with the smallest compact stream.
+    let mut col_kinds = Vec::with_capacity(col_count);
+    let mut body = Vec::with_capacity(plaintext.len() / 4);
+    for (c, cells) in columns.iter().enumerate() {
+        let (kind, encoded) = encode_column_stream(cells, parsed_i64[c].as_deref())?;
+        col_kinds.push(kind);
+        body.extend_from_slice(&encoded);
+    }
+
     // Assemble self-describing columnar payload.
-    let mut payload = Vec::with_capacity(plaintext.len() / 2 + 64);
+    let mut payload = Vec::with_capacity(header.len() + col_count + body.len() + 16);
     let mut flags = 0u8;
     if crlf {
         flags |= FLAG_CRLF;
@@ -766,44 +1443,367 @@ fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreErr
             .to_le_bytes(),
     );
     payload.extend_from_slice(&col_kinds);
+    payload.extend_from_slice(&body);
 
-    for c in 0..col_count {
-        if let Some(ref vals) = parsed_i64[c] {
+    let payload_len = u32::try_from(payload.len()).map_err(|_| CoreError::Corrupt {
+        reason: "csv-xform: payload exceeds u32".into(),
+    })?;
+    let (payload_codec, stream) = encode_payload(&payload, zstd_quality)?;
+    let mut out = Vec::with_capacity(9 + stream.len());
+    out.extend_from_slice(MAGIC_V2);
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.push(payload_codec);
+    out.extend_from_slice(&stream);
+    Ok(out)
+}
+
+/// Choose the payload compressed representation: ZSTD for highly
+/// compressible payloads (or ratio-profile tunables), LZ4 when its
+/// size is within 25% of ZSTD's for faster decode, raw when neither
+/// shrinks the payload.
+fn encode_payload(payload: &[u8], zstd_quality: u8) -> Result<(u8, Vec<u8>), CoreError> {
+    let zstd = super::zstd::compress_at_quality(payload, zstd_quality)?;
+    // Highly compressible payloads (and ratio-tier tunables) keep ZSTD
+    // for its ratio advantage; their decode cost is small anyway.
+    if zstd_quality > 2 || zstd.len() * 8 < payload.len() {
+        if payload.len() < zstd.len() {
+            return Ok((PAYLOAD_RAW, payload.to_vec()));
+        }
+        return Ok((PAYLOAD_ZSTD, zstd));
+    }
+    let lz4 = crate::codec::compress(crate::codec::CODEC_LZ4, payload)?;
+    // Prefer LZ4's much faster decode when it is close to ZSTD's size
+    // AND actually compresses the payload by a useful margin; otherwise
+    // raw payload skips decode entirely when it is within 1.5x of ZSTD.
+    if lz4.len() <= zstd.len() + zstd.len() / 4 && lz4.len() * 4 <= payload.len() * 3 {
+        return Ok((PAYLOAD_LZ4, lz4));
+    }
+    if payload.len() <= zstd.len() || payload.len() * 2 <= zstd.len() * 3 {
+        return Ok((PAYLOAD_RAW, payload.to_vec()));
+    }
+    Ok((PAYLOAD_ZSTD, zstd))
+}
+
+/// Smallest number of bits that can represent indices `0..n`.
+fn bits_for(n: usize) -> u8 {
+    if n <= 1 {
+        0
+    } else {
+        u8::try_from(usize::BITS - (n - 1).leading_zeros()).expect("bits <= 32")
+    }
+}
+
+/// Pack `values` LSB-first at `bits` each, appending 8 zero padding
+/// bytes for safe over-reads.
+fn pack_bitstream(
+    values: impl Iterator<Item = u64>,
+    count: usize,
+    bits: u8,
+) -> Result<Vec<u8>, CoreError> {
+    let total_bits = u64::try_from(count)
+        .map_err(|_| CoreError::Corrupt {
+            reason: "csv-xform: column size overflow".into(),
+        })?
+        .checked_mul(u64::from(bits))
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: "csv-xform: column size overflow".into(),
+        })?;
+    let packed_len = usize::try_from(total_bits.div_ceil(8)).map_err(|_| CoreError::Corrupt {
+        reason: "csv-xform: column size overflow".into(),
+    })?;
+    let mut out = vec![0u8; packed_len + 8];
+    let mut acc = 0u64;
+    let mut ab = 0u32;
+    let mut oi = 0usize;
+    let bits_u = u32::from(bits);
+    for v in values {
+        acc |= v << ab;
+        ab += bits_u;
+        while ab >= 8 {
+            out[oi] = acc as u8;
+            oi += 1;
+            acc >>= 8;
+            ab -= 8;
+        }
+    }
+    if ab > 0 {
+        out[oi] = acc as u8;
+    }
+    Ok(out)
+}
+
+/// Encode a canonical `YYYY-MM-DD HH:MM:SS` timestamp column as a
+/// date-string table plus 17-bit packed seconds-of-day (+ day index).
+/// Returns `None` when any cell is not in that exact format.
+fn encode_datetime_body(cells: &[&str]) -> Option<Result<Vec<u8>, CoreError>> {
+    let row_count = cells.len();
+    let mut days: Vec<&[u8]> = Vec::new();
+    let mut day_map: HashMap<&[u8], usize> = HashMap::new();
+    let mut day_idx = Vec::with_capacity(row_count);
+    let mut secs = Vec::with_capacity(row_count);
+    for &cell in cells {
+        let b = cell.as_bytes();
+        if b.len() != 19
+            || b[4] != b'-'
+            || b[7] != b'-'
+            || b[10] != b' '
+            || b[13] != b':'
+            || b[16] != b':'
+        {
+            return None;
+        }
+        for (i, &c) in b.iter().enumerate() {
+            if matches!(i, 4 | 7 | 10 | 13 | 16) {
+                continue;
+            }
+            if !c.is_ascii_digit() {
+                return None;
+            }
+        }
+        let hh = u32::from(b[11] - b'0') * 10 + u32::from(b[12] - b'0');
+        let mm = u32::from(b[14] - b'0') * 10 + u32::from(b[15] - b'0');
+        let ss = u32::from(b[17] - b'0') * 10 + u32::from(b[18] - b'0');
+        if hh > 23 || mm > 59 || ss > 59 {
+            return None;
+        }
+        let d = &b[..10];
+        let di = if let Some(&i) = day_map.get(d) {
+            i
+        } else {
+            if days.len() >= MAX_DICT_U16 {
+                return None;
+            }
+            let i = days.len();
+            days.push(d);
+            day_map.insert(d, i);
+            i
+        };
+        day_idx.push(u64::try_from(di).expect("day count <= 65536"));
+        secs.push(hh * 3600 + mm * 60 + ss);
+    }
+    let day_bits = bits_for(days.len());
+    let bits = 17 + day_bits;
+    let values = day_idx
+        .into_iter()
+        .zip(secs)
+        .map(|(d, s): (u64, u32)| (d << 17) | u64::from(s));
+    let packed = match pack_bitstream(values, row_count, bits) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut body = Vec::with_capacity(4 + days.len() * 10 + 1 + packed.len());
+    body.extend_from_slice(
+        &u32::try_from(days.len())
+            .expect("day count <= 65536")
+            .to_le_bytes(),
+    );
+    for d in &days {
+        body.extend_from_slice(d);
+    }
+    body.push(bits);
+    body.extend_from_slice(&packed);
+    Some(Ok(body))
+}
+
+/// Encode one column as the compact stream with the smallest raw byte
+/// footprint (decode work tracks the decompressed payload size):
+/// constant cell, packed fixed-width rows, compact datetime, dictionary
+/// (+ byte/bit-packed indices), delta + byte-transpose `i64`, u8-length
+/// strings, or u32-length strings.
+fn encode_column_stream(
+    cells: &[&str],
+    parsed_i64: Option<&[i64]>,
+) -> Result<(u8, Vec<u8>), CoreError> {
+    let row_count = cells.len();
+    let first = cells[0];
+    if cells.iter().all(|&c| c == first) {
+        let len = u32::try_from(first.len()).map_err(|_| CoreError::Corrupt {
+            reason: "csv-xform: cell length exceeds u32".into(),
+        })?;
+        let mut body = Vec::with_capacity(4 + first.len());
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend_from_slice(first.as_bytes());
+        return Ok((COL_CONST, body));
+    }
+
+    let datetime_body = encode_datetime_body(cells).transpose()?;
+    let first_len = first.len();
+    let mut same_len = true;
+    let mut max_len = first_len;
+    let mut total_cell_bytes = 0usize;
+    let mut map: HashMap<&str, u32> = HashMap::new();
+    let mut entries: Vec<&str> = Vec::new();
+    let mut dict_indices: Vec<u32> = Vec::with_capacity(row_count);
+    let mut unique_bytes = 0usize;
+    let mut dict_ok = true;
+    for &cell in cells {
+        let l = cell.len();
+        total_cell_bytes += l;
+        if l != first_len {
+            same_len = false;
+        }
+        if l > max_len {
+            max_len = l;
+        }
+        if dict_ok {
+            if let Some(&idx) = map.get(cell) {
+                dict_indices.push(idx);
+            } else if entries.len() < MAX_DICT_U16 {
+                let idx = u32::try_from(entries.len()).expect("dict capped at u16 capacity");
+                entries.push(cell);
+                unique_bytes += l;
+                map.insert(cell, idx);
+                dict_indices.push(idx);
+            } else {
+                dict_ok = false;
+            }
+        }
+    }
+
+    let string_size = 4 * row_count + total_cell_bytes;
+    let len8_size = row_count + total_cell_bytes;
+    let i64_size = row_count * 8;
+    let fixed_size = row_count * first_len;
+    let dict_bits = bits_for(entries.len());
+    let dict_index_bytes = if dict_bits == 8 {
+        row_count
+    } else if dict_bits == 16 {
+        row_count * 2
+    } else {
+        (row_count * usize::from(dict_bits)).div_ceil(8) + 8
+    };
+    let dict_size = 4 + 4 * entries.len() + unique_bytes + dict_index_bytes;
+    let dict_kind = if dict_bits == 8 {
+        COL_DICT_U8
+    } else if dict_bits == 16 {
+        COL_DICT_U16
+    } else {
+        COL_DICT_PACKED
+    };
+
+    let mut candidates: Vec<(usize, u8, u8)> = Vec::new();
+    if parsed_i64.is_some() {
+        // Canonical-integer columns keep delta+transpose (or a
+        // dictionary/fixed stream): decimal text sequences compress
+        // far worse than the delta lanes.
+        candidates.push((i64_size, 4, COL_I64_DELTA_TRANSPOSE));
+    } else {
+        candidates.push((string_size, 6, COL_STRING));
+        if max_len <= usize::from(u8::MAX) {
+            candidates.push((len8_size, 5, COL_LEN8));
+        }
+    }
+    if let Some(ref dt) = datetime_body {
+        candidates.push((dt.len(), 1, COL_DATETIME_SEC));
+    }
+    if same_len && first_len > 0 && first_len <= usize::from(u16::MAX) {
+        candidates.push((fixed_size, 2, COL_FIXED));
+    }
+    if dict_ok {
+        candidates.push((dict_size, 3, dict_kind));
+    }
+    candidates.sort_unstable_by_key(|&(size, prio, _)| (size, prio));
+    let chosen = candidates[0].2;
+
+    let body = match chosen {
+        COL_DATETIME_SEC => datetime_body.ok_or_else(|| CoreError::Corrupt {
+            reason: "csv-xform: datetime body missing".into(),
+        })?,
+        COL_FIXED => {
+            let mut body = Vec::with_capacity(2 + row_count * first_len);
+            body.extend_from_slice(
+                &u16::try_from(first_len)
+                    .expect("width <= u16")
+                    .to_le_bytes(),
+            );
+            for &cell in cells {
+                body.extend_from_slice(cell.as_bytes());
+            }
+            body
+        }
+        COL_DICT_U8 | COL_DICT_U16 | COL_DICT_PACKED => {
+            let mut body = Vec::with_capacity(dict_size);
+            let n = u32::try_from(entries.len()).expect("dict <= 65536");
+            body.extend_from_slice(&n.to_le_bytes());
+            for entry in &entries {
+                let l = u32::try_from(entry.len()).map_err(|_| CoreError::Corrupt {
+                    reason: "csv-xform: cell length exceeds u32".into(),
+                })?;
+                body.extend_from_slice(&l.to_le_bytes());
+            }
+            for entry in &entries {
+                body.extend_from_slice(entry.as_bytes());
+            }
+            match chosen {
+                COL_DICT_U8 => {
+                    for &idx in &dict_indices {
+                        body.push(u8::try_from(idx).expect("index < 256"));
+                    }
+                }
+                COL_DICT_U16 => {
+                    for &idx in &dict_indices {
+                        body.extend_from_slice(
+                            &u16::try_from(idx).expect("index < 65536").to_le_bytes(),
+                        );
+                    }
+                }
+                _ => {
+                    body.push(dict_bits);
+                    let packed = pack_bitstream(
+                        dict_indices.iter().map(|&i| u64::from(i)),
+                        row_count,
+                        dict_bits,
+                    )?;
+                    body.extend_from_slice(&packed);
+                }
+            }
+            body
+        }
+        COL_I64_DELTA_TRANSPOSE => {
+            let vals = parsed_i64.ok_or_else(|| CoreError::Corrupt {
+                reason: "csv-xform: integer column lost its parse".into(),
+            })?;
             let mut deltas = Vec::with_capacity(row_count);
             let mut prev = 0i64;
             for &v in vals {
                 deltas.push(v.wrapping_sub(prev));
                 prev = v;
             }
+            let mut body = Vec::with_capacity(row_count * 8);
             for lane in 0..8 {
                 for &d in &deltas {
-                    payload.push(d.to_le_bytes()[lane]);
+                    body.push(d.to_le_bytes()[lane]);
                 }
             }
-        } else {
-            for &cell in &columns[c] {
+            body
+        }
+        COL_LEN8 => {
+            let mut body = Vec::with_capacity(len8_size);
+            for &cell in cells {
+                body.push(u8::try_from(cell.len()).expect("max_len <= 255"));
+            }
+            for &cell in cells {
+                body.extend_from_slice(cell.as_bytes());
+            }
+            body
+        }
+        _ => {
+            let mut body = Vec::with_capacity(string_size);
+            for &cell in cells {
                 let b = cell.as_bytes();
-                payload.extend_from_slice(
+                body.extend_from_slice(
                     &u32::try_from(b.len())
                         .map_err(|_| CoreError::Corrupt {
                             reason: "csv-xform: cell length exceeds u32".into(),
                         })?
                         .to_le_bytes(),
                 );
-                payload.extend_from_slice(b);
+                body.extend_from_slice(b);
             }
+            body
         }
-    }
-
-    let payload_len = u32::try_from(payload.len()).map_err(|_| CoreError::Corrupt {
-        reason: "csv-xform: payload exceeds u32".into(),
-    })?;
-    let zstd_bytes = super::zstd::compress_at_quality(&payload, zstd_quality)?;
-    let mut out = Vec::with_capacity(8 + zstd_bytes.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(&zstd_bytes);
-    Ok(out)
+    };
+    Ok((chosen, body))
 }
 
 #[cfg(test)]
@@ -963,6 +1963,182 @@ mod tests {
         let dec =
             crate::codec::decompress(CODEC_CSV_XFORM, &enc, raw.len() as u32).expect("decompress");
         assert_eq!(dec, raw, "byte-exact round trip");
+    }
+
+    fn decode_cxf2_payload(enc: &[u8]) -> Vec<u8> {
+        assert_eq!(&enc[..4], MAGIC_V2, "writer emits CXF2");
+        let len = u32::from_le_bytes(enc[4..8].try_into().expect("4"));
+        let stream = &enc[9..];
+        match enc[8] {
+            PAYLOAD_RAW => stream.to_vec(),
+            PAYLOAD_LZ4 => {
+                crate::codec::decompress(crate::codec::CODEC_LZ4, stream, len).expect("lz4")
+            }
+            PAYLOAD_ZSTD => crate::codec::decompress(CODEC_ZSTD, stream, len).expect("zstd"),
+            other => panic!("payload codec {other:#x}"),
+        }
+    }
+
+    #[test]
+    fn cxf1_container_still_decodes_spec_worked_example() {
+        // The worked example from spec 51-csv-xform-container.md:
+        // 8 rows, two canonical-integer columns, 145-byte payload.
+        let mut payload = Vec::new();
+        payload.push(FLAG_TRAILING_NL);
+        payload.push(b',');
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        payload.extend_from_slice(b"a,b");
+        payload.extend_from_slice(&2u16.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
+        payload.extend_from_slice(&[COL_I64_DELTA_TRANSPOSE; 2]);
+        let a = [0i64, 1, 1, 1, 1, 1, 1, 1];
+        let b = [5i64, 2, 4, -5, 0, 14, 1, -2];
+        for vals in [&a, &b] {
+            for lane in 0..8 {
+                for &v in vals {
+                    payload.push(v.to_le_bytes()[lane]);
+                }
+            }
+        }
+        assert_eq!(payload.len(), 145, "spec payload width");
+        let zstd = crate::codec::compress(CODEC_ZSTD, &payload).expect("zstd payload");
+        let mut container = Vec::new();
+        container.extend_from_slice(MAGIC_V1);
+        container.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        container.extend_from_slice(&zstd);
+        let raw = b"a,b\n0,5\n1,7\n2,11\n3,6\n4,6\n5,20\n6,21\n7,19\n";
+        let dec = crate::codec::decompress(CODEC_CSV_XFORM, &container, raw.len() as u32)
+            .expect("CXF1 decode");
+        assert_eq!(dec, raw.as_slice());
+    }
+
+    #[test]
+    fn cxf2_chooses_and_round_trips_every_column_kind() {
+        let header = "k,ts,small,wide,big,seq";
+        let mut csv = String::from(header);
+        csv.push('\n');
+        let small = ["1.0", "2.5", "0.0", "-1.0", "3.25"];
+        for i in 0..600usize {
+            let total = 8 * 3600 + i * 7;
+            let hh = total / 3600;
+            let mm = (total % 3600) / 60;
+            let ss = total % 60;
+            let wide_i = i % 400;
+            let wide = format!("label-{wide_i:04}-{}", "x".repeat(wide_i % 9));
+            let big = format!(
+                "item-{i:04}-{}{}",
+                "abcdefghijklmnopqrstuvwxyz",
+                "z".repeat(i % 5)
+            );
+            let seq = 1_000_000_000usize + i * 7;
+            csv.push_str(&format!(
+                "same,2025-01-01 {hh:02}:{mm:02}:{ss:02},{},{wide},{big},{seq}\n",
+                small[i % small.len()]
+            ));
+        }
+        let raw = csv.into_bytes();
+        let enc = crate::codec::compress(CODEC_CSV_XFORM, &raw).expect("compress");
+        let payload = decode_cxf2_payload(&enc);
+        let kinds_off = 12 + header.len();
+        assert_eq!(
+            &payload[kinds_off..kinds_off + 6],
+            &[
+                COL_CONST,
+                COL_DATETIME_SEC,
+                COL_DICT_PACKED,
+                COL_DICT_PACKED,
+                COL_LEN8,
+                COL_I64_DELTA_TRANSPOSE,
+            ],
+            "selected column kinds"
+        );
+        // Multi-range fill (no extract hint) and single-range fill (the
+        // extract shape).
+        let dec = crate::codec::decompress(CODEC_CSV_XFORM, &enc, raw.len() as u32)
+            .expect("decompress multi-range");
+        assert_eq!(dec, raw, "multi-range byte-exact");
+        crate::live_tree::set_parallel_decode_hint(true);
+        let dec = crate::codec::decompress(CODEC_CSV_XFORM, &enc, raw.len() as u32)
+            .expect("decompress single-range");
+        crate::live_tree::set_parallel_decode_hint(false);
+        assert_eq!(dec, raw, "single-range byte-exact");
+    }
+
+    fn wrap_v2_raw(payload: &[u8], expected_len: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_V2);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.push(PAYLOAD_RAW);
+        out.extend_from_slice(payload);
+        let _ = expected_len;
+        out
+    }
+
+    #[test]
+    fn cxf2_rejects_malformed_payloads() {
+        let mut header = Vec::new();
+        header.push(FLAG_TRAILING_NL);
+        header.push(b',');
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(b"a,b");
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&8u32.to_le_bytes());
+        header.extend_from_slice(&[COL_CONST, COL_DICT_PACKED]);
+
+        // Invalid packed dictionary index (bits=2, n=2, all indices 3).
+        let mut bad_index = header.clone();
+        bad_index.extend_from_slice(&1u32.to_le_bytes());
+        bad_index.push(b'1');
+        bad_index.extend_from_slice(&2u32.to_le_bytes()); // n
+        bad_index.extend_from_slice(&1u32.to_le_bytes());
+        bad_index.extend_from_slice(&1u32.to_le_bytes());
+        bad_index.extend_from_slice(b"xy");
+        bad_index.push(2); // bits
+        bad_index.extend_from_slice(&[0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(crate::codec::decompress(CODEC_CSV_XFORM, &wrap_v2_raw(&bad_index, 0), 0).is_err());
+
+        // Unknown column kind.
+        let mut bad_kind = header.clone();
+        bad_kind[12 + 3] = 0x09;
+        assert!(crate::codec::decompress(CODEC_CSV_XFORM, &wrap_v2_raw(&bad_kind, 0), 0).is_err());
+
+        // Truncated payload and trailing byte after a valid payload.
+        assert!(crate::codec::decompress(CODEC_CSV_XFORM, &wrap_v2_raw(&[2, b','], 0), 0).is_err());
+        let csv = "a,b\n0,5\n1,7\n2,11\n3,6\n4,6\n5,20\n6,21\n7,19\n";
+        let enc = crate::codec::compress(CODEC_CSV_XFORM, csv.as_bytes()).expect("compress");
+        let mut payload = decode_cxf2_payload(&enc);
+        payload.push(0);
+        assert!(crate::codec::decompress(
+            CODEC_CSV_XFORM,
+            &wrap_v2_raw(&payload, csv.len() as u32),
+            csv.len() as u32
+        )
+        .is_err());
+
+        // Out-of-range seconds-of-day in a datetime column.
+        let mut bad_dt = Vec::new();
+        bad_dt.push(FLAG_TRAILING_NL);
+        bad_dt.push(b',');
+        bad_dt.extend_from_slice(&1u32.to_le_bytes());
+        bad_dt.push(b'a');
+        bad_dt.extend_from_slice(&1u16.to_le_bytes());
+        bad_dt.extend_from_slice(&1u32.to_le_bytes());
+        bad_dt.push(COL_DATETIME_SEC);
+        bad_dt.extend_from_slice(&1u32.to_le_bytes()); // n_days
+        bad_dt.extend_from_slice(b"2025-01-01");
+        bad_dt.push(17);
+        let packed = pack_bitstream(std::iter::once(90_000u64), 1, 17).expect("pack");
+        bad_dt.extend_from_slice(&packed);
+        let expected = 1 + 1 + 19 + 1; // header + eol + cell + trailing eol
+        assert!(crate::codec::decompress(
+            CODEC_CSV_XFORM,
+            &wrap_v2_raw(&bad_dt, expected as u32),
+            expected as u32
+        )
+        .is_err());
+
+        // Bad magic.
+        assert!(crate::codec::decompress(CODEC_CSV_XFORM, b"NOPE!0000", 0).is_err());
     }
 
     #[test]

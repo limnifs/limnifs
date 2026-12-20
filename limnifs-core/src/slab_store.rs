@@ -586,6 +586,46 @@ impl SlabStore {
         })
     }
 
+    /// Streaming decode fast path for a whole-drop slice: codecs with
+    /// a fused decode→write implementation (currently num-xform BE16)
+    /// write directly into `file`; everything else returns `None`.
+    #[must_use]
+    pub fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        #[allow(unused_variables)]
+        let _ = (drop_id, off, len, file);
+        #[cfg(unix)]
+        {
+            let (bytes, record, (start, end), _slab_id) = self.locate_window(drop_id)?;
+            if record.representation.aead != 0
+                || record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
+                || record.solid_window_index != 0
+                || record.dict_id != crate::drop_record::NO_DICT
+                || record.representation.codec != crate::codec::CODEC_NUM_XFORM
+            {
+                return None;
+            }
+            if off != 0 || len as u64 != u64::from(record.plaintext_len) {
+                return None;
+            }
+            let raw = &bytes[start..end];
+            Some(crate::codec::transform_num::decode_be16_to_file(
+                raw,
+                record.plaintext_len,
+                file,
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Locate a drop: its slab's bytes, its record, and its resolved
     /// byte range in the solid window — all in O(1) via the
     /// construction-time index.
@@ -767,6 +807,15 @@ impl crate::slab_source::SlabSource for SlabStore {
         len: usize,
     ) -> Option<Result<crate::slab_source::PlaintextSlice<'a>, CoreError>> {
         SlabStore::slice_plaintext(self, drop_id, off, len)
+    }
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        SlabStore::decode_slice_to_file(self, drop_id, off, len, file)
     }
     fn slab_count(&self) -> usize {
         self.slab_count()
