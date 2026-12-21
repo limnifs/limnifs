@@ -2091,10 +2091,14 @@ fn process_file(
                         | classifier::Class::Sparse
                         | classifier::Class::Binary
                 )
-                && matches!(
-                    classifier.classify_solid(chunk),
-                    classifier::Class::Text | classifier::Class::Binary
-                )
+                // `classify_solid` samples 8 windows whose first is
+                // `data[..CLASSIFIER_SAMPLE_SIZE]` — the exact window
+                // `classify` already read into `class`. For chunks
+                // longer than the sample window that guarantees a
+                // Text/Binary result; at or below it `classify_solid`
+                // equals `class`, so only Text/Binary pass.
+                && (chunk.len() > classifier::CLASSIFIER_SAMPLE_SIZE
+                    || matches!(class, classifier::Class::Text | classifier::Class::Binary))
             {
                 return (
                     *drop_id,
@@ -3719,6 +3723,7 @@ impl WriteContext {
         type GroupMap = HashMap<[u8; 32], ([u8; 32], u32, u32)>;
         let mut mapping: GroupMap = HashMap::new();
         let trace_solid = std::env::var_os("LIMNIFS_TRACE_SOLID").is_some();
+        let mut t_phase = std::time::Instant::now();
 
         // #380: build every group before compressing any. Group ids are
         // plaintext hashes, so the drop mapping and slice rewrites are
@@ -3766,14 +3771,14 @@ impl WriteContext {
             // classifier reads as non-text/binary (e.g. PCM audio:
             // high byte entropy, structurally compressible). Keep
             // those standalone — regrouping would fall to STORE and
-            // throw their ratio away.
-            if !matches!(
-                classifier.classify_solid(&plain),
-                classifier::Class::Text | classifier::Class::Binary
-            ) {
-                if deferred {
-                    self.drops[i].plaintext = Some(plain);
-                }
+            // throw their ratio away. Deferred drops already passed
+            // this exact check in `process_file`'s defer predicate.
+            if !deferred
+                && !matches!(
+                    classifier.classify_solid(&plain),
+                    classifier::Class::Text | classifier::Class::Binary
+                )
+            {
                 continue;
             }
             if buf.is_empty() {
@@ -3799,11 +3804,20 @@ impl WriteContext {
             });
         }
 
+        if trace_solid {
+            eprintln!("[trace] solid phase build: {:?}", t_phase.elapsed());
+            t_phase = std::time::Instant::now();
+        }
+
         // Placeholder group drops: id + plaintext_len now, codec/bytes
         // filled by the compression pass below.
         let mut group_at: HashMap<usize, PendingDrop> = HashMap::new();
         for group in &groups {
-            let group_id = hash_section(&group.buf);
+            // Group ids hash the whole 32 MiB plaintext; spread each
+            // BLAKE3 tree hash across the rayon pool (digest identical
+            // to `hash_section`) instead of serialising ~1.3 GB of
+            // single-core hashing before the compress pass starts.
+            let group_id = hash_section_parallel(&group.buf);
             let plaintext_len = u32::try_from(group.buf.len()).expect("solid group fits u32");
             for (id, off, len) in &group.members {
                 mapping.insert(*id, (group_id, *off, *len));
@@ -3821,6 +3835,11 @@ impl WriteContext {
                     aead: 0,
                 },
             );
+        }
+
+        if trace_solid {
+            eprintln!("[trace] solid phase hash: {:?}", t_phase.elapsed());
+            t_phase = std::time::Instant::now();
         }
 
         // Rebuild the drop list: grouped members collapse into their
@@ -3880,6 +3899,10 @@ impl WriteContext {
         // thread concurrently with the solid-group pass below, and hand
         // the pair to `assemble` through `precomputed_metadata`.
         let metadata_handle = self.spawn_metadata_compression();
+        if trace_solid {
+            eprintln!("[trace] solid phase meta-spawn: {:?}", t_phase.elapsed());
+            t_phase = std::time::Instant::now();
+        }
 
         // Compress every group in one work-stealing parallel pass; the
         // indexed collect re-sequences results by group order so the
@@ -3907,6 +3930,10 @@ impl WriteContext {
                 (class, codec_id, compressed)
             })
             .collect();
+        if trace_solid {
+            eprintln!("[trace] solid phase compress: {:?}", t_phase.elapsed());
+            t_phase = std::time::Instant::now();
+        }
         for (group, (class, codec_id, compressed)) in groups.iter_mut().zip(results) {
             if trace_solid {
                 eprintln!(
@@ -3932,6 +3959,9 @@ impl WriteContext {
             if let Ok(pair) = handle.join() {
                 self.precomputed_metadata = Some(pair);
             }
+        }
+        if trace_solid {
+            eprintln!("[trace] solid phase meta-join: {:?}", t_phase.elapsed());
         }
     }
 

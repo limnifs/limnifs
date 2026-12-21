@@ -1928,3 +1928,228 @@ only `max-ratio` takes it).
   `csv_segment_target_config_controls_segmentation` (knob splits a
   ~2.5 MiB CSV into 5 drops and round-trips byte-exact; default keeps
   one drop), `max_ratio_raises_csv_segment_target`.
+## Re-measurement — 2026-12-21 (max-ratio create speed — #443)
+
+Re-checks the max-ratio create-speed frontier left open by #386.
+Engine: `perf/443-max-ratio-create-speed`; binary built with
+`cargo build --release -p limni --features tar,sparse-index,xattr`.
+All instruction counts are `/usr/bin/time -l` "instructions retired"
+(rusage sums across threads); ratios are deterministic (manifest +
+slabs + metadata sidecar bytes over the dataset size: linux
+1,393,643,174 B, php 146,847,088 B, python 99,829,285 B). Wall times
+are from the shared host (load 75–190 while measuring) and are
+scheduling-dominated — phase and instruction counts are the stable
+signals.
+
+### What changed
+
+- **Redundant `classify_solid` removed from the deferred-solid path**
+  (`limnifs-write/src/lib.rs`). `process_file`'s defer predicate called
+  `classify_solid(chunk)` after `classify(chunk)` had already read the
+  same leading window, and `apply_solid_groups` called it again for
+  every deferred drop. `classify_solid` samples 8 windows whose first
+  is `data[..CLASSIFIER_SAMPLE_SIZE]` — the exact window `classify`
+  read — so for chunks longer than the sample window a
+  Text/Code/Sparse/Binary `class` guarantees a Text/Binary result; at
+  or below the window `classify_solid` equals `class`, so only
+  Text/Binary pass. Both checks are now the equivalent cheap test (the
+  `apply_solid_groups` check runs for non-deferred drops only).
+- **Solid-group id hashing spread over the rayon pool**: the serial
+  loop that hashed ~1.3 GB of group plaintext with `hash_section` now
+  uses `hash_section_parallel` (BLAKE3 `update_rayon`; same tree-hash
+  digest).
+- **`LIMNIFS_TRACE_SOLID` sub-phase timers** around group build, id
+  hash, metadata spawn, parallel compress and metadata join (used for
+  the profile below).
+
+Ratio and bytes are unchanged: the linux and php images are
+byte-identical to the pre-change build (same manifest/slab/metadata
+hashes, same `b3:` root; `limni verify --deep` clean, 56 php drops).
+
+### Full-corpus instruction counts (min of runs)
+
+| corpus | before | after | delta | ratio | bytes |
+|---|---:|---:|---:|---:|---:|
+| linux `max-ratio` | 1.926e12 | **1.881e12** | −2.4% | 10.2771% (unchanged) | 143,227,090 |
+| php `max-ratio` | 158.71e9 | **154.48e9** | −2.7% | 8.7705% (unchanged) | 12,879,264 |
+
+- linux spread: before 1.926–1.932e12 (3 runs, host load 80–190;
+  wall 85–147 s, user+sys 437–466 s), after 1.881–1.884e12 (4 runs;
+  wall 66.9 s at load ~89, user+sys 410 s).
+- php spread: before 158.71–158.94e9; after 154.48–155.20e9.
+- Fresh balanced baseline on the same binary and host: 1.685e11
+  instructions (min of 2: 168.48/169.10e9; 22.1–22.3 s CPU,
+  27.9–29.9 s wall) → the gap goes 11.4× → **11.2×**. (The 2026-12-19
+  figures quoted in #386 were 2.38e11 balanced / 2.721e12 max-ratio,
+  11.4×; the ratio is the comparable quantity across the differing
+  absolute scale.)
+
+### Profile: serial / tail work outside rayon
+
+`LIMNIFS_TRACE_ASSEMBLE=1 LIMNIFS_TRACE_SOLID=1`. linux before (load
+~86) vs after (load ~89); php after:
+
+| phase | linux before | linux after | php after |
+|---|---:|---:|---:|
+| survey (parallel stat + inline prefetch) | 1.40 s | 0.84 s | 0.37 s |
+| pipeline: walk + chunk/hash (net of survey) | 6.65 s | 2.74 s | 0.13 s |
+| merge loop over files | 0.94 s | 0.66 s | 0.04 s |
+| solid: group build (serial) | 2.81 s | **0.51 s** | 0.023 s |
+| solid: group-id BLAKE3 (was serial) | 1.83 s | **0.17 s** | 0.016 s |
+| solid: metadata encode + spawn (serial) | 0.11 s | 0.08 s | 0.015 s |
+| solid: parallel group compression | 103.30 s | 61.65 s | 7.43 s |
+| solid: metadata join (tail) | 0.04 s | 0.03 s | 0.002 s |
+| pack_slabs | 0.10 s | 0.07 s | 0.01 s |
+| total wall | 117.4 s | 66.9 s | 8.3 s |
+
+The group-build phase was dominated by the duplicate `classify_solid`
+scans (~32 KiB sampled per chunk × ~46k chunks); what remains is the
+1.28 GB concatenation. The group-id hash phase is now ~0.17 s
+(parallel BLAKE3). Nothing else serial is large: the metadata sidecar
+compresses on its own thread and the join leaves ~30 ms; `pack_slabs`
+and manifest assembly are <0.2 s. The solid-group xz compress phase is
+~92% of post-change wall.
+
+### Instruction breakdown (linux, after)
+
+Measured directly with `knob-probe` (omnizip-lzma 0.21.135) pieces plus
+the limni run:
+
+- solid-group xz ≈ 1.64e12 (est. from per-group 32 MiB samples; **87%**)
+- metadata blob xz 112.9e9 (**6.0%**) — measured on the decoded
+  73,862,598 B metadata blob → 11,953,696 B exactly (php: 20.4 MB blob,
+  23.95e9, 15.1%)
+- everything else ≈ 136e9 (7.2%): survey, chunking/hashing, pipeline,
+  slab hashing, metadata encode.
+
+`sample` of a php max-ratio run: active top-of-stack samples are almost
+all xz encoder — `Bt4MatchFinder::tree_walk` 7225,
+`Bt4MatchFinder::skip` 4537, `optimum::helper2` 2750,
+`Bt4MatchFinder::find` 1064, `get_literal_price` 646, `memcmplen` 483,
+`mf_find` 431, `RangeEncoder::normalize` 270; `classify` 61.
+
+### Lever 1 — omnizip-lzma 0.21.136 / 0.21.137: no encoder change
+
+- Lock stays omnizip-lzma 0.21.135. crates.io latest omnizip-lzma is
+  **0.21.136**; there is no omnizip-lzma 0.21.137.
+- omnizip-lzma 0.21.135 → 0.21.136 has **no source diff** (extracted
+  crates differ only in Cargo.toml / Cargo.lock / `.cargo_vcs_info.json`
+  version fields).
+- omnizip-rs 0.21.137 is the umbrella/workspace restructure release
+  (`omnizip` single crate, flat modules; commit `eef5311e`, tagged
+  after 0.21.136) — no lzma encoder change. No bump and no measurement
+  needed: the encode path is identical.
+
+### Lever 2 — block-parallel inside groups (`LzmaOptions.block_size`)
+
+Probe: `xz_compress_with_options` with the max-ratio options (preset 5
+chain 32, nice 64, lc 4, pb 0, dict 16 MiB, greedy 40, stride 2) on
+three real 33.6 MB linux solid-group samples. A 33.6 MB group is one xz
+block by default (3 × 16 MiB = 48 MiB); `block_size` splits it into
+independent blocks on up to 16 worker threads. Ratio / Δpp /
+instructions (× = vs the single-block run):
+
+| sample (base ratio) | block | blocks | ratio | Δpp | instructions | × |
+|---|---|---:|---:|---:|---:|---:|
+| group-20 14.69% | 0 | 1 | 14.6936% | — | 53.49e9 | 1.00 |
+| | 16 MiB | 3 | 14.8283% | +0.135 | 52.57e9 | 0.98 |
+| | 8 MiB | 5 | 15.0333% | +0.340 | 51.26e9 | 0.96 |
+| | 4 MiB | 9 | 15.2723% | +0.579 | 50.63e9 | 0.95 |
+| group-01 10.53% | 0 | 1 | 10.5254% | — | 40.09e9 | 1.00 |
+| | 20 MiB | 2 | 10.6276% | +0.102 | 39.78e9 | 0.99 |
+| | 16 MiB | 3 | 10.6167% | +0.091 | 39.99e9 | 1.00 |
+| | 8 MiB | 5 | 10.7460% | +0.221 | 39.64e9 | 0.99 |
+| group-08 0.91% | 0 | 1 | 0.9072% | — | 21.78e9 | 1.00 |
+| | 20 MiB | 2 | 1.5514% | +0.644 | 23.11e9 | 1.06 |
+| | 16 MiB | 3 | 1.5758% | +0.669 | 23.21e9 | 1.07 |
+| | 8 MiB | 5 | 2.5577% | +1.651 | 25.39e9 | 1.17 |
+
+- Wall under the loaded host drops ~2–4× (e.g. group-01: 11.5 s → 6.4 s
+  at 16 MiB, 3.0 s at 8 MiB; blocks encode on separate threads), but
+  **instructions are flat** (0.95–1.00× mid groups) and rise on
+  compressible groups (1.06–1.17×): block splitting is not an
+  instruction-work win.
+- Ratio cost is content-dependent and much larger on compressible
+  groups (group-08 at 0.91% loses +0.67 pp at 16 MiB). 10 of the 39
+  linux groups are under 2.1% ratio; the corpus cost is ≈ +0.24 pp
+  extrapolated — it loses both source-tree wins (php margin 0.030 pp,
+  linux margin 0.073 pp).
+- Re-verifies the 2026-12-19 no-knob reading (+0.24 pp at 16 MiB /
+  +0.63 pp at 8 MiB): with the 0.21.135 knobs the mid-group cost is
+  about half (+0.09–0.14 pp at 16 MiB), while the compressible-group
+  cost is unchanged-to-worse. **Rejected** — no ratio-neutral setting.
+
+### Lever 3 — optimal-parser knob re-probe
+
+`knob-probe` with the max-ratio options (nice 64, lc 4, pb 0, dict
+16 MiB, chain 32), instructions via `/usr/bin/time -l`. Two probes:
+the 4,000,000 B linux source slice and a 33,570,805 B linux solid
+group. Δpp and × are against the shipped greedy 40 / stride 2:
+
+| greedy / stride | 4 MB slice ratio | Δpp | slice instr (×) | group ratio | Δpp | group instr (×) |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 / 2 | 14.6679% | +1.102 | 3.03e9 (0.52) | 16.0373% | +1.344 | 28.00e9 (0.52) |
+| 24 / 2 | 14.0540% | +0.488 | 4.02e9 (0.69) | 15.2620% | +0.568 | 38.01e9 (0.71) |
+| 24 / 3 | — | — | — | 15.3888% | +0.695 | 35.92e9 (0.67) |
+| 32 / 2 | 13.7520% | +0.186 | 4.97e9 (0.86) | 14.8937% | +0.200 | 46.47e9 (0.87) |
+| 32 / 3 | — | — | — | 14.9681% | +0.275 | 44.83e9 (0.84) |
+| 32 / 4 | — | — | — | 15.0178% | +0.324 | 44.03e9 (0.82) |
+| **40 / 2 shipped** | **13.5662%** | — | **5.81e9 (1.00)** | **14.6936%** | — | **53.49e9 (1.00)** |
+| 40 / 3 | 13.6123% | +0.046 | 5.66e9 (0.97) | 14.7425% | +0.049 | 52.16e9 (0.98) |
+| 40 / 4 | 13.6365% | +0.070 | 5.57e9 (0.96) | 14.7736% | +0.080 | 51.43e9 (0.96) |
+| 48 / 2 | 13.4782% | −0.088 | 6.45e9 (1.11) | 14.5824% | −0.111 | 58.85e9 (1.10) |
+| 56 / 2 | 13.4277% | −0.138 | 6.96e9 (1.20) | — | — | — |
+| 0 / 0 (knobs off) | 13.3608%* | −0.205 | — | 14.4413% | −0.252 | 68.29e9 (1.28) |
+
+*from the 2026-12-20 slice probe (same file).
+
+The two probes agree: the frontier is one line — every point below
+the shipped setting's instructions costs ratio (+0.05 pp at stride 3,
++0.20 pp at greedy 32), and moving the other way (greedy 48/56,
+stride 1) buys ratio at more instructions. Projected corpus-wide:
+greedy 24/2 (0.71×) ≈ 8.4× balanced; greedy 16/2 (+1.3 pp, over the
+≤1 pp budget) 0.52× ≈ 6.5× balanced — never near 3×.
+
+#### Full-corpus knob probe (for #440) — greedy 40 / stride 3 wins speed
+
+A temporary env override in the xz option builder (not committed;
+`profile.rs` is untouched) measured stride 3 on the full corpora:
+
+| corpus | shipped 40/2 ratio | 40/3 ratio | Δpp | shipped instr | 40/3 instr | Δ | tar+xz-6 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| php | 8.7705% | **8.7949%** | +0.0244 | 154.69e9 | **143.79e9** | −7.0% | 8.80% (WIN, −0.005 pp) |
+| linux | 10.2771% | **10.3094%** | +0.0322 | 1.884e12 | **1.7605e12** | −6.6% | 10.35% (WIN, −0.041 pp) |
+| python | 20.8238% | 20.8536% | +0.0298 | 170.52e9 | 165.57e9 | −2.9% | 20.67% (LOSS +0.18 pp) |
+
+- php 40/4 is 8.8139% (+0.0434 pp) — over 8.80, reject.
+- **Not folded into this PR**: `profile.rs` knobs are #440's (python
+  ratio retune). Greedy 40 / stride 3 is the one knob step that cuts
+  instructions ~7% while php/linux still beat tar+xz-6, but php's
+  margin shrinks to 0.005 pp and python's ratio gap widens by 0.03 pp
+  — #440's call whether to fold in (and what to pair with it for
+  python).
+
+### Conclusion — encoder-bound
+
+- ~93% of linux max-ratio instructions are the xz encoder (solid
+  groups ~87% + metadata ~6%); post-change serial work outside rayon
+  (survey, group build, id hash, merge, slabs) is ~5% of wall.
+- No lever in this re-check moves the instruction frontier without
+  losing the source-tree ratio wins: block splitting does not reduce
+  instructions and costs ratio (worse on compressible groups); knob
+  changes move along the ratio/instruction frontier; greedy 40 /
+  stride 3 clears php/linux (margin 0.005 pp) but is #440's decision
+  and widens python's gap.
+- The gap to balanced is 11.4× → **11.2×** (1.881e12 vs 1.685e11).
+  The ≤3× acceptance remains unmet and is encoder-bound: upstream
+  #856/#858 already answered that the BT4 optimal parser is within
+  ~10% of C `xz 5.8.4` and memory-latency bound (7.13 walk steps/byte).
+- Upstream (omnizip-rs) follow-up:
+  - 0.21.136 is source-identical to 0.21.135 for omnizip-lzma and
+    0.21.137 is the umbrella/workspace restructure release (no
+    omnizip-lzma 0.21.137; latest lzma crate is 0.21.136) — no encode
+    change to pick up.
+  - The next speed step must be algorithm-level in the optimal parser /
+    BT4 walk, or a block-parallel design that does not discard the LZMA
+    model/dictionary at each block boundary (today's `block_size` costs
+    +0.09–0.67 pp for ~flat instructions and only helps wall).
