@@ -1713,3 +1713,118 @@ the loaded host):
 - `limnifs-bench extractperf` all gates ok; extract round-trip
   byte/mode/mtime-exact on 8 bench images (python, php, taxi-v4,
   csv-synthetic, wav-synthetic, gpt2, whisper-tiny, zeros).
+
+## Re-measurement — 2026-12-21 (python max-ratio recovery — #440)
+
+Recovers the python `max-ratio` win lost when the v0.3.82 #386 knobs
+(`greedy_match_len: 40`, `skip_insert_stride: 2`) were enabled. The
+`max-ratio` contract is retuned to `greedy_match_len: 64`
+(= `nice_match`, the pre-0.3.82 reference threshold); `skip_insert_stride:
+2`, `nice_match 64`, `lc 4`, `pb 0`, preset 5 and 32 MiB solid groups
+are unchanged.
+
+### Knob probe — full python corpus
+
+A worktree probe ran the full python corpus (99,829,285 B) through
+`write_directory_with_config` with only the greedy/stride knobs varied
+(32 MiB solid groups; ratios deterministic; `/usr/bin/time -l` user CPU
+and instructions retired on the shared host, load 65–190):
+
+| greedy_match_len | skip_insert_stride | total (B) | ratio | user CPU | instr retired |
+|---:|---:|---:|---:|---:|---:|
+| 0 (= nice_match 64) | 0 (= every position) | 20,581,654 | 20.6169% | — | — |
+| 40 | 2 | 20,788,214 | 20.8238% | 43.4 s | 173.7e9 |
+| 48 | 2 | 20,699,406 | 20.7348% | 44.8 s | 186.5e9 |
+| 56 | 2 | 20,650,802 | 20.6861% | 45.3 s | 196.7e9 |
+| **64** | **2** | **20,607,594** | **20.6428%** | **43.0 s** | **205.6e9** |
+| 72 | 2 | 23,671,734 | 23.7122% | 31.3 s | 124.0e9 |
+| 80 | 2 | 23,671,742 | 23.7122% | 27.5 s | 104.2e9 |
+| 40 | 1 | 20,731,666 | 20.7671% | 42.6 s | 186.8e9 |
+| 56 | 1 | 20,611,654 | 20.6469% | 41.8 s | 206.3e9 |
+
+- The 0/0 row reproduces the 2026-12-18 knobs-off ratio (20.617%).
+  `greedy_match_len = 64` equals the reference threshold (`nice_match`);
+  only the stride-2 skip-side insertion thinning remains: +0.0259 pp
+  (20.6169% → 20.6428%), inside the tar+xz-6 margin. The 40-byte
+  short-circuit was the whole +0.207 pp loss.
+- `greedy_match_len` above `nice_match` is a cliff: 72/80 jump python to
+  23.71% — the 0.21.135 optimal parser only treats the threshold as
+  valid at or below the match-length cap. A profile test now asserts
+  `greedy_match_len <= nice_match`.
+
+### Solid-group reset loss and 48/64 MiB groups
+
+Re-measured python xz model-reset loss at 32 MiB groups: the image's
+three solid xz drops (plaintexts 33,689,471 + 33,644,126 + 27,217,922 =
+94,551,519 B) sum to 18,051,152 B vs 17,972,584 B as one concatenated
+stream → **78,568 B = 0.0787 pp** of corpus (16 MiB groups: 338,688 B =
+0.339 pp; same 40/2 xz options).
+
+Group-size sweep (full corpora; ratio deterministic; CPU/instructions
+from the same probe):
+
+| greedy/stride | group | python ratio | php ratio | linux ratio |
+|---|---:|---:|---:|---:|
+| 40/2 | 32 MiB | 20.8238% | 8.7705% | 10.2772% |
+| 40/2 | 48 MiB | 20.7482% | — | — |
+| 40/2 | 64 MiB | 20.8200% | — | — |
+| 56/2 | 48 MiB | 20.6323% | 8.6631% | — |
+| 56/2 | 64 MiB | 20.6814% | — | — |
+| 64/2 | 32 MiB | 20.6428% | 8.6318% | 10.0613% |
+| 64/2 | 48 MiB | 20.5739% | 8.6301% | 10.0023% |
+| 64/2 | 64 MiB | — | 8.6271% | 10.0657% |
+
+- 48 MiB recovers 0.0756 pp on python (one fewer model reset at 40/2),
+  0.059 pp on linux, and leaves php flat (−0.0017 pp at 64/2): xz's
+  default block size is 3 × dict_size = 48 MiB, so each full 48 MiB
+  group splits into [48 MiB][remainder] — the same block count as 32 MiB
+  groups. 64 MiB is flat everywhere (python 40/2 20.8238% → 20.8200%,
+  56/2 20.6861% → 20.6814%; php 8.6318% → 8.6271%; linux 10.0613% →
+  10.0657%) for the same reason.
+- With the chosen knobs the python probe at 64/2 is 47.3 s user /
+  206.0e9 instr at 32 MiB vs 45.5 s / 205.7e9 at 48 MiB — instructions
+  flat (same bytes, one fewer block). 48 MiB also halves the solid-pass
+  parallel groups (python 3 → 2, php 5 → 3); on linux (42 → 29 groups,
+  still beyond the 10-core fleet) create is wall-neutral: 48 MiB
+  165.7 s wall / 502.0 s user / 2.361e12 instr, 64 MiB 121.7 s wall /
+  460.1 s user / 2.365e12 instr, vs 124.3 s wall / 493.8 s user /
+  2.372e12 instr at 32 MiB (wall is host-load noise).
+- **Chosen: keep 32 MiB groups.** Larger groups buy python ratio only
+  by dropping solid-pass parallelism, and php gains ~nothing. The ratio
+  recovery comes from the knob.
+
+### Full-corpus before / after
+
+Engine: `perf/440-python-max-ratio`; `limni limn --profile max-ratio`,
+accounting = manifest + slab-*.bin + metadata-*.bin sidecar. Before =
+40/2 (current main), after = 64/2; both at 32 MiB solid groups.
+
+| corpus | before (40/2) | after (64/2) | delta | tar+xz-6 | verdict |
+|---|---:|---:|---:|---:|---|
+| python | 20.8238% (20,788,214 B) | **20.6428%** (20,607,594 B) | −0.181 pp | 20.67% | WIN −0.027 pp |
+| php | 8.7705% (12,879,264 B) | **8.6318%** (12,675,548 B) | −0.139 pp | 8.80% | WIN −0.168 pp |
+| linux | 10.2772% (143,227,090 B) | **10.0613%** (140,218,030 B) | −0.216 pp | 10.35% | WIN −0.289 pp |
+
+Create CPU and instructions retired (`/usr/bin/time -l`; shared host,
+load 53–190 — wall is noise, instructions is the stable work metric):
+
+| corpus | user / sys before | user / sys after | instr before → after | wall before / after |
+|---|---:|---:|---:|---:|
+| python | 41.51 / 0.77 s | 47.81 / 1.03 s | 173.8e9 → 207.5e9 (+19%) | 31.8 / 59.7 s |
+| php | 29.40 / 1.89 s | 33.08 / 1.43 s | 157.5e9 → 191.6e9 (+22%) | 21.2 / 17.3 s |
+| linux | 462.82 / 9.74 s | 493.81 / 8.82 s | 1.931e12 → 2.372e12 (+23%) | 151.0 / 124.3 s |
+
+- Python is back under tar+xz-6 (20.6428% vs 20.67%); php and linux
+  margins widen to 0.17 / 0.29 pp.
+- Create work rises 19–23% vs 40/2: the greedy-40 short-circuit was the
+  #386 speed win, and only the stride-2 insertion thinning is kept. Wall
+  crossed over in the opposite direction because of host load (python
+  after ran in a loaded window; php after on warm page cache).
+
+### Verification
+
+- `limni verify --deep` clean on the three after images: python 66 drops,
+  php 56 drops, linux 121 drops.
+- `cargo test -p limnifs-write --lib config::profile` 10 passed;
+  `cargo fmt --all -- --check` clean; `cargo clippy --workspace
+  --all-targets -- -D warnings` clean.
