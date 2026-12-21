@@ -3495,38 +3495,50 @@ fn extract(
     if timing {
         eprintln!("timing chains {:?}", t_start.elapsed());
     }
-    // Group file tasks by parent directory (sorted) so each worker
-    // task opens its directory once and creates its files with
-    // openat(2) relative to that handle: one path resolution per
-    // directory instead of one per file (python trees are deep and
-    // syscall-bound). Whole-directory groups keep a directory's creates
-    // on one worker and are scheduled longest-processing-time first by
-    // estimated cost (bytes plus a per-file syscall term).
+    // Group file tasks by parent directory so each worker task opens
+    // its directory once and creates its files with openat(2) relative
+    // to that handle: one path resolution per directory instead of one
+    // per file (python trees are deep and syscall-bound). Whole-directory
+    // groups keep a directory's creates on one worker (no cross-thread
+    // directory-lock contention) and are scheduled longest-processing-time
+    // first by estimated cost (bytes plus a per-file syscall term).
+    //
+    // The parent directory is hashed once per file: sorting by repeated
+    // `Path::parent()` comparisons compared deep paths component by
+    // component inside the sort and took 5-40 ms on the python tree
+    // (the host's load stretches that serial phase further).
     let tasks = &sink.tasks;
-    let mut order: Vec<usize> = (0..tasks.len()).collect();
-    if tasks.len() > 1 {
-        order.sort_unstable_by(|&a, &b| tasks[a].0.parent().cmp(&tasks[b].0.parent()));
-    }
     let mut weighted_groups: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
+    let mut order: Vec<usize> = Vec::with_capacity(tasks.len());
     {
-        let mut start = 0usize;
-        while start < order.len() {
-            let parent = tasks[order[start]].0.parent();
-            let mut end = start + 1;
-            while end < order.len() && tasks[order[end]].0.parent() == parent {
-                end += 1;
-            }
-            // One group per parent directory keeps a directory's
-            // creates on one worker (no cross-thread directory-lock
-            // contention). Weight by bytes plus a fixed per-file
-            // syscall estimate so tiny-file directories are scheduled
-            // alongside large-file ones.
-            let weight: u64 = order[start..end].iter().fold(0u64, |acc, &i| {
-                acc.saturating_add(tasks[i].1.file_len())
-                    .saturating_add(64 * 1024)
-            });
-            weighted_groups.push((weight, start..end));
-            start = end;
+        let mut group_of_parent: std::collections::HashMap<&Path, usize> =
+            std::collections::HashMap::new();
+        let mut group_tasks: Vec<Vec<usize>> = Vec::new();
+        let mut group_weights: Vec<u64> = Vec::new();
+        for (i, (path, inode)) in tasks.iter().enumerate() {
+            let parent = path.parent().unwrap_or_else(|| Path::new(""));
+            let gi = match group_of_parent.get(parent) {
+                Some(&gi) => gi,
+                None => {
+                    let gi = group_tasks.len();
+                    group_of_parent.insert(parent, gi);
+                    group_tasks.push(Vec::new());
+                    group_weights.push(0);
+                    gi
+                }
+            };
+            group_tasks[gi].push(i);
+            // Weight by bytes plus a fixed per-file syscall estimate so
+            // tiny-file directories are scheduled alongside large-file
+            // ones.
+            group_weights[gi] = group_weights[gi]
+                .saturating_add(inode.file_len())
+                .saturating_add(64 * 1024);
+        }
+        for (gi, list) in group_tasks.iter().enumerate() {
+            let start = order.len();
+            order.extend_from_slice(list);
+            weighted_groups.push((group_weights[gi], start..order.len()));
         }
     }
     // Longest-processing-time order: hand out the heaviest groups first
@@ -3537,6 +3549,9 @@ fn extract(
         .into_iter()
         .map(|(_, range)| range)
         .collect();
+    if timing {
+        eprintln!("timing groups {:?}", t_start.elapsed());
+    }
     // Run the per-directory groups on a scoped worker pool with a
     // shared work counter: workers do not spin-wait for work between
     // tasks (rayon's idle spin is a large share of a syscall-bound
