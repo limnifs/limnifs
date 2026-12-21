@@ -181,7 +181,9 @@ fn process_file_inline(
         if let Some(cat) = file_categorizer::default_registry().categorize(&pf.path, data) {
             let needs_whole_file = matches!(
                 cat.codec_id,
-                limnifs_core::codec::CODEC_FLAC | limnifs_core::codec::CODEC_RICEPP
+                limnifs_core::codec::CODEC_FLAC
+                    | limnifs_core::codec::CODEC_RICEPP
+                    | limnifs_core::codec::CODEC_PCM_XFORM
             );
             let within_cap = max_drop_size == 0 || file_len <= max_drop_size;
             if within_cap && (needs_whole_file || file_len <= crate::WHOLE_FILE_MAX_SIZE) {

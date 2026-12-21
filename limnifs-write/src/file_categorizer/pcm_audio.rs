@@ -1,13 +1,12 @@
-//! PCM audio categorizer — routes WAV/AIFF files to FLAC.
-//!
-//! **Status:** DETECTION READY, ROUTING DISABLED.
+//! PCM audio categorizer — routes WAV/AIFF files to `pcm-xform`.
 //!
 //! Detection parses the WAV/AIFF header and extracts PCM sample
-//! format (sample rate, channels, bits per sample, endianness).
-//! Routing is currently disabled because `omnizip-flac` has not
-//! shipped a real FLAC encoder yet. When it does, flip
-//! `FLAC_ENABLED` to `true` and the categorizer will start
-//! claiming WAV/AIFF files for the FLAC codec (id 0x07).
+//! format (sample rate, channels, bits per sample, endianness). The
+//! whole-file path then compresses the claim with the sample-delta
+//! `pcm-xform` codec (id 0x28, #442), which beats the generic
+//! codecs and the FLAC wrapper on smooth/periodic PCM — other
+//! candidates (Brotli, ZSTD, and FLAC once the general ratio is
+//! above 15%) stay in competition and the smallest encoding wins.
 //!
 //! See `docs/omnizip-vs-limnifs-boundary.md` for the codec id
 //! allocation plan and `docs/dwarfs-multicodec-investigation.md`
@@ -17,15 +16,15 @@
 use std::path::Path;
 
 use super::{Categorization, FileCategorizer};
-use limnifs_core::codec::CODEC_FLAC;
+use limnifs_core::codec::CODEC_PCM_XFORM;
 
-/// FLAC routing enabled — omnizip-flac 0.10 ships full LPC encoder
-/// (CONSTANT/VERBATIM/FIXED/LPC + Rice residuals). The encoder picks
-/// the cheapest subframe type per block via bit-cost estimation.
-const FLAC_ENABLED: bool = true;
+/// PCM routing enabled — the delta transform always has a
+/// whole-file encoding to offer (`pcm-xform` 0x28).
+const PCM_XFORM_ENABLED: bool = true;
 
 /// Minimum size for a sensible WAV/AIFF file. Smaller than this and
-/// there's no point routing to FLAC — the overhead exceeds the gain.
+/// there's no point routing to a whole-file codec — the overhead
+/// exceeds the gain.
 const MIN_PCM_AUDIO_SIZE: usize = 64;
 
 /// PCM parameters extracted from the file header. Serialized into
@@ -78,7 +77,7 @@ impl FileCategorizer for PcmAudioCategorizer {
     }
 
     fn categorize(&self, _path: &Path, data: &[u8]) -> Option<Categorization> {
-        if !FLAC_ENABLED {
+        if !PCM_XFORM_ENABLED {
             return None;
         }
         if data.len() < MIN_PCM_AUDIO_SIZE {
@@ -91,7 +90,7 @@ impl FileCategorizer for PcmAudioCategorizer {
         let params = omnizip_flac::pcm_header::parse_wav(data)
             .or_else(|| omnizip_flac::pcm_header::parse_aiff(data))?;
         Some(Categorization {
-            codec_id: CODEC_FLAC,
+            codec_id: CODEC_PCM_XFORM,
             codec_params: encode_pcm_params(params).to_vec(),
             category: "pcmaudio/waveform",
         })
@@ -210,11 +209,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disabled_by_default() {
+    fn claims_pcm_wav_for_pcm_xform() {
         let c = PcmAudioCategorizer;
-        // Even with valid WAV magic, returns None because FLAC_ENABLED = false.
-        let wav = make_minimal_wav(44100, 2, 16);
-        assert!(c.categorize(Path::new("/x.wav"), &wav).is_none());
+        // A header-only WAV is below the 64-byte floor → deferred.
+        let empty = make_minimal_wav(44100, 2, 16);
+        assert!(c.categorize(Path::new("/x.wav"), &empty).is_none());
+
+        // With PCM payload the claim routes the whole file to pcm-xform.
+        let mut wav = make_minimal_wav(44100, 1, 16);
+        let size_at = wav.len() - 4;
+        wav[size_at..].copy_from_slice(&128u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 128]);
+        let total = u32::try_from(wav.len()).expect("fits u32") - 8;
+        wav[4..8].copy_from_slice(&total.to_le_bytes());
+        let cat = c
+            .categorize(Path::new("/x.wav"), &wav)
+            .expect("PCM WAV claimed");
+        assert_eq!(cat.codec_id, CODEC_PCM_XFORM);
+        assert_eq!(cat.category, "pcmaudio/waveform");
+        assert_eq!(cat.codec_params.len(), 6);
     }
 
     #[test]

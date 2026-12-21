@@ -1553,7 +1553,9 @@ fn process_whole_file_drop(
     // is poor (>15%) — otherwise the specialized codec is unlikely
     // to help and may be very slow (FLAC, FSST). RICEPP is always
     // tried because it can win big on FITS even when general-purpose
-    // ratios look acceptable.
+    // ratios look acceptable; CSV_XFORM / NUM_XFORM / PCM_XFORM are
+    // typed transforms that can beat the general codecs at any
+    // general ratio (#442: pcm-xform on the 25 MiB synthetic sine).
     let general_ratio = best_compressed.len() as f64 / data.len() as f64;
     if general_ratio > 0.15
         || matches!(
@@ -1561,6 +1563,7 @@ fn process_whole_file_drop(
             limnifs_core::codec::CODEC_RICEPP
                 | limnifs_core::codec::CODEC_CSV_XFORM
                 | limnifs_core::codec::CODEC_NUM_XFORM
+                | limnifs_core::codec::CODEC_PCM_XFORM
         )
     {
         // For FSST+Brotli, pass the already-computed Brotli baseline so
@@ -1596,6 +1599,22 @@ fn process_whole_file_drop(
                 if rice_c.len() < best_compressed.len() {
                     best_codec = limnifs_core::codec::CODEC_RICEPP;
                     best_compressed = rice_c.into();
+                }
+            }
+        }
+        // PCM claims keep FLAC in competition when the general ratio
+        // is poor (>15%): that is the pre-#442 routing gate, where
+        // FLAC's whole-stream model can still beat the delta
+        // transform on complex audio. Best-of wins the drop.
+        if cat.codec_id == limnifs_core::codec::CODEC_PCM_XFORM && general_ratio > 0.15 {
+            if let Ok(flac_c) = limnifs_core::codec::compress_with_tunables(
+                limnifs_core::codec::CODEC_FLAC,
+                data,
+                tunables,
+            ) {
+                if flac_c.len() < best_compressed.len() {
+                    best_codec = limnifs_core::codec::CODEC_FLAC;
+                    best_compressed = flac_c.into();
                 }
             }
         }
@@ -1945,6 +1964,7 @@ fn process_file(
                     limnifs_core::codec::CODEC_FLAC
                         | limnifs_core::codec::CODEC_RICEPP
                         | limnifs_core::codec::CODEC_NUM_XFORM
+                        | limnifs_core::codec::CODEC_PCM_XFORM
                 );
                 // Whole-file codecs bypass the drop cap: they were
                 // designed for single-drop containers, and capping them
@@ -1988,6 +2008,7 @@ fn process_file(
                 limnifs_core::codec::CODEC_FLAC
                     | limnifs_core::codec::CODEC_RICEPP
                     | limnifs_core::codec::CODEC_NUM_XFORM
+                    | limnifs_core::codec::CODEC_PCM_XFORM
             );
             // max_drop_size bounds the decompressed unit: files over
             // the cap fall through to chunking + tournament (0 = off).
@@ -3911,10 +3932,30 @@ impl WriteContext {
         // wait for its slowest group — per-group encode cost varies
         // ~3× with compressibility, so the tail of every batch sat
         // idle.)
+        // #442: model-weight solid groups want the LZMA default
+        // position bits (pb=2). The profile's lc4/pb0 overrides are
+        // tuned for source text and cost ~1.3 pp on whisper-tiny's
+        // weight tensors (8 MiB probe: pb0 46.42% vs pb2 45.10%) —
+        // byte-position alignment matters there. Text groups keep the
+        // profile tunables byte-identically, so the source-tree wins
+        // are untouched.
+        let weight_tunables = if tunables.xz_pb == Some(2) {
+            tunables.clone()
+        } else {
+            limnifs_core::codec::CodecTunables {
+                xz_pb: Some(2),
+                ..tunables.clone()
+            }
+        };
         let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>)> = groups
             .par_iter()
             .map(|group| {
-                let class = classifier.classify_solid(&group.buf);
+                let class = classifier.classify_solid_majority(&group.buf);
+                let group_tunables = if class == classifier::Class::Binary {
+                    &weight_tunables
+                } else {
+                    tunables
+                };
                 // Drive the tournament unconditionally (Class::Text):
                 // the group's members are already known-compressible
                 // drops, so a class-based STORE short-circuit would
@@ -3924,7 +3965,7 @@ impl WriteContext {
                     classifier::Class::Text,
                     text_codec,
                     binary_codec,
-                    tunables,
+                    group_tunables,
                     tournament,
                 );
                 (class, codec_id, compressed)
@@ -5747,6 +5788,60 @@ mod tests {
             "slabs ({total} B) must halve the {wav_len} B input — STORE chunks mean the whole-file route was skipped"
         );
         assert_eq!(artifact.drop_count, 1, "one whole-file drop, not chunks");
+
+        let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &artifact.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/tone.wav").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), wav.as_slice(), "byte-exact round trip");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn wav_routes_to_pcm_xform_and_beats_raw_xz() {
+        // #442: a periodic PCM sine must route through the whole-file
+        // pcm-xform delta transform (codec 0x28) and land far below the
+        // tar+zstd-1 0.03% mark, reading back byte-exact.
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-wavpxf-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("wavtree");
+        std::fs::create_dir_all(&dir).expect("wav tree");
+        let wav = sine_wav(5);
+        std::fs::write(dir.join("tone.wav"), &wav).expect("write wav");
+
+        let artifact =
+            write_directory_with_config(&dir, &crate::config::profile::max_ratio()).expect("pack");
+        assert_eq!(artifact.drop_count, 1, "one whole-file drop");
+        let view =
+            limnifs_core::slab_reader::parse_slab(&artifact.slabs[0].bytes).expect("parse slab");
+        let records = view.drop_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].representation.codec,
+            limnifs_core::codec::CODEC_PCM_XFORM,
+            "WAV must route to pcm-xform"
+        );
+        let total = artifact.bytes.len() + artifact.slabs[0].bytes.len();
+        assert!(
+            total * 100 < wav.len(),
+            "pcm-xform total {total} B must be under 1% of the {} B WAV",
+            wav.len()
+        );
 
         let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.to_vec()).collect();
         let reader = limnifs_core::read::ImageReader::from_memory(

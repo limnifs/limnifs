@@ -220,6 +220,47 @@ impl Classifier {
             }
         }
     }
+
+    /// Majority-vote class for a concatenated solid-window group (#442).
+    ///
+    /// [`classify_solid`] returns `Text` when *any* sample looks
+    /// textual, which is wrong for tuning: every safetensors weight
+    /// group opens with the JSON header chunk, so the whole group is
+    /// labelled `Text` even though the payload is binary tensors. Here
+    /// the evenly-spaced samples vote: `Binary` when more than half
+    /// classify as `Binary`, `Text` when more than half classify as
+    /// `Text`/`Code`/`Sparse`, otherwise the first sample's class.
+    /// Used by the writer to pick class-appropriate solid-group xz
+    /// tunables (weight groups inherit the LZMA default position bits;
+    /// text groups keep the profile's tuned overrides).
+    #[must_use]
+    pub fn classify_solid_majority(&self, data: &[u8]) -> Class {
+        if data.is_empty() {
+            return Class::Sparse;
+        }
+        if data.len() <= CLASSIFIER_SAMPLE_SIZE {
+            return self.classify(data);
+        }
+        const SAMPLES: usize = 8;
+        let span = data.len() - CLASSIFIER_SAMPLE_SIZE;
+        let mut text = 0usize;
+        let mut binary = 0usize;
+        for i in 0..SAMPLES {
+            let start = i * span / (SAMPLES - 1);
+            match self.classify(&data[start..start + CLASSIFIER_SAMPLE_SIZE]) {
+                Class::Text | Class::Code | Class::Sparse => text += 1,
+                Class::Binary => binary += 1,
+                _ => {}
+            }
+        }
+        if binary > SAMPLES / 2 {
+            Class::Binary
+        } else if text > SAMPLES / 2 {
+            Class::Text
+        } else {
+            self.classify(&data[..CLASSIFIER_SAMPLE_SIZE])
+        }
+    }
 }
 
 /// Check the first bytes against known magic constants. Returns
@@ -530,5 +571,35 @@ mod tests {
             data.push(u8::try_from(state & 0xFF).expect("fits"));
         }
         assert_eq!(Classifier.classify_solid(&data), Class::Incompressible);
+    }
+
+    #[test]
+    fn solid_majority_ignores_a_text_header_on_binary_payload() {
+        // A safetensors weight group opens with the JSON header chunk;
+        // classify_solid calls the whole group Text because of it, but
+        // the majority vote sees the binary tensor payload (#442).
+        let mut data = Vec::with_capacity(16 * CLASSIFIER_SAMPLE_SIZE);
+        let header = b"{\"metadata\":{\"format\":\"pt\"}}\n".repeat(200);
+        data.extend_from_slice(&header[..CLASSIFIER_SAMPLE_SIZE]);
+        while data.len() < 16 * CLASSIFIER_SAMPLE_SIZE {
+            let i = data.len();
+            data.push(u8::try_from(i & 0x7F).expect("fits"));
+        }
+        assert_eq!(Classifier.classify_solid(&data), Class::Text);
+        assert_eq!(
+            Classifier.classify_solid_majority(&data),
+            Class::Binary,
+            "majority of sampled windows are binary"
+        );
+    }
+
+    #[test]
+    fn solid_majority_text_group_stays_text() {
+        let mut data = Vec::with_capacity(16 * CLASSIFIER_SAMPLE_SIZE);
+        let line = b"fn main() { println!(\"hello\"); }\n";
+        while data.len() < 16 * CLASSIFIER_SAMPLE_SIZE {
+            data.extend_from_slice(line);
+        }
+        assert_eq!(Classifier.classify_solid_majority(&data), Class::Text);
     }
 }

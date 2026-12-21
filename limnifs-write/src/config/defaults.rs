@@ -16,7 +16,7 @@ pub fn pcm_audio() -> CategorizerConfig {
         name: "pcm_audio".into(),
         extensions: vec!["wav".into(), "aiff".into(), "aif".into()],
         magic_bytes: vec![b'R', b'I', b'F', b'F'], // WAV "RIFF"
-        codec: "flac".into(),
+        codec: "pcm-xform".into(),
         max_size: None,
         enabled: true,
     }

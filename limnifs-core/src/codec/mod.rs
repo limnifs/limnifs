@@ -36,6 +36,7 @@ mod glza;
 mod libdeflate;
 mod lz4;
 mod lz4_fast;
+mod pcm;
 mod ppmd;
 mod ppmd8;
 mod ricepp;
@@ -45,6 +46,7 @@ mod snappy;
 mod store;
 pub mod transform_csv;
 pub mod transform_num;
+pub mod transform_pcm;
 mod xz;
 mod zpaq;
 mod zstd;
@@ -136,6 +138,10 @@ pub const CODEC_CSV_XFORM: u8 = 0x25;
 /// (`num-xform`, `NXF1` container) for FITS-style images — spec
 /// bit-level doc lands with the conformance vectors.
 pub const CODEC_NUM_XFORM: u8 = 0x27;
+/// Codec id `0x28`: PCM-audio sample-delta transform (`pcm-xform`,
+/// `PXF1` container) for WAV/AIFF drops — a 2nd-order per-channel
+/// sample delta feeding the profile's xz stream (#442).
+pub const CODEC_PCM_XFORM: u8 = 0x28;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -508,6 +514,8 @@ impl Default for CodecRegistry {
         // Typed CSV columnar transform graph (spec `0x25`, #322 GO spike).
         registry.register(Box::new(transform_csv::CsvXformCodec));
         registry.register(Box::new(transform_num::NxXformCodec));
+        // PCM-audio sample-delta transform (`0x28`, #442).
+        registry.register(Box::new(transform_pcm::PcmXformCodec));
         registry
     }
 }
