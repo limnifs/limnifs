@@ -1,7 +1,7 @@
-# Nightly SOTA gate baselines.
+# Nightly scorecard ratio-gate baselines.
 #
 # LimniFS ratios (%) from the 2026-12-14b scorecard run
-# (benchmarks/sota/2026-12-14b-macos-arm64.json, main @ 74a463c).
+# (benchmarks/scorecard/2026-12-14b-macos-arm64.json, main @ 74a463c).
 # Synthetic datasets only: their content is generator-deterministic.
 #
 # The gate (benchmarks/gate_scorecard.py) fails when a measured

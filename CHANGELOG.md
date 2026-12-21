@@ -81,7 +81,7 @@ CSV xform: choose integer column encodings by trial compression (#383).
 - **csv-xform CXF2 integer column selection** (#425) — canonical-integer
   columns now choose between delta+transpose, the dictionary stream and
   fixed-width by a Fastest-band ZSTD trial compression of each candidate
-  body instead of raw byte size. Fixes the nightly SOTA ratio gate
+  body instead of raw byte size. Fixes the nightly scorecard ratio gate
   regression on csv-synthetic: balanced/competitive 6.74% → 0.0742%,
   max-ratio-fast 2.23% → 0.031% (baselines 0.074%). Taxi-csv balanced
   unchanged at 61,916,327 bytes (16.43%) — its random location-id
@@ -178,7 +178,7 @@ Third extract-parity pass and the omnizip-lzma 0.21.133 bump (#383, #386).
 
 ## [0.3.78] — 2026-12-19
 
-Second wave on the remaining SOTA gaps — extract decode and the
+Second wave on the remaining performance gaps — extract decode and the
 many-small-file create path (#383, #385).
 
 ### Added
@@ -209,7 +209,7 @@ many-small-file create path (#383, #385).
 
 ## [0.3.77] — 2026-12-19
 
-Performance wave for the remaining SOTA gaps — extract parity, the
+Performance wave for the remaining performance gaps — extract parity, the
 many-small-file create path, and solid-group scheduling (#383, #385, #386).
 
 ### Added
@@ -295,7 +295,7 @@ ratio at preset-5 match-finder cost.
   0.06 pp), linux 10.637% → **10.263%** (beats 10.35% by 0.09 pp);
   python 21.80%, gap to tar+xz-6 1.13 pp. The metadata blob inherits
   nice_match 64 (php metadata 2,555,724 → 2,485,988 B).
-- Scorecard re-measurement section added (`docs/sota-scorecard.md`).
+- Scorecard re-measurement section added (`docs/benchmark-scorecard.md`).
 
 ## [0.3.74] — 2026-12-18
 
@@ -311,7 +311,7 @@ ratio at preset-5 match-finder cost.
   metadata compression; `assemble` consumes the precomputed pair. php
   `max-ratio` 9.353% → **9.016%** (−0.34 pp), linux 10.817% → **10.637%**
   (−0.18 pp); gap to tar+xz-6: php 0.55 → 0.22 pp, linux 0.47 → 0.29 pp.
-- Scorecard re-measurement section added (`docs/sota-scorecard.md`).
+- Scorecard re-measurement section added (`docs/benchmark-scorecard.md`).
 
 ## [0.3.73] — 2026-12-17
 
@@ -328,7 +328,7 @@ on ratio-solved input.
   32, chain 24 → 32). php `max-ratio` 9.795% → **9.353%** (−0.44 pp),
   linux 11.618% → **10.817%** (−0.80 pp); linux user CPU −9.6%, php
   −2.9%. Gap to tar+xz-6: php 1.03 → 0.55 pp, linux 1.27 → 0.47 pp.
-- Scorecard re-measurement section added (`docs/sota-scorecard.md`);
+- Scorecard re-measurement section added (`docs/benchmark-scorecard.md`);
   linux ratios use the bench `dir_size` denominator.
 
 ## [0.3.72] — 2026-12-17
@@ -345,9 +345,9 @@ gap is documented as a fidelity floor.
   (best-effort, needs `CAP_LINUX_IMMUTABLE`). Capture→clear→restore→
   capture test + writer fixture coverage.
 - **Fidelity-aware tiny-files comparison** (#382) — documented in
-  `docs/sota-scorecard.md`: equal-fidelity (second-resolution mtimes)
+  `docs/benchmark-scorecard.md`: equal-fidelity (second-resolution mtimes)
   LimniFS 13.89% vs squashfs-zstd15 34.59%; full-nanosecond fidelity
-  costs 28.07 pp; gate comment added to `benchmarks/sota-baselines.toml`.
+  costs 28.07 pp; gate comment added to `benchmarks/scorecard-baselines.toml`.
 
 ### Changed
 
@@ -383,7 +383,7 @@ gap), and Linux inode flags are captured.
   gpt2 91.30% → **83.68%** (best competitor 83.69%), resnet50
   100.18% → **92.55%** (92.51%), whisper-tiny 45.59% → **45.31%**
   (45.27%), python 26.80% → **23.25%** (20.67%); random unchanged
-  (100.12%). See `docs/sota-scorecard.md` (2026-12-17 re-measurement).
+  (100.12%). See `docs/benchmark-scorecard.md` (2026-12-17 re-measurement).
 - **`omnizip-zstd` 0.21.117 → 0.21.123** (`omnizip-codecs` likewise),
   picking up the omnizip#778 Better-band corrupt-frame fix; the write-side
   decode-back self-check stays as a guard.
@@ -417,7 +417,7 @@ capabilities, ADS, and security descriptors.
   moves to xz preset 1. Measured: php create 40–44 s → **7.1 s
   (19.8 MB/s)**, ratio 9.45% → 9.83% (+0.38 pp); linux create ~650 s →
   **115.1 s (11.6 MB/s)**, ratio 11.42% → 11.62% (+0.20 pp). Both meet
-  the ≥10 MB/s floor at ≤1 pp ratio cost. See `docs/sota-scorecard.md`
+  the ≥10 MB/s floor at ≤1 pp ratio cost. See `docs/benchmark-scorecard.md`
   (post-#355 section).
 - **`nn` neural codec spike parked (NO-GO)** (#351, PR #376) — both
   pre-registered gates failed (ratio: −74.6%/−38.1% vs per-chunk
@@ -462,7 +462,7 @@ re-measurement.
 - **`max-ratio` scorecard re-measurement (post-#352)** — php max-ratio
   ratio 9.45% (was 12.0%), extract 4.2 s (33 MB/s); linux max-ratio
   ratio 11.42% (was 16.7%), extract 35.4 s (38 MB/s). See
-  `docs/sota-scorecard.md`.
+  `docs/benchmark-scorecard.md`.
 
 ## [0.3.68] — 2026-12-16
 
@@ -556,8 +556,8 @@ budget.
 
 ## [0.3.65] — 2026-12-14
 
-The SOTA-scorecard release: every change below is measured against
-`docs/sota-scorecard.md` (fourteen corpora, five profiles, six
+The benchmark-scorecard release: every change below is measured against
+`docs/benchmark-scorecard.md` (fourteen corpora, five profiles, six
 competitors), with a nightly ratio gate keeping the numbers honest.
 
 ### Added
@@ -580,10 +580,10 @@ competitors), with a nightly ratio gate keeping the numbers honest.
   `max-ratio-fast` compete LZMA; `max-ratio` chunks at 128 KiB and runs
   xz last (PPMd/BZip2 after it win chunks). `max-ratio`: php 13.03% →
   11.97%, linux 17.60% → 16.63%, whisper-tiny 48.89% → 45.59%.
-- **SOTA scorecard + nightly ratio gate** (PRs #342, #347) —
-  `docs/sota-scorecard.md` with the raw runs under `benchmarks/sota/`,
-  `.github/workflows/sota-scorecard.yml`, and
-  `benchmarks/sota-baselines.toml` gated by
+- **Benchmark scorecard + nightly ratio gate** (PRs #342, #347) —
+  `docs/benchmark-scorecard.md` with the raw runs under `benchmarks/scorecard/`,
+  `.github/workflows/benchmark-scorecard.yml`, and
+  `benchmarks/scorecard-baselines.toml` gated by
   `benchmarks/gate_scorecard.py` (5% relative + 0.05 pp absolute;
   missing measurements fail).
 
@@ -2150,7 +2150,7 @@ Old images must be re-packed once.
   **Breaking (alpha):** there is one slab format and one record
   layout; images written by earlier versions (49-byte records) are
   not readable. Spec updated (limnifs/spec#29).
-- **Read architecture (TODO.sota-fs/09):** slab record tables are
+- **Read architecture:** slab record tables are
   parsed once at open (O(1) drop lookups — no per-read re-parse);
   SEEKABLE drops get a frame-level SIEVE cache (32 MiB default,
   `ReadConfig::frame_cache_bytes`) so repeat windows decode zero new

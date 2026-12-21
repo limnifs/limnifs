@@ -1,4 +1,4 @@
-//! Monolithic vs seekable A/B benchmark (TODO.sota-fs/10).
+//! Monolithic vs seekable A/B benchmark.
 //!
 //! The same 19.5 MiB fixture (the limnifs#192 scenario size) packed
 //! twice with identical config except `defaults.seekable_drops`:

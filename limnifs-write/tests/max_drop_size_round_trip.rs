@@ -1,4 +1,4 @@
-//! Bounded-output drops (`defaults.max_drop_size`, TODO.sota-fs/04).
+//! Bounded-output drops (`defaults.max_drop_size`).
 //!
 //! A drop's plaintext is the unit of decode cost on every random
 //! access. The cap forces whole-file paths (categorizer claims) to
@@ -172,7 +172,7 @@ fn validation_rejects_sub_kilobyte_caps() {
 
 #[test]
 fn chunking_config_changes_emitted_chunk_sizes() {
-    // F4 (TODO.sota-fs/09): the `[chunking]` section was parsed and
+    // F4: the `[chunking]` section was parsed and
     // validated but never applied — the writer hardcoded
     // FastCDC::default(). It must now be honoured.
     let payload: Vec<u8> = (0..3 * 1024 * 1024)

@@ -38,8 +38,7 @@
 //! mmap'd slabs. The kernel page cache handles them. The expensive
 //! step is decompression — that's what this cache targets.
 //!
-//! See `TODO.impl/03-core-reader/03-hot-slab-cache.md` and
-//! `TODO.sota-fs/01-sieve-drop-cache.md`.
+//! See `TODO.impl/03-core-reader/03-hot-slab-cache.md`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;

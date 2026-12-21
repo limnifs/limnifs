@@ -1,4 +1,4 @@
-//! Seekable drop container (slab format v2, TODO.sota-fs/05).
+//! Seekable drop container (slab format v2).
 //!
 //! Prior art: the zstd Seekable Format — independent frames plus a
 //! trailing index — and Fuchsia BlobFS seek-table reads. A drop whose
@@ -30,7 +30,7 @@ use crate::codec::{self, CodecTunables};
 use crate::error::CoreError;
 
 /// Process-wide count of container frames decompressed. Windowed-read
-/// canaries (TODO.sota-fs/06) assert cold random reads touch a
+/// canaries assert cold random reads touch a
 /// bounded number of frames instead of the whole drop.
 static FRAMES_DECODED: AtomicU64 = AtomicU64::new(0);
 

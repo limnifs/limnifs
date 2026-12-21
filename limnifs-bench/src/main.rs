@@ -44,7 +44,7 @@ enum Command {
     /// Read-path performance canaries with hard gates (exit nonzero
     /// below thresholds). Fixed synthetic workload, < 60 s.
     Readperf,
-    /// Extract-path canaries for the SOTA gap rows (hard gates on wall
+    /// Extract-path canaries for the scorecard gap rows (hard gates on wall
     /// and CPU throughput). Fixed synthetic fixtures, < 90 s.
     Extractperf,
     /// Create-path performance canary with a hard throughput gate

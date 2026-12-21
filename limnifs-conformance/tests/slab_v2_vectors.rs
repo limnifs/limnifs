@@ -1,4 +1,4 @@
-//! Slab format v2 conformance vectors (TODO.sota-fs/05).
+//! Slab format v2 conformance vectors.
 //!
 //! Builds slabs directly on the wire (the single format) — a SEEKABLE drop (window
 //! bytes are a `LMSK` container) and a plain drop sharing the slab —

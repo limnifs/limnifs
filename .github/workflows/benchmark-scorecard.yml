@@ -1,8 +1,8 @@
-name: SOTA scorecard
+name: Benchmark scorecard
 
-# The measured-claims companion to docs/sota-scorecard.md: nightly
+# The measured-claims companion to docs/benchmark-scorecard.md: nightly
 # synthetic re-measurement with a hard ratio gate against
-# benchmarks/sota-baselines.toml, plus a weekly informational pass over
+# benchmarks/scorecard-baselines.toml, plus a weekly informational pass over
 # the real corpora (one dataset per job to bound runner disk).
 #
 # Competitor tools come from apt (squashfs, xz, zstd, erofs-utils);
@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sota-scorecard
+  group: benchmark-scorecard
   cancel-in-progress: false
 
 jobs:
@@ -41,7 +41,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: sota-scorecard
+          key: benchmark-scorecard
       - name: Install competitor tools
         run: |
           sudo apt-get update
@@ -53,11 +53,11 @@ jobs:
       - name: Ratio gate
         run: |
           results="$(ls -t benchmarks/results/bench_*.json | head -1)"
-          python3 benchmarks/gate_scorecard.py "$results" benchmarks/sota-baselines.toml
+          python3 benchmarks/gate_scorecard.py "$results" benchmarks/scorecard-baselines.toml
       - name: Archive results
         uses: actions/upload-artifact@v4
         with:
-          name: sota-synthetics-${{ github.run_number }}
+          name: scorecard-synthetics-${{ github.run_number }}
           path: benchmarks/results/bench_*
           retention-days: 90
       - name: Render summary
@@ -83,7 +83,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: sota-scorecard
+          key: benchmark-scorecard
       - name: Install competitor tools
         run: |
           sudo apt-get update
@@ -95,7 +95,7 @@ jobs:
       - name: Archive results
         uses: actions/upload-artifact@v4
         with:
-          name: sota-${{ matrix.dataset }}-${{ github.run_number }}
+          name: scorecard-${{ matrix.dataset }}-${{ github.run_number }}
           path: benchmarks/results/bench_*
           retention-days: 90
       - name: Render summary

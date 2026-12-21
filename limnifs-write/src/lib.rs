@@ -1402,7 +1402,7 @@ fn chunker_from_config(config: &WriteConfig) -> Result<ParallelFastCDC, WriteErr
 
 /// Encode `plaintext` as a seekable container when the drop is large
 /// enough to hurt cold random reads and the codec supports
-/// independent frames (TODO.sota-fs/05). Ratio cost is bounded by
+/// independent frames. Ratio cost is bounded by
 /// per-frame independence; the reader gains 256 KiB-bounded windowed
 /// decode. Emits LMSK v2 (per-frame BLAKE3 commitments, 40 B/frame)
 /// so vault drops are frame-auditable (PoR-lite, #361). Encoder

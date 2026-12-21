@@ -1,4 +1,4 @@
-//! Extract-path performance canaries for the SOTA gap rows.
+//! Extract-path performance canaries for the scorecard gap rows.
 //!
 //! The `run` scorecard measures extract against `unsquashfs` on the
 //! real corpora; those timings are informational. This gate pins the

@@ -66,7 +66,7 @@ def main(argv: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return FAILED
     results_path = Path(argv[1])
-    baselines_path = Path(argv[2]) if len(argv) > 2 else Path("benchmarks/sota-baselines.toml")
+    baselines_path = Path(argv[2]) if len(argv) > 2 else Path("benchmarks/scorecard-baselines.toml")
 
     baselines = load_baselines(baselines_path.read_text(encoding="utf-8"))
     tolerance = float(baselines["tolerance_percent"]) / 100.0

@@ -1,5 +1,5 @@
 //! Slab format v2 end-to-end: seekable containers on the write side,
-//! bounded windowed decode on the read side (TODO.sota-fs/05).
+//! bounded windowed decode on the read side.
 
 use limnifs_core::read::{ImageReader, ReadConfig};
 use limnifs_core::seekable;
@@ -142,7 +142,7 @@ fn v2_image_round_trips_and_cold_windows_decode_one_frame() {
 
 #[test]
 fn pre_frozen_layout_slabs_fail_closed() {
-    // Single-format call (TODO.sota-fs/08): the pre-seekable layout
+    // Single-format call: the pre-seekable layout
     // (49-byte records under the same format_version 1) is NOT a
     // format we read. It must fail closed, not misparse.
     let plaintext = vec![0xCDu8; 8192];
@@ -187,7 +187,7 @@ fn pre_frozen_layout_slabs_fail_closed() {
 
 #[test]
 fn frame_cache_makes_repeat_windows_free() {
-    // F2 (TODO.sota-fs/09): after the first window touching a frame,
+    // F2: after the first window touching a frame,
     // repeat windows inside the same frame must decode ZERO new
     // frames — they resolve from the frame cache.
     let big = xorshift_compressible(2 * 1024 * 1024);
