@@ -28,7 +28,7 @@
 use omnizip_zstd::constants::{MAGIC_NUMBER, SKIPPABLE_MAGIC_BASE, SKIPPABLE_MAGIC_MASK};
 use omnizip_zstd::{BlockHeader, FrameHeader, ZstdError};
 
-use super::zstd_lit::{decode_literals_section, FastHuffman};
+use super::zstd_lit::{decode_literals_section, FastHuffman, LiteralScratch};
 use super::zstd_seq::{decode_and_execute, FastSeqState, INITIAL_REPEAT_OFFSETS};
 
 // ── Splitting / finalization primitives for XXH64 ─────────────────────
@@ -319,9 +319,7 @@ fn decode_frame_into<'a>(input: &'a [u8], output: &mut Vec<u8>) -> Result<&'a [u
         }
     }
     let frame_start = output.len();
-    let mut previous_huffman_table: Option<FastHuffman> = None;
-    let mut fse_state = FastSeqState::default();
-    let mut repeat_offsets = INITIAL_REPEAT_OFFSETS;
+    let mut state = FrameState::new();
 
     loop {
         let (block, after_block) = BlockHeader::parse(remaining)?;
@@ -335,9 +333,7 @@ fn decode_frame_into<'a>(input: &'a [u8], output: &mut Vec<u8>) -> Result<&'a [u
             block,
             after_block,
             output,
-            &mut previous_huffman_table,
-            &mut fse_state,
-            &mut repeat_offsets,
+            &mut state,
             block_max_size,
             frame_start,
         )?;
@@ -392,9 +388,7 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
         ),
     );
     output.extend_from_slice(prefix);
-    let mut previous_huffman_table: Option<FastHuffman> = None;
-    let mut fse_state = FastSeqState::default();
-    let mut repeat_offsets = INITIAL_REPEAT_OFFSETS;
+    let mut state = FrameState::new();
 
     loop {
         let (block, after_block) = BlockHeader::parse(remaining)?;
@@ -408,9 +402,7 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
             block,
             after_block,
             &mut output,
-            &mut previous_huffman_table,
-            &mut fse_state,
-            &mut repeat_offsets,
+            &mut state,
             block_max_size,
             0,
         )?;
@@ -440,13 +432,34 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
     }
 }
 
+/// Per-frame decoder state carried across blocks: the Huffman literals
+/// table (Compressed block -> Treeless repeat), the FSE sequence
+/// tables, the repeat offsets, and the literals decode scratch. Held
+/// across a frame's blocks so the per-block tables and literal buffers
+/// reuse their allocations instead of allocating per block.
+struct FrameState {
+    previous_huffman_table: Option<FastHuffman>,
+    fse_state: FastSeqState,
+    repeat_offsets: [u32; 3],
+    literals: LiteralScratch,
+}
+
+impl FrameState {
+    fn new() -> Self {
+        Self {
+            previous_huffman_table: None,
+            fse_state: FastSeqState::default(),
+            repeat_offsets: INITIAL_REPEAT_OFFSETS,
+            literals: LiteralScratch::default(),
+        }
+    }
+}
+
 fn decode_block<'a>(
     block: BlockHeader,
     input: &'a [u8],
     output: &mut Vec<u8>,
-    previous_huffman_table: &mut Option<FastHuffman>,
-    fse_state: &mut FastSeqState,
-    repeat_offsets: &mut [u32; 3],
+    state: &mut FrameState,
     block_max_size: usize,
     min_valid: usize,
 ) -> Result<&'a [u8], ZstdError> {
@@ -470,16 +483,7 @@ fn decode_block<'a>(
         output.resize(output.len() + block.block_size as usize, byte);
         Ok(&input[1..])
     } else if block.is_compressed() {
-        decode_compressed_block(
-            block,
-            input,
-            output,
-            previous_huffman_table,
-            fse_state,
-            repeat_offsets,
-            block_max_size,
-            min_valid,
-        )
+        decode_compressed_block(block, input, output, state, block_max_size, min_valid)
     } else {
         Err(corrupt(format!(
             "zstd: reserved block type {}",
@@ -492,9 +496,7 @@ fn decode_compressed_block<'a>(
     block: BlockHeader,
     input: &'a [u8],
     output: &mut Vec<u8>,
-    previous_huffman_table: &mut Option<FastHuffman>,
-    fse_state: &mut FastSeqState,
-    repeat_offsets: &mut [u32; 3],
+    state: &mut FrameState,
     block_max_size: usize,
     min_valid: usize,
 ) -> Result<&'a [u8], ZstdError> {
@@ -508,13 +510,14 @@ fn decode_compressed_block<'a>(
     let block_input = &input[..block_end];
     let after_block = &input[block_end..];
 
-    // 1. Literals section: raw literals plus (optionally) a Huffman
-    //    table carried forward to the next treeless block.
-    let (literals, new_table, consumed) =
-        decode_literals_section(block_input, previous_huffman_table.as_ref())?;
-    if let Some(table) = new_table {
-        *previous_huffman_table = Some(table);
-    }
+    // 1. Literals section: decoded into the frame's scratch buffer,
+    //    with the Huffman table carried forward to the next treeless
+    //    block (or rebuilt in place over the previous table's buffer).
+    let consumed = decode_literals_section(
+        block_input,
+        &mut state.previous_huffman_table,
+        &mut state.literals,
+    )?;
     let after_literals = &block_input[consumed..];
 
     // 2. Fused sequences decode + execute: same bit-read order as the
@@ -522,12 +525,12 @@ fn decode_compressed_block<'a>(
     //    match copies instead of the per-byte modulo loop.
     decode_and_execute(
         after_literals,
-        &literals,
+        &state.literals.literals,
         output,
         block_max_size,
         min_valid,
-        fse_state,
-        repeat_offsets,
+        &mut state.fse_state,
+        &mut state.repeat_offsets,
     )?;
 
     Ok(after_block)

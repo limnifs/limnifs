@@ -44,13 +44,42 @@ pub(crate) struct FastHuffman {
     table_log: u32,
 }
 
+/// Reusable per-frame scratch for the literals decoder: the decoded
+/// literals buffer handed to the sequence executor, the Huffman
+/// weights scratch, and the FSE weight-table buffer. Kept across a
+/// frame's blocks so per-block decoding does not allocate once the
+/// buffers have reached their high-water mark.
+pub(crate) struct LiteralScratch {
+    /// Decoded literals of the current block.
+    pub(crate) literals: Vec<u8>,
+    /// Per-symbol Huffman weights ([`HUF_SYMBOLVALUE_MAX`] symbols plus
+    /// the implied last weight).
+    weights: [u8; HUF_SYMBOLVALUE_MAX + 1],
+    /// FSE decode table for FSE-compressed weights.
+    weight_table: Vec<super::zstd_seq::FseDecodedEntry>,
+}
+
+impl Default for LiteralScratch {
+    fn default() -> Self {
+        Self {
+            literals: Vec::new(),
+            weights: [0u8; HUF_SYMBOLVALUE_MAX + 1],
+            weight_table: Vec::new(),
+        }
+    }
+}
+
 impl FastHuffman {
     /// Build the compact decode table from per-symbol weights, using
     /// the ZSTD weight-grouped DTable layout (same construction as the
     /// reference `build_zstd_lookup`, without expanding to `1 << 11`).
     /// Symbols are bucketed by weight with a counting sort and each
     /// symbol's run is filled with a slice fill.
-    fn from_weights(weights: &[u8]) -> Result<Self, ZstdError> {
+    ///
+    /// When `reuse` is supplied its lookup box is rebuilt in place
+    /// (every reachable entry is overwritten), so a frame's sequence of
+    /// compressed literals blocks does not allocate a fresh table.
+    fn from_weights_into(weights: &[u8], reuse: Option<Self>) -> Result<Self, ZstdError> {
         let mut weight_total: u32 = 0;
         let mut counts = [0u16; 12];
         let mut max_weight = 0usize;
@@ -97,7 +126,10 @@ impl FastHuffman {
                 cursor[wu] += 1;
             }
         }
-        let mut lookup = Box::new([0u16; HUF_LOOKUP_LEN]);
+        let mut lookup = match reuse {
+            Some(table) => table.lookup,
+            None => Box::new([0u16; HUF_LOOKUP_LEN]),
+        };
         let mut pos = 0usize;
         for w in 1..=max_weight {
             let length = (table_log + 1 - u32::try_from(w).expect("w <= 11")) as u16;
@@ -110,6 +142,13 @@ impl FastHuffman {
                     pos = end;
                 }
             }
+        }
+        // A reused buffer may hold entries from a larger previous table
+        // past this table's extent; clear them so an incomplete table
+        // (weights that don't fill `table_size`) keeps the fresh-buffer
+        // "unassigned" marker on every reachable entry.
+        if pos < table_size {
+            lookup[pos..table_size].fill(0);
         }
         Ok(Self { lookup, table_log })
     }
@@ -179,10 +218,15 @@ fn implied_last_weight(weights: &[u8]) -> Result<u8, ZstdError> {
 
 /// Read the per-symbol Huffman weights from the head of `src` (same
 /// wire format as the reference `HUF_readStats_body`: direct 4-bit
-/// packing when `iSize >= 128`, FSE-compressed otherwise). Returns
-/// the weights (including the implied last weight) and the number of
-/// bytes consumed, without building a decoding table.
-fn read_huffman_weights(src: &[u8]) -> Result<(Vec<u8>, usize), ZstdError> {
+/// packing when `iSize >= 128`, FSE-compressed otherwise). Writes the
+/// weights (including the implied last weight) into `weights` and
+/// returns `(weight_count, bytes_consumed)`, without building a
+/// decoding table.
+fn read_huffman_weights(
+    src: &[u8],
+    weights: &mut [u8; HUF_SYMBOLVALUE_MAX + 1],
+    weight_table: &mut Vec<super::zstd_seq::FseDecodedEntry>,
+) -> Result<(usize, usize), ZstdError> {
     if src.is_empty() {
         return Err(ZstdError::Corrupt {
             reason: "empty huffman header".into(),
@@ -201,17 +245,19 @@ fn read_huffman_weights(src: &[u8]) -> Result<(Vec<u8>, usize), ZstdError> {
                 ),
             });
         }
-        let mut weights = Vec::with_capacity(o_size + 1);
-        for n in (0..o_size).step_by(2) {
-            let byte = src[1 + n / 2];
-            weights.push(byte >> 4);
-            if n + 1 < o_size {
-                weights.push(byte & 0x0F);
+        let mut n = 0usize;
+        for i in (0..o_size).step_by(2) {
+            let byte = src[1 + i / 2];
+            weights[n] = byte >> 4;
+            n += 1;
+            if i + 1 < o_size {
+                weights[n] = byte & 0x0F;
+                n += 1;
             }
         }
-        let implied = implied_last_weight(&weights)?;
-        weights.push(implied);
-        Ok((weights, needed))
+        let implied = implied_last_weight(&weights[..n])?;
+        weights[n] = implied;
+        Ok((n + 1, needed))
     } else {
         if 1 + i_size > src.len() {
             return Err(ZstdError::Corrupt {
@@ -219,24 +265,30 @@ fn read_huffman_weights(src: &[u8]) -> Result<(Vec<u8>, usize), ZstdError> {
             });
         }
         let ts = &src[1..=i_size];
-        let (table, tb, log) = super::zstd_seq::read_fse_weight_table(ts)?;
+        let (tb, log) = super::zstd_seq::read_fse_weight_table(ts, weight_table)?;
         let bs = &ts[tb..];
-        let mut weights =
-            super::zstd_seq::decode_fse_weights(&table, log, bs, HUF_SYMBOLVALUE_MAX)?;
-        let implied = implied_last_weight(&weights)?;
-        weights.push(implied);
-        Ok((weights, 1 + i_size))
+        let n = super::zstd_seq::decode_fse_weights_into(
+            weight_table,
+            log,
+            bs,
+            &mut weights[..HUF_SYMBOLVALUE_MAX],
+        )?;
+        let implied = implied_last_weight(&weights[..n])?;
+        weights[n] = implied;
+        Ok((n + 1, 1 + i_size))
     }
 }
 
-/// Decode a literals section at the head of `input`. Returns the
-/// literal bytes, the Huffman table if this was a Compressed block
-/// (to carry into a following Treeless block), and the number of
-/// input bytes consumed.
+/// Decode a literals section at the head of `input`. Writes the
+/// literal bytes into `scratch.literals`, installs the Huffman table
+/// into `previous` when this block is a Compressed block (carried into
+/// a following Treeless block, or rebuilt in place over the previous
+/// table's storage), and returns the number of input bytes consumed.
 pub(crate) fn decode_literals_section(
     input: &[u8],
-    previous: Option<&FastHuffman>,
-) -> Result<(Vec<u8>, Option<FastHuffman>, usize), ZstdError> {
+    previous: &mut Option<FastHuffman>,
+    scratch: &mut LiteralScratch,
+) -> Result<usize, ZstdError> {
     if input.is_empty() {
         return Err(ZstdError::Corrupt {
             reason: "empty literals section".into(),
@@ -261,7 +313,9 @@ pub(crate) fn decode_literals_section(
                     ),
                 });
             }
-            Ok((input[header_size..end].to_vec(), None, end))
+            scratch.literals.clear();
+            scratch.literals.extend_from_slice(&input[header_size..end]);
+            Ok(end)
         }
         LITERALS_BLOCK_RLE => {
             let (regen_size, header_size) = size_format_raw_rle(header0, input)?;
@@ -275,10 +329,14 @@ pub(crate) fn decode_literals_section(
                     reason: "truncated RLE literals: missing repeated byte".into(),
                 });
             }
-            Ok((vec![input[header_size]; regen_size as usize], None, needed))
+            scratch.literals.clear();
+            scratch
+                .literals
+                .resize(regen_size as usize, input[header_size]);
+            Ok(needed)
         }
-        LITERALS_BLOCK_COMPRESSED => decode_compressed(input, None, false),
-        LITERALS_BLOCK_TREELESS => decode_compressed(input, previous, true),
+        LITERALS_BLOCK_COMPRESSED => decode_compressed(input, previous, false, scratch),
+        LITERALS_BLOCK_TREELESS => decode_compressed(input, previous, true, scratch),
         other => Err(ZstdError::Corrupt {
             reason: format!("invalid literals block type {other}"),
         }),
@@ -315,9 +373,10 @@ fn size_format_raw_rle(header0: u8, input: &[u8]) -> Result<(u32, usize), ZstdEr
 
 fn decode_compressed(
     input: &[u8],
-    previous: Option<&FastHuffman>,
+    previous: &mut Option<FastHuffman>,
     is_repeat: bool,
-) -> Result<(Vec<u8>, Option<FastHuffman>, usize), ZstdError> {
+    scratch: &mut LiteralScratch,
+) -> Result<usize, ZstdError> {
     if input.is_empty() {
         return Err(ZstdError::Corrupt {
             reason: "empty compressed literals header".into(),
@@ -381,29 +440,42 @@ fn decode_compressed(
     }
     let compressed = &input[lh_size..needed];
 
-    let table_storage: Option<FastHuffman>;
-    let table: &FastHuffman;
-    let table_bytes;
     if is_repeat {
-        table = previous.expect("checked above");
-        table_storage = None;
-        table_bytes = 0;
+        let table = previous.as_ref().expect("checked above");
+        decode_literals_into(scratch, table, compressed, lit_size_us, single_stream)?;
     } else {
-        let (weights, consumed) = read_huffman_weights(compressed)?;
-        table_storage = Some(FastHuffman::from_weights(&weights)?);
-        table = table_storage.as_ref().expect("just set");
-        table_bytes = consumed;
+        let (weight_len, table_bytes) =
+            read_huffman_weights(compressed, &mut scratch.weights, &mut scratch.weight_table)?;
+        let table =
+            FastHuffman::from_weights_into(&scratch.weights[..weight_len], previous.take())?;
+        decode_literals_into(
+            scratch,
+            &table,
+            &compressed[table_bytes..],
+            lit_size_us,
+            single_stream,
+        )?;
+        *previous = Some(table);
     }
 
-    let literal_data = &compressed[table_bytes..];
-    let mut literals = vec![0u8; lit_size_us];
+    Ok(needed)
+}
+
+/// Decode `lit_size` literals into the scratch buffer through `table`.
+fn decode_literals_into(
+    scratch: &mut LiteralScratch,
+    table: &FastHuffman,
+    literal_data: &[u8],
+    lit_size: usize,
+    single_stream: bool,
+) -> Result<(), ZstdError> {
+    scratch.literals.clear();
+    scratch.literals.resize(lit_size, 0);
     if single_stream {
-        decode_stream(table, literal_data, &mut literals)?;
+        decode_stream(table, literal_data, &mut scratch.literals)
     } else {
-        decode_four_stream(table, literal_data, &mut literals)?;
+        decode_four_stream(table, literal_data, &mut scratch.literals)
     }
-
-    Ok((literals, table_storage, needed))
 }
 
 /// Decode `out.len()` symbols from one reverse bitstream, mirroring

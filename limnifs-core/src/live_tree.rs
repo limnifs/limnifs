@@ -629,18 +629,33 @@ pub fn create_extract_file(
             let name = path.file_name().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name")
             })?;
-            let cname = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL")
-            })?;
+            let bytes = name.as_bytes();
+            // Short names are NUL-terminated into a stack buffer: a
+            // per-file CString allocation is pure overhead on the
+            // many-small-file extract path. Longer (or NUL-carrying,
+            // rejected) names fall back to a heap CString.
+            const STACK_NAME: usize = 256;
+            let mut stack = [0u8; STACK_NAME];
+            let heap_name: Option<std::ffi::CString>;
+            let cptr: *const libc::c_char = if bytes.len() < STACK_NAME && !bytes.contains(&0) {
+                stack[..bytes.len()].copy_from_slice(bytes);
+                heap_name = None;
+                stack.as_ptr().cast()
+            } else {
+                let cname = std::ffi::CString::new(bytes).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL")
+                })?;
+                heap_name = Some(cname);
+                heap_name.as_ref().expect("just set").as_ptr()
+            };
             let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC;
             // SAFETY: `dir` is an open directory descriptor alive for
-            // the call, `cname` is a NUL-terminated path valid for the
-            // call, and the returned descriptor is checked and taken
-            // ownership of immediately by `File::from_raw_fd`.
+            // the call, `cptr` points to a NUL-terminated name valid for
+            // the call (the stack buffer or the live `heap_name`
+            // CString), and the returned descriptor is checked and
+            // taken ownership of immediately by `File::from_raw_fd`.
             #[allow(unsafe_code)]
-            let fd = unsafe {
-                libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags, perm as libc::c_uint)
-            };
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), cptr, flags, perm as libc::c_uint) };
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -1039,8 +1054,8 @@ pub struct ParallelExtractSink<'a> {
     /// written under an earlier name. Created serially after the
     /// parallel file phase (the target must exist).
     pub links: Vec<(PathBuf, PathBuf)>,
-    /// inode number -> path of its first occurrence.
-    seen_inodes: std::collections::HashMap<u64, PathBuf>,
+    /// inode number -> index into `tasks` of its first occurrence.
+    seen_inodes: std::collections::HashMap<u64, usize>,
     pub dir_count: usize,
 }
 
@@ -1073,12 +1088,13 @@ impl<'a> LiveTreeSink for ParallelExtractSink<'a> {
     }
 
     fn on_directory_inode(&mut self, abs_path: &Path, inode: &Inode) -> Result<(), CoreError> {
-        self.on_directory(abs_path)?;
         let path = if abs_path.as_os_str().is_empty() {
             self.root.to_path_buf()
         } else {
             self.root.join(abs_path)
         };
+        std::fs::create_dir_all(&path).map_err(io_to_core)?;
+        self.dir_count += 1;
         self.dirs.push(DirIdentity {
             path,
             mode: inode.mode,
@@ -1089,18 +1105,18 @@ impl<'a> LiveTreeSink for ParallelExtractSink<'a> {
     }
 
     fn on_regular_file(&mut self, abs_path: &Path, inode: &Inode) -> Result<(), CoreError> {
+        let path = self.root.join(abs_path);
         // Hardlink: a later name for an inode already extracted —
         // link to the first occurrence instead of writing a copy.
-        if let Some(first) = self.seen_inodes.get(&inode.number) {
-            self.links.push((self.root.join(abs_path), first.clone()));
+        if let Some(&first) = self.seen_inodes.get(&inode.number) {
+            self.links.push((path, self.tasks[first].0.clone()));
             return Ok(());
         }
-        self.seen_inodes
-            .insert(inode.number, self.root.join(abs_path));
+        self.seen_inodes.insert(inode.number, self.tasks.len());
         // Clone the inode so the rayon phase can outlive the borrow
         // of `blob` held open by `walk_live_tree`. Path is absolute
         // under `root`; the caller joins when popping tasks.
-        self.tasks.push((self.root.join(abs_path), inode.clone()));
+        self.tasks.push((path, inode.clone()));
         Ok(())
     }
 

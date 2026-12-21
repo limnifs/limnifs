@@ -158,11 +158,17 @@ pub(crate) struct FseDecodedEntry {
 ///
 /// Same algorithm and error contract as `omnizip_zstd::fse::read_fse_table`
 /// + `Table::build`, but with stack scratch arrays and a single output
-/// allocation instead of intermediate `counts` / `table_symbol` /
+/// buffer instead of intermediate `counts` / `table_symbol` /
 /// `states` vectors, so the per-block fixed cost on small frames drops
-/// sharply.
+/// sharply. `out`'s allocation is reused (cleared, then refilled) so a
+/// frame's per-block sequence tables do not allocate once the buffer
+/// has reached the table size.
 #[allow(clippy::items_after_statements)]
-fn read_fse_table_mapped<T, F>(src: &[u8], map: F) -> Result<(Vec<T>, usize, u8), ZstdError>
+fn read_fse_table_mapped_into<T, F>(
+    out: &mut Vec<T>,
+    src: &[u8],
+    map: F,
+) -> Result<(usize, u8), ZstdError>
 where
     F: Fn(u8, u32, u8) -> T,
 {
@@ -364,7 +370,8 @@ where
         };
     }
 
-    let mut entries = Vec::with_capacity(table_size);
+    out.clear();
+    out.reserve(table_size);
     for &symbol_u16 in &table_symbol[..table_size] {
         let symbol = u8::try_from(symbol_u16).unwrap_or(0);
         let next_state = symbol_next[usize::from(symbol)];
@@ -376,19 +383,21 @@ where
         };
         let nb = u32::from(table_log) - highbit;
         let baseline = (next_state << nb).wrapping_sub(table_size as u32);
-        entries.push(map(symbol, baseline, nb as u8));
+        out.push(map(symbol, baseline, nb as u8));
     }
     let consumed = br.bytes_consumed().min(src.len());
-    Ok((entries, consumed, table_log))
+    Ok((consumed, table_log))
 }
 
 /// Build the Huffman-weights FSE decode table from its header at the
-/// head of `src` (used by [`super::zstd_lit`]). Returns the table
-/// entries, the header bytes consumed, and the table's accuracy log.
+/// head of `src` (used by [`super::zstd_lit`]). Fills `out` (reusing
+/// its allocation) and returns the header bytes consumed and the
+/// table's accuracy log.
 pub(crate) fn read_fse_weight_table(
     src: &[u8],
-) -> Result<(Vec<FseDecodedEntry>, usize, u8), ZstdError> {
-    read_fse_table_mapped(src, |symbol, baseline, num_bits| FseDecodedEntry {
+    out: &mut Vec<FseDecodedEntry>,
+) -> Result<(usize, u8), ZstdError> {
+    read_fse_table_mapped_into(out, src, |symbol, baseline, num_bits| FseDecodedEntry {
         symbol,
         num_bits,
         baseline,
@@ -491,15 +500,28 @@ fn get_table(
         }
         MODE_FSE => {
             let (base_pad, bits_pad) = padded_tables(predef);
-            let (entries, consumed, log) = read_fse_table_mapped(cursor, |sym, baseline, nb| {
-                let sym_us = usize::from(sym);
-                PredefEntry {
-                    next_state: baseline as u16,
-                    nb_add_bits: bits_pad[sym_us],
-                    nb_bits: nb,
-                    base_val: base_pad[sym_us],
-                }
-            })?;
+            // Reuse the previous owned table's buffer when there is
+            // one: the slot is about to be replaced anyway, and a
+            // frame's blocks tend to use tables of the same accuracy
+            // log, so this turns the per-block table build into a
+            // clear + refill with no allocator traffic.
+            let mut entries = match slot.take() {
+                Some(SeqTable {
+                    entries: SeqEntries::Owned(entries),
+                    ..
+                }) => entries,
+                _ => Vec::new(),
+            };
+            let (consumed, log) =
+                read_fse_table_mapped_into(&mut entries, cursor, |sym, baseline, nb| {
+                    let sym_us = usize::from(sym);
+                    PredefEntry {
+                        next_state: baseline as u16,
+                        nb_add_bits: bits_pad[sym_us],
+                        nb_bits: nb,
+                        base_val: base_pad[sym_us],
+                    }
+                })?;
             *cursor = &cursor[consumed..];
             *slot = Some(SeqTable {
                 entries: SeqEntries::Owned(entries),
@@ -521,21 +543,22 @@ fn get_table(
 /// Decode a 2-state interleaved FSE stream (Huffman-weights encoding,
 /// RFC 8878 §4.1.1) with the reference termination semantics: decode
 /// pairs of states until the reverse bit reader reports overflow, then
-/// emit one final symbol from the other state. `max_output` bounds the
-/// output on corrupt input.
-pub(crate) fn decode_fse_weights(
+/// emit one final symbol from the other state. `out` bounds the
+/// output on corrupt input; returns the number of weights written.
+pub(crate) fn decode_fse_weights_into(
     table: &[FseDecodedEntry],
     accuracy_log: u8,
     bitstream: &[u8],
-    max_output: usize,
-) -> Result<Vec<u8>, ZstdError> {
+    out: &mut [u8],
+) -> Result<usize, ZstdError> {
     let mut br = RevBitStream::new(bitstream);
     let log = u32::from(accuracy_log);
     let mut s1 = br.read_bits(log);
     br.reload();
     let mut s2 = br.read_bits(log);
     br.reload();
-    let mut out: Vec<u8> = Vec::with_capacity(max_output);
+    let max_output = out.len();
+    let mut len = 0usize;
     let last = table.len().saturating_sub(1) as u32;
     let entry = |s: u32| -> Result<FseDecodedEntry, ZstdError> {
         table
@@ -544,49 +567,53 @@ pub(crate) fn decode_fse_weights(
             .ok_or_else(|| corrupt("FSE weight table is empty".into()))
     };
     loop {
-        if out.len() >= max_output {
+        if len >= max_output {
             return Err(corrupt(format!(
                 "FSE decode exceeded max_output {max_output}"
             )));
         }
         let e1 = entry(s1)?;
         let extra1 = br.read_bits(u32::from(e1.num_bits));
-        out.push(e1.symbol);
+        out[len] = e1.symbol;
+        len += 1;
         s1 = e1.baseline + extra1;
 
         if br.reload_overflow() {
-            if out.len() >= max_output {
+            if len >= max_output {
                 return Err(corrupt(format!(
                     "FSE decode exceeded max_output {max_output}"
                 )));
             }
             let e2 = entry(s2)?;
-            out.push(e2.symbol);
+            out[len] = e2.symbol;
+            len += 1;
             break;
         }
 
-        if out.len() >= max_output {
+        if len >= max_output {
             return Err(corrupt(format!(
                 "FSE decode exceeded max_output {max_output}"
             )));
         }
         let e2 = entry(s2)?;
         let extra2 = br.read_bits(u32::from(e2.num_bits));
-        out.push(e2.symbol);
+        out[len] = e2.symbol;
+        len += 1;
         s2 = e2.baseline + extra2;
 
         if br.reload_overflow() {
-            if out.len() >= max_output {
+            if len >= max_output {
                 return Err(corrupt(format!(
                     "FSE decode exceeded max_output {max_output}"
                 )));
             }
             let e1b = entry(s1)?;
-            out.push(e1b.symbol);
+            out[len] = e1b.symbol;
+            len += 1;
             break;
         }
     }
-    Ok(out)
+    Ok(len)
 }
 
 /// Decode the sequence count (1–3 bytes per RFC §3.1.1.3.2.1).
