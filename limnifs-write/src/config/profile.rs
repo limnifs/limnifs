@@ -230,6 +230,13 @@ pub fn max_ratio() -> WriteConfig {
         // solid-group decode unit. The cap-tight profiles keep the
         // 4 MiB default (their max_drop_size bound).
         csv_segment_bytes: 16 * 1024 * 1024,
+        // #442: the PCM delta transform is tried eagerly in max-ratio
+        // (the general codecs already compress the synthetic sine well:
+        // brotli 12,969 B vs pcm-xform 5,044 B). Speed-tier profiles
+        // keep it behind the >15% general-ratio gate: its XZ payload
+        // decodes ~10× slower than the brotli/zstd whole-file winner
+        // (extractperf wav-seekable CPU 1103 → 117 MB/s if eager).
+        pcm_xform_eager: true,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -302,6 +309,7 @@ pub fn max_speed() -> WriteConfig {
         skip_chunking: false,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -370,6 +378,7 @@ pub fn balanced() -> WriteConfig {
         skip_chunking: false,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -435,6 +444,7 @@ pub fn max_ratio_fast() -> WriteConfig {
         skip_chunking: false,
         solid_group_bytes: 8 * 1024 * 1024,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -497,6 +507,7 @@ pub fn competitive() -> WriteConfig {
         skip_chunking: false,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -572,6 +583,7 @@ pub fn max_read() -> WriteConfig {
         skip_chunking: false,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -639,6 +651,7 @@ pub fn max_write() -> WriteConfig {
         skip_chunking: true,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -695,6 +708,7 @@ pub fn max_write_rw() -> WriteConfig {
         skip_chunking: true,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -763,6 +777,7 @@ pub fn max_read_rw() -> WriteConfig {
         skip_chunking: false,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -830,6 +845,7 @@ pub fn balanced_rw() -> WriteConfig {
         skip_chunking: false,
         solid_group_bytes: 0,
         csv_segment_bytes: 0,
+        pcm_xform_eager: false,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -1095,6 +1111,26 @@ mod tests {
             let cfg = select(name).expect("profile exists");
             assert_eq!(cfg.csv_segment_bytes, 0, "{name} keeps the default target");
             assert_eq!(cfg.csv_segment_target(), crate::SEGMENTED_CSV_TARGET);
+        }
+    }
+
+    #[test]
+    fn max_ratio_eagerly_tries_pcm_xform() {
+        // #442: max-ratio takes the pcm-xform ratio win on smooth PCM
+        // regardless of the general-codec ratio; the other profiles
+        // keep the >15% general-ratio gate (fast general decode).
+        let mr = select(MAX_RATIO).expect("max-ratio exists");
+        assert!(mr.pcm_xform_eager);
+        for name in [
+            MAX_RATIO_FAST,
+            MAX_SPEED,
+            BALANCED,
+            COMPETITIVE,
+            MAX_READ,
+            MAX_WRITE,
+        ] {
+            let cfg = select(name).expect("profile exists");
+            assert!(!cfg.pcm_xform_eager, "{name} keeps the general-ratio gate");
         }
     }
 }

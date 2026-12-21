@@ -2153,3 +2153,130 @@ A temporary env override in the xz option builder (not committed;
     BT4 walk, or a block-parallel design that does not discard the LZMA
     model/dictionary at each block boundary (today's `block_size` costs
     +0.09–0.67 pp for ~flat instructions and only helps wall).
+## Re-measurement — 2026-12-21 (weight/wav parity margins — #442)
+
+Four rows were recorded as residual margins (resnet50 +0.04 pp,
+whisper-tiny +0.04 pp, gpt2 −0.01 pp, wav-synthetic 0.12% vs 0.03%).
+Re-measuring the issue baselines on `origin/main` @ `2f6c12d` with
+`limni limn --profile max-ratio` (accounting = manifest + slabs +
+metadata sidecar, `limni verify --deep` clean) showed they had drifted
+with the #380/#386 xz tunables: resnet50 92.38% and gpt2 83.43% were
+already ahead, whisper-tiny had regressed to 46.33% (its weight
+tensors need the LZMA default position bits, which the text-tuned
+`pb 0` override removed), and wav-synthetic measured 0.0346% (the
+0.12% figure is the whole-file zstd-19 candidate, 28,774 B = 0.115%;
+the selected route was already xz via the solid-group pass at
+8,180 B).
+
+### What changed
+
+- **Weight solid groups keep the LZMA default position bits** — solid
+  groups now classify by majority vote over their evenly-spaced
+  samples (`Classifier::classify_solid_majority`; `classify_solid`'s
+  "any text sample → Text" mislabels every safetensors group because
+  it opens with the JSON header chunk). `Binary`-majority groups run
+  xz with `pb 2` on top of the profile's `lc 4 / nice 64 / greedy 40 /
+  stride 2`; `Text`-majority groups keep the profile tunables
+  byte-identically, so php/linux/python output is unchanged.
+- **`pcm-xform` (codec `0x28`, `PXF1`)** — whole-file WAV/AIFF drops
+  compete through a 2nd-order per-channel sample delta feeding the
+  profile's xz stream, carrying the container prefix/tail verbatim
+  (byte-exact round trip; the payload-offset helper is shared with the
+  FLAC codec). The pcm-audio categorizer routes PCM WAV/AIFF to
+  `pcm-xform`; Brotli, ZSTD and (when the general ratio is > 15%)
+  FLAC stay in best-of competition, so complex audio cannot regress.
+  The eager attempt is profile-gated (`WriteConfig::pcm_xform_eager`,
+  set only in `max-ratio`): `pcm-xform`'s XZ payload decodes ~10×
+  slower than the fast general-codec winner, and a global eager
+  attempt failed the `extractperf` wav-seekable gate in PR CI
+  (balanced CPU 1103 → 117 MB/s, gate ≥ 200). Speed-tier profiles
+  (balanced is the extract-parity image profile) keep the >15%
+  general-ratio gate; only `max-ratio` takes the ratio win.
+
+### Weight-class xz probes (8 MiB slices)
+
+`xz_compress_with_options`, 16 MiB dict, optimal parser, chain 32,
+nice 64 unless noted; ratio of compressed bytes to slice. `@0` is the
+first group; `gpt2 @dense` is the 67 MB-offset compressible group.
+`lc4 pb0 g40 s2` is the shipped max-ratio tuning; `python`/`linux` are
+16 MiB text samples (shipped `pb 0` stays best there).
+
+| variant | whisper @0 | resnet @0 | gpt2 @0 | gpt2 @dense | python text | linux text |
+|---|---:|---:|---:|---:|---:|---:|
+| `lc4 pb0 g40 s2` (shipped) | 46.4236% | 91.7454% | 92.9826% | 46.1849% | **20.0617%** | 15.4558% |
+| `lc4 pb2 g40 s2` (weight) | **45.1003%** | 91.4276% | **92.7614%** | 46.0844% | 20.0884% | 15.6085% |
+| `lc4 pb2` no greedy | 45.1088% | **91.3682%** | 92.7678% | **46.0834%** | 19.9190% | 15.4577% |
+| `lc3 pb2` no greedy | 45.1955% | 91.6315% | 92.9821% | 46.1985% | 19.9260% | 15.4584% |
+| `lc4 pb0` no greedy | 46.4156% | 91.4771% | 93.0215% | 46.1832% | 19.8915% | **15.2839%** |
+
+- `pb 2` is worth −1.32 pp on whisper-tiny and −0.32 pp on resnet50;
+  `lc 4` beats `lc 3`; `greedy 40 / stride 2` costs ≤ 0.07 pp on the
+  weight slices (it is what closes the #386 create budget on text).
+- Group sample votes (8 × 4 KiB windows, `Classifier::classify`):
+  whisper-tiny 7–8 `Binary` of 8, resnet50 7–8, gpt2 6–8 (zero-padded
+  tensor blocks vote `Sparse`); php/python/linux text 7–8 `Text`.
+- `zstd-19` never wins a weight group (whisper 52.45% vs xz 45.10% on
+  the slice; resnet 91.97% vs 91.43%) — the 400‰ short-circuit is
+  inert on these groups (xz ratio > 40%), so both codecs still run.
+
+### wav-synthetic probes (25,000,044 B, 440 Hz 16-bit mono sine)
+
+The PCM is exactly 4410-byte (2205-sample) periodic. Whole-file codec
+sizes (`compress_with_tunables`, max-ratio tunables unless noted):
+
+| route | bytes | ratio |
+|---|---:|---:|
+| Brotli q4 / q9 | 286,929 | 1.1477% |
+| Brotli q11 | 12,969 | 0.0519% |
+| ZSTD q19 (whole file) | 28,774 | 0.1151% |
+| XZ max-ratio tunables | 8,180 | 0.0327% |
+| XZ default preset 5 | 8,192 | 0.0328% |
+| XZ lc 0 lp 4 pb 0 (best raw xz) | 7,888 | 0.0316% |
+| FLAC wrapper | 6,453,061 | 25.8122% |
+| 1st-order sample delta + xz -5 | 6,012 | 0.0240% |
+| 2nd-order sample delta + xz -5 | 5,012 | 0.0200% |
+| 3rd/4th-order delta + xz -5 | 4,960 / 4,884 | 0.0198% |
+| byte-plane split + xz -5 | 6,640 | 0.0266% |
+| tar+zstd-1 (competitor) | 6,918 | 0.0277% |
+
+- LZMA's 273-byte maximum match cannot copy the 4410-byte period
+  cheaply, so raw xz stalls at 0.033%; FLAC is 25.8% on this input
+  (the old 0.12% "FLAC route" figure matches the whole-file ZSTD-19
+  candidate, 0.115%). A 2nd-order delta collapses the sine to its
+  structure (0.020% payload).
+- Before (HEAD): the whole-file drop was ZSTD-19 (28,774 B) and then
+  regrouped into a solid group and recompressed with xz — trace
+  `solid group: plaintext=25000044 members=1 class=Binary codec=xz
+  compressed=8180` — total 8,656 B = 0.0346%.
+- After: one `pcm-xform` drop, 5,044 B payload, total 5,520 B = 0.0221%
+  (beats tar+zstd-1's 6,918 B) in `max-ratio` (`pcm_xform_eager`).
+  `balanced` keeps the pre-#442 general-codec whole-file route (the
+  eager attempt is max-ratio-only — see the profile-gating note above).
+
+### Rows that moved
+
+`limni limn --profile max-ratio`, output dir + manifest + sidecar;
+`verify --deep` clean on every image (wav 1, resnet 4, whisper 5,
+gpt2 17 drops). User CPU in parentheses (wall noisy on the shared
+host, load ~100–150).
+
+| dataset | issue baseline | HEAD `2f6c12d` | after | best competitor | verdict |
+|---|---:|---:|---:|---:|---|
+| resnet50 | 92.55% | 92.3848% (94,378,394 B; 44.5 s) | **92.3056%** (94,297,550 B; 45.0 s) | 92.51% | WIN −0.20 pp |
+| whisper-tiny | 45.31% | 46.3296% (69,986,316 B; 282.9 s) | **45.1687%** (68,232,576 B; 273.5 s) | 45.27% | WIN −0.10 pp |
+| gpt2 | 83.68% | 83.4324% (457,297,328 B; 214.4 s) | **83.3573%** (456,885,464 B; 203.6 s) | 83.69% | WIN −0.33 pp |
+| wav-synthetic | 0.12% | 0.0346% (8,656 B; 0.40 s) | **0.0221%** (5,520 B; 0.67 s) | 0.03% (6,918 B tar+zstd-1) | WIN −0.006 pp |
+
+### Regression checks
+
+- `php` max-ratio: 12,879,264 B = **8.7705%** — byte-for-byte the
+  2026-12-20 record (all 4 solid groups `Text` → profile tunables);
+  `verify --deep` 56 drops clean.
+- `fits-synthetic` 25.3429% and `csv-synthetic` 0.0213% unchanged;
+  `verify --deep` clean.
+- `wav-synthetic` max-ratio repeated twice → identical manifest and
+  slab bytes (deterministic).
+- `limnifs-core` lib tests 519 passed, 1 ignored; `limnifs-write` lib
+  tests 174 passed (new `classify_solid_majority`, `pcm-xform`
+  round-trip / width / AIFF / container tests, WAV routing test);
+  `cargo fmt --all -- --check` and clippy clean.

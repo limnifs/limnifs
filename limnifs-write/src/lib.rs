@@ -991,6 +991,7 @@ fn write_directory_body(
     let seekable_drops = config.defaults.seekable_drops;
     let seekable_drops = config.defaults.seekable_drops;
     let csv_segment_target = config.csv_segment_target();
+    let pcm_xform_eager = config.pcm_xform_eager;
     // Process files in parallel batches so the progress callback can
     // run on this thread between batches and cancel cleanly (#363).
     const PROGRESS_BATCH: usize = 64;
@@ -1038,6 +1039,7 @@ fn write_directory_body(
                 },
                 carry_index.as_deref(),
                 csv_segment_target,
+                pcm_xform_eager,
             )
         };
         // Bounded rayon sizing: a one-file batch stays on the calling
@@ -1160,6 +1162,7 @@ fn write_directory_streaming(
     let max_drop_size = config.defaults.max_drop_size as usize;
     let seekable_drops = config.defaults.seekable_drops;
     let csv_segment_target = config.csv_segment_target();
+    let pcm_xform_eager = config.pcm_xform_eager;
 
     ctx.inline_threshold = inline_threshold;
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
@@ -1267,6 +1270,7 @@ fn write_directory_streaming(
                         },
                         carry_index.as_deref(),
                         csv_segment_target,
+                        pcm_xform_eager,
                     );
                     (base + k, pf, r)
                 };
@@ -1502,6 +1506,7 @@ fn process_whole_file_drop(
     cat: file_categorizer::Categorization,
     tunables: &limnifs_core::codec::CodecTunables,
     seekable_drops: bool,
+    pcm_xform_eager: bool,
 ) -> Result<ChunkedFileResult, WriteError> {
     let _ = pf;
     let drop_id = hash_section(data);
@@ -1553,7 +1558,12 @@ fn process_whole_file_drop(
     // is poor (>15%) — otherwise the specialized codec is unlikely
     // to help and may be very slow (FLAC, FSST). RICEPP is always
     // tried because it can win big on FITS even when general-purpose
-    // ratios look acceptable.
+    // ratios look acceptable; CSV_XFORM / NUM_XFORM are typed
+    // transforms that can beat the general codecs at any ratio.
+    // PCM_XFORM is eager only when the profile opts in
+    // (`pcm_xform_eager`; max-ratio): its XZ payload decodes ~10x
+    // slower than the brotli/zstd whole-file winner, and the
+    // extract-parity profile is balanced (#442).
     let general_ratio = best_compressed.len() as f64 / data.len() as f64;
     if general_ratio > 0.15
         || matches!(
@@ -1562,6 +1572,7 @@ fn process_whole_file_drop(
                 | limnifs_core::codec::CODEC_CSV_XFORM
                 | limnifs_core::codec::CODEC_NUM_XFORM
         )
+        || (cat.codec_id == limnifs_core::codec::CODEC_PCM_XFORM && pcm_xform_eager)
     {
         // For FSST+Brotli, pass the already-computed Brotli baseline so
         // the codec doesn't re-compress the plaintext with Brotli just
@@ -1596,6 +1607,22 @@ fn process_whole_file_drop(
                 if rice_c.len() < best_compressed.len() {
                     best_codec = limnifs_core::codec::CODEC_RICEPP;
                     best_compressed = rice_c.into();
+                }
+            }
+        }
+        // PCM claims keep FLAC in competition when the general ratio
+        // is poor (>15%): that is the pre-#442 routing gate, where
+        // FLAC's whole-stream model can still beat the delta
+        // transform on complex audio. Best-of wins the drop.
+        if cat.codec_id == limnifs_core::codec::CODEC_PCM_XFORM && general_ratio > 0.15 {
+            if let Ok(flac_c) = limnifs_core::codec::compress_with_tunables(
+                limnifs_core::codec::CODEC_FLAC,
+                data,
+                tunables,
+            ) {
+                if flac_c.len() < best_compressed.len() {
+                    best_codec = limnifs_core::codec::CODEC_FLAC;
+                    best_compressed = flac_c.into();
                 }
             }
         }
@@ -1823,6 +1850,7 @@ fn process_file(
     codec_name_resolver: &dyn Fn(&str) -> Option<u8>,
     carry_index: Option<&std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
     csv_segment_target: usize,
+    pcm_xform_eager: bool,
 ) -> Result<ChunkedFileResult, WriteError> {
     // Stat-tuple carry-forward (#317): a file whose (size, mtime,
     // ctime) matches the previous snapshot is referenced from the
@@ -1945,6 +1973,7 @@ fn process_file(
                     limnifs_core::codec::CODEC_FLAC
                         | limnifs_core::codec::CODEC_RICEPP
                         | limnifs_core::codec::CODEC_NUM_XFORM
+                        | limnifs_core::codec::CODEC_PCM_XFORM
                 );
                 // Whole-file codecs bypass the drop cap: they were
                 // designed for single-drop containers, and capping them
@@ -1965,7 +1994,14 @@ fn process_file(
                 if (within_cap || needs_whole_file)
                     && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
                 {
-                    return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
+                    return process_whole_file_drop(
+                        pf,
+                        &data,
+                        cat,
+                        tunables,
+                        seekable_drops,
+                        pcm_xform_eager,
+                    );
                 }
                 if codec_id == limnifs_core::codec::CODEC_CSV_XFORM
                     && file_len > SEGMENTED_CSV_MIN_FILE
@@ -1988,6 +2024,7 @@ fn process_file(
                 limnifs_core::codec::CODEC_FLAC
                     | limnifs_core::codec::CODEC_RICEPP
                     | limnifs_core::codec::CODEC_NUM_XFORM
+                    | limnifs_core::codec::CODEC_PCM_XFORM
             );
             // max_drop_size bounds the decompressed unit: files over
             // the cap fall through to chunking + tournament (0 = off).
@@ -1996,7 +2033,14 @@ fn process_file(
             if (within_cap || needs_whole_file)
                 && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
             {
-                return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
+                return process_whole_file_drop(
+                    pf,
+                    &data,
+                    cat,
+                    tunables,
+                    seekable_drops,
+                    pcm_xform_eager,
+                );
             }
             // csv-xform does not need the cap lifted to serve large
             // files: segmentation keeps the decode unit bounded by the
@@ -3911,10 +3955,30 @@ impl WriteContext {
         // wait for its slowest group — per-group encode cost varies
         // ~3× with compressibility, so the tail of every batch sat
         // idle.)
+        // #442: model-weight solid groups want the LZMA default
+        // position bits (pb=2). The profile's lc4/pb0 overrides are
+        // tuned for source text and cost ~1.3 pp on whisper-tiny's
+        // weight tensors (8 MiB probe: pb0 46.42% vs pb2 45.10%) —
+        // byte-position alignment matters there. Text groups keep the
+        // profile tunables byte-identically, so the source-tree wins
+        // are untouched.
+        let weight_tunables = if tunables.xz_pb == Some(2) {
+            tunables.clone()
+        } else {
+            limnifs_core::codec::CodecTunables {
+                xz_pb: Some(2),
+                ..tunables.clone()
+            }
+        };
         let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>)> = groups
             .par_iter()
             .map(|group| {
-                let class = classifier.classify_solid(&group.buf);
+                let class = classifier.classify_solid_majority(&group.buf);
+                let group_tunables = if class == classifier::Class::Binary {
+                    &weight_tunables
+                } else {
+                    tunables
+                };
                 // Drive the tournament unconditionally (Class::Text):
                 // the group's members are already known-compressible
                 // drops, so a class-based STORE short-circuit would
@@ -3924,7 +3988,7 @@ impl WriteContext {
                     classifier::Class::Text,
                     text_codec,
                     binary_codec,
-                    tunables,
+                    group_tunables,
                     tournament,
                 );
                 (class, codec_id, compressed)
@@ -5760,6 +5824,96 @@ mod tests {
         use std::io::Read as _;
         file.read_to_end(&mut whole).expect("read whole file");
         assert_eq!(whole.as_slice(), wav.as_slice(), "byte-exact round trip");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn wav_routes_to_pcm_xform_and_beats_raw_xz() {
+        // #442: a periodic PCM sine must route through the whole-file
+        // pcm-xform delta transform (codec 0x28) and land far below the
+        // tar+zstd-1 0.03% mark, reading back byte-exact.
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-wavpxf-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("wavtree");
+        std::fs::create_dir_all(&dir).expect("wav tree");
+        let wav = sine_wav(5);
+        std::fs::write(dir.join("tone.wav"), &wav).expect("write wav");
+
+        let artifact =
+            write_directory_with_config(&dir, &crate::config::profile::max_ratio()).expect("pack");
+        assert_eq!(artifact.drop_count, 1, "one whole-file drop");
+        let view =
+            limnifs_core::slab_reader::parse_slab(&artifact.slabs[0].bytes).expect("parse slab");
+        let records = view.drop_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].representation.codec,
+            limnifs_core::codec::CODEC_PCM_XFORM,
+            "WAV must route to pcm-xform"
+        );
+        let total = artifact.bytes.len() + artifact.slabs[0].bytes.len();
+        assert!(
+            total * 100 < wav.len(),
+            "pcm-xform total {total} B must be under 1% of the {} B WAV",
+            wav.len()
+        );
+
+        let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &artifact.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/tone.wav").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), wav.as_slice(), "byte-exact round trip");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn balanced_wav_keeps_the_general_codec() {
+        // #442: the eager pcm-xform attempt is max-ratio-only. In the
+        // speed-tier profiles (balanced is the extract-parity profile)
+        // the general-ratio gate keeps the fast-decode whole-file
+        // winner: pcm-xform's XZ payload decodes ~10x slower
+        // (extractperf wav-seekable CPU 1103 -> 117 MB/s when eager).
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-wavpxf-balanced-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("wavtree");
+        std::fs::create_dir_all(&dir).expect("wav tree");
+        let wav = sine_wav(5);
+        std::fs::write(dir.join("tone.wav"), &wav).expect("write wav");
+
+        let artifact =
+            write_directory_with_config(&dir, &crate::config::profile::balanced()).expect("pack");
+        let view =
+            limnifs_core::slab_reader::parse_slab(&artifact.slabs[0].bytes).expect("parse slab");
+        let records = view.drop_records();
+        assert_eq!(records.len(), 1);
+        assert_ne!(
+            records[0].representation.codec,
+            limnifs_core::codec::CODEC_PCM_XFORM,
+            "balanced must not take the slow pcm-xform decode path"
+        );
 
         let _ = std::fs::remove_dir_all(&temp);
     }

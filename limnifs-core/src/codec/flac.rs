@@ -117,7 +117,7 @@ impl Codec for FlacCodec {
                 reason: "flac: input is not a recognised WAV/AIFF container".into(),
             })?;
         // Strip the container header; encoder wants raw PCM samples.
-        let pcm_offset = pcm_payload_offset(plaintext);
+        let pcm_offset = super::pcm::payload_offset(plaintext);
         let pcm = &plaintext[pcm_offset..];
         let expected = params.total_bytes();
         if pcm.len() < expected {
@@ -211,51 +211,8 @@ fn flac_err(e: omnizip_codecs::OmnizipError) -> CoreError {
     }
 }
 
-/// Find the byte offset of the PCM payload inside a WAV/AIFF file.
-/// Walks the RIFF/FORM chunk headers until the data/sound chunk.
-fn pcm_payload_offset(input: &[u8]) -> usize {
-    if input.len() < 12 {
-        return 0;
-    }
-    // RIFF (WAV): chunks after the 12-byte RIFF/WAVE header.
-    if &input[0..4] == b"RIFF" && &input[8..12] == b"WAVE" {
-        let mut off = 12;
-        while off + 8 <= input.len() {
-            let chunk_id = &input[off..off + 4];
-            let size = u32::from_le_bytes([
-                input[off + 4],
-                input[off + 5],
-                input[off + 6],
-                input[off + 7],
-            ]) as usize;
-            let body = off + 8;
-            if chunk_id == b"data" {
-                return body;
-            }
-            off = body + size + (size & 1);
-        }
-    }
-    // FORM (AIFF): chunks after the 12-byte FORM/AIFF header.
-    if &input[0..4] == b"FORM" && &input[8..12] == b"AIFF" {
-        let mut off = 12;
-        while off + 8 <= input.len() {
-            let chunk_id = &input[off..off + 4];
-            let size = u32::from_be_bytes([
-                input[off + 4],
-                input[off + 5],
-                input[off + 6],
-                input[off + 7],
-            ]) as usize;
-            let body = off + 8;
-            if chunk_id == b"SSND" {
-                // SSND has a 8-byte offset+blockSize preamble before audio.
-                return body + 8;
-            }
-            off = body + size + (size & 1);
-        }
-    }
-    0
-}
+/// The WAV/AIFF payload-offset walk lives in [`super::pcm`] so the
+/// FLAC and `pcm-xform` codecs share one container parser.
 
 #[cfg(test)]
 mod tests {
