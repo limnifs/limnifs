@@ -1638,3 +1638,78 @@ quiet load). The pass-6 python wall ratio should be read as parity, not
 - `limnifs-bench extractperf` all gates ok; extract round-trip
   byte/mode/mtime-exact on 8 bench images (python, php, taxi-v4,
   csv-synthetic, wav-synthetic, gpt2, whisper-tiny, zeros).
+
+## Re-measurement — 2026-12-21 (extract parity, ninth pass — #383)
+
+Engine: `perf/383-extract-parity-9` (#436), shipped as v0.3.86.
+
+### What changed
+
+- **zstd decoder scratch reuse** — sequence FSE tables reuse the slot's
+  existing `Vec` storage across blocks (no per-block allocation); the
+  Huffman lookup table is rebuilt in place; the Huffman weights,
+  weight-FSE table and decoded-literals buffer live in a per-frame
+  scratch reused across blocks.
+- **Extract walk + driver trims** — no double path join per file; the
+  seen-inode map stores a task index (no cloned path); short names are
+  NUL-terminated in a stack buffer (no per-file `CString` allocation);
+  inline metadata is taken without copying it; the worker that finishes
+  a directory's file group stamps that directory's identity through its
+  open handle (post-pool reopen pass only for the 19 of 331 python dirs
+  without files).
+- **Hash task grouping** — per-parent-directory groups built with one
+  hash lookup per file instead of sorting by repeated `Path::parent()`
+  comparisons: **5–40 ms → 0.6–1.9 ms** serial on python; adds a
+  `LIMNI_TIMING` `groups` mark.
+
+### Single-thread instructions retired (min of 2 interleaved, load 90–110)
+
+`/usr/bin/time -l`, `RAYON_NUM_THREADS=1` (absolute values inflated by
+the loaded host):
+
+| dataset | v0.3.85 | v0.3.86 | new / base |
+|---|---:|---:|---:|
+| python | 5.276 B | **5.018 B** | 0.95× |
+| php | 17.153 B | **16.882 B** | 0.98× |
+| taxi-csv (CXF2 image) | 2.913 B | **2.893 B** | 0.99× |
+| csv-synthetic | 0.292 B | **0.282 B** | 0.97× |
+| wav-synthetic | 0.069 B | 0.070 B | 1.01× |
+| whisper-tiny | 0.606 B | 0.607 B | 1.00× |
+| gpt2 | 0.670 B | 0.672 B | 1.00× |
+| zeros | 0.103 B | **0.099 B** | 0.96× |
+
+### Single-thread CPU and serial phases (python)
+
+- `/usr/bin/time -l` single-thread CPU (min of 4, load ~145): 0.800 s →
+  **0.750 s** (user 0.234 → 0.221, sys 0.566 → 0.529).
+- `LIMNI_TIMING=1`: groups 5–40 ms → 0.6–1.9 ms; post-pool dirs pass
+  11–40 ms → 4–16 ms (19/331 dirs remain).
+
+### Interleaved wall A/B
+
+- Host load ~47 (4 reps, min/med): v0.3.85 0.557/0.577 s → v0.3.86
+  **0.466/0.555 s**; unsquashfs 0.620/0.736 s → **1.33×**.
+- Host load ~155 (5 reps): v0.3.85 1.134/1.504 s → v0.3.86
+  1.026/1.169 s; unsquashfs 1.296/1.522 s → 1.26×.
+
+### The python 1.5× wall floor
+
+- Single-thread `sample`: the four per-file kernel ops (`openat`, `write`,
+  `close`, `fsetattrlist`) are ~70% of worker samples; unsquashfs has the
+  same 4-op floor.
+- Microbenchmark: 4434 × 22.5 KiB create+write+close costs 0.107 s sys at
+  1 thread → 0.413 s at 8 threads with no wall speedup (0.172 → 0.195 s)
+  — APFS serialises per-file extent allocation. Writes into pre-allocated
+  space scale (0.030 → 0.066 s), but `ftruncate` and `fcntl(F_PREALLOCATE)`
+  do not avoid it (0.275 → 0.303 s at 8 threads).
+- The 0.209 s target (unsquashfs 0.314 / 1.5) sits below the 8-thread
+  create floor (~0.27 s). #383 closed 2026-12-21 as completed with the
+  python 1.5× clause recorded as an accepted filesystem-floor limit.
+
+### Verification
+
+- `limnifs-core` lib tests 512 passed, 1 ignored; `limni`
+  `extract_differential` + `extract_fastpaths` pass; clippy and fmt clean.
+- `limnifs-bench extractperf` all gates ok; extract round-trip
+  byte/mode/mtime-exact on 8 bench images (python, php, taxi-v4,
+  csv-synthetic, wav-synthetic, gpt2, whisper-tiny, zeros).
