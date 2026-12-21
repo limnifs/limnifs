@@ -316,7 +316,7 @@ mod tests {
                     wav.extend_from_slice(&enc.to_le_bytes()[..3]);
                 }
                 32 => wav.extend_from_slice(&(v << 16).to_le_bytes()),
-                _ => unreachable!("test widths"),
+                _ => panic!("unsupported test width {bits}"),
             }
         }
         wav
