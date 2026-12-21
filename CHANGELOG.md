@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.87] — 2026-12-22
+
+Ratio-frontier wave: python max-ratio win recovered, taxi-csv CSV-class segmentation, weight/WAV margins closed, faster max-ratio create (#440–#443).
+
+### Added
+
+- **`pcm-xform` codec (0x28, `PXF1`)** (#447, #442) — whole-file WAV/AIFF
+  drops: a 2nd-order per-channel sample delta feeding the profile's xz
+  stream, with the container prefix/tail carried verbatim (byte-exact
+  round trip). `max-ratio` takes it eagerly (`WriteConfig::pcm_xform_eager`):
+  wav-synthetic 0.0346% → 0.0221% (beats tar+zstd-1 0.03%). Spec:
+  limnifs/spec#39.
+- **`WriteConfig::csv_segment_bytes`** (#445, #441) — row-aligned CSV
+  segmentation target; `max-ratio` raises the CSV class to 16 MiB (was
+  4 MiB): taxi-csv max-ratio 12.0033% → 11.7231% (beats tar+xz-6 11.98%),
+  drops 90 → 23, create instructions −26%; cap-tight profiles keep 4 MiB.
+- **Weight-class solid groups use xz `pb 2`** (#447, #442) — a majority
+  vote over the solid group's samples (`Classifier::classify_solid_majority`)
+  classifies weight tensors as Binary; `pb 2` on top of the profile's
+  `lc 4 / nice 64` tunables: resnet50 92.38% → 92.31%, whisper-tiny
+  46.33% → 45.17%, gpt2 83.43% → 83.36% (all beat tar+xz-6).
+
+### Changed
+
+- **max-ratio `greedy_match_len` 40 → 64** (#444, #440) — the 40-byte
+  optimal-parser short-circuit cost python its tar+xz-6 win; at 64
+  (= `nice_match`) python 20.8238% → 20.6428% (WIN −0.027 pp), php
+  8.7705% → 8.6318%, linux 10.2771% → 10.0613%. Adds an invariant test
+  (`greedy_match_len <= nice_match`; 72/80 is a ratio cliff).
+- **max-ratio create trims** (#446, #443) — removed the duplicate
+  `classify_solid` rescan on the deferred-solid path and parallelized the
+  solid-group id hash (`hash_section_parallel`): linux/php create
+  instructions −2.4%/−2.7%, byte-identical output.
+
 ## [0.3.86] — 2026-12-21
 
 Ninth extract-parity pass: zstd scratch reuse, worker directory stamping, hash task grouping (#383).
