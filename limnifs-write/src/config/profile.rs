@@ -178,19 +178,22 @@ pub fn max_ratio() -> WriteConfig {
             // change output), lc 4 and pb 0 (literal context 4, no
             // position alignment: 16 MiB linux source sample 15.458%
             // -> 15.284%, -1.1% relative).
-            // #386: omnizip-lzma 0.21.135 optimal-parser knobs. The
-            // DP lookahead short-circuits to greedy once a match/rep
-            // reaches 40 bytes (`greedy_match_len`), and skipped
-            // positions insert every 2nd byte into the BT4 finder
-            // (`skip_insert_stride`). On the 4 MiB linux-source slice:
-            // ratio 13.3608% → 13.5662% (+0.205 pp), wall ~1.2× faster
-            // (interleaved pairs, shared host).
+            // #386: omnizip-lzma 0.21.135 optimal-parser knobs, retuned
+            // by #440. Skipped positions insert every 2nd byte into the
+            // BT4 finder (`skip_insert_stride: 2`); the greedy
+            // short-circuit threshold stays at the reference 64
+            // (`greedy_match_len` = nice_match). On the full python
+            // corpus the 40-byte short-circuit cost +0.207 pp (20.617%
+            // → 20.824%, over tar+xz-6 20.67%); at 64 only the
+            // stride-2 cost remains (+0.026 pp → 20.6428%, a win).
+            // Never set `greedy_match_len` above `nice_match`: 72/80
+            // collapse python to 23.71% on the 0.21.135 optimal parser.
             xz: crate::config::XzTunables {
                 preset: 5,
                 nice_match: 64,
                 lc: Some(4),
                 pb: Some(0),
-                greedy_match_len: 40,
+                greedy_match_len: 64,
                 skip_insert_stride: 2,
             },
         },
@@ -991,8 +994,9 @@ mod tests {
         assert_eq!(mr.codec_tunables.xz.lc, Some(4));
         assert_eq!(mr.codec_tunables.xz.pb, Some(0));
         assert_eq!(
-            mr.codec_tunables.xz.greedy_match_len, 40,
-            "max-ratio enables the 0.21.135 optimal-parser greedy short-circuit (#386)"
+            mr.codec_tunables.xz.greedy_match_len, 64,
+            "max-ratio keeps the reference greedy short-circuit threshold (= nice_match): \
+             the 40-byte short-circuit (#386) pushed python max-ratio over tar+xz-6 (#440)"
         );
         assert_eq!(
             mr.codec_tunables.xz.skip_insert_stride, 2,
@@ -1019,6 +1023,34 @@ mod tests {
                 cfg.solid_group_bytes, 0,
                 "{name} must keep solid grouping off"
             );
+        }
+    }
+
+    #[test]
+    fn xz_greedy_match_len_never_exceeds_nice_match() {
+        // omnizip-lzma 0.21.135: greedy_match_len above nice_match
+        // leaves the optimal parser's DP in a degraded regime (full
+        // python corpus 23.71% at 72/80 vs 20.62% at 64) — the knob is
+        // only meaningful at or below the match-length cap (#440).
+        for name in [
+            MAX_SPEED,
+            BALANCED,
+            COMPETITIVE,
+            MAX_READ,
+            MAX_WRITE,
+            MAX_RATIO,
+            MAX_RATIO_FAST,
+        ] {
+            let cfg = select(name).expect("profile exists");
+            let xz = cfg.codec_tunables.xz;
+            if xz.greedy_match_len > 0 && xz.nice_match > 0 {
+                assert!(
+                    xz.greedy_match_len <= xz.nice_match,
+                    "{name}: greedy_match_len {} exceeds nice_match {}",
+                    xz.greedy_match_len,
+                    xz.nice_match
+                );
+            }
         }
     }
 }
