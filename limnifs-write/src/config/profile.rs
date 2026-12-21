@@ -80,6 +80,11 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
 /// - Chunks: 128 KB average (better tournament amortisation)
 /// - Whole-file max: unlimited (categorizer claims)
+/// - CSV class (#441): large numeric CSVs segment at 16 MiB instead of
+///   the 4 MiB default — CXF2's columnar payload amortises the
+///   per-segment header and payload-compressor starts better (taxi-csv
+///   12.00% → 11.72%, beating tar+xz-6 11.98%); the cap-tight profiles
+///   keep 4 MiB
 /// - Solid windows (#352): eligible chunk drops regroup into 32 MiB
 ///   shared-window drops — long-range matching for source trees
 ///   (+5.2 pp on linux, +2.5 pp on php at 16 MiB; #380 raised the
@@ -217,6 +222,14 @@ pub fn max_ratio() -> WriteConfig {
         // at 16 MiB) — doubling the group: php 8.71→8.61%, linux
         // 10.26→10.04%, python 20.83→20.62% (beats tar+xz-6 20.67%).
         solid_group_bytes: 32 * 1024 * 1024,
+        // #441: the CSV class gets its own segment target. CXF2's compact
+        // columnar payload amortises per-segment headers and payload
+        // compressor starts better at 16 MiB than 4 MiB — taxi-csv
+        // 12.00% → 11.72% (beats tar+xz-6 11.98%) with ~25% less create
+        // cpu, and the 16 MiB segment stays inside max-ratio's 32 MiB
+        // solid-group decode unit. The cap-tight profiles keep the
+        // 4 MiB default (their max_drop_size bound).
+        csv_segment_bytes: 16 * 1024 * 1024,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -288,6 +301,7 @@ pub fn max_speed() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -355,6 +369,7 @@ pub fn balanced() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -419,6 +434,7 @@ pub fn max_ratio_fast() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         solid_group_bytes: 8 * 1024 * 1024,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -480,6 +496,7 @@ pub fn competitive() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -554,6 +571,7 @@ pub fn max_read() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: false,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -620,6 +638,7 @@ pub fn max_write() -> WriteConfig {
         turnover_threshold: 0,
         skip_chunking: true,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -675,6 +694,7 @@ pub fn max_write_rw() -> WriteConfig {
         turnover_threshold: 500,
         skip_chunking: true,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -742,6 +762,7 @@ pub fn max_read_rw() -> WriteConfig {
         turnover_threshold: 1000,
         skip_chunking: false,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -808,6 +829,7 @@ pub fn balanced_rw() -> WriteConfig {
         turnover_threshold: 1000,
         skip_chunking: false,
         solid_group_bytes: 0,
+        csv_segment_bytes: 0,
         carry_forward: false,
         slab_hints: None,
         capture_extended_metadata: false,
@@ -1051,6 +1073,28 @@ mod tests {
                     xz.nice_match
                 );
             }
+        }
+    }
+
+    #[test]
+    fn max_ratio_raises_csv_segment_target() {
+        // #441: the CSV class segments at 16 MiB in max-ratio (its
+        // decode unit is already 32 MiB solid groups); the cap-tight
+        // profiles keep the 4 MiB built-in default (0 = default).
+        let mr = select(MAX_RATIO).expect("max-ratio exists");
+        assert_eq!(mr.csv_segment_bytes, 16 * 1024 * 1024);
+        assert_eq!(mr.csv_segment_target(), 16 * 1024 * 1024);
+        for name in [
+            MAX_RATIO_FAST,
+            MAX_SPEED,
+            BALANCED,
+            COMPETITIVE,
+            MAX_READ,
+            MAX_WRITE,
+        ] {
+            let cfg = select(name).expect("profile exists");
+            assert_eq!(cfg.csv_segment_bytes, 0, "{name} keeps the default target");
+            assert_eq!(cfg.csv_segment_target(), crate::SEGMENTED_CSV_TARGET);
         }
     }
 }

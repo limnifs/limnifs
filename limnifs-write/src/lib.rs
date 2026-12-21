@@ -79,16 +79,21 @@ pub const MMAP_READ_THRESHOLD: usize = 1024 * 1024;
 pub const WHOLE_FILE_MAX_SIZE: usize = 64 * 1024 * 1024;
 
 /// Files larger than this take row-aligned csv-xform segmentation
-/// ([`SEGMENTED_CSV_TARGET`]-byte drops split at newline boundaries)
-/// instead of a single whole-file drop: a windowed read decodes one
-/// ~1 MiB segment rather than the entire file, the typed transform
-/// becomes available in every profile (not just `max_drop_size: 0`),
-/// and cross-snapshot dedup gains per-segment granularity. Below this
-/// size the whole-file drop is the whole file, so segmentation buys
-/// nothing.
+/// ([`SEGMENTED_CSV_TARGET`]-byte drops split at newline boundaries,
+/// configurable via `WriteConfig::csv_segment_bytes`) instead of a
+/// single whole-file drop: a windowed read decodes one segment rather
+/// than the entire file, the typed transform becomes available in every
+/// profile (not just `max_drop_size: 0`), and cross-snapshot dedup
+/// gains per-segment granularity. Below this size the whole-file drop
+/// is the whole file, so segmentation buys nothing.
 pub const SEGMENTED_CSV_MIN_FILE: usize = 2 * 1024 * 1024;
 
-/// Target uncompressed size of one segmented csv-xform drop.
+/// Default target uncompressed size of one segmented csv-xform drop.
+/// Overridden per config by `WriteConfig::csv_segment_bytes` (#441):
+/// the CSV segment is also its decode unit, so the cap-tight profiles
+/// keep 4 MiB while `max-ratio` (already 32 MiB solid groups) raises
+/// it to 16 MiB to amortise CXF2's per-segment headers and payload
+/// compressor starts (taxi-csv 12.00% → 11.72%).
 pub const SEGMENTED_CSV_TARGET: usize = 4 * 1024 * 1024;
 
 /// Maximum total length of a single slab file (header + content).
@@ -985,6 +990,7 @@ fn write_directory_body(
     let max_drop_size = config.defaults.max_drop_size as usize;
     let seekable_drops = config.defaults.seekable_drops;
     let seekable_drops = config.defaults.seekable_drops;
+    let csv_segment_target = config.csv_segment_target();
     // Process files in parallel batches so the progress callback can
     // run on this thread between batches and cancel cleanly (#363).
     const PROGRESS_BATCH: usize = 64;
@@ -1031,6 +1037,7 @@ fn write_directory_body(
                         .and_then(|r| r.lookup_by_name(name))
                 },
                 carry_index.as_deref(),
+                csv_segment_target,
             )
         };
         // Bounded rayon sizing: a one-file batch stays on the calling
@@ -1152,6 +1159,7 @@ fn write_directory_streaming(
     let inline_threshold = config.defaults.inline_threshold as usize;
     let max_drop_size = config.defaults.max_drop_size as usize;
     let seekable_drops = config.defaults.seekable_drops;
+    let csv_segment_target = config.csv_segment_target();
 
     ctx.inline_threshold = inline_threshold;
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
@@ -1258,6 +1266,7 @@ fn write_directory_streaming(
                                 .and_then(|r| r.lookup_by_name(name))
                         },
                         carry_index.as_deref(),
+                        csv_segment_target,
                     );
                     (base + k, pf, r)
                 };
@@ -1606,27 +1615,18 @@ fn process_whole_file_drop(
     })
 }
 
-/// Row-aligned csv-xform segmentation for large CSVs: split at newline
-/// boundaries into ~[`SEGMENTED_CSV_TARGET`]-byte ranges, each its own
-/// CXF1 drop, slices covering consecutive file ranges. Segments keep
-/// the typed transform in every profile with a bounded decode unit.
-/// A segment the codec rejects (under the codec's minimum rows, no canonical
-/// integer column) degrades to the profile's ZSTD, then STORE — a
-/// dropped ratio, never a failed write.
-#[allow(clippy::too_many_lines)]
-fn segmented_csv_drops(
-    data: &[u8],
-    cat: file_categorizer::Categorization,
-    tunables: &limnifs_core::codec::CodecTunables,
-    _seekable_drops: bool,
-) -> Result<ChunkedFileResult, WriteError> {
-    // Row-boundary split first (sequential, cheap), then compress the
-    // segments in parallel. map + collect preserves file order, so the
-    // output is byte-identical to a sequential pass.
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(data.len() / SEGMENTED_CSV_TARGET + 1);
+/// Split `data` into row-aligned ranges of at most ~`target` bytes:
+/// each boundary moves back to the last newline so no row is split
+/// across segments, and a tail holding fewer than
+/// [`MIN_ROWS`](limnifs_core::codec::transform_csv::MIN_ROWS) rows is
+/// absorbed into the previous segment — a sub-minimum tail cannot take
+/// the typed transform. One giant line becomes one segment.
+fn csv_segment_ranges(data: &[u8], target: usize) -> Vec<(usize, usize)> {
+    let target = target.max(1);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(data.len() / target + 1);
     let mut start = 0usize;
     while start < data.len() {
-        let mut end = (start + SEGMENTED_CSV_TARGET).min(data.len());
+        let mut end = (start + target).min(data.len());
         if end < data.len() {
             match data[start..end].iter().rposition(|&b| b == b'\n') {
                 Some(pos) => end = start + pos + 1,
@@ -1647,6 +1647,29 @@ fn segmented_csv_drops(
         ranges.push((start, end));
         start = end;
     }
+    ranges
+}
+
+/// Row-aligned csv-xform segmentation for large CSVs: split at newline
+/// boundaries into ~`segment_target`-byte ranges (config:
+/// `WriteConfig::csv_segment_bytes`, default [`SEGMENTED_CSV_TARGET`]),
+/// each its own csv-xform drop with slices covering consecutive file
+/// ranges. Segments keep the typed transform in every profile with a
+/// bounded decode unit (the segment itself).
+/// A segment the codec rejects (under the codec's minimum rows, no canonical
+/// integer column) degrades to the profile's ZSTD, then STORE — a
+/// dropped ratio, never a failed write.
+fn segmented_csv_drops(
+    data: &[u8],
+    cat: file_categorizer::Categorization,
+    tunables: &limnifs_core::codec::CodecTunables,
+    _seekable_drops: bool,
+    segment_target: usize,
+) -> Result<ChunkedFileResult, WriteError> {
+    // Row-boundary split first (sequential, cheap), then compress the
+    // segments in parallel. map + collect preserves file order, so the
+    // output is byte-identical to a sequential pass.
+    let ranges = csv_segment_ranges(data, segment_target);
 
     let offset = |n: usize| {
         u64::try_from(n).map_err(|_| {
@@ -1799,6 +1822,7 @@ fn process_file(
     categorizer_config: &[crate::config::CategorizerConfig],
     codec_name_resolver: &dyn Fn(&str) -> Option<u8>,
     carry_index: Option<&std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
+    csv_segment_target: usize,
 ) -> Result<ChunkedFileResult, WriteError> {
     // Stat-tuple carry-forward (#317): a file whose (size, mtime,
     // ctime) matches the previous snapshot is referenced from the
@@ -1948,7 +1972,13 @@ fn process_file(
                 {
                     let mut cat = cat;
                     cat.codec_id = codec_id;
-                    return segmented_csv_drops(&data, cat, tunables, seekable_drops);
+                    return segmented_csv_drops(
+                        &data,
+                        cat,
+                        tunables,
+                        seekable_drops,
+                        csv_segment_target,
+                    );
                 }
             }
         }
@@ -1969,12 +1999,18 @@ fn process_file(
                 return process_whole_file_drop(pf, &data, cat, tunables, seekable_drops);
             }
             // csv-xform does not need the cap lifted to serve large
-            // files: segmentation keeps the decode unit ~1 MiB in
-            // every profile.
+            // files: segmentation keeps the decode unit bounded by the
+            // configured CSV segment target in every profile.
             if cat.codec_id == limnifs_core::codec::CODEC_CSV_XFORM
                 && file_len > SEGMENTED_CSV_MIN_FILE
             {
-                return segmented_csv_drops(&data, cat, tunables, seekable_drops);
+                return segmented_csv_drops(
+                    &data,
+                    cat,
+                    tunables,
+                    seekable_drops,
+                    csv_segment_target,
+                );
             }
         }
     }
@@ -5516,6 +5552,99 @@ mod tests {
         let n = file.read_at(mid, &mut window).expect("read_at");
         let start = usize::try_from(mid).expect("offset fits usize");
         assert_eq!(&window[..n], &csv.as_bytes()[start..start + n]);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn csv_segment_ranges_align_to_rows() {
+        // 20 rows of 11 bytes each ("abcdefghij\n").
+        let mut data = Vec::new();
+        for _ in 0..20 {
+            data.extend_from_slice(b"abcdefghij\n");
+        }
+        // target 100: the first boundary backs up to the last newline
+        // before 100 (9 rows = 99 bytes); the 2-row tail (< MIN_ROWS)
+        // is absorbed into the last segment instead of standing alone.
+        let ranges = csv_segment_ranges(&data, 100);
+        assert_eq!(ranges, vec![(0, 99), (99, data.len())]);
+        let mut at = 0;
+        for &(s, e) in &ranges {
+            assert_eq!(s, at, "ranges are contiguous");
+            assert!(e > s);
+            assert_eq!(data[e - 1], b'\n', "boundaries land on row ends");
+            at = e;
+        }
+        assert_eq!(at, data.len());
+        // Empty input: no ranges.
+        assert!(csv_segment_ranges(&[], 1024).is_empty());
+        // One giant line: the whole file is one segment (no mid-row split).
+        let giant = vec![b'x'; 4096];
+        assert_eq!(csv_segment_ranges(&giant, 1024), vec![(0, 4096)]);
+        // A zero target degrades to the minimum step and still covers
+        // the input exactly once.
+        let tiny = csv_segment_ranges(b"a\nb\n", 0);
+        let covered: usize = tiny.iter().map(|&(s, e)| e - s).sum();
+        assert_eq!(covered, 4);
+    }
+
+    #[test]
+    fn csv_segment_target_config_controls_segmentation() {
+        // #441: WriteConfig::csv_segment_bytes drives the row-aligned
+        // CSV segment size. A max_drop_size of 1 bypasses the whole-file
+        // CSV route so a ~2.5 MiB CSV takes segmented_csv_drops: the
+        // lowered target splits it into multiple drops, the default
+        // target keeps one drop, and the segmented image round-trips
+        // byte-exact.
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-csvsegcfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("csvtree");
+        std::fs::create_dir_all(&dir).expect("csv tree");
+
+        let mut csv = String::from("id,qty,note\n");
+        let mut i = 0u64;
+        while csv.len() < SEGMENTED_CSV_MIN_FILE + 512 * 1024 {
+            csv.push_str(&format!("{},{},row {i} note\n", i, i % 997));
+            i += 1;
+        }
+        std::fs::write(dir.join("big.csv"), csv.as_bytes()).expect("write csv");
+
+        let mut small_cfg = crate::config::profile::balanced();
+        small_cfg.defaults.max_drop_size = 1;
+        small_cfg.csv_segment_bytes = 512 * 1024;
+        let small = write_directory_with_config(&dir, &small_cfg).expect("pack 512 KiB segments");
+        assert!(
+            small.drop_count >= 4,
+            "512 KiB target must split the CSV (drops: {})",
+            small.drop_count
+        );
+        let slabs: Vec<Vec<u8>> = small.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &small.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/big.csv").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), csv.as_bytes(), "byte-exact round trip");
+
+        let mut default_cfg = crate::config::profile::balanced();
+        default_cfg.defaults.max_drop_size = 1;
+        let default = write_directory_with_config(&dir, &default_cfg).expect("pack default");
+        assert_eq!(
+            default.drop_count, 1,
+            "the 4 MiB default target keeps a 2.5 MiB CSV in one drop"
+        );
 
         let _ = std::fs::remove_dir_all(&temp);
     }
