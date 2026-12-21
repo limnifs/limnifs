@@ -3544,6 +3544,29 @@ fn extract(
     // current directory handle. A single group (one large file) runs
     // inline on this thread.
     let group_count = groups.len();
+    // Directory identity can be applied by the worker that finishes
+    // the directory's file group: one group owns all the files of one
+    // parent directory, and nothing else adds entries to that
+    // directory after the walk, so the stamp is final once the group
+    // is done — through the directory handle the worker already holds
+    // (no reopen, no second pass). Directories without files, and the
+    // hardlink case (links are created into directories after the
+    // pool), fall back to the final pass.
+    let stamp_dirs_early = sink.links.is_empty();
+    let dir_by_path: std::collections::HashMap<&Path, usize> = if stamp_dirs_early {
+        sink.dirs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.path.as_path(), i))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let dir_stamped: Vec<std::sync::atomic::AtomicBool> = sink
+        .dirs
+        .iter()
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
     // When the per-directory worker pool runs, it already keeps every
     // core busy across files: a multi-slice file's batch decodes
     // sequentially on its worker instead of waking the rayon pool
@@ -3577,6 +3600,30 @@ fn extract(
                 let mut slot = first_error.lock().expect("extract error lock");
                 if slot.is_none() {
                     *slot = Some(err);
+                }
+            }
+        }
+        if stamp_dirs_early {
+            if let Some(&di) = idxs
+                .first()
+                .and_then(|&i| tasks[i].0.parent())
+                .and_then(|p| dir_by_path.get(p))
+            {
+                if !dir_stamped[di].swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let d = &sink.dirs[di];
+                    apply_xattrs(&d.path, &d.xattrs);
+                    match dir.as_ref() {
+                        Some(handle) => {
+                            limnifs_core::live_tree::apply_unix_identity_file_created(
+                                handle, d.mode, d.mtime_ns, false,
+                            );
+                        }
+                        None => {
+                            limnifs_core::live_tree::apply_unix_identity_dir(
+                                &d.path, d.mode, d.mtime_ns,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3649,10 +3696,14 @@ fn extract(
     // its files are written would block its own children. Xattrs
     // before the permission bits for the same reason; directories are
     // independent, so stamp them in parallel through one open handle
-    // each.
+    // each. Directories already stamped by their group's worker (see
+    // `stamp_dirs_early`) are skipped.
     {
         use rayon::prelude::*;
-        sink.dirs.par_iter().for_each(|dir| {
+        sink.dirs.par_iter().enumerate().for_each(|(i, dir)| {
+            if dir_stamped[i].load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             apply_xattrs(&dir.path, &dir.xattrs);
             limnifs_core::live_tree::apply_unix_identity_dir(&dir.path, dir.mode, dir.mtime_ns);
         });
@@ -4910,14 +4961,14 @@ fn load_image(
     let mut cursor = ManifestCursor::new(manifest_bytes);
     let _ = parse_manifest_header(&mut cursor).map_err(&map_err)?;
     let flags = parse_feature_flags_section(&mut cursor).map_err(&map_err)?;
-    let meta_ref = parse_metadata_reference(&mut cursor).map_err(&map_err)?;
-    let blob_bytes: Vec<u8> = if let Some(inline) = meta_ref.inline_metadata.as_deref() {
-        // Parser already decompressed v2 inline bytes.
-        inline.to_vec()
-    } else {
+    let mut meta_ref = parse_metadata_reference(&mut cursor).map_err(&map_err)?;
+    let blob_bytes: Vec<u8> = match meta_ref.inline_metadata.take() {
+        // Parser already decompressed v2 inline bytes; take them
+        // without copying the blob again.
+        Some(inline) => inline,
         // The one true external-metadata load path (no ceiling —
         // see read_external_metadata; issue #191).
-        limnifs_core::read_external_metadata(&meta_ref, image).map_err(&map_err)?
+        None => limnifs_core::read_external_metadata(&meta_ref, image).map_err(&map_err)?,
     };
     let mut blob_cursor = ManifestCursor::new(&blob_bytes);
     let blob = parse_metadata_blob(&mut blob_cursor).map_err(&map_err)?;
