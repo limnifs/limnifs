@@ -2280,3 +2280,26 @@ host, load ~100–150).
   tests 174 passed (new `classify_solid_majority`, `pcm-xform`
   round-trip / width / AIFF / container tests, WAV routing test);
   `cargo fmt --all -- --check` and clippy clean.
+
+## Re-measurement — 2026-12-22 (pcm-xform quality gate — #442 follow-up)
+
+The merged #440–#443 state re-measured python at 20.6738%
+(20,638,458 B): the eager pcm-xform attempt captured python's four
+`Lib/test/audiodata` WAV/AIFF files (6–26 KiB, 66,980 B plaintext —
+drops 66 → 70) as standalone pcm-xform drops at ~90% ratio. Those
+drops are not tournament codecs, so the solid-group pass no longer
+folds them (pre-#442 they were regrouped into the xz solid group,
+~30 KB marginal vs 60.6 KB standalone).
+
+Fix: `process_whole_file_drop` takes a pcm-xform result only when it
+compresses below 50% of the plaintext (`spec_c.len() * 2 < data.len()`);
+otherwise the generic winner stays and is regrouped as before.
+
+| state | python total | ratio | drops | wav-synthetic |
+|---|---:|---:|---:|---:|
+| #440 + #443 state (`fb1ddbe`) | 20,607,594 | 20.6428% | 66 | — |
+| merged #440–#443 (`ded7b53`) | 20,638,458 | 20.6738% | 70 | 5,520 (0.0221%) |
+| + quality gate | 20,607,594 | 20.6428% | 66 | 5,520 (0.0221%) |
+
+`limni verify --deep` clean on both images. Test:
+`pcm_xform_quality_gate_keeps_general_codec_for_noisy_audio`.

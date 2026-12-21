@@ -1590,7 +1590,18 @@ fn process_whole_file_drop(
             limnifs_core::codec::compress_with_tunables(cat.codec_id, data, tunables)
         };
         if let Ok(spec_c) = spec_result {
-            if spec_c.len() < best_compressed.len() {
+            // PCM_XFORM quality gate (#442 follow-up): take the sample
+            // delta transform only when it compresses well (below 50%
+            // of the plaintext). A poor pcm-xform result is bigger than
+            // the generic winner and leaves the drop ineligible for
+            // the solid-group pass (pcm-xform is not a tournament
+            // codec): python's four Lib/test WAV/AIFF files (6-26 KiB,
+            // ~90% pcm-xform ratio) cost +0.031 pp on max-ratio and
+            // pushed python back over tar+xz-6. When the gate rejects,
+            // the generic winner stays and is regrouped as before.
+            let pcm_quality_ok = cat.codec_id != limnifs_core::codec::CODEC_PCM_XFORM
+                || spec_c.len() * 2 < data.len();
+            if pcm_quality_ok && spec_c.len() < best_compressed.len() {
                 best_codec = cat.codec_id;
                 best_compressed = spec_c.into();
             }
@@ -5914,6 +5925,80 @@ mod tests {
             limnifs_core::codec::CODEC_PCM_XFORM,
             "balanced must not take the slow pcm-xform decode path"
         );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn pcm_xform_quality_gate_keeps_general_codec_for_noisy_audio() {
+        // #442 follow-up: pcm-xform replaces the general codec only
+        // when it compresses well (below 50%); a short noisy WAV keeps
+        // the generic whole-file winner so its drop stays eligible for
+        // the solid-group pass.
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-pcm-gate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        let dir = temp.join("wavtree");
+        std::fs::create_dir_all(&dir).expect("wav tree");
+        // 16-bit LE mono WAV, 8192 noisy samples.
+        let frames = 8192usize;
+        let data_bytes = frames * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(
+            &u32::try_from(36 + data_bytes)
+                .expect("fits u32")
+                .to_le_bytes(),
+        );
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&[1u8, 0]);
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&[2u8, 0]);
+        wav.extend_from_slice(&[16u8, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&u32::try_from(data_bytes).expect("fits u32").to_le_bytes());
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..data_bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            wav.push(u8::try_from(state & 0xFF).expect("fits"));
+        }
+        std::fs::write(dir.join("noise.wav"), &wav).expect("write wav");
+
+        let artifact =
+            write_directory_with_config(&dir, &crate::config::profile::max_ratio()).expect("pack");
+        let view =
+            limnifs_core::slab_reader::parse_slab(&artifact.slabs[0].bytes).expect("parse slab");
+        let records = view.drop_records();
+        assert_eq!(records.len(), 1);
+        assert_ne!(
+            records[0].representation.codec,
+            limnifs_core::codec::CODEC_PCM_XFORM,
+            "noisy audio must not take pcm-xform"
+        );
+
+        let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &artifact.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/noise.wav").expect("open file");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read whole file");
+        assert_eq!(whole.as_slice(), wav.as_slice(), "byte-exact round trip");
 
         let _ = std::fs::remove_dir_all(&temp);
     }
