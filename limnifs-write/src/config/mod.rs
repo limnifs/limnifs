@@ -141,6 +141,19 @@ pub struct WriteConfig {
     /// becomes one group; archive tiers only.
     #[serde(default)]
     pub solid_group_bytes: u32,
+    /// CSV-class transform segmentation target in bytes (#441). Files
+    /// claimed by the numeric-CSV categorizer above
+    /// [`SEGMENTED_CSV_MIN_FILE`](crate::SEGMENTED_CSV_MIN_FILE) split
+    /// into row-aligned csv-xform segments of about this many bytes;
+    /// the segment is also the CSV decode unit. `0` keeps the built-in
+    /// default ([`SEGMENTED_CSV_TARGET`](crate::SEGMENTED_CSV_TARGET),
+    /// 4 MiB) — the cap-tight profiles (`max_drop_size` 4 MiB) keep
+    /// it, while `max-ratio` (max_drop_size 0, 32 MiB solid groups)
+    /// raises it to 16 MiB: CXF2's compact columnar payload amortises
+    /// the per-segment header and payload-compressor starts far better
+    /// at 16 MiB (taxi-csv 12.00% → 11.72%, create cpu down ~25%).
+    #[serde(default)]
+    pub csv_segment_bytes: u32,
     /// Stat-tuple carry-forward (#317): when true and a base is
     /// present, regular files whose `(size, mtime, ctime)` match the
     /// base snapshot are referenced without being read — an hourly
@@ -610,6 +623,7 @@ impl WriteConfig {
             turnover_threshold: 0,
             skip_chunking: false,
             solid_group_bytes: 0,
+            csv_segment_bytes: 0,
             carry_forward: false,
             slab_hints: None,
             capture_extended_metadata: false,
@@ -898,6 +912,17 @@ impl WriteConfig {
         Ok(registry
             .lookup_by_name(&self.defaults.metadata_codec)
             .unwrap_or(0x04))
+    }
+
+    /// Resolved row-aligned CSV segment target (bytes): the configured
+    /// `csv_segment_bytes`, or [`crate::SEGMENTED_CSV_TARGET`] when 0.
+    #[must_use]
+    pub fn csv_segment_target(&self) -> usize {
+        if self.csv_segment_bytes == 0 {
+            crate::SEGMENTED_CSV_TARGET
+        } else {
+            self.csv_segment_bytes as usize
+        }
     }
 }
 

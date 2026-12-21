@@ -1828,3 +1828,103 @@ load 53–190 — wall is noise, instructions is the stable work metric):
 - `cargo test -p limnifs-write --lib config::profile` 10 passed;
   `cargo fmt --all -- --check` clean; `cargo clippy --workspace
   --all-targets -- -D warnings` clean.
+## Re-measurement — 2026-12-21 (taxi-csv max-ratio — #441)
+
+**The issue's 15.13% baseline is stale.** It was recorded 2026-12-14 with
+CXF1; CXF2 (v0.3.81, #420) and the trial-compressed integer column kinds
+(v0.3.83, #425) moved the taxi-csv `max-ratio` image as well as balanced's.
+Re-measured on `origin/main` 2f6c12d (manifest + slab + metadata sidecar,
+`limni limn --profile max-ratio`): **12.0033%** (45,225,675 B, 90 CXF2
+drops at 4 MiB segments) — the gap to tar+xz-6 (11.98%) was +0.023 pp,
+not +3.15 pp.
+
+### What changed
+
+- **CSV-class segment target (`WriteConfig::csv_segment_bytes`, #441).**
+  Row-aligned csv-xform segmentation now takes its target from the config
+  (`0` = the 4 MiB default `SEGMENTED_CSV_TARGET`; the split is factored
+  into `csv_segment_ranges`). **Class-aware rule:** the CSV class segments
+  at **16 MiB in `max-ratio`** — its decode unit is already 32 MiB solid
+  groups (`max_drop_size: 0`) — while the cap-tight profiles (`balanced`,
+  `max-ratio-fast`, `competitive`, `max-speed`, … with `max_drop_size`
+  4 MiB) keep 4 MiB. CXF2's compact columnar payload (~0.67 MiB per
+  4 MiB segment) amortises the per-segment header and payload-compressor
+  starts far better at 16 MiB, and the encode CPU falls with it (fewer
+  zstd-19 restarts, fewer segments).
+- No wire-format change: CXF2's payload codec stays raw/LZ4/ZSTD. No
+  large `.csv`/`.tsv` exists in linux/php (`find -size +2M`), and the knob
+  defaults to 0 (= 4 MiB) for every other profile, so the source-tree
+  path and the #355 create floor are untouched.
+
+### Rows that moved
+
+| Measure | Before (2f6c12d) | After | Δ |
+|---|---:|---:|---:|
+| taxi-csv, `max-ratio` ratio | 12.0033% | **11.7231%** | −0.280 pp (beats tar+xz-6 11.98% by 0.26 pp) |
+| taxi-csv, total bytes | 45,225,675 | **44,169,841** | −1,055,834 (−2.33%) |
+| taxi-csv, drops | 90 | 23 | 4 → 16 MiB segments |
+| taxi-csv, create wall / user+sys | 8.05 s / 12.92 s | **4.26 s / 9.52 s** | user+sys −26%; instructions 108.1 → 79.9 B |
+| taxi-csv, peak RSS | 1.43 GB | 2.44 GB | 16 MiB segment working sets |
+| taxi-csv, `balanced` | 16.4331% | 16.4331% | unchanged — 61,916,327 B (config default 4 MiB) |
+| taxi-csv, `max-ratio-fast` | 12.0034% | 12.0034% | unchanged — 45,225,936 B |
+| csv-synthetic, `max-ratio` | 0.0213% | 0.0213% | unchanged — 4,533 B |
+
+Shared host load ~150 during both runs; ratios are deterministic, wall is
+noisy — instructions retired (108.1 → 79.9 B, −26%) and user CPU carry
+the create-time claim. `limni verify --deep` clean on the taxi image
+(23 drops — all content hashes match); `limni extract` byte-exact (cmp).
+`balanced` / `max-ratio-fast` / csv-synthetic image totals are byte-equal
+before and after (the knob is max-ratio-only).
+
+### Probes
+
+**CXF2 segment-target sweep** (full 359 MB taxi CSV, serial CXF2 at
+`zstd_quality = 19`, compressed payload sum / file size):
+
+| segment target | drops | ratio | CPU (s) |
+|---:|---:|---:|---:|
+| 2 MiB | 180 | 12.3347% | 15.1 |
+| 4 MiB (old default) | 90 | 12.0010% | 11.4 |
+| 8 MiB | 45 | 11.8753% | 8.1 |
+| **16 MiB (shipped)** | **23** | **11.7224%** | **8.3** |
+| 32 MiB | 12 | 11.7608% | 7.5 |
+
+The old "4 MiB best (15.1%), 16 MiB worse (16.8%)" probe that motivated
+the issue was measured on CXF1; with CXF2's compact payload the curve
+inverts and 16 MiB wins on both ratio and CPU.
+
+**Raw-CSV xz route** (the issue's class-aware xz-6 lever; full 359 MB
+file, omnizip-lzma 0.21.135, 32 MiB independent blocks — the solid-group
+analogue):
+
+| xz tuning | ratio | user CPU |
+|---|---:|---:|
+| max-ratio tunables (lc 4, pb 0, nice 64, greedy 40, stride 2) | 12.2279% | 204.9 s |
+| knobs off, nice 128, lc 4, pb 0 | **11.6443%** | 244.4 s |
+
+Mid-slice (32 MiB, taxi 160–192 MiB) tunable sweep: max-ratio tunables
+11.8980%; knobs off nice 64 lc 4 pb 0 11.5937%; preset-6 defaults
+(lc 3 / pb 2, nice 64) 11.6173%; nice 128 lc 4 pb 0 11.3119%;
+nice 128 lc 3 pb 2 11.3233%; nice 128 + the 0.21.135 knobs 11.8985%
+(the greedy knobs cost 0.59 pp at nice 128); nice 192 11.3047%;
+nice 273 11.3125%.
+
+The raw xz route reaches 11.64% — only 0.08 pp below the CXF2 16 MiB
+route (11.72%) — at ~244 s user CPU vs 8.8 s (27×) and it would replace
+the fast CXF2 decode path (taxi extract ~0.11 s, #383 parity) with xz
+decode. Not shipped: the class-aware decision is the 16 MiB CSV segment
+target (a global 16 MiB target would also lift `balanced` to 16.36% and
+csv-synthetic `balanced` 0.074% → 0.036%, but it would make the CSV
+decode unit 4× the cap-tight profiles' 4 MiB `max_drop_size` bound, so
+only `max-ratio` takes it).
+
+### Verification
+
+- `limnifs-write` lib tests 174 passed; `limnifs-core` lib tests 512
+  passed, 1 ignored; `cargo clippy --workspace --all-targets --
+  -D warnings` clean; `cargo fmt --all -- --check` clean.
+- New tests: `csv_segment_ranges_align_to_rows` (row boundaries, tail
+  absorption, giant line, zero target),
+  `csv_segment_target_config_controls_segmentation` (knob splits a
+  ~2.5 MiB CSV into 5 drops and round-trips byte-exact; default keeps
+  one drop), `max_ratio_raises_csv_segment_target`.
