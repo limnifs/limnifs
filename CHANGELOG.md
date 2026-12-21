@@ -40,6 +40,11 @@ Ratio-frontier wave: python max-ratio win recovered, taxi-csv CSV-class segmenta
   `classify_solid` rescan on the deferred-solid path and parallelized the
   solid-group id hash (`hash_section_parallel`): linux/php create
   instructions −2.4%/−2.7%, byte-identical output.
+- **pcm-xform quality gate** (#449, #442 follow-up) — the eager
+  pcm-xform attempt replaces the general codec only when it compresses
+  below 50% of the plaintext; tiny incompressible WAV/AIFF files stay
+  on the generic winner and keep their solid-group regrouping (python
+  20.6738% → 20.6428%, back under tar+xz-6 20.67%).
 
 ## [0.3.86] — 2026-12-21
 
