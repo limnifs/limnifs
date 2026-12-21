@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.86] — 2026-12-21
+
+Ninth extract-parity pass: zstd scratch reuse, worker directory stamping, hash task grouping (#383).
+
+### Changed
+
+- **zstd decoder scratch reuse** (#436) — sequence FSE tables reuse the
+  slot's existing `Vec` storage across blocks instead of allocating per
+  block; the Huffman lookup table is rebuilt in place; the Huffman
+  weights, weight-FSE table and decoded-literals buffer live in a
+  per-frame scratch reused across blocks.
+- **Extract walk + driver** (#436) — no double path join per file, the
+  seen-inode map stores a task index (no cloned path), short names are
+  NUL-terminated in a stack buffer (no per-file `CString` allocation),
+  inline metadata is taken without copying it, and the worker that
+  finishes a directory's file group stamps that directory's identity
+  through its open handle (skipping the post-pool reopen pass) when the
+  tree has no hardlinks.
+- **Task grouping** (#436) — per-parent-directory groups built with one
+  hash lookup per file instead of sorting by repeated `Path::parent()`
+  comparisons (5–40 ms → 0.6–1.9 ms on python); adds a `LIMNI_TIMING`
+  `groups` mark.
+- Python single-thread CPU 0.800 → 0.750 s; instructions 0.95×; wall A/B
+  at load ~47: 0.557 → 0.466 s vs unsquashfs 0.620 s (1.33×).
+
 ## [0.3.85] — 2026-12-21
 
 Eighth extract-parity pass: csv-xform decode and seekable-drop streaming (#383).
