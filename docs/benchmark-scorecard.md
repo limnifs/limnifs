@@ -2185,6 +2185,13 @@ the selected route was already xz via the solid-group pass at
   FLAC codec). The pcm-audio categorizer routes PCM WAV/AIFF to
   `pcm-xform`; Brotli, ZSTD and (when the general ratio is > 15%)
   FLAC stay in best-of competition, so complex audio cannot regress.
+  The eager attempt is profile-gated (`WriteConfig::pcm_xform_eager`,
+  set only in `max-ratio`): `pcm-xform`'s XZ payload decodes ~10×
+  slower than the fast general-codec winner, and a global eager
+  attempt failed the `extractperf` wav-seekable gate in PR CI
+  (balanced CPU 1103 → 117 MB/s, gate ≥ 200). Speed-tier profiles
+  (balanced is the extract-parity image profile) keep the >15%
+  general-ratio gate; only `max-ratio` takes the ratio win.
 
 ### Weight-class xz probes (8 MiB slices)
 
@@ -2242,8 +2249,9 @@ sizes (`compress_with_tunables`, max-ratio tunables unless noted):
   `solid group: plaintext=25000044 members=1 class=Binary codec=xz
   compressed=8180` — total 8,656 B = 0.0346%.
 - After: one `pcm-xform` drop, 5,044 B payload, total 5,520 B = 0.0221%
-  (beats tar+zstd-1's 6,918 B); balanced profile also routes to
-  `pcm-xform` (5,519 B).
+  (beats tar+zstd-1's 6,918 B) in `max-ratio` (`pcm_xform_eager`).
+  `balanced` keeps the pre-#442 general-codec whole-file route (the
+  eager attempt is max-ratio-only — see the profile-gating note above).
 
 ### Rows that moved
 

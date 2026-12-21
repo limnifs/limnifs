@@ -154,6 +154,16 @@ pub struct WriteConfig {
     /// at 16 MiB (taxi-csv 12.00% → 11.72%, create cpu down ~25%).
     #[serde(default)]
     pub csv_segment_bytes: u32,
+    /// Eager PCM delta transform (#442): when true a PCM WAV/AIFF claim
+    /// always tries `pcm-xform` (0x28), even when the general codecs
+    /// already compress the audio well — `max-ratio` takes the ratio
+    /// win (25 MiB synthetic sine: 0.0346% -> 0.0221%, under the 0.03%
+    /// tar+zstd-1 mark). Speed-tier profiles leave it false and keep
+    /// the >15% general-ratio gate: `pcm-xform`'s XZ payload decodes
+    /// ~10x slower than the brotli/zstd whole-file winner (extractperf
+    /// wav-seekable CPU 1103 -> 117 MB/s when eager in balanced).
+    #[serde(default)]
+    pub pcm_xform_eager: bool,
     /// Stat-tuple carry-forward (#317): when true and a base is
     /// present, regular files whose `(size, mtime, ctime)` match the
     /// base snapshot are referenced without being read — an hourly
@@ -624,6 +634,7 @@ impl WriteConfig {
             skip_chunking: false,
             solid_group_bytes: 0,
             csv_segment_bytes: 0,
+            pcm_xform_eager: false,
             carry_forward: false,
             slab_hints: None,
             capture_extended_metadata: false,
