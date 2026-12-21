@@ -46,9 +46,9 @@ pub(crate) struct FastHuffman {
 
 /// Reusable per-frame scratch for the literals decoder: the decoded
 /// literals buffer handed to the sequence executor, the Huffman
-/// weights scratch, and the FSE weight-table buffer. Kept across
-/// blocks (and frames, via the caller) so per-block decoding does not
-/// allocate once the buffers have reached their high-water mark.
+/// weights scratch, and the FSE weight-table buffer. Kept across a
+/// frame's blocks so per-block decoding does not allocate once the
+/// buffers have reached their high-water mark.
 pub(crate) struct LiteralScratch {
     /// Decoded literals of the current block.
     pub(crate) literals: Vec<u8>,
