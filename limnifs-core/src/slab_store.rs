@@ -66,7 +66,7 @@ pub struct SlabStore {
     /// One slab source per ordinal. Index = ordinal.
     slabs: Vec<SlabSource>,
     /// Parsed record tables, one per ordinal, built at construction.
-    /// Reads never re-walk a slab's records (TODO.sota-fs/09 F1):
+    /// Reads never re-walk a slab's records:
     /// every lookup is an O(1) index hit plus a bounds-checked slice.
     parsed: Vec<ParsedSlab>,
     /// `DropId` → (slab ordinal, record index). Built once at load.

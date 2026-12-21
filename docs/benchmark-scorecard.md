@@ -1,9 +1,9 @@
-# SOTA scorecard — 2026-12-14
+# Benchmark scorecard — 2026-12-14
 
 Measured, not asserted: LimniFS against the formats a user would actually
 choose between, on every dataset in the benchmark catalog, with the strong
 settings each competitor ships. This document is the baseline for the
-2027 program; the nightly job (`.github/workflows/sota-scorecard.yml`)
+2027 program; the nightly job (`.github/workflows/benchmark-scorecard.yml`)
 re-measures the synthetic half and fails on regression.
 
 ## Method
@@ -16,7 +16,7 @@ re-measures the synthetic half and fails on regression.
 | Iterations | 1 per measurement — **ratios are exact and reproducible; timings are single-shot and informational** (use CI perf gates for timing authority) |
 | LimniFS profiles | max-speed, balanced, max-ratio-fast, max-ratio, competitive |
 | Command | `limnifs-bench run --all --iterations 1 --profile max-speed,balanced,max-ratio-fast,max-ratio,competitive` |
-| Raw run | [`benchmarks/sota/2026-12-14-macos-arm64.json`](../benchmarks/sota/2026-12-14-macos-arm64.json) |
+| Raw run | [`benchmarks/scorecard/2026-12-14-macos-arm64.json`](../benchmarks/scorecard/2026-12-14-macos-arm64.json) |
 
 The previous comparative record was 2026-08-27 (v0.3.9 era, four competitors,
 squashfs at zstd-1 only, DwarFS extract non-functional). Everything below
@@ -88,7 +88,7 @@ column minimum.
 ### Where we hold or win
 
 - **csv-synthetic: 0.04% vs 2.43% (tar+xz-6)** — the csv-xform typed transform
-  (#334) is ~60× smaller than the best competitor. SOTA.
+  (#334) is ~60× smaller than the best competitor.
 - **zeros / repetitive / random** — parity: best-in-class on maximally
   compressible inputs, +0.18 pp worst-case overhead on incompressible data.
 
@@ -158,8 +158,8 @@ nanosecond-precision mtime/atime/ctime that squashfs cannot represent.
 
 ## Re-measurement cadence
 
-- **Nightly** (`.github/workflows/sota-scorecard.yml`): synthetic datasets
-  on CI, ratios gated against [`benchmarks/sota-baselines.toml`](../benchmarks/sota-baselines.toml).
+- **Nightly** (`.github/workflows/benchmark-scorecard.yml`): synthetic datasets
+  on CI, ratios gated against [`benchmarks/scorecard-baselines.toml`](../benchmarks/scorecard-baselines.toml).
 - **Weekly**: real corpora (php, python, gpt2, whisper-tiny, resnet50,
   taxi-csv), informational, archived as artifacts.
 - **Manual**: after any format or codec change, re-run the full suite
@@ -170,7 +170,7 @@ nanosecond-precision mtime/atime/ctime that squashfs cannot represent.
 Same machine, same command, same competitors; engine at `main` @ `74a463c`
 (csv-xform segmentation + whole-file routing + ZSTD self-check, xz in the
 ratio tournaments, ZSTD metadata floor, indexed live-tree walk). Raw run:
-[`benchmarks/sota/2026-12-14b-macos-arm64.json`](../benchmarks/sota/2026-12-14b-macos-arm64.json).
+[`benchmarks/scorecard/2026-12-14b-macos-arm64.json`](../benchmarks/scorecard/2026-12-14b-macos-arm64.json).
 
 ### LimniFS ratio (%), morning → evening, per profile
 
@@ -448,7 +448,7 @@ slabs + metadata sidecar:
   timestamp encoding — a format-version change, not a codec knob.
   Metadata recompression alone was probed: xz-6 shrinks the 3,339,098 B
   raw blob 377,544 → 361,148 B (41.96 → 40.13%), still fidelity-bound.
-- **Regression gate.** `benchmarks/sota-baselines.toml` gates the
+- **Regression gate.** `benchmarks/scorecard-baselines.toml` gates the
   fidelity-honest tiny-files max-ratio row at 41.568% (5% tolerance);
   the equal-fidelity 13.89% figure is the fidelity-aware reference
   floor, not a gated baseline (the nightly tiny-files dataset keeps its

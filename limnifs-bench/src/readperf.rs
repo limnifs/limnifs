@@ -1,4 +1,4 @@
-//! Read-path performance canaries (TODO.sota-fs/06).
+//! Read-path performance canaries.
 //!
 //! Fixed synthetic image, fixed workload, hard gates. Regression in
 //! the read path (windowed decode, cache policy, seekable container)
