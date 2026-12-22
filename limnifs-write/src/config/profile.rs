@@ -207,6 +207,20 @@ pub fn max_ratio() -> WriteConfig {
             // stride-2 cost remains (+0.026 pp → 20.6428%, a win).
             // Never set `greedy_match_len` above `nice_match`: 72/80
             // collapse python to 23.71% on the 0.21.135 optimal parser.
+            // #454: 32 MiB dictionary for text-class solid groups = the
+            // full 32 MiB group window (the 16 MiB LZMA default capped
+            // match distance at half the group). Probe on real 33.6 MB
+            // groups (dict 16 → 32): php 7.6541% → 7.6466% (−0.0075
+            // pp), python 20.5790% → 20.5455% (−0.0335), linux 19.5300%
+            // → 19.3829% (−0.1471), gpt2 91.9081% → 91.8215% (−0.0866),
+            // whisper-tiny 45.0232% → 45.0130% (−0.0102) — every probed
+            // group improves; instructions flat-to-lower (longer matches
+            // skip parser work), ~+175 MB encoder peak RSS. Weight-class
+            // groups keep the LZMA default (`apply_solid_groups` zeroes
+            // `xz_dict_mb`): dict 32 is content-dependent on model
+            // weights (full-corpus resnet50 +0.0002 pp). The decoder
+            // honours the declared block dictionary
+            // (`xz_decode_with_declared_dict` in limnifs-core).
             xz: crate::config::XzTunables {
                 preset: 5,
                 nice_match: 64,
@@ -214,6 +228,7 @@ pub fn max_ratio() -> WriteConfig {
                 pb: Some(0),
                 greedy_match_len: 64,
                 skip_insert_stride: 2,
+                dict_size_mb: 32,
             },
         },
         encryption: EncryptionConfig {
@@ -1112,6 +1127,31 @@ mod tests {
                     xz.nice_match
                 );
             }
+        }
+    }
+
+    #[test]
+    fn max_ratio_uses_32mib_xz_dictionary() {
+        // #454: max-ratio solid groups are 32 MiB; the 32 MiB dictionary
+        // lets the match finder reach the full group window. Every
+        // other profile keeps the LZMA default (0 = 16 MiB).
+        let mr = select(MAX_RATIO).expect("max-ratio exists");
+        assert_eq!(mr.codec_tunables.xz.dict_size_mb, 32);
+        assert_eq!(mr.to_core_tunables().xz_dict_mb, 32);
+        for name in [
+            MAX_RATIO_FAST,
+            MAX_SPEED,
+            BALANCED,
+            COMPETITIVE,
+            MAX_READ,
+            MAX_WRITE,
+        ] {
+            let cfg = select(name).expect("profile exists");
+            assert_eq!(
+                cfg.codec_tunables.xz.dict_size_mb, 0,
+                "{name} keeps the 16 MiB default"
+            );
+            assert_eq!(cfg.to_core_tunables().xz_dict_mb, 0);
         }
     }
 
