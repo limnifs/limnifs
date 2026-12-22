@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.89] — 2026-12-22
+
+Restore the interoperable default for seekable containers (#457): `defaults.seekable_drops` emits **LMSK v1** again (readable by every reader, ≤ 0.3.66 included); LMSK v2 (per-frame BLAKE3 commitments) is opt-in via `defaults.seekable_v2`; vault snapshots keep v2. Adds the cross-version reader gate.
+
+### Fixed
+
+- **Seekable container default back to LMSK v1** (#462, #457) — v0.3.67 switched the writer to LMSK v2 unconditionally, and readers built with limnifs-core ≤ 0.3.66 could not decode >1 MiB drops from 0.3.67+ images (tebako-packages/xml2rfc). `defaults.seekable_drops` now emits LMSK v1 again; `defaults.seekable_v2` (serde default false; false in every built-in profile) gates the v2 commitments; `commit_vault_snapshot*` sets `seekable_v2 = true` so vault drops stay frame-auditable (#361).
+
+### Changed
+
+- **Cross-version reader gate** (#462) — `.github/workflows/cross-version.yml` builds the current `limni`, writes a tree with >1 MiB drops under the default profile, then extracts it with the previous release readers (0.3.66, 0.3.87) and diffs byte-for-byte.
+
 ## [0.3.88] — 2026-12-22
 
 Ratio and extract frontier wave: metadata-xform closes the tiny-files gap, incompressible chunk coalescing closes the random overhead, a 32 MiB xz dictionary widens the text margins, extract-wall margins and balanced create throughput (#450–#454).
