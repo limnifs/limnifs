@@ -1519,6 +1519,47 @@ fn num_xform_result(data: &[u8], codec_params: &[u8]) -> Result<Vec<u8>, limnifs
     limnifs_core::codec::transform_num::compress_with_layout(data, format, header_len)
 }
 
+/// Whether `process_whole_file_drop` should attempt the specialized
+/// whole-file codec for this categorization.
+///
+/// Generic gate: the general-purpose winner is poor (>15%) —
+/// otherwise a specialized codec is unlikely to help and may be very
+/// slow (FLAC, FSST). RICEPP is always tried because it can win big
+/// on FITS even when general-purpose ratios look acceptable;
+/// CSV_XFORM / NUM_XFORM are typed transforms that can beat the
+/// general codecs at any ratio. PCM_XFORM is eager only when the
+/// profile opts in (`pcm_xform_eager`; max-ratio): its XZ payload
+/// decodes ~10x slower than the brotli/zstd whole-file winner, and
+/// the extract-parity profile is balanced (#442).
+///
+/// FSST+Brotli is additionally gated on Brotli still being the
+/// general-pass winner: the composite is a Brotli front-end, so when
+/// ZSTD-19 already beat plain Brotli it also has to beat a stronger
+/// codec. A catalog scan (#465) found 85 files that actually reach
+/// this path past the 15% gate (81 linux JSON/CSV, 4 python
+/// JSON/TSV; 1.97 MB — files ≤4 KiB are inlined before the
+/// categorizer runs),
+/// all with ZSTD as the general winner, and FSST never won once: the
+/// batched FSST+Brotli probe on them costs 20.2e9 instructions
+/// (linux 16.1e9, python 4.1e9) while changing no output byte.
+fn should_try_specialized_codec(
+    codec_id: u8,
+    best_codec: u8,
+    general_ratio: f64,
+    pcm_xform_eager: bool,
+) -> bool {
+    match codec_id {
+        limnifs_core::codec::CODEC_FSST_BROTLI => {
+            general_ratio > 0.15 && best_codec == limnifs_core::codec::CODEC_BROTLI
+        }
+        limnifs_core::codec::CODEC_RICEPP
+        | limnifs_core::codec::CODEC_CSV_XFORM
+        | limnifs_core::codec::CODEC_NUM_XFORM => true,
+        limnifs_core::codec::CODEC_PCM_XFORM => pcm_xform_eager || general_ratio > 0.15,
+        _ => general_ratio > 0.15,
+    }
+}
+
 fn process_whole_file_drop(
     pf: &PendingFile,
     data: &[u8],
@@ -1583,17 +1624,11 @@ fn process_whole_file_drop(
     // PCM_XFORM is eager only when the profile opts in
     // (`pcm_xform_eager`; max-ratio): its XZ payload decodes ~10x
     // slower than the brotli/zstd whole-file winner, and the
-    // extract-parity profile is balanced (#442).
+    // extract-parity profile is balanced (#442). FSST+Brotli also
+    // requires Brotli to still be the general winner (#465, see
+    // `should_try_specialized_codec`).
     let general_ratio = best_compressed.len() as f64 / data.len() as f64;
-    if general_ratio > 0.15
-        || matches!(
-            cat.codec_id,
-            limnifs_core::codec::CODEC_RICEPP
-                | limnifs_core::codec::CODEC_CSV_XFORM
-                | limnifs_core::codec::CODEC_NUM_XFORM
-        )
-        || (cat.codec_id == limnifs_core::codec::CODEC_PCM_XFORM && pcm_xform_eager)
-    {
+    if should_try_specialized_codec(cat.codec_id, best_codec, general_ratio, pcm_xform_eager) {
         // For FSST+Brotli, pass the already-computed Brotli baseline so
         // the codec doesn't re-compress the plaintext with Brotli just
         // for the comparison check.
@@ -6491,6 +6526,80 @@ mod tests {
             Some(b"beta!".as_slice())
         );
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn specialized_codec_gate_skips_fsst_when_zstd_wins() {
+        // #465: FSST+Brotli is a Brotli front-end; when ZSTD-19 already
+        // beat plain Brotli as the general winner the composite is not
+        // attempted. 85 catalog files reach the 15% gate in the pipeline
+        // and FSST never won once; their batched FSST+Brotli cost is
+        // 20.2e9 instructions (linux 16.1e9, python 4.1e9) for zero
+        // output.
+        use limnifs_core::codec::{
+            CODEC_BROTLI, CODEC_CSV_XFORM, CODEC_FSST_BROTLI, CODEC_NUM_XFORM, CODEC_PCM_XFORM,
+            CODEC_RICEPP, CODEC_ZSTD,
+        };
+        // FSST: only when Brotli is still the general winner past 15%.
+        assert!(should_try_specialized_codec(
+            CODEC_FSST_BROTLI,
+            CODEC_BROTLI,
+            0.20,
+            false
+        ));
+        assert!(!should_try_specialized_codec(
+            CODEC_FSST_BROTLI,
+            CODEC_ZSTD,
+            0.20,
+            false
+        ));
+        assert!(!should_try_specialized_codec(
+            CODEC_FSST_BROTLI,
+            CODEC_BROTLI,
+            0.10,
+            false
+        ));
+        // Always-tried typed transforms are unaffected.
+        assert!(should_try_specialized_codec(
+            CODEC_CSV_XFORM,
+            CODEC_BROTLI,
+            0.05,
+            false
+        ));
+        assert!(should_try_specialized_codec(
+            CODEC_NUM_XFORM,
+            CODEC_ZSTD,
+            0.05,
+            false
+        ));
+        assert!(should_try_specialized_codec(
+            CODEC_RICEPP,
+            CODEC_ZSTD,
+            0.05,
+            false
+        ));
+        // PCM: eager for max-ratio at any ratio, otherwise only past 15%.
+        assert!(should_try_specialized_codec(
+            CODEC_PCM_XFORM,
+            CODEC_BROTLI,
+            0.05,
+            true
+        ));
+        assert!(!should_try_specialized_codec(
+            CODEC_PCM_XFORM,
+            CODEC_BROTLI,
+            0.05,
+            false
+        ));
+        assert!(should_try_specialized_codec(
+            CODEC_PCM_XFORM,
+            CODEC_BROTLI,
+            0.20,
+            false
+        ));
+        // Any other codec keeps the generic 15% gate.
+        assert!(!should_try_specialized_codec(0x7F, CODEC_ZSTD, 0.10, false));
+        assert!(should_try_specialized_codec(0x7F, CODEC_ZSTD, 0.20, false));
     }
 
     #[test]
