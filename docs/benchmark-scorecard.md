@@ -2915,3 +2915,216 @@ path is unchanged (and decodes faster where ZSTD replaces Brotli).
   `balanced_is_the_fast_tier_profile`.
 - `cargo fmt --all -- --check` and `cargo clippy --workspace
   --all-targets -- -D warnings` clean.
+
+## Re-measurement — 2026-12-22 (archive-tier create speed — #465)
+
+Re-checks the `max-ratio` create-cost frontier on current `main`
+(measured at f2e36ab; #469 `0a87d77` format-stability is read-path/docs
+only) and removes one measured waste found while profiling: the
+FSST+Brotli whole-file attempt. `max-ratio` ratios are
+unchanged everywhere (php 8.5370%, python 20.5932%, linux 9.9708% —
+images sha256-identical). All instruction counts are `/usr/bin/time -l`
+"instructions retired" (rusage sums across threads); ratios are
+deterministic: total = `img.lim` + `slab-*.bin` + `metadata-*.bin`
+sidecar over `dir_size` (php 146,847,088 B, python 99,829,285 B, linux
+1,393,179,806 B). Host load 49–234 throughout; wall is
+scheduling-dominated and single-run instruction counts carry a ±2–3%
+spread (the v0.3.88 snapshot's runs: php 190.56e9, python 207.46e9,
+linux 2,367.37e9), so the change is evaluated with deterministic probe
+deltas and byte-identical output checks.
+
+### Baseline on current main (`limni limn --profile max-ratio`)
+
+| corpus | total B | ratio | instructions | wall / user / sys s | host load |
+|---|---:|---:|---:|---|---|
+| php | 12,536,395 | 8.5370% | 187.05e9 | 97.0 / 30.9 / 1.9 | ~230 |
+| python | 20,558,033 | 20.5932% | 212.37e9 | 52.6 / 42.4 / 2.7 | ~150–230 |
+| linux | 138,910,551 | 9.9708% | 2,390.64e9 | 834.2 / 528.3 / 25.6 | 80–105 |
+
+All three totals match the v0.3.88 snapshot exactly (the `v0.3.89`
+release only touched LMSK defaults; `max-ratio` sets `seekable_v2:
+false`). linux single-run instruction spread that day was
+2,367–2,409e9 (v0.3.88 snapshot 2,367.37e9, this baseline 2,390.64e9,
+the back-to-back A/B baseline below 2,408.66e9).
+
+### Attribution — where the work is now
+
+Probe-measured with the shipped `max-ratio` options on the dumped
+solid-group plaintexts and the decoded metadata blobs
+(`xz_compress_with_options`: preset 5, nice 64, lc 4, pb 0, greedy 64,
+stride 2, dict 32 MiB; metadata-xform through
+`compress_with_tunables`):
+
+| corpus | piece | instructions | share |
+|---|---|---:|---:|
+| php | metadata-xform (20.41 MB blob → 19.23 MB payload) | 29.12e9 | 15.6% |
+| | 4 solid xz groups (37.54 / 13.70 / 61.01 / 35.42e9) | 147.67e9 | 79.0% |
+| | everything else | 10.26e9 | 5.5% |
+| python | metadata-xform (3.20 MB blob → 2.87 MB payload) | 5.23e9 | 2.5% |
+| | 3 solid xz groups (70.98 / 68.56 / 52.83e9) | 192.37e9 | 90.6% |
+| | everything else | 14.77e9 | 7.0% |
+| linux | metadata-xform (73.86 MB blob → 11.11 MB sidecar) | 133.78e9 | 5.6% |
+| | FSST+Brotli attempts (81 JSON/CSV files >4 KiB) | 16.14e9 | 0.7% |
+| | solid xz groups (39) + rest | ~2.24e12 | ~94% |
+
+- php metadata-xform: the payload xz is 27.58e9; `choose_names` (xz
+  probes of the plain and front-coded name sections to pick the
+  smaller) + columnar encode is 1.54e9. python: payload xz 4.89e9,
+  choose_names+encode 0.34e9. (python group 0 was probed on the #454
+  dump — 33,622,491 B vs current 33,689,471 B, +0.2%; python-01/02
+  sizes match the current groups exactly.)
+- php "everything else" (10.26e9): survey 4.99e9 (kernel
+  `getattrlistbulk`/`openat`/`read` on 23k files; 97% of survey
+  samples are those syscalls — no code lever), pipeline 1.6–2.2e9,
+  group build/hash/slice-rewrite 0.5–1.2e9, metadata encode + slab pack
+  + manifest + CLI ~2e9. Phase-stop runs were repeated five times;
+  rayon work-stealing swings them ±0.5e9.
+- python "everything else" (14.77e9): survey 0.67e9; pipeline 8.5e9
+  (whole-file categorizer drops on the corpus's JSON/TSV files — the
+  FSST+Brotli attempt inside it is 4.05e9 — plus file I/O); group
+  build/hash/rewrite ~0.7e9; post-prespawn encode/assemble ~4.9e9.
+- linux: `LIMNIFS_TRACE_*` wall at load 80–105: compress 743.8 s of
+  834.2 s (89%), pipeline 64.4 s, build 9.3 s, merge 7.2 s, hash
+  5.1 s, survey 8.7 s, pack_slabs 1.1 s. Phase-stop instructions:
+  survey 11.62e9, pipeline 83.78e9, build+hash+rewrite 3.4e9 (prespawn
+  cumulative 98.77e9).
+- #443's linux "everything else" (136e9) is now resolved: FSST+Brotli
+  16.1e9, prefix 98.8e9, the rest is metadata encode + assemble.
+
+### The local win — 85 FSST+Brotli attempts that never won
+
+`process_whole_file_drop` tries the specialized whole-file codec when
+the general-pass ratio is poor (>15%). For the `fsst+brotli`
+categorizer (claimed `.json`/`.tsv`/`.csv` files) that attempt is
+gated only on that ratio, so files where ZSTD-19 already beat Brotli
+still run a full FSST symbol-table train + FSST + Brotli pass; the
+composite is then compared against the ZSTD baseline and discarded.
+
+Catalog scan of the 14 datasets (all 840 `.json`/`.tsv`/`.csv` files,
+simulating `process_whole_file_drop`'s brotli-q11 / zstd-q19
+selection):
+
+- 455 files pass the 15% gate; **FSST never wins once (0/455)**.
+- Files at or below the 4 KiB inline threshold never reach the
+  categorizer; the 85 that actually reach the path are 81 linux
+  JSON/CSV (1.49 MB) and 4 python JSON/TSV (0.48 MB) — all 85 have
+  ZSTD as the general winner (the 59 brotli-winner gate files are all
+  ≤104 B and inline).
+- Batched probe of the FSST+Brotli pass on those 85 files:
+  **20.19e9 instructions** (linux 16.14e9 over 81 files, python 4.05e9
+  over 4 files; includes a fresh plain-Brotli baseline that the
+  pipeline already had — removed work ~20.0e9); the same batch over
+  all 455 gate candidates is 23.80e9.
+- End-to-end flat-tree A/B (`limni limn --profile max-ratio` on the
+  files' contents, before/after): python subset 6.14e9 → 2.12e9
+  instructions (−4.02e9, −65%), linux subset 21.91e9 → 5.80e9
+  (−16.11e9, −74%); `img.lim` + slab sha256 identical on both sides.
+
+### Change
+
+`limnifs-write/src/lib.rs`: the specialized-codec gate is factored
+into `should_try_specialized_codec`. FSST+Brotli now additionally
+requires Brotli to still be the general-pass winner
+(`best_codec == CODEC_BROTLI`); the rest of the gate is unchanged
+(15% ratio gate; RICEPP / CSV_XFORM / NUM_XFORM always tried;
+PCM_XFORM eager or >15%; other codecs >15%). Because FSST lost on
+every attempted file, the chosen codec and every output byte are
+identical.
+
+### Before / after (full corpora, `max-ratio`)
+
+| corpus | before instr | after instr | Δ | total B before → after | ratio |
+|---|---:|---:|---:|---|---:|
+| php | 187.05e9 | 189.75e9 | +2.70e9 (no >4 KiB gate file; run spread) | 12,536,395 → 12,536,395 (byte-identical) | 8.5370% |
+| python | 212.37e9 | 206.44e9 | −5.93e9 (−2.8%; probe-pinned removed work 4.05e9) | 20,558,033 → 20,558,033 (byte-identical) | 20.5932% |
+| linux | 2,408.66e9 | 2,388.39e9 | −20.27e9 (−0.84%; probe-pinned removed work 16.14e9) | 138,910,551 → 138,910,551 (byte-identical) | 9.9708% |
+
+Every image (`img.lim` + slabs + metadata sidecar) is sha256-identical
+before/after on all three corpora. The linux row is a back-to-back
+pair (load 85 → 58); CPU seconds were 489.9 → 543.4 s and wall
+268.5 → 402.8 s for that pair — CPU/wall swing ±10% and the tail is
+whichever xz group the work-stealing pool starts last under host load,
+so instructions (and the probe) carry the result.
+
+### Metadata-xform knob sweep (rejected — no ratio-neutral speed win)
+
+Probe on the decoded metadata blobs (php 20,412,888 B, baseline
+2,360,929 B / 29.12e9 instr; python 3,197,060 B, baseline 617,673 B /
+5.23e9 instr; xz knobs over the profile tunables):
+
+| variant | php bytes (Δ) | php instr | python bytes (Δ) | python instr |
+|---|---:|---:|---:|---:|
+| baseline lc4/pb0 (shipped) | 2,360,929 | 29.12e9 | 617,673 | 5.23e9 |
+| lc3/pb2 (LZMA defaults) | 2,366,889 (+5,960) | 29.49e9 | 618,665 (+992) | 5.26e9 |
+| lc3/pb0 | 2,362,085 (+1,156) | 29.22e9 | 617,281 (−392) | 5.28e9 |
+| lc4/pb2 | 2,365,845 (+4,916) | 29.16e9 | 619,705 (+2,032) | 5.24e9 |
+| stride 3 | 2,365,909 (+4,980) | 28.76e9 | 618,033 (+360) | 5.20e9 |
+| dict 16 | 2,362,073 (+1,144) | 29.64e9 | 617,673 (0) | 5.11e9 |
+
+- Shipped lc4/pb0 is the smallest and fastest on php; python's only
+  Pareto step is dict 16 when the payload is under 16 MiB (its 2.87 MB
+  payload fits, so no match is lost and the smaller BT4 arrays save
+  2.3% of metadata instructions — 0.12e9 = 0.06% of python total, not
+  worth a size-dependent special case).
+- tiny-files metadata (3.34 MB blob): lc3/pb2 compresses 115,357 B vs
+  the shipped 123,513 B (−8,156 B = −0.9 pp of the tiny-files image)
+  for flat instructions (2.457e9 vs 2.463e9) — a ratio-only gain for a
+  metadata-only dataset, not a create-speed lever; left unchanged.
+- The solid-group knob frontier is unchanged from #443/#454
+  (`greedy 64 / stride 2` at the python ratio cliff; block splitting
+  costs +0.09–0.67 pp for ~flat instructions). Re-running the group
+  probes reproduced #454's per-group costs; no new ratio-neutral knob
+  exists.
+- Solid-group scheduling: python builds 3 groups at 32 MiB (33.7 /
+  33.6 / 27.2 MB plaintext) and php 4 (33.7 / 33.8 / 33.6 / 23.4 MB) —
+  3–4 xz workers plus the metadata thread on 10 cores; the remaining
+  cores are idle only because the xz stream is single-threaded (upstream
+  #890 item 2). linux has 39 groups (>10 cores): the tail is bounded by
+  the last-started group; a cost-ordered dispatch is a wall-only tweak
+  that cannot be measured on this loaded host and was not shipped.
+  Splitting a group to create parallelism costs ratio (rejected).
+
+### Balanced vs squashfs zstd-1 re-check (#453 follow-up)
+
+`limnifs-bench run --datasets php,python,linux --iterations 1 --profile
+balanced` with `PATH=/usr/bin:/bin` (competitor rows skipped);
+`/usr/bin/time -l limni limn --profile balanced` for instructions;
+`squashfs` = `mksquashfs 4.7.5 <src> <img> -noappend -comp zstd
+-Xcompression-level 1 -no-progress` timed with `/usr/bin/time -l`;
+host load 70–90. Raw harness rows:
+[`benchmarks/scorecard/2026-12-22-465-balanced-recheck.json`](../benchmarks/scorecard/2026-12-22-465-balanced-recheck.json).
+
+| dataset | balanced CPU s (harness / CLI) | balanced instr | balanced ratio | squashfs CPU s | squashfs instr | squashfs ratio | instr ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| php | 0.82+0.89 / 0.85+1.16 | 14.01e9 | 19.4417% | 0.47+1.43 | 10.18e9 | 14.41% | 1.38× |
+| python | 1.63+0.45 / 1.62+0.54 | 17.54e9 | 35.6329% | 0.34+0.35 | 4.20e9 | 29.44% | 4.18× |
+| linux | 14.19+6.15 / 14.21+6.71 | 164.95e9 | 25.7783% | 4.40+6.66 | 63.31e9 | 18.49% | 2.61× |
+
+- Instructions reproduce #453's post-change cut (13.04 / 17.40 /
+  166.60e9) and the balanced ratios match its table exactly.
+  Squashfs ratios reproduce the 2026-12-14 scorecard's squashfs
+  zstd-1 column (14.41 / 29.44 / 18.49 — #453's table printed
+  14.25 / 29.35 / 18.96 for its squashfs rows).
+- Balanced is 1.06×/3.13×/1.89× squashfs in CPU seconds and
+  1.38×/4.18×/2.61× in instructions, and 5.03/6.19/7.29 pp larger in
+  ratio. Wall at load 70–90: balanced CLI 6.53 / 25.66 / 78.49 s,
+  harness 4.55 / 16.58 / 49.25 s; squashfs 7.05 / 1.68 / 40.04 s —
+  load-depressed, the 2026-12-14 quiet-host table remains the wall
+  reference. No balanced change is in this PR.
+
+### Conclusion
+
+- `max-ratio` create is still xz-encoder-bound: solid groups are
+  79% (php), 91% (python) and ~85% (linux) of instructions, plus
+  metadata-xform 15.6% on php (payload xz 27.6e9). After removing the
+  85 FSST+Brotli attempts (20.2e9 catalog-wide), the remaining
+  non-encoder shares are survey/pipeline syscall and hashing work with
+  no ratio-neutral lever.
+- No knob moves the frontier without losing the source-tree ratio wins
+  (#443/#454 re-confirmed; metadata-xform sweep above).
+- The next create-speed step is upstream omnizip/omnizip-rs#890:
+  optimal-parser / BT4 walk speed, or model-preserving block
+  parallelism to use the idle cores on the 3–4-group corpora.
+- Tests: new `specialized_codec_gate_skips_fsst_when_zstd_wins`,
+  `limnifs-write` lib 187 passed; `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` clean.

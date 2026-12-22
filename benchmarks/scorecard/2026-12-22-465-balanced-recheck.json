@@ -1,0 +1,55 @@
+{
+  "date": "epoch:1797947694",
+  "platform": "macos aarch64",
+  "iterations": 1,
+  "results": [
+    {
+      "dataset": "php",
+      "category": "source",
+      "format": "limnifs:balanced",
+      "operation": "create",
+      "iterations": 1,
+      "median_seconds": 4.549889125,
+      "stdev_seconds": 0.0,
+      "output_size_mb": 27.226948738098145,
+      "input_size_mb": 140.04429626464844,
+      "throughput_mbps": 30.77971625619524,
+      "ratio_percent": 19.44166914634358,
+      "cpu_user_secs": 0.818484,
+      "cpu_system_secs": 0.8887470000000001,
+      "peak_rss_bytes": 293912576
+    },
+    {
+      "dataset": "python",
+      "category": "source",
+      "format": "limnifs:balanced",
+      "operation": "create",
+      "iterations": 1,
+      "median_seconds": 16.580077084,
+      "stdev_seconds": 0.0,
+      "output_size_mb": 33.92421245574951,
+      "input_size_mb": 95.2046251296997,
+      "throughput_mbps": 5.742109921887725,
+      "ratio_percent": 35.63294578339412,
+      "cpu_user_secs": 1.6250649999999998,
+      "cpu_system_secs": 0.454701,
+      "peak_rss_bytes": 925499392
+    },
+    {
+      "dataset": "linux",
+      "category": "source",
+      "format": "limnifs:balanced",
+      "operation": "create",
+      "iterations": 1,
+      "median_seconds": 49.251082458,
+      "stdev_seconds": 0.0,
+      "output_size_mb": 342.5009021759033,
+      "input_size_mb": 1328.639799118042,
+      "throughput_mbps": 26.976864929843327,
+      "ratio_percent": 25.7783112024235,
+      "cpu_user_secs": 14.190958000000002,
+      "cpu_system_secs": 6.153894,
+      "peak_rss_bytes": 3297804288
+    }
+  ]
+}
