@@ -107,7 +107,14 @@ pub fn max_ratio() -> WriteConfig {
             // / 5.77 s — the level-5 pass is hidden behind the ~5 s
             // group batch and removes ~0.34 pp from php.
             // Brotli q11 is superlinear here (31–58 s on php).
-            metadata_codec: "xz".into(),
+            // #450: the metadata blob takes the columnar transform
+            // (`metadata-xform`, 0x29) — inode fixed-prefix columns
+            // (delta inode numbers, zigzag-delta timestamps with
+            // `ctime == mtime` elided, deduped slice drop-ids) and
+            // directory-node columns, then the same xz stream the
+            // "xz" metadata codec ran. The v0.1 blob layout and
+            // `metadata_hash` are unchanged (decode is byte-exact).
+            metadata_codec: "metadata-xform".into(),
             metadata_quality: 5,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,

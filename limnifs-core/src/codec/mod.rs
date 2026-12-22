@@ -45,6 +45,7 @@ mod shuffle_zstd;
 mod snappy;
 mod store;
 pub mod transform_csv;
+pub mod transform_metadata;
 pub mod transform_num;
 pub mod transform_pcm;
 mod xz;
@@ -142,6 +143,11 @@ pub const CODEC_NUM_XFORM: u8 = 0x27;
 /// `PXF1` container) for WAV/AIFF drops — a 2nd-order per-channel
 /// sample delta feeding the profile's xz stream (#442).
 pub const CODEC_PCM_XFORM: u8 = 0x28;
+/// Codec id `0x29`: metadata-blob columnar transform (`metadata-xform`,
+/// `MXF1` container) — inode fixed-prefix / timestamp / content-handle /
+/// directory-node columns feeding the profile's xz stream; decodes to
+/// the byte-exact v0.1 metadata blob (#450).
+pub const CODEC_METADATA_XFORM: u8 = 0x29;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -516,6 +522,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(transform_num::NxXformCodec));
         // PCM-audio sample-delta transform (`0x28`, #442).
         registry.register(Box::new(transform_pcm::PcmXformCodec));
+        // Metadata-blob columnar transform (`0x29`, #450).
+        registry.register(Box::new(transform_metadata::MetadataXformCodec));
         registry
     }
 }

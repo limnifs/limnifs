@@ -2512,3 +2512,105 @@ Quieter windows measured during the same session (interleaved, min):
 - Extract round-trip: csv-synthetic (CXF2) byte-exact against the
   dataset, php tree-exact (22,635 files / 484 dirs) with the rebuilt
   metadata sidecar, taxi-v4 byte-exact through the streamed pipeline.
+
+## Re-measurement — 2026-12-22 (tiny-files metadata transform — #450)
+
+The last ratio gap closes with `metadata-xform` (codec `0x29`, `MXF1`
+container): a self-describing **lossless columnar transform** for the
+layer-2 metadata blob, wired as `max-ratio`'s `metadata_codec`. The
+decoder reconstructs the byte-exact v0.1 blob (`metadata_hash`
+unchanged, blob layout untouched); metadata reference v2 already
+carries an arbitrary codec id + `uncompressed_len`, so the manifest
+layout does not change. Spec: limnifs/spec#40
+(`bit-level/54-metadata-xform-container.md`).
+
+### Probe — tiny-files metadata (v0.3.87 image)
+
+Blob 3,339,098 B: 50,002 inodes (50,000 × 45 B = 41-byte fixed prefix +
+4-byte shared-inline index; 2 × 73 B dirs), 2 dir nodes (the
+50,000-entry `files/` node is 1,088,895 B). All 50,002 inodes have
+`mtime == ctime`, uid 502, gid 20, nlink 1, modes 0644/0755; every
+file's 18 B content is one shared-inline entry. 50,000 distinct
+`mtime_ns` over 7.15 s (≈32.7 bits each); flat xz (max-ratio tunables)
+= 365,196 B = 7.3 B/file.
+
+| mtime column encoding (50,002 values, python lzma6) | bytes |
+|---|---:|
+| raw LE u64 column | 157,200 |
+| byte-plane (8 lanes) | 125,564 |
+| zigzag delta varint | 125,152 |
+| **zigzag delta, fixed 8-byte lanes** | **115,960** |
+
+Directory names (50,001 entries, 438,895 B): plain concat 16,196 B;
+**front-coded suffix stream 408 B** (sorted decimal names expose a
+trie). Front-coding loses 2–29 KB on php/python/linux (cross-node name
+reuse wins there), so the container compares the XZ-compressed size of
+the plain and front-coded name sections per blob (deterministic
+choice). Further columns: inode numbers zigzag-delta varints (144 B vs
+14,188 B raw column), `ctime == mtime` elided via one bitmap, shared
+inline index column (136 B), dir-entry inode deltas (140 B).
+
+Full columnar payload (front-coded): 1,350,143 B raw → lzma6 118,184 B
+/ lc4+pb0 preset-6 122,764 B; shipped container 123,513 B wire (13-byte
+`MXF1` header + max-ratio xz stream), img.lim 123,607 B incl. 94 B
+manifest.
+
+### Rows that moved
+
+`limni limn --profile max-ratio`; total = img.lim + slab sidecars +
+metadata sidecar; ratio = total / dir_size × 100. Ratios are
+deterministic. Create cost is instructions retired (wall/user are noisy
+on the shared host, load 150–470 during this run).
+
+| dataset | dir bytes | v0.3.87 | after | delta | create instructions |
+|---|---:|---:|---:|---:|---|
+| tiny-files | 900,000 | 365,290 B = 40.5878% | **123,607 B = 13.7341%** | −26.85 pp (beats squashfs-zstd15 34.59%) | 20.93e9 → 17.45e9 |
+| php | 146,847,088 | 12,675,548 B = 8.6318% | **12,551,765 B = 8.5475%** | −0.084 pp | 187.55e9 → 186.24e9 |
+| python | 99,829,285 | 20,607,594 B = 20.6428% | **20,577,759 B = 20.6129%** | −0.030 pp | 202.73e9 → 203.72e9 |
+| linux | 1,393,179,806 | 140,218,030 B = 10.0646% | **139,683,719 B = 10.0263%** | −0.038 pp | 2324.12e9 → 2316.06e9 |
+| resnet50 | 102,157,946 | 94,303,146 B = 92.3111% | 94,298,035 B = 92.3061% | −0.005 pp | 123.26e9 → 123.82e9 |
+| gpt2 | 548,105,171 | 456,887,340 B = 83.3576% | 456,858,457 B = 83.3523% | −0.005 pp | 616.34e9 → 617.57e9 |
+| whisper-tiny | 151,061,672 | 68,232,384 B = 45.1686% | 68,223,605 B = 45.1627% | −0.006 pp | 443.19e9 → 447.05e9 |
+| taxi-csv | 376,777,385 | 44,169,841 B = 11.7231% | 44,169,714 B = 11.7230% | −127 B | 79.76e9 → 80.43e9 |
+| fits-synthetic | 50,002,880 | 12,672,161 B = 25.3429% | 12,672,162 B = 25.3429% | +1 B | 22.27e9 → 22.29e9 |
+| csv-synthetic | 21,269,389 | 4,533 B = 0.0213% | 4,534 B = 0.0213% | +1 B | 9.65e9 → 9.77e9 |
+| wav-synthetic | 25,000,044 | 5,520 B = 0.0221% | 5,521 B = 0.0221% | +1 B | 6.19e9 → 6.31e9 |
+| repetitive | 107,145,000 | 3,452 B = 0.0032% | 2,477 B = 0.0023% | −975 B | 3.57e9 → 3.61e9 |
+| zeros | 104,857,600 | 1,360 B = 0.0013% | 645 B = 0.0006% | −715 B | 2.06e9 → 2.03e9 |
+| random | 104,857,600 | 104,986,444 B = 100.1229% | 104,981,005 B = 100.1177% | −5,439 B | 5.23e9 → 5.28e9 |
+
+The +1 B on fits/csv/wav-synthetic is the 13-byte `MXF1` header on a
+2-inode metadata blob whose columnar XZ stream is only 12 B smaller
+than plain xz; ratio unchanged at 4 decimals.
+
+Metadata wire sizes: tiny-files 365,196 → 123,513 B; php sidecar
+2,485,864 → 2,362,081 B; python inline 648,284 → 618,317 B; linux
+sidecar 11,824,216 → 11,289,905 B. On php/python/linux the blob is
+dominated by inline file bytes (18.3 / 2.7 / 64.8 MB), so the columnar
+win on the inode-prefix / slice-map / directory-name columns is
+diluted (php 20.4 MB blob → −123,783 B; linux 73.9 MB blob → −534,311
+B; 39,696 slice-map inodes with 46,234 slices and 121 distinct drop
+ids, 5,318 dir hashes 170 KB incompressible); on tiny-files it is the
+whole game.
+
+### Regression checks
+
+- `limni verify --deep` clean on every measured image (tiny-files
+  inline, php 56 drops, python 66, linux 121, resnet50 4, gpt2 17,
+  whisper-tiny 5, taxi-csv 23, fits/csv/wav 1, zeros 1, random 1425,
+  repetitive 1); `limni extract` of the tiny-files image → `diff -rq`
+  against the source tree: 0 differences (50,000 files byte-exact);
+  `uncompressed_len` identical to the v0.3.87 blobs and decode is
+  byte-exact, so `metadata_hash` is unchanged.
+- Other profiles are untouched by construction (only `max_ratio()`'s
+  `metadata_codec` string changed): balanced, competitive, max-speed
+  and max-ratio-fast outputs on a smoke tree are sha256-identical
+  (img.lim + slab) to the pre-change binary's.
+- The codec has a raw-XZ fallback mode inside the same container for
+  any blob the columnar transform cannot reproduce exactly, so
+  arbitrary inputs still round-trip.
+- Tests: `limnifs-core` 529 passed, 1 ignored; `limnifs-write` 182
+  passed (10 new `transform_metadata` unit tests + writer routing test
+  `metadata_xform_packs_max_ratio_metadata_and_other_profiles_unchanged`);
+  `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` clean.
