@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.90] — 2026-12-23
+
+Compatibility policy + enforcement, automatic deepen path, real-workload benchmarks, and a create-speed trim (#465–#468).
+
+### Added
+
+- **Automatic deepen path** (#470, #467) — `limnifs_write::deepen::deepen_image` + `limni deepen <image> --profile <name>`: recompresses drops under the target profile's per-class policy with the same DropIds (strictly-smaller replacement only; deterministic, idempotent), rebuilds the manifest with a `HistoryOp::Deepen` entry, preserves trailer sections; fails closed on erasure-coded / sealed slabs. Staged compression: write fast, deepen later.
+- **Real-workload benchmarks** (#471, #466) — `limnifs-bench realworkloads` + `benchmarks/real_workloads.py` + `docs/real-workloads.md`: OCI image layers (`python:3.12.x-slim-bookworm` ×3: 56.5% dedupe, vault 71.7 MiB vs 116.9 MiB tar+zstd), package mirror (30 crates × 3 snapshots), ML models (Whisper-tiny 4 serializations). Fixed whole-file categorizer drops ignoring `base_drop_index` in layer/vault writes (`referenced_whole_file_drop`; OCI vault 129.9 → 71.7 MiB).
+- **Format stability policy** (#469, #468; spec limnifs/spec#42) — spec §17.5–§17.11 + `docs/format-stability.md`: release-version rules, reader/writer contract, feature flags vs versions, deprecation window, cross-version gate scope, #457 as the worked example. The reader now fails closed on unknown **required** feature flags (`KNOWN_FEATURE_FLAGS` / `FeatureFlags::validate_required`).
+
+### Changed
+
+- **Skip wasted FSST+Brotli whole-file attempts** (#472, #465) — FSST+Brotli is only tried when Brotli is still the general-pass winner: catalog scan 85 files, FSST won 0/455; python −5.93e9 and linux −20.27e9 create instructions, outputs sha256-identical, ratios unchanged.
+
 Compatibility: no default writer output changes; unknown REQUIRED feature
 flags now fail closed (`UnsupportedFeature`) per spec §18.1.
 
