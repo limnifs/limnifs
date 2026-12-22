@@ -108,7 +108,10 @@ fn vault_snapshot_dedupes_whole_file_drops() {
     std::fs::create_dir_all(&tree).expect("tree");
     std::fs::write(tree.join("tool"), elf_blob(150_000, 0x9abc)).expect("elf");
     let cfg = profile::balanced();
-    assert!(!cfg.categorizers.is_empty());
+    assert!(
+        !cfg.categorizers.is_empty(),
+        "balanced profile must ship categorizers"
+    );
 
     let vault_dir = work.join("vault");
     let mut vault = VaultStore::open(&vault_dir).expect("open vault");
