@@ -5397,6 +5397,74 @@ mod tests {
     }
 
     #[test]
+    fn metadata_xform_packs_max_ratio_metadata_and_other_profiles_unchanged() {
+        // #450: max-ratio packs the metadata blob through metadata-xform
+        // (codec 0x29); the reference's inline blob must decode back to
+        // a parseable v0.1 metadata blob (byte-exact, same BLAKE3 — the
+        // reader verifies it) and the tree must read back. Every other
+        // profile keeps its configured metadata codec, so its manifests
+        // are unchanged by construction.
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-meta-xform-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+        std::fs::write(temp.join("a.txt"), b"alpha inline content").expect("write a");
+        std::fs::write(temp.join("b.txt"), b"beta inline content").expect("write b");
+
+        let artifact = write_directory_with_config(&temp, &crate::config::profile::max_ratio())
+            .expect("max-ratio pack");
+        std::fs::remove_dir_all(&temp).ok();
+        let mut cursor = ManifestCursor::new(&artifact.bytes);
+        limnifs_core::parse_manifest_header(&mut cursor).expect("header");
+        limnifs_core::parse_feature_flags_section(&mut cursor).expect("flags");
+        let meta_ref = limnifs_core::parse_metadata_reference(&mut cursor).expect("meta ref");
+        assert_eq!(
+            meta_ref.codec,
+            limnifs_core::codec::CODEC_METADATA_XFORM,
+            "max-ratio metadata must use codec 0x29"
+        );
+        assert!(meta_ref.is_inlined());
+        let wire = meta_ref.inline_metadata.as_deref().expect("inline blob");
+        let mut blob_cursor = ManifestCursor::new(wire);
+        let blob = limnifs_core::parse_metadata_blob(&mut blob_cursor).expect("v0.1 blob parses");
+        assert_eq!(blob.inodes.len(), 3, "two files + root dir");
+
+        let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &artifact.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/a.txt").expect("open a.txt");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read a.txt");
+        assert_eq!(whole, b"alpha inline content", "byte-exact file read");
+
+        // Other profiles: balanced keeps its own metadata codec.
+        std::fs::create_dir_all(&temp).expect("recreate temp dir");
+        std::fs::write(temp.join("a.txt"), b"alpha inline content").expect("write a");
+        let artifact = write_directory_with_config(&temp, &crate::config::profile::balanced())
+            .expect("balanced pack");
+        std::fs::remove_dir_all(&temp).ok();
+        let mut cursor = ManifestCursor::new(&artifact.bytes);
+        limnifs_core::parse_manifest_header(&mut cursor).expect("header");
+        limnifs_core::parse_feature_flags_section(&mut cursor).expect("flags");
+        let meta_ref = limnifs_core::parse_metadata_reference(&mut cursor).expect("meta ref");
+        assert_ne!(
+            meta_ref.codec,
+            limnifs_core::codec::CODEC_METADATA_XFORM,
+            "balanced must keep its configured metadata codec"
+        );
+    }
+
+    #[test]
     fn write_deterministic() {
         let temp =
             std::env::temp_dir().join(format!("limnifs-write-test-{}-det", std::process::id()));

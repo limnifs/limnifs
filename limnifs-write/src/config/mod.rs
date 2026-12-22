@@ -838,6 +838,7 @@ impl WriteConfig {
         registry.insert("csv-xform", 0x25);
         registry.insert("num-xform", 0x27);
         registry.insert("pcm-xform", 0x28);
+        registry.insert("metadata-xform", 0x29);
 
         if !registry.contains_name(&self.defaults.text_codec) {
             return Err(ConfigError::UnknownCodec(self.defaults.text_codec.clone()));
