@@ -648,6 +648,7 @@ dependencies = [
  "libc",
  "limnifs-core",
  "limnifs-write",
+ "rayon",
  "serde",
  "serde_json",
 ]

@@ -1560,6 +1560,16 @@ fn should_try_specialized_codec(
     }
 }
 
+/// Whole-file drop that already exists in the base image / vault
+/// registry: emit the same `CODEC_REFERENCED` sentinel the chunk path
+/// uses for base-hit chunks, with zero slab bytes.
+fn referenced_whole_file_drop(drop_id: [u8; 32], file_len: usize) -> ChunkedFileResult {
+    ChunkedFileResult {
+        drops: vec![(drop_id, Vec::new(), Vec::new().into(), CODEC_REFERENCED, 0)],
+        slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len as u64)],
+    }
+}
+
 fn process_whole_file_drop(
     pf: &PendingFile,
     data: &[u8],
@@ -2059,6 +2069,11 @@ fn process_file(
     // across chunks would help).
     if skip_chunking && file_len > inline_threshold {
         let drop_id = hash_section(&data);
+        if let Some(base) = base_drop_index {
+            if base.base_contains(&drop_id) {
+                return Ok(referenced_whole_file_drop(drop_id, file_len));
+            }
+        }
         let class = classifier.classify(&data);
         let preferred_codec = match class {
             classifier::Class::Binary => binary_codec,
@@ -2121,6 +2136,12 @@ fn process_file(
                 if (within_cap || needs_whole_file)
                     && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
                 {
+                    let drop_id = hash_section(&data);
+                    if let Some(base) = base_drop_index {
+                        if base.base_contains(&drop_id) {
+                            return Ok(referenced_whole_file_drop(drop_id, file_len));
+                        }
+                    }
                     return process_whole_file_drop(
                         pf,
                         &data,
@@ -2161,6 +2182,12 @@ fn process_file(
             if (within_cap || needs_whole_file)
                 && (needs_whole_file || file_len <= WHOLE_FILE_MAX_SIZE)
             {
+                let drop_id = hash_section(&data);
+                if let Some(base) = base_drop_index {
+                    if base.base_contains(&drop_id) {
+                        return Ok(referenced_whole_file_drop(drop_id, file_len));
+                    }
+                }
                 return process_whole_file_drop(
                     pf,
                     &data,
