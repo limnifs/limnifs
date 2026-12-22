@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.88] — 2026-12-22
+
+Ratio and extract frontier wave: metadata-xform closes the tiny-files gap, incompressible chunk coalescing closes the random overhead, a 32 MiB xz dictionary widens the text margins, extract-wall margins and balanced create throughput (#450–#454).
+
+Final `max-ratio` state (merged main, `limni limn --profile max-ratio`, manifest + slabs + metadata sidecar): php 8.5370%, linux 9.9708%, python 20.5932%, taxi-csv 11.7230%, gpt2 83.3523%, resnet50 92.3061%, whisper-tiny 45.1627%, wav-synthetic 0.0221%, fits-synthetic 25.3429%, csv-synthetic 0.0213%, tiny-files 13.7341%, repetitive 0.0023%, zeros 0.0006%, random 100.0026% — 12 rows beat the best competitor, zeros ties, random is within 0.003 pp (100.0026% vs squashfs 100.00%).
+
+### Added
+
+- **`metadata-xform` codec (0x29, `MXF1`)** (#458, #450) — lossless columnar transform for the layer-2 metadata blob, wired as `max-ratio`'s `metadata_codec`: inode/timestamp/content-handle/directory-node columns (zigzag-delta mtime lanes, `ctime == mtime` elision, deduplicated drop-id table, front-coded names chosen by compressed size) feed the profile's xz stream; decode reconstructs the byte-exact v0.1 blob (`metadata_hash` unchanged). tiny-files 40.5878% → **13.7341%** (beats squashfs-zstd15 34.59%); php 8.6318% → 8.5475%, python 20.6428% → 20.6129%, linux 10.0646% → 10.0263% on its own. Spec: limnifs/spec#40 (`bit-level/54-metadata-xform-container.md`).
+- **`ChunkingConfig::incompressible_chunk_target`** (#455, #451) — `max-ratio` coalesces runs of adjacent `Incompressible` chunks into ~4 MiB STORE drops (FastCDC boundaries and compressible chunks untouched): random 100.1229% → **100.0026%** (1,425 → 25 drops; overhead 128,844 → 2,689 B); php and python shrink slightly; other datasets byte-identical.
+- **`XzTunables.dict_size_mb` → 32 MiB for text solid groups** (#459, #454) — max-ratio text-class solid groups use a 32 MiB xz dictionary (group-sized); weight-class groups keep 16 MiB (content-dependent). On its own (v0.3.87 base): linux 10.0646% → 10.0095%, python 20.6428% → 20.6246%, php 8.6318% → 8.6203%. Adds `xz_decode_with_declared_dict` fallback for omnizip-lzma's ignored block-header dictionary property (omnizip/omnizip-rs#884).
+
+### Changed
+
+- **Extract**: packed dictionary index decode (`COL_DICT_PACKED` const-generic 1..=16-bit unpack) and a streamed out-of-order large-slice pipeline (#456, #452) — taxi-csv single-thread instructions 2.893 B → 2.696 B (−6.8%); all 12 datasets remain at or below unsquashfs instructions.
+- **Balanced create**: the dictionary pass and trailing Brotli tournament pass are off (pure cost on every measured corpus), with a faster csv-xform encode (pre-sized columns, allocation-free canonical-i64 parse, FxHash-style map hasher) (#460, #453) — php −29.0%, python −24.8%, taxi-csv −13.8%, linux −3.6% instructions; ratios +0.0004/+0.0009 pp.
+
 ## [0.3.87] — 2026-12-22
 
 Ratio-frontier wave: python max-ratio win recovered, taxi-csv CSV-class segmentation, weight/WAV margins closed, faster max-ratio create (#440–#443).
