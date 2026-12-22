@@ -25,6 +25,7 @@ metadata_externalize_threshold = 1024000  # 1 MiB − 24 KiB
 shared_inline = true           # dedupe identical inline payloads
 max_drop_size = 4194304        # whole-file drop cap (0 = unlimited)
 seekable_drops = true          # emit LMSK seekable containers
+seekable_v2 = false            # LMSK v2 per-frame commitments (opt-in; default LMSK v1)
 inline_threshold = 4096        # payloads this small inline into metadata
 
 [tournament]
@@ -38,6 +39,7 @@ name = "fastcdc"
 avg_chunk_size = 262144
 min_chunk_size = 65536
 max_chunk_size = 1048576
+incompressible_chunk_target = 0  # coalesce adjacent Incompressible chunks (max-ratio: 4 MiB)
 
 [dictionaries]
 enabled = true
@@ -79,6 +81,20 @@ memory_budget_mb = 256
 aead = "chacha20-poly1305"
 key_wrap = "x25519-hkdf"
 ```
+
+## Seekable containers
+
+Large general-codec drops (> 1 MiB plaintext; chunk drops > 256 KiB)
+are stored as seekable containers of independent ~256 KiB frames — an
+8 KiB read decodes one frame instead of the whole drop.
+
+- `defaults.seekable_drops` (default `true`) — emit the container.
+- `defaults.seekable_v2` (default `false`) — emit **LMSK v2**
+  (40 B/frame footer with per-frame BLAKE3 commitments, frame-auditable
+  for vault PoR-lite checks). The default is **LMSK v1** (8 B/frame, no
+  commitments) — readable by every reader, including ≤ 0.3.66 (#457).
+  Vault snapshots (`commit_vault_snapshot*`) set `seekable_v2 = true`
+  themselves.
 
 ## Reproducible imaging
 
