@@ -2722,3 +2722,170 @@ other profiles' default.
 Shipped tests: `limnifs-core` lib 522 passed (1 ignored; +3 new
 `codec::xz` tests), `limnifs-write` lib 182 passed (+1 new profile
 test); `cargo fmt --all -- --check` and clippy clean.
+## Re-measurement — 2026-12-22 (balanced create throughput — #453)
+
+Re-measures the fast tier (`balanced`) against the squashfs zstd-1 tier
+on `main` @ `c0c9ff4` (v0.3.87) and attacks the gap. The 2026-12-14
+speed-gaps table predates #352/#380 (tournament/solid windows), #384
+(64 KiB balanced chunks), #385 (metadata Fastest tier), #425/#441 (CXF2
+csv-xform segmentation in `balanced` — taxi ratio 33.77% → 16.43%) and
+#442/#443, so the baseline was re-measured first.
+
+### Method
+
+| | |
+|---|---|
+| Command | `PATH=/usr/bin:/bin limnifs-bench run --datasets php,python,gpt2,taxi-csv --iterations 1 --profile balanced`, then `--datasets linux` (competitor tools off `PATH` so only the LimniFS rows run) |
+| Squashfs row | `mksquashfs <src> <img> -noappend -comp zstd -Xcompression-level 1 -no-progress` — the harness's own `squashfs` command — timed with `/usr/bin/time -l` |
+| Ratio accounting | manifest + `slab-*.bin` + `metadata-*.bin` sidecar / `dir_size` (exact) |
+| Host load | balanced run load 58–66 (10 cores, shared dev host); squashfs run 66–125; the profiling/ablation window 400–500. **Wall MB/s is load-depressed and not comparable to the 2026-12-14 table; user+sys CPU seconds and instructions retired are the comparisons** |
+| Raw runs | [`benchmarks/scorecard/2026-12-22-balanced-4datasets.json`](../benchmarks/scorecard/2026-12-22-balanced-4datasets.json), [`benchmarks/scorecard/2026-12-22-balanced-linux.json`](../benchmarks/scorecard/2026-12-22-balanced-linux.json) |
+
+### Re-measured balanced vs squashfs zstd-1 create (post-change)
+
+| dataset | in (MiB) | balanced MB/s | balanced CPU s | balanced ratio | squashfs zstd-1 MB/s | squashfs CPU s | squashfs ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| php | 140.0 | 93.5 | 1.59 | 19.4417% | 25.6 | 1.78 | 14.25% |
+| python | 95.2 | 47.0 | 1.84 | 35.6329% | 91.5 | 0.64 | 29.35% |
+| linux | 1328.6 | 105.3 | 17.89 | 25.7783% | 59.9 | 9.53 | 18.96% |
+| gpt2 | 522.7 | 740.4 | 2.13 | 91.0426% | 746.7 | 0.78 | 84.28% |
+| taxi-csv | 359.3 | 47.0 | 7.61 | 16.4331% | 432.9 | 0.99 | 20.50% |
+
+Both rows are under the same loaded host, one after the other (load rose
+from ~60 to ~125 during the squashfs loop), so wall MB/s is noisy in
+both directions — php's balanced create (93.5 MB/s at load 60) is
+already above its 12-14 idle reading (54 MB/s) while squashfs's 5.47 s
+is 6.5× its 12-14 reading (0.84 s). The CPU and instruction columns
+below carry the comparison. Against the 2026-12-14 harness CPU seconds
+(user+sys): php 3.65 → 1.59, python 2.24 → 1.84, linux 27.73 → 17.89,
+gpt2 2.26 → 2.13; taxi 2.35 → 7.61 is the #441 csv-xform buy (ratio
+33.77% → 16.43%).
+
+### Profiling: where balanced create time went (`c0c9ff4`)
+
+Phase trace (`LIMNIFS_TRACE_ASSEMBLE`) plus temporary counters for the
+tournament (bytes/calls per codec, bypass, short-circuits) and the
+dictionary pass, backed by back-to-back ablations on the same host
+window:
+
+- **Dictionary pass — pure cost, no output.** `balanced` collects up to
+  1000 ZSTD chunk samples (14.1 MB php, 17.5 MB python, 9.5 MB linux),
+  trains a 64 KiB `FrequencyTrainer` dictionary and validates it on an
+  every-5th-sample holdout. The held-out gate rejected the dictionary
+  on every measured corpus — projected holdout savings vs the section's
+  own 64 KiB (`65,552 B`): php `57,880` (88%), python `50,290` (77%),
+  linux `32,385` (49%) — and no dataset in the suite emits a dictionary
+  section. Cost: php 18.34 → 13.63 e9 instructions (−25.7%), python
+  23.17 → 17.71 (−23.6%), linux 172.83 → 168.11 (−2.7%). The mechanism
+  itself works when a dictionary pays: a 14 MB / 3000-file synthetic
+  shared-vocabulary corpus projects 67,205 > 65,552 and emits the
+  dictionary (saving 66,537 B) — the fast tier just pays the trainer
+  for a rejection on real corpora.
+- **Brotli tournament pass.** The tournament is `store → lz4 → zstd →
+  brotli` with a 40% short-circuit; the trailing Brotli q4 pass runs
+  only where LZ4 and ZSTD both missed 40%: php 23 chunks / 0.4 MB,
+  python 143 / 5.3 MB, linux 736 / 8.9 MB. Removing it changes total
+  image bytes by +628 B (php), +941 B (python) and 0 B on every other
+  dataset, for −3.0% / −1.9% / −2.0% of create instructions
+  (php/python/linux ablation).
+- **csv-xform encode (taxi-csv).** `balanced` sends the 376 MB taxi CSV
+  through 90 × 4 MiB CXF2 segments. A 4 MiB segment spent ~73 ms: 21%
+  column split (`Vec<Vec<&str>>` realloc + copy), 31% cell-dictionary
+  HashMap (SipHash) over every cell, 24% trial zstd compressions for
+  integer columns, 9% payload zstd, 7% canonical-i64 check
+  (`parse::<i64>()` + `to_string()` per cell). Full taxi balanced
+  create = 98.2e9 instructions / 9.95 s user CPU.
+- **Metadata ZSTD band — measured, not taken.** `metadata_quality: 3`
+  maps to ZSTD `Fast` (the optimal-parser band); blobs ≥ 16 MiB already
+  step down to `Fastest` (#385). For python's 3.2 MB blob q3 costs
+  2.73e9 instructions (11.8% of create) and buys 154 KB (+0.155 pp),
+  but on tiny-files (50k inline files) q3 costs 4.0e9 (19.5%) and buys
+  105 KB = **+11.7 pp** of its 46.1% ratio — outside the ≤ 0.5 pp
+  budget. Left as is.
+- **gpt2 / weight corpora.** The binary class bypasses the tournament
+  (`skip_for_binary`) and goes straight to LZ4 (540.5 MB / 10,433
+  chunks): 16.3e9 instructions total (~30 instr/byte) — chunk + BLAKE3
+  + LZ4 + slab assembly. No profile-side lever applies; the remaining
+  2× vs mksquashfs zstd-1 is the hash+chunk floor.
+
+### Change
+
+- `limnifs-write/src/config/profile.rs` `balanced()`:
+  - tournament `store, lz4, zstd` (the trailing Brotli pass is off; the
+    whole-file Brotli baseline for categorizer drops keeps
+    `codec_tunables.brotli`);
+  - `dictionaries.enabled = false` (the ratio-tier profiles keep
+    trained dictionaries; custom profiles inherit `balanced`).
+- `limnifs-core/src/codec/transform_csv.rs` — applies to every profile,
+  **output byte-identical** (same chosen column kinds, entry order and
+  payload; 4 MiB taxi segment: 698,418 B and FNV `fc20e50e4648f904` on
+  both sides):
+  - pre-size the per-column `Vec<&str>` from the row count (one newline
+    scan instead of doubling reallocs);
+  - allocation-free `parse_canonical_i64` — parity-tested against
+    `parse::<i64>()` + `to_string() == cell` over the edge cases;
+  - FxHash-style `EncodeHasher` for the encode-side lookup maps
+    (dictionary entry order lives in a `Vec`; iteration order is never
+    observed).
+  - 4 MiB taxi segment: 687.76 → 537.11 e6 instructions (−21.9%).
+
+### Before / after (balanced create)
+
+Instructions retired via `/usr/bin/time -l`; php/python/gpt2 are an
+interleaved old-config / new-config A/B in the same in-process harness
+call (`write_directory_with_config`, load 436); linux/taxi-csv are
+`limni limn --profile balanced` CLI runs (same scope both sides).
+
+| dataset | before instr | after instr | Δ | before user | after user | before total B | after total B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| php | 18.349e9 | 13.035e9 | −29.0% | 1.46 s | 0.90 s | 28,549,118 | 28,549,746 (+628 B) |
+| python | 23.143e9 | 17.401e9 | −24.8% | 2.49 s | 1.55 s | 35,571,130 | 35,572,071 (+941 B) |
+| gpt2 | 16.056e9 | 15.464e9 | −3.7%* | 1.71 s | 1.76 s | 499,009,115 | 499,009,115 |
+| linux | 172.83e9 | 166.60e9 | −3.6% | 14.12 s | 13.00 s | 359,138,447 | 359,138,447 |
+| taxi-csv | 98.19e9 | 84.60e9 | −13.8% | 9.95 s | 7.23 s | 61,916,327 | 61,916,327 |
+
+\* gpt2's profile is unchanged — the −3.7% is run noise (±2–4% on the
+loaded host; the same spread shows on repeated baseline runs). The
+same-session ablations split the php/python wins into dictionary
+(−25.7% / −23.6%) and brotli (−3.0% / −1.9%); linux −2.7% / −2.0%.
+
+### Ratio protection (14 scorecard datasets, `limni limn --profile balanced`)
+
+| dataset | before | after | Δ |
+|---|---:|---:|---:|
+| php | 19.4414% | 19.4418% | +0.0004 pp (+628 B) |
+| python | 35.6320% | 35.6329% | +0.0009 pp (+941 B) |
+| linux | 25.7783% | 25.7783% | 0 |
+| gpt2 | 91.0426% | 91.0426% | 0 |
+| taxi-csv | 16.4331% | 16.4331% | 0 |
+| csv-synthetic | 0.0743% | 0.0743% | 0 |
+| fits-synthetic | 25.3428% | 25.3428% | 0 |
+| wav-synthetic | 1.7193% | 1.7193% | 0 |
+| tiny-files | 46.0989% | 46.0989% | 0 |
+| zeros | 0.0024% | 0.0024% | 0 |
+| random | 100.1730% | 100.1730% | 0 |
+| repetitive | 0.0519% | 0.0519% | 0 |
+| whisper-tiny | 95.6307% | 95.6307% | 0 |
+| resnet50 | 100.1743% | 100.1743% | 0 |
+
+Only the drops Brotli used to win move to ZSTD (php/python ≤ 1 KB
+total); every other image is byte-identical, so the balanced extract
+path is unchanged (and decodes faster where ZSTD replaces Brotli).
+
+### Gates and tests
+
+- `limnifs-bench createperf`: pack 328 MB/s (gate ≥ 50), many-small
+  8.1 MB/s CPU (gate ≥ 2).
+- `limnifs-bench extractperf`: all 8 canaries ok on both wall and CPU
+  floors (csv-xform 332/468, lz4-chunks 316/874, small-files 113/45 …).
+- `limnifs-bench readperf`: extract 3250 MB/s (≥ 100), windowed 5508
+  MB/s (≥ 200).
+- `limni verify --deep` clean: php 3369 drops, python 3241, linux
+  49104, taxi-csv 90.
+- `limnifs-core` lib 520 passed / 1 ignored; `limnifs-write` lib 182
+  passed; `limnifs-write --tests` all passed (incl. `dict_round_trip`,
+  `layer_dictionaries`, `csv_xform`); new tests
+  `canonical_i64_parse_matches_parse_to_string`,
+  `balanced_is_the_fast_tier_profile`.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace
+  --all-targets -- -D warnings` clean.

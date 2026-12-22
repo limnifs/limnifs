@@ -28,9 +28,97 @@
 //! tournament falls through to general codecs without overhead.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::codec::{Codec, CODEC_CSV_XFORM, CODEC_ZSTD};
 use crate::error::CoreError;
+
+/// FxHash-style hasher for the encode-side lookup maps. Their
+/// iteration order is never observed (dictionary entry order lives in
+/// a separate `Vec`), so the hasher cannot change output bytes; it
+/// only removes SipHash's per-cell cost, which dominated CSV encoding
+/// on wide files (4 MiB taxi segment: ~22 ms of ~73 ms).
+#[derive(Default, Clone, Copy)]
+struct EncodeHasher(u64);
+
+const ENCODE_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl EncodeHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(ENCODE_HASH_K);
+    }
+}
+
+impl Hasher for EncodeHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().expect("chunk is 8 bytes"));
+            self.mix(word);
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.mix(u64::from(value));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.mix(u64::try_from(value).unwrap_or(u64::MAX));
+    }
+}
+
+type EncodeBuildHasher = BuildHasherDefault<EncodeHasher>;
+
+/// Canonical-integer check without the heap round trip: accepts
+/// exactly the cells that satisfy `cell.parse::<i64>()` and
+/// `value.to_string() == cell` — optional leading `-`, no `+`, no
+/// leading zeros (a lone `0` is canonical, `-0` is not), and within
+/// the `i64` range.
+fn parse_canonical_i64(cell: &str) -> Option<i64> {
+    let bytes = cell.as_bytes();
+    let first = *bytes.first()?;
+    let (negative, digits) = if first == b'-' {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    let lead = *digits.first()?;
+    if lead == b'0' && (digits.len() > 1 || negative) {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
+    }
+    if negative {
+        if acc > i64::MIN.unsigned_abs() {
+            return None;
+        }
+        // `acc <= 2^63`: `acc as i64` then wrapping_neg yields
+        // i64::MIN for 2^63 and the exact negative otherwise.
+        Some((acc as i64).wrapping_neg())
+    } else {
+        i64::try_from(acc).ok()
+    }
+}
 
 const MAGIC_V1: &[u8; 4] = b"CXF1";
 const MAGIC_V2: &[u8; 4] = b"CXF2";
@@ -1919,7 +2007,19 @@ fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreErr
         });
     }
 
-    let mut columns: Vec<Vec<&str>> = (0..col_count).map(|_| Vec::new()).collect();
+    // Pre-size each column vector to the row count so the cell-split
+    // pass writes straight into capacity (a 4 MiB segment's columns
+    // otherwise reallocate and copy ~16 MB of slice headers). Every
+    // eol ends in '\n' and mixed endings were rejected above, so the
+    // newline count is the row count.
+    let row_estimate = if body.is_empty() {
+        0
+    } else {
+        body.bytes().filter(|&b| b == b'\n').count() + 1
+    };
+    let mut columns: Vec<Vec<&str>> = (0..col_count)
+        .map(|_| Vec::with_capacity(row_estimate))
+        .collect();
     let mut row_count = 0usize;
     for line in lines {
         let mut n = 0usize;
@@ -1953,9 +2053,9 @@ fn compress_inner(plaintext: &[u8], zstd_quality: u8) -> Result<Vec<u8>, CoreErr
         let mut vals = Vec::with_capacity(row_count);
         let mut all_canonical = true;
         for &cell in cells {
-            match cell.parse::<i64>() {
-                Ok(v) if v.to_string() == cell => vals.push(v),
-                _ => {
+            match parse_canonical_i64(cell) {
+                Some(v) => vals.push(v),
+                None => {
                     all_canonical = false;
                     break;
                 }
@@ -2110,7 +2210,8 @@ fn pack_bitstream(
 fn encode_datetime_body(cells: &[&str]) -> Option<Result<Vec<u8>, CoreError>> {
     let row_count = cells.len();
     let mut days: Vec<&[u8]> = Vec::new();
-    let mut day_map: HashMap<&[u8], usize> = HashMap::new();
+    let mut day_map: HashMap<&[u8], usize, EncodeBuildHasher> =
+        HashMap::with_hasher(EncodeBuildHasher::default());
     let mut day_idx = Vec::with_capacity(row_count);
     let mut secs = Vec::with_capacity(row_count);
     for &cell in cells {
@@ -2284,7 +2385,8 @@ fn encode_column_stream(
     let mut same_len = true;
     let mut max_len = first_len;
     let mut total_cell_bytes = 0usize;
-    let mut map: HashMap<&str, u32> = HashMap::new();
+    let mut map: HashMap<&str, u32, EncodeBuildHasher> =
+        HashMap::with_capacity_and_hasher(row_count.min(1024), EncodeBuildHasher::default());
     let mut entries: Vec<&str> = Vec::new();
     let mut dict_indices: Vec<u32> = Vec::with_capacity(row_count);
     let mut unique_bytes = 0usize;
@@ -2591,6 +2693,60 @@ mod tests {
         let dec =
             crate::codec::decompress(CODEC_CSV_XFORM, &enc, raw.len() as u32).expect("decompress");
         assert_eq!(dec, raw, "byte-exact round trip");
+    }
+
+    #[test]
+    fn canonical_i64_parse_matches_parse_to_string() {
+        // #453: the allocation-free canonical check must accept exactly
+        // the cells `cell.parse::<i64>()` + `value.to_string() == cell`
+        // accepts — a divergence silently changes which columns take the
+        // delta-transpose encoding (round-trips stay byte-exact, the
+        // ratio moves).
+        let cases = [
+            "0",
+            "1",
+            "10",
+            "007",
+            "00",
+            "-0",
+            "-1",
+            "-007",
+            "+1",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e3",
+            "abc",
+            "",
+            "-",
+            "--1",
+            "1-",
+            "٣",
+            "0x10",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551616",
+            "999999999999999999999999",
+        ];
+        for cell in cases {
+            let reference = cell.parse::<i64>().ok().filter(|v| v.to_string() == cell);
+            assert_eq!(parse_canonical_i64(cell), reference, "cell {cell:?}");
+        }
+        // In-range rendering round trip across the digit extremes.
+        for v in [
+            i64::MIN,
+            -999_999_999_999_999_999i64,
+            -1,
+            0,
+            1,
+            999_999_999_999_999_999,
+            i64::MAX,
+        ] {
+            let s = v.to_string();
+            assert_eq!(parse_canonical_i64(&s), Some(v), "rendering of {v}");
+        }
     }
 
     fn decode_cxf2_payload(enc: &[u8]) -> Vec<u8> {
