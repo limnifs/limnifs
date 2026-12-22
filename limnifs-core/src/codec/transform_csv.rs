@@ -1356,6 +1356,80 @@ enum DictIndexKind {
     Packed { bits: u8 },
 }
 
+/// Unpack a `BIT`-bit (1..=16) LSB-first packed dictionary index stream
+/// into per-row `(start << 32) | len` metadata (`out`) and accumulate the
+/// entry length into `row_lens`.
+///
+/// Each group of `56 / BIT` values is extracted from one unaligned
+/// 8-byte load: the load starts at the group's first byte and the
+/// group's bit span fits in `off + K * BIT <= 63` bits, so every value
+/// is a shift/mask off one register word (no per-value refill branch or
+/// rolling-buffer dependency). The tail rows each load the 8-byte window
+/// covering their value.
+///
+/// # Safety
+///
+/// `base` must be readable for `packed_len + 8` bytes where `packed_len
+/// = ceil(rows * BIT / 8)`; `metas` must hold `n` entries; `row_lens`
+/// and `out` must hold `rows` entries. Every index is validated against
+/// `n` before `metas` is indexed.
+#[allow(unsafe_code)]
+unsafe fn unpack_packed_column<const BIT: u32>(
+    base: *const u8,
+    metas: *const u64,
+    n: usize,
+    row_lens: *mut u64,
+    out: *mut u64,
+    rows: usize,
+) -> Result<(), CoreError> {
+    let mask = (1u64 << BIT) - 1;
+    // Values per 8-byte load: `K * BIT <= 56`, so with `off <= 7` the
+    // last value ends at `off + K * BIT <= 63 < 64`.
+    let k: usize = (56 / BIT as usize).max(1);
+    let bit = BIT as usize;
+    let mut i = 0usize;
+    let mut bitpos = 0usize;
+    while i + k <= rows {
+        let w = u64::from_le(std::ptr::read_unaligned(
+            base.add(bitpos >> 3).cast::<u64>(),
+        ));
+        let off = (bitpos & 7) as u32;
+        let mut j = 0usize;
+        while j < k {
+            let idx = ((w >> (off + j as u32 * BIT)) & mask) as usize;
+            if idx >= n {
+                return Err(CoreError::Corrupt {
+                    reason: "csv-xform: dictionary index out of range".into(),
+                });
+            }
+            let meta = *metas.add(idx);
+            let r = i + j;
+            *row_lens.add(r) += meta & 0xFFFF_FFFF;
+            *out.add(r) = meta;
+            j += 1;
+        }
+        i += k;
+        bitpos += k * bit;
+    }
+    while i < rows {
+        let w = u64::from_le(std::ptr::read_unaligned(
+            base.add(bitpos >> 3).cast::<u64>(),
+        ));
+        let idx = ((w >> (bitpos & 7)) & mask) as usize;
+        if idx >= n {
+            return Err(CoreError::Corrupt {
+                reason: "csv-xform: dictionary index out of range".into(),
+            });
+        }
+        let meta = *metas.add(idx);
+        *row_lens.add(i) += meta & 0xFFFF_FFFF;
+        *out.add(i) = meta;
+        i += 1;
+        bitpos += bit;
+    }
+    Ok(())
+}
+
 /// Resolve a dictionary column's per-row indices into per-row
 /// `(start << 32) | len` metadata appended to the shared `arena`,
 /// adding each cell's length to the row totals. Returns the arena
@@ -1426,8 +1500,6 @@ fn collect_dict_rows(
             }
         }
         DictIndexKind::Packed { bits } => {
-            let bits_u = u32::from(bits);
-            let mask = (1u64 << bits) - 1;
             let packed_len = row_count
                 .checked_mul(usize::from(bits))
                 .ok_or_else(|| CoreError::Corrupt {
@@ -1435,38 +1507,50 @@ fn collect_dict_rows(
                 })?
                 .div_ceil(8);
             // The parse step validated `packed_len + 8` bytes starting
-            // at `index_start`; the 4-byte reloads stay inside the
-            // first `packed_len + 4` of that window.
+            // at `index_start`; every 8-byte load below lands at a
+            // value start (byte `bitpos / 8`) no later than
+            // `(rows - 1) * bits / 8`, so it stays inside the window.
             let bytes = &payload[index_start..index_start + packed_len + 8];
             #[allow(unsafe_code)]
             unsafe {
                 let base = bytes.as_ptr();
                 let rl_ptr = row_lens.as_mut_ptr();
-                let mut byte_pos = 0usize;
-                let mut buf = 0u64;
-                let mut nbits = 0u32;
-                let mut i = 0usize;
-                while i < row_count {
-                    if nbits < bits_u {
-                        let word = u32::from_le(std::ptr::read_unaligned(
-                            base.add(byte_pos).cast::<u32>(),
-                        ));
-                        buf |= u64::from(word) << nbits;
-                        byte_pos += 4;
-                        nbits += 32;
+                match bits {
+                    1 => unpack_packed_column::<1>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    2 => unpack_packed_column::<2>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    3 => unpack_packed_column::<3>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    4 => unpack_packed_column::<4>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    5 => unpack_packed_column::<5>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    6 => unpack_packed_column::<6>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    7 => unpack_packed_column::<7>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    8 => unpack_packed_column::<8>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    9 => unpack_packed_column::<9>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?,
+                    10 => {
+                        unpack_packed_column::<10>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?;
                     }
-                    let idx = (buf & mask) as usize;
-                    buf >>= bits_u;
-                    nbits -= bits_u;
-                    if idx >= n {
+                    11 => {
+                        unpack_packed_column::<11>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?;
+                    }
+                    12 => {
+                        unpack_packed_column::<12>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?;
+                    }
+                    13 => {
+                        unpack_packed_column::<13>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?;
+                    }
+                    14 => {
+                        unpack_packed_column::<14>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?;
+                    }
+                    15 => {
+                        unpack_packed_column::<15>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?;
+                    }
+                    16 => {
+                        unpack_packed_column::<16>(base, metas_ptr, n, rl_ptr, out_ptr, row_count)?;
+                    }
+                    other => {
                         return Err(CoreError::Corrupt {
-                            reason: "csv-xform: dictionary index out of range".into(),
+                            reason: format!("csv-xform: invalid packed dictionary bits {other}"),
                         });
                     }
-                    let meta = *metas_ptr.add(idx);
-                    *rl_ptr.add(i) += meta & 0xFFFF_FFFF;
-                    *out_ptr.add(i) = meta;
-                    i += 1;
                 }
             }
         }
@@ -2711,6 +2795,52 @@ mod tests {
 
         // Bad magic.
         assert!(crate::codec::decompress(CODEC_CSV_XFORM, b"NOPE!0000", 0).is_err());
+    }
+
+    #[test]
+    fn packed_dict_unpack_round_trips_every_bit_width() {
+        // One COL_DICT_PACKED column for each index width 1..=16,
+        // with a row count chosen not to divide the group size so both
+        // the grouped extract and its tail run.
+        for bits in 1u8..=16 {
+            let n = (1usize << bits).min(64);
+            let entries: Vec<String> = (0..n).map(|i| format!("x{i}y")).collect();
+            let entry_refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+            let group = (56 / usize::from(bits)).max(1);
+            let mut rows = 1000usize;
+            if rows % group == 0 {
+                rows += 1;
+            }
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(bits);
+            let mut indices = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                indices.push(u32::try_from(state % n as u64).expect("small"));
+            }
+            let body =
+                build_dict_body(COL_DICT_PACKED, &entry_refs, &indices, bits).expect("dict body");
+            let mut payload = Vec::new();
+            payload.push(FLAG_TRAILING_NL);
+            payload.push(b',');
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.push(b'c');
+            payload.extend_from_slice(&1u16.to_le_bytes());
+            payload.extend_from_slice(&u32::try_from(rows).expect("rows").to_le_bytes());
+            payload.push(COL_DICT_PACKED);
+            payload.extend_from_slice(&body);
+            let mut expected = Vec::from(&b"c"[..]);
+            for &idx in &indices {
+                expected.push(b'\n');
+                expected.extend_from_slice(entries[idx as usize].as_bytes());
+            }
+            expected.push(b'\n');
+            let wrapped = wrap_v2_raw(&payload, expected.len() as u32);
+            let dec = crate::codec::decompress(CODEC_CSV_XFORM, &wrapped, expected.len() as u32)
+                .expect("decode");
+            assert_eq!(dec, expected, "bits {bits}");
+        }
     }
 
     #[test]

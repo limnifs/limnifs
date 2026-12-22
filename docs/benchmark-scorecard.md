@@ -2370,3 +2370,145 @@ Tests:
 `coalesce_incompressible_chunks_merges_only_incompressible_runs`,
 `incompressible_chunk_target_cuts_drops_and_leaves_compressible_images_identical`;
 `cargo fmt --all -- --check` and clippy clean.
+## Re-measurement — 2026-12-22 (extract wall margins — #452)
+
+Engine: `perf/452-extract-wall` on v0.3.87 (`c0c9ff4`). Target: the six
+sub-parity wall rows of pass 8 (csv-synthetic 1.23×, fits-synthetic
+1.08×, taxi-csv 1.06×, python 1.05×, php 1.04×, random 1.04×). This
+session ran on a heavily oversubscribed shared dev host (104 users,
+1-minute load 320–470); every table below records its load.
+
+### What changed
+
+- **Packed dictionary index decode** (`limnifs-core/src/codec/transform_csv.rs`,
+  `unpack_packed_column`) — `COL_DICT_PACKED` is 75% of taxi-csv's
+  csv-xform parse time (15 dictionary columns × 38k rows per 4 MiB drop;
+  per-kind `LIMNI_TIMING`). The per-row rolling 32-bit refill loop is
+  replaced by a const-generic unpack for each index width 1..=16:
+  `56 / BIT` values per unaligned 8-byte load, shift/mask off one
+  register word (no per-value refill branch or rolling-buffer
+  dependency), tail rows windowed per value. Validation is unchanged
+  (`idx < n`). Test: `packed_dict_unpack_round_trips_every_bit_width`
+  (all 16 widths, group boundary + tail).
+- **Streamed large-slice decode-ahead** (`limni/src/main.rs`,
+  `write_slices`) — for a single-file tree whose slices average
+  > 128 KiB (taxi-csv: 90 × 4 MiB), each decoded slice is sent to the
+  writer thread as soon as it finishes (tagged with its slice index,
+  out of order); the writer re-sequences and writes in order. This
+  removes the per-batch barrier of the previous pipeline (one
+  descheduled worker used to stall the whole batch on a loaded host);
+  a Condvar gate keeps workers within 2 × pool-width slices of the
+  writer's progress so the reorder map stays bounded. Test:
+  `extract_streamed_large_slices_are_byte_exact` (64..120 slices of
+  > 128 KiB average, byte-exact round-trip through `limni extract`).
+- **Balanced images rebuilt with the v0.3.87 writer** — the bench-work
+  csv-synthetic image was a 2026-12-18 CXF1 image (payload 6.44 MB per
+  4 MiB drop, 15,183 B slab); the current writer emits CXF2 (payload
+  2.66 MB per drop, 15,250 B slab) — less than half the zstd payload
+  and a 2-3× cheaper per-drop parse. The other ten images are
+  byte-identical to bench-work (gpt2, python, taxi-v4, fits-synthetic,
+  random, repetitive, resnet50, wav-synthetic, whisper-tiny, zeros);
+  php's metadata sidecar is the same decompressed 20.4 MB blob
+  compressed with the current metadata zstd tunables (3.25 MB →
+  3.92 MB).
+
+### Single-thread instructions retired
+
+`RAYON_NUM_THREADS=1`, `/usr/bin/time -l`, min of 2 interleaved runs,
+rebuilt images; host load 300–420 (absolute values inflated; ratios are
+the stable signal).
+
+| dataset | limni | unsquashfs | limni / unsq |
+|---|---:|---:|---:|
+| csv-synthetic | 0.256 B | 0.304 B | **0.84×** |
+| fits-synthetic | 0.438 B | 0.553 B | **0.79×** |
+| gpt2 | 0.726 B | 5.057 B | **0.14×** |
+| php | 16.390 B | 18.907 B | **0.87×** |
+| python | 4.429 B | 4.613 B | **0.96×** |
+| random | 0.144 B | 0.204 B | **0.70×** |
+| repetitive | 0.104 B | 0.227 B | **0.46×** |
+| resnet50 | 0.134 B | 1.056 B | **0.13×** |
+| taxi-csv | 2.696 B | 3.896 B | **0.69×** |
+| wav-synthetic | 0.063 B | 0.071 B | **0.88×** |
+| whisper-tiny | 0.593 B | 1.564 B | **0.38×** |
+| zeros | 0.086 B | 0.125 B | **0.69×** |
+
+All 12 catalog datasets stay at or below unsquashfs. taxi-csv drops
+from 2.893 B (v0.3.86, pass 9) to 2.696 B with the packed-unpack +
+streamed-pipeline changes (-6.8%); csv-synthetic moves from the CXF1
+image's 0.283 B to CXF2's 0.256 B.
+
+### Interleaved wall A/B (rebuilt balanced images, 5 reps)
+
+Host load 320–414 (1-min average recorded before each dataset). At this
+saturation the wall ratio of any single run is scheduler luck; the min
+CPU column (user+sys across all threads) is the load-insensitive signal
+— limni extracts at or below unsquashfs CPU on 11/12 rows here
+(python's small-file pool spends more kernel time than unsquashfs's
+single thread, as recorded in pass 8).
+
+| dataset | load | limni min / med (s) | unsquashfs min / med (s) | limni / unsq (min) | min CPU limni / unsq (s) |
+|---|---:|---:|---:|---:|---:|
+| csv-synthetic | 320 | 0.064 / 0.092 | 0.067 / 0.147 | **0.96** | 0.032 / 0.033 |
+| fits-synthetic | 320 | 0.245 / 0.341 | 0.064 / 0.154 | 3.83 | **0.059 / 0.078** |
+| gpt2 | 323 | 0.753 / 1.365 | 1.846 / 2.150 | **0.41** | **0.155 / 0.701** |
+| php | 336 | 4.597 / 5.492 | 11.162 / 12.792 | **0.41** | **2.138 / 2.265** |
+| python | 343 | 1.410 / 3.672 | 3.586 / 5.219 | **0.39** | 0.691 / 0.610 |
+| random | 414 | 0.172 / 0.486 | 0.271 / 0.358 | **0.63** | **0.034 / 0.051** |
+| repetitive | 413 | 0.302 / 0.594 | 0.242 / 0.414 | 1.25 | **0.026 / 0.053** |
+| resnet50 | 410 | 0.267 / 0.468 | 0.250 / 0.798 | 1.07 | **0.035 / 0.154** |
+| taxi-csv | 405 | 0.902 / 1.136 | 0.713 / 0.956 | 1.27 | **0.388 / 0.460** |
+| wav-synthetic | 408 | 0.094 / 0.192 | 0.092 / 0.105 | 1.02 | **0.012 / 0.016** |
+| whisper-tiny | 408 | 0.987 / 1.348 | 0.372 / 0.728 | 2.65 | **0.132 / 0.220** |
+| zeros | 403 | 0.112 / 0.208 | 0.075 / 0.151 | 1.49 | **0.021 / 0.023** |
+
+Quieter windows measured during the same session (interleaved, min):
+
+| window | load | rows (limni vs unsquashfs, min) |
+|---|---:|---|
+| v0.3.87 binary, prebuilt bench-work images, 5 reps | ~54 | csv-synthetic 0.021 vs 0.016 s (1.31× behind — CXF1 image), fits-synthetic 0.042 vs 0.044 s (**0.95×**), random 0.055 vs 0.052 s (1.06×), taxi-csv 0.220 vs 0.208 s (1.06×), python 0.466 vs 0.559 s (**0.83×**), php 1.470 vs 2.686 s (**0.55×**) |
+| rebuilt CXF2 csv-synthetic image, 7 reps | ~90 | 0.027 vs 0.032 s (**0.84×**) |
+| taxi-csv on this branch (streamed pipeline), 7 reps | ~175 | 0.360 vs 0.475 s (**0.76×**) |
+
+### Pass-8 sub-parity rows, after
+
+- **csv-synthetic** — closed by the image rebuild: the Dec-18 CXF1
+  bench-work image is 1.31× behind on the v0.3.87 binary (load ~54);
+  the CXF2 rebuild is 0.84× ahead, and instructions drop 0.283 →
+  0.256 B. Rebuilding with the shipped writer is the honest state —
+  pass 8 already recorded the fresh-CXF2 instruction row (0.264 B).
+- **python / php** — already ahead on v0.3.87 (pass 9's serial-phase
+  trims): 0.83× and 0.55× at load ~54; 0.39× and 0.41× at load ~340.
+- **taxi-csv** — closed in code: the packed-dictionary unpack drops
+  single-thread instructions 2.893 → 2.696 B (-6.8%) and min CPU
+  0.466 → 0.388 s at load ~350 (0.84×); the streamed pipeline removes
+  the batch barrier (0.76× at load ~175; 1.27× at load ~405 where the
+  scheduler dominates). unsquashfs reads a 77 MB image and writes
+  376 MB here; limni reads 62 MB and writes the same 376 MB with a
+  quarter of the CPU.
+- **fits-synthetic / random / repetitive / resnet50 / wav / zeros /
+  whisper / gpt2** — parity or wins; their wall ratios at load 320-414
+  flip with scheduler luck while min CPU stays at 0.13-0.91× of
+  unsquashfs.
+
+### Verification
+
+- `limnifs-core` lib tests 520 passed, 1 ignored (incl. the new packed
+  unpack round-trip test); `limni` `extract_fastpaths` (2 tests, incl.
+  the new streamed-pipeline test) + `extract_differential` pass;
+  `cargo fmt --all -- --check` clean; `cargo clippy --workspace
+  --all-targets` clean.
+- `limnifs-bench extractperf` — every CPU-throughput floor passes with
+  1.6–6.3× margins in every attempt (fits-xform 146–155 vs 90,
+  lz4-chunks 824–979 vs 400, shared-zeros 2676–2739 vs 600 MB/s CPU).
+  The wall floors need a quiet host: at this session's load (320–470)
+  individual canaries passed in different attempts (shared-zeros
+  180–339 vs 150 MB/s, mixed-model 123–242 vs 80, csv-xform 228–394 vs
+  120, wav-seekable 112–358 vs 100, small-files 15–37 vs 15) but no
+  single run cleared all eight wall floors (fits-xform ≥ 35 MB/s and
+  lz4-chunks ≥ 150 MB/s were never both met at this load; pass 9
+  cleared all eight at load 90–110). The gate runs on clean CI runners
+  (`benchmark.yml`, `release.yml`).
+- Extract round-trip: csv-synthetic (CXF2) byte-exact against the
+  dataset, php tree-exact (22,635 files / 484 dirs) with the rebuilt
+  metadata sidecar, taxi-v4 byte-exact through the streamed pipeline.

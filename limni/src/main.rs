@@ -3978,24 +3978,178 @@ fn write_slices<'s>(
         return out.into_inner().map_err(|e| io_err(e.into_error()));
     }
 
-    // Decode-ahead pipeline: batches travel through a bounded channel
-    // (at most two batches in flight) from the rayon decode loop to a
-    // writer thread, so decode and write overlap.
-    type Batch<'a> =
-        Result<Vec<limnifs_core::slab_source::PlaintextSlice<'a>>, limnifs_core::CoreError>;
-    // Batch = rayon pool width for large slices (one full wave, evenly
-    // loaded); many tiny slices (e.g. ~40 KiB LZ4 chunks) get a wider
-    // batch so the per-batch parallel dispatch and channel handoff
-    // overhead is amortised over a larger chunk of work.
+    // Decode-ahead pipeline: decoded slices travel through a bounded
+    // channel from the rayon decode workers to a writer thread, so
+    // decode and write overlap.
     let pool_width = rayon::current_num_threads();
     let avg_slice = file_len / u64::try_from(slices.len()).unwrap_or(u64::MAX).max(1);
+    let wtiming = std::env::var_os("LIMNI_TIMING").is_some();
+
+    // Large slices (a single file decoded across the rayon pool): stream
+    // each slice to the writer thread the moment it finishes, tagged
+    // with its slice index; the writer re-sequences and writes it. There
+    // is no batch-wide barrier, so one descheduled worker only delays
+    // its own slice while the others keep decoding ahead. Workers stay
+    // within `window` slices of the writer's progress, so a slow slice
+    // near the front cannot grow the writer's reorder map without
+    // bound (taxi-csv: 4 MiB slices whose decode is much heavier than
+    // the write).
+    if slice_rayon && avg_slice > 128 * 1024 {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        type Streamed<'a> =
+            Result<(usize, limnifs_core::slab_source::PlaintextSlice<'a>), limnifs_core::CoreError>;
+        let workers = pool_width.max(1);
+        let total = slices.len();
+        let window = workers.saturating_mul(2);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Streamed<'s>>(workers.saturating_mul(2));
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let written = AtomicUsize::new(0);
+        let gate = std::sync::Mutex::new(());
+        let gate_cv = std::sync::Condvar::new();
+        return std::thread::scope(|scope| {
+            let stop_writer = &stop;
+            let written_writer = &written;
+            let gate_writer = &gate;
+            let gate_cv_writer = &gate_cv;
+            let writer = scope.spawn(move || -> Result<std::fs::File, CliError> {
+                use std::collections::BTreeMap;
+                let result = (|| -> Result<std::fs::File, CliError> {
+                    let w0 = std::time::Instant::now();
+                    let mut write_time = std::time::Duration::ZERO;
+                    let mut parts = 0usize;
+                    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+                    let mut pending: BTreeMap<
+                        usize,
+                        limnifs_core::slab_source::PlaintextSlice<'s>,
+                    > = BTreeMap::new();
+                    let mut next_write = 0usize;
+                    while next_write < total {
+                        let msg = rx.recv().map_err(|_| CliError::FormatFailed {
+                            path: path.to_path_buf(),
+                            source: limnifs_core::CoreError::Corrupt {
+                                reason: "extract: decode workers exited early".into(),
+                            },
+                        })?;
+                        let (i, part) = msg.map_err(|source| CliError::FormatFailed {
+                            path: path.to_path_buf(),
+                            source,
+                        })?;
+                        pending.insert(i, part);
+                        let before = next_write;
+                        while let Some(part) = pending.remove(&next_write) {
+                            let t = std::time::Instant::now();
+                            out.write_all(part.as_slice()).map_err(io_err)?;
+                            write_time += t.elapsed();
+                            parts += 1;
+                            next_write += 1;
+                        }
+                        if next_write != before {
+                            let guard = gate_writer.lock().expect("extract gate lock");
+                            written_writer.store(next_write, Ordering::Release);
+                            gate_cv_writer.notify_all();
+                            drop(guard);
+                        }
+                    }
+                    out.flush().map_err(io_err)?;
+                    if wtiming {
+                        eprintln!(
+                            "timing writer total {:?} write {:?} parts {parts}",
+                            w0.elapsed(),
+                            write_time
+                        );
+                    }
+                    out.into_inner().map_err(|e| io_err(e.into_error()))
+                })();
+                // Release any worker waiting on the reorder window (the
+                // writer may stop early on an I/O or decode error).
+                let guard = gate_writer.lock().expect("extract gate lock");
+                stop_writer.store(true, Ordering::Relaxed);
+                gate_cv_writer.notify_all();
+                drop(guard);
+                result
+            });
+            let d0 = std::time::Instant::now();
+            let next = &next;
+            let stop = &stop;
+            let written = &written;
+            let gate = &gate;
+            let gate_cv = &gate_cv;
+            rayon::scope(|rs| {
+                for _ in 0..workers {
+                    let tx = tx.clone();
+                    rs.spawn(move |_| 'worker: loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= total {
+                            break;
+                        }
+                        {
+                            let mut guard = gate.lock().expect("extract gate lock");
+                            while i >= written.load(Ordering::Acquire).saturating_add(window)
+                                && !stop.load(Ordering::Relaxed)
+                            {
+                                guard = gate_cv.wait(guard).expect("extract gate wait");
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            break 'worker;
+                        }
+                        let slice = &slices[i];
+                        let pick = if shared_drops.contains(slice.drop_id.as_bytes()) {
+                            cached_store.unwrap_or(raw_store)
+                        } else {
+                            raw_store
+                        };
+                        match limnifs_core::live_tree::decode_slice(pick, slice) {
+                            Ok(part) => {
+                                if tx.send(Ok((i, part))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let guard = gate.lock().expect("extract gate lock");
+                                stop.store(true, Ordering::Relaxed);
+                                gate_cv.notify_all();
+                                drop(guard);
+                                let _ = tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            drop(tx);
+            let join_result = writer.join();
+            if wtiming {
+                eprintln!("timing decode loop {:?}", d0.elapsed());
+            }
+            match join_result {
+                Ok(result) => result,
+                Err(_) => Err(CliError::FormatFailed {
+                    path: path.to_path_buf(),
+                    source: limnifs_core::CoreError::Corrupt {
+                        reason: "extract: writer thread panicked".into(),
+                    },
+                }),
+            }
+        });
+    }
+
+    // Small slices (e.g. ~40 KiB LZ4 chunks): batch = rayon pool width
+    // for medium slices, a wider batch for many tiny slices so the
+    // per-batch parallel dispatch and channel handoff overhead is
+    // amortised over a larger chunk of work.
+    type Batch<'a> =
+        Result<Vec<limnifs_core::slab_source::PlaintextSlice<'a>>, limnifs_core::CoreError>;
     let batch_size = if avg_slice <= 128 * 1024 {
         pool_width.saturating_mul(16).clamp(64, 512)
     } else {
         pool_width.clamp(4, 32)
     };
     let (tx, rx) = std::sync::mpsc::sync_channel::<Batch<'s>>(2);
-    let wtiming = std::env::var_os("LIMNI_TIMING").is_some();
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || -> Result<std::fs::File, CliError> {
             let w0 = std::time::Instant::now();
