@@ -60,7 +60,9 @@ jobs:
           PY
 
       - name: Write a default-profile image with the current writer
-        run: ./target/release/limni limn /tmp/cv-tree /tmp/cv-out/image.lim --profile balanced
+        run: |
+          mkdir -p /tmp/cv-out
+          ./target/release/limni limn /tmp/cv-tree /tmp/cv-out/image.lim --profile balanced
 
       - name: Read the image with previous release readers
         run: |
