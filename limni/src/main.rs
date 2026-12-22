@@ -5620,6 +5620,43 @@ mod tests {
     }
 
     #[test]
+    fn verify_rejects_unknown_required_feature_flag() {
+        // Spec §18.1: an unknown REQUIRED flag refuses the open with
+        // UnsupportedFeature naming the flag id.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&make_current_header());
+        append_feature_flags(&mut bytes, &[(0x0042, 0x01)]);
+        append_metadata_reference_external(&mut bytes, "file:///m.bin");
+        append_slab_index_single(&mut bytes, "file:///s.bin");
+        append_history_single_build(&mut bytes);
+        let path = make_temp_file(&bytes);
+        match verify(&path, false) {
+            Err(CliError::FormatFailed { source, .. }) => match source {
+                CoreError::UnsupportedFeature { feature } => {
+                    assert!(feature.contains("0x0042"), "got: {feature}");
+                }
+                other => panic!("expected UnsupportedFeature, got {other:?}"),
+            },
+            other => panic!("expected FormatFailed, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn verify_accepts_unknown_optional_feature_flag() {
+        // Spec §18.2: an unknown OPTIONAL flag is ignored.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&make_current_header());
+        append_feature_flags(&mut bytes, &[(0x0042, 0x00)]);
+        append_metadata_reference_external(&mut bytes, "file:///m.bin");
+        append_slab_index_single(&mut bytes, "file:///s.bin");
+        append_history_single_build(&mut bytes);
+        let path = make_temp_file(&bytes);
+        verify(&path, false).expect("unknown optional flag must verify");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn verify_rejects_unknown_section_version_after_header() {
         let mut bytes = Vec::from(make_current_header());
         bytes.push(0x07); // unknown section version
