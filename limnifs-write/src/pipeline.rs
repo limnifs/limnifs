@@ -96,6 +96,7 @@ pub fn write_directory_with_pipeline(
     let use_categorizers = !config.categorizers.is_empty();
     let max_drop_size = config.defaults.max_drop_size as usize;
     let seekable_drops = config.defaults.seekable_drops;
+    let seekable_v2 = config.defaults.seekable_v2;
 
     // Phase 1: read I/O threads feed a bounded channel.
     let (read_tx, read_rx) = bounded::<Arc<Vec<u8>>>(CHANNEL_CAPACITY);
@@ -146,6 +147,7 @@ pub fn write_directory_with_pipeline(
                 use_categorizers,
                 max_drop_size,
                 seekable_drops,
+                seekable_v2,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -175,6 +177,7 @@ fn process_file_inline(
     use_categorizers: bool,
     max_drop_size: usize,
     seekable_drops: bool,
+    seekable_v2: bool,
 ) -> Result<ChunkedFileResult, WriteError> {
     let file_len = data.len();
     if use_categorizers {
@@ -187,7 +190,14 @@ fn process_file_inline(
             );
             let within_cap = max_drop_size == 0 || file_len <= max_drop_size;
             if within_cap && (needs_whole_file || file_len <= crate::WHOLE_FILE_MAX_SIZE) {
-                return process_whole_file_drop_inline(pf, data, cat, tunables, seekable_drops);
+                return process_whole_file_drop_inline(
+                    pf,
+                    data,
+                    cat,
+                    tunables,
+                    seekable_drops,
+                    seekable_v2,
+                );
             }
         }
     }
@@ -250,6 +260,7 @@ fn process_whole_file_drop_inline(
     cat: file_categorizer::Categorization,
     tunables: &limnifs_core::codec::CodecTunables,
     seekable_drops: bool,
+    seekable_v2: bool,
 ) -> Result<ChunkedFileResult, WriteError> {
     let drop_id = limnifs_core::hash_section(data);
     // Brotli first; fall back to ZSTD then STORE on failure (including
@@ -299,6 +310,7 @@ fn process_whole_file_drop_inline(
         best_compressed,
         tunables,
         seekable_drops,
+        seekable_v2,
         limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD,
     );
     let _ = pf;

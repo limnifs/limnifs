@@ -635,11 +635,16 @@ fn commit_vault_snapshot_inner(
     let shared: std::sync::Arc<limnifs_core::vault::VaultIndex> = std::sync::Arc::new(owned);
     let registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry> =
         std::sync::Arc::clone(&shared) as _;
+    // #457: vault snapshots stay LMSK v2 — their drops must be
+    // frame-auditable (PoR-lite, #361); the plain-image default is
+    // LMSK v1 for reader compatibility.
+    let mut vault_cfg = config.clone();
+    vault_cfg.defaults.seekable_v2 = true;
     let write_res = write_against_registry_impl(
         root,
         registry,
         prev_manifest.map(|b| (b, anchor.as_path())),
-        config,
+        &vault_cfg,
         on_progress,
         vault_key,
     );
@@ -990,7 +995,7 @@ fn write_directory_body(
     let max_drop_size = config.defaults.max_drop_size as usize;
     let incompressible_chunk_target = config.chunking.incompressible_chunk_target as usize;
     let seekable_drops = config.defaults.seekable_drops;
-    let seekable_drops = config.defaults.seekable_drops;
+    let seekable_v2 = config.defaults.seekable_v2;
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
     // Process files in parallel batches so the progress callback can
@@ -1032,6 +1037,7 @@ fn write_directory_body(
                 max_drop_size,
                 incompressible_chunk_target,
                 seekable_drops,
+                seekable_v2,
                 config.categorizers.as_slice(),
                 &|name| {
                     config
@@ -1164,6 +1170,7 @@ fn write_directory_streaming(
     let max_drop_size = config.defaults.max_drop_size as usize;
     let incompressible_chunk_target = config.chunking.incompressible_chunk_target as usize;
     let seekable_drops = config.defaults.seekable_drops;
+    let seekable_v2 = config.defaults.seekable_v2;
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
 
@@ -1265,6 +1272,7 @@ fn write_directory_streaming(
                         max_drop_size,
                         incompressible_chunk_target,
                         seekable_drops,
+                        seekable_v2,
                         config.categorizers.as_slice(),
                         &|name| {
                             config
@@ -1421,24 +1429,31 @@ fn chunker_from_config(config: &WriteConfig) -> Result<ParallelFastCDC, WriteErr
 /// enough to hurt cold random reads and the codec supports
 /// independent frames. Ratio cost is bounded by
 /// per-frame independence; the reader gains 256 KiB-bounded windowed
-/// decode. Emits LMSK v2 (per-frame BLAKE3 commitments, 40 B/frame)
-/// so vault drops are frame-auditable (PoR-lite, #361). Encoder
-/// failure degrades to the monolithic stream — a container problem
-/// must never fail the write.
+/// decode. Emits **LMSK v1** by default (8 B/frame footer, readable
+/// by every reader); LMSK v2 (per-frame BLAKE3 commitments, 40 B/frame,
+/// frame-auditable for vault drops — PoR-lite #361) only when
+/// `seekable_v2` is set (#457). Encoder failure degrades to the
+/// monolithic stream — a container problem must never fail the write.
 pub(crate) fn seekable_or_monolithic(
     codec: u8,
     plaintext: &[u8],
     compressed: std::sync::Arc<[u8]>,
     tunables: &limnifs_core::codec::CodecTunables,
     seekable_drops: bool,
+    seekable_v2: bool,
     threshold: usize,
 ) -> (std::sync::Arc<[u8]>, u8) {
     use limnifs_core::seekable::{
-        encode_seekable_v2, is_seekable_codec, DROP_FLAG_SEEKABLE as FLAG,
+        encode_seekable, encode_seekable_v2, is_seekable_codec, DROP_FLAG_SEEKABLE as FLAG,
         SEEKABLE_EMISSION_THRESHOLD,
     };
     if seekable_drops && plaintext.len() > threshold && is_seekable_codec(codec) {
-        if let Ok(container) = encode_seekable_v2(codec, plaintext, tunables) {
+        let container = if seekable_v2 {
+            encode_seekable_v2(codec, plaintext, tunables)
+        } else {
+            encode_seekable(codec, plaintext, tunables)
+        };
+        if let Ok(container) = container {
             return (container.into(), FLAG);
         }
     }
@@ -1510,6 +1525,7 @@ fn process_whole_file_drop(
     cat: file_categorizer::Categorization,
     tunables: &limnifs_core::codec::CodecTunables,
     seekable_drops: bool,
+    seekable_v2: bool,
     pcm_xform_eager: bool,
 ) -> Result<ChunkedFileResult, WriteError> {
     let _ = pf;
@@ -1649,6 +1665,7 @@ fn process_whole_file_drop(
         best_compressed,
         tunables,
         seekable_drops,
+        seekable_v2,
         limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD,
     );
     Ok(ChunkedFileResult {
@@ -1919,6 +1936,7 @@ fn process_file(
     max_drop_size: usize,
     incompressible_chunk_target: usize,
     seekable_drops: bool,
+    seekable_v2: bool,
     categorizer_config: &[crate::config::CategorizerConfig],
     codec_name_resolver: &dyn Fn(&str) -> Option<u8>,
     carry_index: Option<&std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
@@ -2022,6 +2040,7 @@ fn process_file(
             compressed,
             tunables,
             seekable_drops,
+            seekable_v2,
             SEEKABLE_CHUNK_EMISSION_THRESHOLD,
         );
         return Ok(ChunkedFileResult {
@@ -2073,6 +2092,7 @@ fn process_file(
                         cat,
                         tunables,
                         seekable_drops,
+                        seekable_v2,
                         pcm_xform_eager,
                     );
                 }
@@ -2112,6 +2132,7 @@ fn process_file(
                     cat,
                     tunables,
                     seekable_drops,
+                    seekable_v2,
                     pcm_xform_eager,
                 );
             }
@@ -2291,6 +2312,7 @@ fn process_file(
                 compressed,
                 tunables,
                 seekable_drops,
+                seekable_v2,
                 SEEKABLE_CHUNK_EMISSION_THRESHOLD,
             );
             (*drop_id, chunk.to_vec(), compressed, codec_id, flags)
