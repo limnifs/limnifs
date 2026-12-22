@@ -94,7 +94,9 @@ are stored as seekable containers of independent ~256 KiB frames — an
   for vault PoR-lite checks). The default is **LMSK v1** (8 B/frame, no
   commitments) — readable by every reader, including ≤ 0.3.66 (#457).
   Vault snapshots (`commit_vault_snapshot*`) set `seekable_v2 = true`
-  themselves.
+  themselves. This is an opt-in format-affecting knob: see
+  [format-stability.md](format-stability.md) for the compatibility
+  rules and the cross-version reader gate.
 
 ## Reproducible imaging
 

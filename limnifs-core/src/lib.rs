@@ -115,7 +115,8 @@ pub use ec_params::{
 };
 pub use error::CoreError;
 pub use feature_flags::{
-    parse_feature_flags_section, FeatureFlag, FeatureFlags, FEATURE_FLAGS_SECTION_VERSION,
+    is_known_feature_flag, parse_feature_flags_section, FeatureFlag, FeatureFlags,
+    FEATURE_FLAGS_SECTION_VERSION, KNOWN_FEATURE_FLAGS,
 };
 pub use header::{parse_manifest_header, ManifestHeader};
 pub use history::{

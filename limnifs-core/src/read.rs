@@ -787,4 +787,58 @@ mod tests {
         assert!(reader.file("/a.txt").is_ok());
         let _ = std::fs::remove_dir_all(&src);
     }
+
+    #[test]
+    fn open_rejects_unknown_required_feature_flag_and_ignores_unknown_optional() {
+        let src = build_src("unknown-flag");
+        std::fs::write(src.join("a.txt"), b"hello").expect("write a");
+        let fx = Fixture::pack(&src);
+        let manifest = std::fs::read(fx.image()).expect("read manifest");
+
+        // Rebuild the manifest with one extra feature-flag entry.
+        let with_extra_flag = |flag_id: u16, required: u8| -> Vec<u8> {
+            let mut cursor = crate::ManifestCursor::new(&manifest);
+            crate::parse_manifest_header(&mut cursor).expect("header");
+            let flags_start = cursor.position();
+            let flags = crate::parse_feature_flags_section(&mut cursor).expect("flags");
+            let flags_end = cursor.position();
+            let mut out = Vec::with_capacity(manifest.len() + 3);
+            out.extend_from_slice(&manifest[..flags_start]);
+            out.push(crate::feature_flags::FEATURE_FLAGS_SECTION_VERSION);
+            out.extend_from_slice(
+                &u32::try_from(flags.len() + 1)
+                    .expect("flag count fits u32")
+                    .to_le_bytes(),
+            );
+            for entry in &flags.entries {
+                out.extend_from_slice(&entry.flag_id.to_le_bytes());
+                out.push(u8::from(entry.required));
+            }
+            out.extend_from_slice(&flag_id.to_le_bytes());
+            out.push(required);
+            out.extend_from_slice(&manifest[flags_end..]);
+            out
+        };
+
+        // Unknown REQUIRED flag (spec §18.1): refuse to open.
+        std::fs::write(fx.image(), with_extra_flag(0x0042, 0x01)).expect("write required");
+        match ImageReader::open(&fx.image(), ReadConfig::default()) {
+            Err(CoreError::UnsupportedFeature { feature }) => {
+                assert!(feature.contains("0x0042"), "got: {feature}");
+            }
+            Err(other) => panic!("expected UnsupportedFeature, got {other:?}"),
+            Ok(_) => panic!("unknown required flag must fail open"),
+        }
+
+        // Unknown OPTIONAL flag (spec §18.2): ignore and read normally.
+        std::fs::write(fx.image(), with_extra_flag(0x0042, 0x00)).expect("write optional");
+        let reader = ImageReader::open(&fx.image(), ReadConfig::default())
+            .expect("unknown optional flag must not fail open");
+        let mut buf = Vec::new();
+        let mut file = reader.file("/a.txt").expect("file");
+        std::io::Read::read_to_end(&mut file, &mut buf).expect("read");
+        assert_eq!(buf, b"hello");
+
+        let _ = std::fs::remove_dir_all(&src);
+    }
 }

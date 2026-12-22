@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Compatibility: no default writer output changes; unknown REQUIRED feature
+flags now fail closed (`UnsupportedFeature`) per spec §18.1.
+
+### Added
+
+- **Format stability & compatibility policy** (#468) — spec §17.5–§17.11
+  (`limnifs/spec`: release-version semantics, reader/writer contract,
+  feature-flag negotiation, deprecation/readability window, cross-version
+  gate scope, changelog/compat-note requirement, #457 worked example) and
+  the implementation summary in `docs/format-stability.md`.
+
+### Fixed
+
+- **Unknown required feature flags rejected** (#468) — `parse_feature_flags_section`
+  now returns `UnsupportedFeature` for a `required` flag whose id is not in
+  the spec §14 registry (`KNOWN_FEATURE_FLAGS`), closing the §18.1
+  enforcement gap on every open path (`limni verify`, `ImageReader`, VFS,
+  vault). Unknown optional flags remain ignored (§18.2).
+
 ## [0.3.89] — 2026-12-22
 
 Restore the interoperable default for seekable containers (#457): `defaults.seekable_drops` emits **LMSK v1** again (readable by every reader, ≤ 0.3.66 included); LMSK v2 (per-frame BLAKE3 commitments) is opt-in via `defaults.seekable_v2`; vault snapshots keep v2. Adds the cross-version reader gate.

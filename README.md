@@ -147,7 +147,12 @@ and cross-OS metadata preservation. Methodology:
 PR and release.
 
 Codec tuning (profiles, the zstd tier map, per-codec quality knobs)
-is documented in [docs/configuration.md](docs/configuration.md).
+is documented in [docs/configuration.md](docs/configuration.md). The
+wire-format compatibility guarantees — which releases may change the
+format, the reader/writer contract, feature-flag negotiation, the
+readability window, and the cross-version gate — are in
+[docs/format-stability.md](docs/format-stability.md) (normative source:
+[spec §17](https://github.com/limnifs/spec/blob/main/versioning/17-versioning.md)).
 
 ## Crate structure
 
