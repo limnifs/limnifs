@@ -2560,7 +2560,11 @@ manifest.
 `limni limn --profile max-ratio`; total = img.lim + slab sidecars +
 metadata sidecar; ratio = total / dir_size × 100. Ratios are
 deterministic. Create cost is instructions retired (wall/user are noisy
-on the shared host, load 150–470 during this run).
+on the shared host, load 150–470 during this run). Measured against the
+v0.3.87 base (`c0c9ff4`); #451 (incompressible chunk coalescing) landed
+on `main` afterwards and moves php/python/random totals independently —
+the two levers touch disjoint columns/drops, this table is not
+re-measured on the combined state.
 
 | dataset | dir bytes | v0.3.87 | after | delta | create instructions |
 |---|---:|---:|---:|---:|---|
