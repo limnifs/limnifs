@@ -218,6 +218,38 @@ fn parse_history_entry_with_ceiling(
     })
 }
 
+/// Encode a history section in wire order.
+///
+/// The output round-trips through [`parse_history`]: version byte,
+/// u32 LE entry count, then per entry the op byte, timestamp, input
+/// roots, and params blob.
+pub fn encode_history(history: &History, out: &mut Vec<u8>) {
+    out.push(HISTORY_SECTION_VERSION);
+    out.extend_from_slice(
+        &u32::try_from(history.entries.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for entry in &history.entries {
+        out.push(entry.op.to_byte());
+        out.extend_from_slice(&entry.timestamp_ns.to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(entry.inputs.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for input in &entry.inputs {
+            out.extend_from_slice(input.as_bytes());
+        }
+        out.extend_from_slice(
+            &u32::try_from(entry.params.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&entry.params);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +348,33 @@ mod tests {
                 parse_history(&mut cursor).unwrap_or_else(|e| panic!("op {byte:02X}: {e:?}"));
             assert_eq!(parsed.entries[0].op, expected);
         }
+    }
+
+    #[test]
+    fn encode_round_trips_through_parse() {
+        let parent = sample_root(0x42);
+        let history = History {
+            entries: vec![
+                HistoryEntry {
+                    op: HistoryOp::Build,
+                    timestamp_ns: 0,
+                    inputs: Vec::new(),
+                    params: Vec::new(),
+                },
+                HistoryEntry {
+                    op: HistoryOp::Deepen,
+                    timestamp_ns: 1_700_000_000_000_000_000,
+                    inputs: vec![parent],
+                    params: b"max-ratio".to_vec(),
+                },
+            ],
+        };
+        let mut wire = Vec::new();
+        encode_history(&history, &mut wire);
+        let mut cursor = ManifestCursor::new(&wire);
+        let parsed = parse_history(&mut cursor).expect("encoded history parses");
+        assert_eq!(parsed, history);
+        assert_eq!(cursor.position(), wire.len());
     }
 
     #[test]

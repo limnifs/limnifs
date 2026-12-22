@@ -26,6 +26,7 @@ pub mod chunker;
 pub mod classifier;
 pub mod compaction;
 pub mod config;
+pub mod deepen;
 pub mod delta_builder;
 pub mod dictionary;
 pub mod erofs;
@@ -974,21 +975,7 @@ fn write_directory_body(
     let tunables = config.to_core_tunables();
     let use_categorizers = !config.categorizers.is_empty();
     let skip_chunking = config.skip_chunking;
-    let registry = config
-        .codec_registry()
-        .map_err(|e| WriteError::Io(std::io::Error::other(format!("codec registry: {e}"))))?;
-    let tournament_codec_ids: Vec<u8> = config
-        .tournament
-        .codecs
-        .iter()
-        .filter_map(|n| registry.lookup_by_name(n))
-        .collect();
-    let tournament_spec = TournamentSpec {
-        codec_ids: tournament_codec_ids,
-        min_size: config.tournament.min_size_threshold as usize,
-        skip_for_binary: config.tournament.skip_for_binary,
-        short_circuit_permille: config.tournament.short_circuit_threshold,
-    };
+    let tournament_spec = tournament_spec_from_config(config)?;
     let base_drop_index: Option<&dyn BaseDropSet> = ctx.base_drop_index.as_deref();
     let carry_index = ctx.carry_index.clone();
     let inline_threshold = ctx.inline_threshold;
@@ -1148,21 +1135,7 @@ fn write_directory_streaming(
     let tunables = config.to_core_tunables();
     let use_categorizers = !config.categorizers.is_empty();
     let skip_chunking = config.skip_chunking;
-    let registry = config
-        .codec_registry()
-        .map_err(|e| WriteError::Io(std::io::Error::other(format!("codec registry: {e}"))))?;
-    let tournament_codec_ids: Vec<u8> = config
-        .tournament
-        .codecs
-        .iter()
-        .filter_map(|n| registry.lookup_by_name(n))
-        .collect();
-    let tournament_spec = TournamentSpec {
-        codec_ids: tournament_codec_ids,
-        min_size: config.tournament.min_size_threshold as usize,
-        skip_for_binary: config.tournament.skip_for_binary,
-        short_circuit_permille: config.tournament.short_circuit_threshold,
-    };
+    let tournament_spec = tournament_spec_from_config(config)?;
     // The producer thread owns `&mut ctx` for the duration of the
     // walk, so the layer fast-path index travels as a clone.
     let base_drop_index = ctx.base_drop_index.clone();
@@ -1378,24 +1351,47 @@ pub(crate) struct ChunkedFileResult {
 /// file. Codecs are stored as numeric ids (looked up via
 /// `WriteConfig::codec_registry`) — `process_file` never sees the
 /// string form.
-struct TournamentSpec {
+pub(crate) struct TournamentSpec {
     /// Codec ids to try, in declared order. `process_file` iterates
     /// these and tracks the best compression. `CODEC_STORE` entries
     /// are ignored (store is always the implicit fallback).
-    codec_ids: Vec<u8>,
+    pub(crate) codec_ids: Vec<u8>,
     /// Chunks below this many bytes get the preferred codec only
     /// (no tournament) — the per-codec setup cost dominates at small
     /// sizes and the ratio difference is negligible.
-    min_size: usize,
+    pub(crate) min_size: usize,
     /// When true, binary-classified chunks skip the tournament and
     /// use `binary_codec` directly. Matches the v0.1 behaviour where
     /// binary chunks were never worth the tournament cost.
-    skip_for_binary: bool,
+    pub(crate) skip_for_binary: bool,
     /// Short-circuit threshold in per-mille (0..=1000). 0 disables
     /// short-circuit. Whenever a codec achieves compression ratio
     /// ≤ threshold, the tournament accepts it and skips any slower
     /// codecs later in the list.
-    short_circuit_permille: u32,
+    pub(crate) short_circuit_permille: u32,
+}
+
+/// Build the tournament spec from a [`WriteConfig`] — shared by the
+/// directory/stream writer and the deepen pass so a deepened drop is
+/// compressed under the same class policy a fresh write would use.
+pub(crate) fn tournament_spec_from_config(
+    config: &WriteConfig,
+) -> Result<TournamentSpec, WriteError> {
+    let registry = config
+        .codec_registry()
+        .map_err(|e| WriteError::Io(std::io::Error::other(format!("codec registry: {e}"))))?;
+    let codec_ids = config
+        .tournament
+        .codecs
+        .iter()
+        .filter_map(|n| registry.lookup_by_name(n))
+        .collect();
+    Ok(TournamentSpec {
+        codec_ids,
+        min_size: config.tournament.min_size_threshold as usize,
+        skip_for_binary: config.tournament.skip_for_binary,
+        short_circuit_permille: config.tournament.short_circuit_threshold,
+    })
 }
 
 /// Compress a whole file as a single drop using the categorizer's
@@ -1836,7 +1832,7 @@ fn segmented_csv_drops(
 ///
 /// The tournament never tries `CODEC_STORE` (id 0x00) — store is
 /// always the implicit fallback if every codec fails to compress.
-fn compress_chunk_with_tournament(
+pub(crate) fn compress_chunk_with_tournament(
     chunk: &[u8],
     class: classifier::Class,
     text_codec: u8,

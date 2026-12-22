@@ -139,6 +139,70 @@ their metadata and can already pass fixed values.
 | `max-read` / `max-write` | read / write path | Read: seekable everywhere |
 | `max-write-rw` / `max-read-rw` / `balanced-rw` | RW layer variants | Staging-store tuned |
 
+## Staged compression: write fast, deepen later
+
+Write speed and archive ratio are decoupled. Pack with a fast profile
+(LZ4 / balanced), then deepen the image in place later — at idle time,
+after ingest, or before cold archival — without re-extracting the tree,
+re-chunking, or changing identity.
+
+```bash
+# 1. Write fast (LZ4 drops)
+limni limn ./project project.lim --profile max-speed
+
+# 2. Deepen later: recompress every drop under max-ratio's
+#    per-class policy (xz / zstd-19), in place
+limni deepen project.lim --profile max-ratio
+
+# 3. Verify — every drop still hashes to its (unchanged) DropId
+limni verify project.lim --deep
+limni history project.lim     # [0] build  [1] deepen
+```
+
+What deepening guarantees:
+
+- **Identity unchanged.** A drop's `DropId` is `BLAKE3(plaintext)`;
+  deepening decodes each drop, verifies that hash, recompresses the
+  plaintext, and re-emits it under the same id. The metadata blob and
+  every slice map are copied byte-for-byte — nothing about the tree
+  changes.
+- **Codec actually deepens.** Each drop's plaintext is classified and
+  run through the target profile's codec policy (the same tournament
+  the writer uses: `max-ratio` → `{xz, zstd-19}` with its tuned xz
+  parameters, `max-ratio-fast` → zstd-19, `balanced` → zstd text /
+  LZ4 binary, ...). A candidate replaces the existing representation
+  only when it is **strictly smaller**; stored bytes never grow.
+- **Reproducible.** The pass is deterministic: same manifest + slabs
+  + profile produces byte-identical replacement slabs and manifest
+  (the appended history entry uses timestamp 0). Re-deepening an
+  already-deepened image emits byte-identical slabs and replaces
+  nothing.
+- **Valid by construction.** Replacement slabs use the writer's slab
+  layout with content-derived locators (`slab-<ordinal>-<hash8>.bin`);
+  the manifest's slab index and Merkle root are recomputed the same
+  way `limni verify` derives them. A `deepen` entry is appended to the
+  history with the source manifest root as its input and the profile
+  name in its params. Trailer sections are preserved: profile
+  descriptor, vault ref, delta linkage, and remapped slab hints; the
+  dictionary section is kept only if a kept drop still uses it.
+- **Cancel-safe.** New slab sidecars are written before the manifest
+  is replaced; an interrupted deepen leaves the old image valid. The
+  old slab sidecars (different content-derived names) become
+  unreferenced and can be removed once the new image verifies.
+
+When to trigger: on ingest completion, during idle windows, after a
+burst of layers (deepen the merged/compacted image), or explicitly
+before archival distribution. Readers never wait for deepening — they
+are tier-agnostic and decode whatever representation each drop
+carries. The library entry point is
+`limnifs_write::deepen::deepen_image(manifest_bytes, slab_bytes, &config, Some(profile_name))`,
+which returns the replacement manifest + slabs plus before/after drop,
+codec, and stored-byte counts.
+
+Deepening re-encodes plaintext slabs only; images with erasure-coding
+parity sidecars (feature flag `0x0001`) or AEAD-sealed slabs are
+rejected with an explicit error rather than rewritten.
+
 ## The zstd tier map
 
 `codec_tunables.zstd.quality` maps to omnizip levels. Since omnizip
