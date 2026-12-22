@@ -4062,14 +4062,17 @@ impl WriteContext {
         // byte-position alignment matters there. Text groups keep the
         // profile tunables byte-identically, so the source-tree wins
         // are untouched.
-        let weight_tunables = if tunables.xz_pb == Some(2) {
-            tunables.clone()
-        } else {
-            limnifs_core::codec::CodecTunables {
-                xz_pb: Some(2),
-                ..tunables.clone()
-            }
-        };
+        // #454: weight groups also keep the LZMA default 16 MiB
+        // dictionary. Raising it is content-dependent on model weights
+        // (probe: gpt2 −0.0866 pp and whisper-tiny −0.0102 pp of group,
+        // but resnet50's third group +0.0015 pp; full-corpus resnet50
+        // +180 B = +0.0002 pp). Text-class groups keep the profile's
+        // 32 MiB dictionary, where every probed group improves.
+        let mut weight_tunables = tunables.clone();
+        if weight_tunables.xz_pb != Some(2) {
+            weight_tunables.xz_pb = Some(2);
+        }
+        weight_tunables.xz_dict_mb = 0;
         let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>)> = groups
             .par_iter()
             .map(|group| {

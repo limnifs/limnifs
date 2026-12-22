@@ -208,6 +208,10 @@ pub struct CodecTunables {
     /// 2 inserts every other skipped position into the match finder
     /// (omnizip-lzma 0.21.135).
     pub xz_skip_insert_stride: u32,
+    /// XZ dictionary size in MB override (0 = LZMA default 16 MiB).
+    /// A 32 MiB dictionary lets the match finder reach distances up
+    /// to 32 MiB inside max-ratio's 32 MiB solid groups (#454).
+    pub xz_dict_mb: u32,
 }
 
 impl CodecTunables {
@@ -230,6 +234,7 @@ impl CodecTunables {
             xz_pb: None,
             xz_greedy_match_len: 0,
             xz_skip_insert_stride: 0,
+            xz_dict_mb: 0,
         }
     }
 }
@@ -250,6 +255,7 @@ impl Default for CodecTunables {
             xz_pb: None,
             xz_greedy_match_len: 0,
             xz_skip_insert_stride: 0,
+            xz_dict_mb: 0,
         }
     }
 }
@@ -831,6 +837,7 @@ mod tests {
             xz_pb: None,
             xz_greedy_match_len: 0,
             xz_skip_insert_stride: 0,
+            xz_dict_mb: 0,
         };
         let big = CodecTunables {
             ppmd7_budget: 256 * 1024 * 1024,

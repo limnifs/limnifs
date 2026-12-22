@@ -2618,3 +2618,107 @@ whole game.
   `metadata_xform_packs_max_ratio_metadata_and_other_profiles_unchanged`);
   `cargo fmt --all -- --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` clean.
+
+## Re-measurement — 2026-12-22 (xz dictionary 32 MiB — #454)
+
+max-ratio solid groups are 32 MiB, but the xz options inherit
+`LzmaOptions::default()` → `dict_size` 16 MiB, capping match distance
+at half the group. This probes a 32 MiB dictionary on real solid
+groups, then ships it for the text-class groups where it is a
+universal win (weight-class groups keep 16 MiB — see below).
+
+### Group probe (dict 16 → 32 MiB, max-ratio tunables)
+
+`xz_compress_with_options` with the max-ratio options (preset-5 chain
+32, nice 64, greedy 64, stride 2, lc 4; pb 0 for text groups, pb 2 for
+weight groups) on real ~33.6 MB solid groups dumped from the v0.3.87
+max-ratio images. The dict-16 runs re-compress byte-exact to the
+stored drop, validating that the probe replicates the pipeline. Δpp is
+against the group plaintext; cost columns are `/usr/bin/time -l` per
+run (instructions are load-independent):
+
+| group (class) | dict 16 | dict 32 | Δpp | user CPU | instructions | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| php-00 (text) | 7.6541% | 7.6466% | −0.0075 | 6.68 → 8.25 s | 38.81e9 → 39.37e9 | 256 → 442 MB |
+| python-00 (text) | 20.5790% | 20.5455% | −0.0335 | 18.57 → 21.43 s | 74.07e9 → 72.76e9 | 297 → 463 MB |
+| linux-00 (text) | 19.5300% | 19.3829% | −0.1471 | 19.12 → 20.41 s | 71.30e9 → 70.49e9 | 293 → 462 MB |
+| gpt2-00 (weight) | 91.9081% | 91.8215% | −0.0866 | 17.48 → 14.93 s | 51.14e9 → 46.39e9 | 309 → 481 MB |
+| whisper-tiny-00 (weight) | 45.0232% | 45.0130% | −0.0102 | 44.08 → 46.94 s | 93.20e9 → 92.76e9 | 289 → 466 MB |
+
+Every probed group improves. Instructions are flat-to-lower (longer
+matches skip more optimal-parser work: gpt2 −9%, python −1.8%, linux
+−1.1%); the standing cost is ~+175 MB peak RSS per concurrent encoder
+(BT4 match-finder arrays scale with the dictionary). All dict-32
+streams fail omnizip-lzma's stock decoder — see the decoder note
+below.
+
+### Weight-class groups keep 16 MiB (content-dependent)
+
+A dict-32-everywhere run measured the weight rows directly:
+
+| dataset | v0.3.87 | dict 32 on weights | Δ |
+|---|---:|---:|---:|
+| whisper-tiny | 68,232,384 (45.1686%) | 68,221,220 (45.1612%) | −0.0074 pp |
+| resnet50 | 94,303,146 (92.3111%) | 94,303,326 (92.3113%) | **+0.0002 pp** |
+
+resnet50's three weight groups moved −260 / −52 / +492 B (net +180 B):
+dict 32 on model weights is content-dependent. The shipped change
+therefore zeroes `xz_dict_mb` in the weight-class tunables (next to
+#442's pb-2 override in `apply_solid_groups`) and applies 32 MiB to
+text-class groups only — no dataset regresses. whisper-tiny, gpt2,
+resnet50 and taxi-csv are byte-identical to v0.3.87 in the shipped
+scope; every source-tree row improves.
+
+### Full corpus (shipped scope: 32 MiB dict on text-class solid groups)
+
+`limni limn --profile max-ratio`; total = image + slab-*.bin +
+metadata-*.bin sidecar; ratio % = total / dir size. Ratios are
+deterministic; the create-cost currency is `instructions retired`
+(user CPU / wall are inflated on the shared host — these runs measured
+at load ~450–500 versus ~100 for the v0.3.87 baselines).
+
+| dataset | v0.3.87 | after | Δ | margin before → after | create instructions | peak RSS | verify --deep |
+|---|---:|---:|---:|---:|---:|---:|---|
+| php | 12,675,548 (8.6318%) | 12,658,644 (8.6203%) | −0.0115 pp | 0.168 → 0.180 pp | 187.55e9 → 188.82e9 | 1.22 → 2.02 GB | 56 drops clean |
+| python | 20,607,594 (20.6428%) | 20,589,362 (20.6246%) | −0.0183 pp | 0.027 → 0.045 pp | 202.73e9 → 204.53e9 | 0.97 → 1.76 GB | 66 drops clean |
+| linux | 140,218,030 (10.0646%) | 139,450,742 (10.0095%) | −0.0551 pp | 0.285 → 0.341 pp | 2,324.12e9 → 2,348.12e9 | 5.16 → 6.09 GB | 121 drops clean |
+| whisper-tiny | 68,232,384 (45.1686%) | 68,232,384 (45.1686%) | 0 | 0.101 pp | 443.19e9 → 447.53e9 | 2.08 → 2.26 GB | 5 drops clean |
+| gpt2 | 456,887,340 (83.3576%) | 456,887,340 (83.3576%) | 0 | 0.332 pp | 616.34e9 → 617.75e9 | 4.34 → 4.19 GB | 17 drops clean |
+| resnet50 | 94,303,146 (92.3111%) | 94,303,146 (92.3111%) | 0 | 0.199 pp | 123.26e9 → 124.02e9 | 1.51 → 1.65 GB | 4 drops clean |
+| taxi-csv | 44,169,841 (11.7231%) | 44,169,841 (11.7231%) | 0 | 0.257 pp | 79.76e9 → 79.78e9 | 2.41 → 2.54 GB | 23 drops clean |
+
+Instructions rise ≤ +1.0% on every dataset (the weight rows' +0.2–1.0%
+is xz-compressed metadata picking up the 32 MiB dictionary option, not
+the unchanged weight groups). Small datasets byte-identical to
+v0.3.87: fits-synthetic 12,672,161 B, csv-synthetic 4,533 B,
+wav-synthetic 5,520 B (0.0221%), zeros 1,360 B.
+
+### Decoder: omnizip-lzma ignores the declared dictionary
+
+`xz_container::decode_block` parses the LZMA2 dictionary-size property
+(it rejects codes > 40) and then discards it: the payload is decoded
+through `decode_lzma2_stream`, hard-wired to
+`decode_lzma2_stream_with_dict(input, 1 << 24)`. A 32 MiB-dict stream
+therefore fails its own decoder — `Invalid distance: 18478482
+(dictionary holds 16777216 bytes)` — while the identical payload
+decodes exactly through `decode_lzma2_stream_with_dict(payload,
+32 MiB)` (the decoder uses the size only as a distance bound; no
+window allocation). The encoder has the matching defect:
+`dict_size_to_lzma2_code` always writes dictionary code 40 (4 GiB − 1)
+regardless of the actual dictionary. Filed upstream as omnizip-rs#884.
+
+This PR ships a limnifs-core fallback (`xz_decode_with_declared_dict`),
+tried only after the upstream decoder fails. It handles the container
+shape omnizip-lzma produces — LZMA2-only filter chain, CRC32 or no
+check — and validates what the upstream decoder validates: stream
+header, block-header CRC32, declared sizes, block padding, block CRC32
+check, index records and footer. 16 MiB streams (every other profile,
+all older images) keep the upstream decode path. Regression tests
+force a match more than 16 MiB back through the full codec: upstream
+decode fails, the fallback round-trips, and a corrupted payload is
+rejected; a profile test pins `max_ratio`'s 32 MiB dictionary and the
+other profiles' default.
+
+Shipped tests: `limnifs-core` lib 522 passed (1 ignored; +3 new
+`codec::xz` tests), `limnifs-write` lib 182 passed (+1 new profile
+test); `cargo fmt --all -- --check` and clippy clean.

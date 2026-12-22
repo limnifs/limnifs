@@ -560,9 +560,10 @@ impl Default for Bzip2Tunables {
 
 /// XZ tunables: LZMA2 preset 0..=9 (0 keeps the codec's balanced
 /// default, preset 6) plus optional overrides for the preset's own
-/// tuning table: `nice_match`, `lc`, `pb`, and the omnizip-lzma
-/// 0.21.135 optimal-parser knobs `greedy_match_len` and
-/// `skip_insert_stride`.
+/// tuning table: `nice_match`, `lc`, `pb`, the omnizip-lzma 0.21.135
+/// optimal-parser knobs `greedy_match_len` and `skip_insert_stride`,
+/// and `dict_size_mb` (0 = LZMA default 16 MiB; 32 reaches the full
+/// 32 MiB max-ratio solid group, #454).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct XzTunables {
     pub preset: u8,
@@ -576,6 +577,8 @@ pub struct XzTunables {
     pub greedy_match_len: u32,
     #[serde(default)]
     pub skip_insert_stride: u32,
+    #[serde(default)]
+    pub dict_size_mb: u32,
 }
 
 impl Default for XzTunables {
@@ -587,6 +590,7 @@ impl Default for XzTunables {
             pb: None,
             greedy_match_len: 0,
             skip_insert_stride: 0,
+            dict_size_mb: 0,
         }
     }
 }
@@ -913,6 +917,7 @@ impl WriteConfig {
             xz_pb: self.codec_tunables.xz.pb,
             xz_greedy_match_len: self.codec_tunables.xz.greedy_match_len,
             xz_skip_insert_stride: self.codec_tunables.xz.skip_insert_stride,
+            xz_dict_mb: self.codec_tunables.xz.dict_size_mb,
         }
     }
 
