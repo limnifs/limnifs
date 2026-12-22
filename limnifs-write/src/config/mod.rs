@@ -266,6 +266,15 @@ pub struct Defaults {
     /// full-drop decode again.
     #[serde(default = "default_true")]
     pub seekable_drops: bool,
+    /// Emit LMSK **v2** seekable containers (40 B/frame footer with
+    /// per-frame BLAKE3 commitments) instead of the default LMSK v1
+    /// (8 B/frame footer, no commitments). LMSK v2 is only decoded by
+    /// readers that know it (limnifs-core 0.3.64+); older readers
+    /// (≤ 0.3.66) fail a v2 drop read — so the default stays v1
+    /// (#457). Set true when frame-auditable containers are required
+    /// (vault snapshots, PoR-lite frame audits #361).
+    #[serde(default)]
+    pub seekable_v2: bool,
     /// Maximum plaintext size (bytes) of a drop the writer may emit
     /// from a whole-file path (categorizer claims and the whole-file
     /// fallback). Files larger than the cap fall back to `FastCDC`
@@ -610,6 +619,7 @@ impl WriteConfig {
                 metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
                 shared_inline: true,
                 seekable_drops: true,
+                seekable_v2: false,
                 max_drop_size: DEFAULT_MAX_DROP_SIZE,
                 inline_threshold: DEFAULT_INLINE_THRESHOLD,
             },

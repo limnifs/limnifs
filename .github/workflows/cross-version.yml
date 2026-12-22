@@ -1,0 +1,82 @@
+# Cross-version reader gate (#457).
+#
+# An image written by the current writer must stay readable by the
+# previous release readers: the default seekable container is LMSK v1
+# (LMSK v2 is opt-in via `defaults.seekable_v2`). v0.3.67 switched the
+# writer to LMSK v2 unconditionally, and readers ≤ 0.3.66 could not
+# decode >1 MiB drops from 0.3.67+ images (tebako-packages/xml2rfc).
+#
+# Builds the current `limni`, writes a tree with >1 MiB drops under the
+# default profile, then extracts the image with previous release
+# binaries from GitHub Releases and diffs the result byte-for-byte.
+
+name: Cross-version reader gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  old-reader:
+    name: Previous-release readers read a current-writer image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the current limni
+        run: cargo build --release -p limni --features tar,sparse-index,xattr
+
+      - name: Build a test tree with >1 MiB drops
+        run: |
+          mkdir -p /tmp/cv-tree
+          python3 - <<'PY'
+          import pathlib, random
+          root = pathlib.Path("/tmp/cv-tree")
+          parts = []
+          total = 0
+          n = 0
+          while total < 3 * 1024 * 1024:
+              b = f"2026-12-22 service=api line={n} status={200 + (n % 3) * 100} bytes={(n * 997) % 50000}\n".encode()
+              parts.append(b)
+              total += len(b)
+              n += 1
+          (root / "large.txt").write_bytes(b"".join(parts)[: 3 * 1024 * 1024])
+          rng = random.Random(457)
+          (root / "random.bin").write_bytes(bytes(rng.getrandbits(8) for _ in range(1_500_000)))
+          PY
+
+      - name: Write a default-profile image with the current writer
+        run: |
+          mkdir -p /tmp/cv-out
+          ./target/release/limni limn /tmp/cv-tree /tmp/cv-out/image.lim --profile balanced
+
+      - name: Read the image with previous release readers
+        run: |
+          set -euo pipefail
+          # 0.3.66 = the last pre-LMSK-v2 release (the reader that broke
+          # in #457); 0.3.87 = the release before this gate.
+          for v in 0.3.66 0.3.87; do
+            tarball="limni-v${v}-x86_64-unknown-linux-gnu.tar.gz"
+            mkdir -p "/tmp/cv-old-${v}" "/tmp/cv-extract-${v}"
+            curl -fsSL --retry 3 \
+              "https://github.com/limnifs/limnifs/releases/download/limni-v${v}/${tarball}" \
+              | tar xz -C "/tmp/cv-old-${v}" --strip-components=1
+            "/tmp/cv-old-${v}/limni" --version
+            "/tmp/cv-old-${v}/limni" extract /tmp/cv-out/image.lim "/tmp/cv-extract-${v}"
+            diff -r /tmp/cv-tree "/tmp/cv-extract-${v}"
+            echo "reader ${v}: byte-exact"
+          done
