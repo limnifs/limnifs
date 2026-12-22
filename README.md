@@ -59,6 +59,11 @@ cargo build --release
   chain in extract, cat, cat-multi, and tar.
 - **Diff + deep check.** `limni diff` reports tree operations
   between images; `limni check` deep-hashes every drop across cores.
+- **Staged compression.** Write fast (LZ4 / balanced), deepen later:
+  `limni deepen image.lim --profile max-ratio` recompresses the
+  existing drops under the target profile's per-class policy,
+  keeping `DropId`s, metadata, and slice maps unchanged (see
+  [docs/configuration.md](docs/configuration.md)).
 - **Bounded random reads.** Large drops are stored as seekable
   ~256 KiB frames (zstd-seekable-style); a cold 8 KiB window decodes
   one frame, not the drop. SIEVE-evicted drop and frame caches make

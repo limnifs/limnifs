@@ -120,7 +120,7 @@ pub use feature_flags::{
 };
 pub use header::{parse_manifest_header, ManifestHeader};
 pub use history::{
-    parse_history, parse_history_with_ceiling, History, HistoryEntry, HistoryOp,
+    encode_history, parse_history, parse_history_with_ceiling, History, HistoryEntry, HistoryOp,
     DEFAULT_HISTORY_PARAMS_MAX_BYTES, HISTORY_SECTION_VERSION, OP_EXTENDED,
 };
 pub use inode::{

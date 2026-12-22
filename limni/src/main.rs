@@ -294,6 +294,16 @@ enum Command {
         #[arg(long, default_value = "max-ratio")]
         profile: String,
     },
+    /// Deepen an image in place: recompress every drop under the
+    /// target profile's per-class policy (staged compression's
+    /// "write fast, deepen later" step). DropIds, metadata, and slice
+    /// maps are unchanged; a `deepen` history entry is appended. Only
+    /// strictly smaller representations replace existing ones.
+    Deepen {
+        image: PathBuf,
+        #[arg(long, default_value = "max-ratio")]
+        profile: String,
+    },
     /// Compute tree operations between a parent and child image.
     Diff {
         parent: PathBuf,
@@ -570,6 +580,7 @@ fn run() -> Result<(), CliError> {
             profile,
         } => rw_delete(&image, &path, profile),
         Command::Turnover { image, profile } => turnover_cmd(&image, &profile),
+        Command::Deepen { image, profile } => deepen_cmd(&image, &profile),
         Command::Diff {
             parent,
             child,
@@ -2538,6 +2549,152 @@ fn rw_delete(image: &Path, path: &str, profile: Option<String>) -> Result<(), Cl
         })?;
     }
     let _ = std::fs::remove_dir_all(&staging);
+    Ok(())
+}
+
+/// Deepen: recompress an image's drops in place under a target
+/// profile — the staged-compression "write fast, deepen later" step.
+///
+/// Unlike `turnover`, deepening never extracts or re-chunks the tree:
+/// it decodes each drop in the existing slabs, recompresses the
+/// plaintext under the target profile's per-class policy, and emits
+/// replacement slabs. DropIds are unchanged, so metadata and slice
+/// maps are untouched; a `HistoryOp::Deepen` entry records the pass.
+fn deepen_cmd(image: &Path, profile_name: &str) -> Result<(), CliError> {
+    let config = limnifs_write::WriteConfig::from_profile(profile_name).unwrap_or_else(|| {
+        eprintln!("warning: unknown profile '{profile_name}', using max-ratio");
+        limnifs_write::profile::max_ratio()
+    });
+
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+
+    // Locate the slab sidecars named by the manifest's slab index.
+    let mut cursor = ManifestCursor::new(&manifest_bytes);
+    let _ = parse_manifest_header(&mut cursor).map_err(&map_err)?;
+    let _ = parse_feature_flags_section(&mut cursor).map_err(&map_err)?;
+    let _ = parse_metadata_reference(&mut cursor).map_err(&map_err)?;
+    let slab_index = parse_slab_index(&mut cursor).map_err(&map_err)?;
+
+    let parent = image.parent().unwrap_or_else(|| Path::new("."));
+    let mut slabs: Vec<Vec<u8>> = Vec::with_capacity(slab_index.len());
+    for entry in &slab_index.entries {
+        let mut loaded = None;
+        for locator in &entry.locators {
+            let Ok(name) = limnifs_core::locator::local_sidecar_name(&locator.uri) else {
+                continue;
+            };
+            let path = parent.join(name);
+            if let Ok(bytes) = std::fs::read(&path) {
+                loaded = Some(bytes);
+                break;
+            }
+        }
+        let Some(bytes) = loaded else {
+            return Err(CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source: CoreError::Corrupt {
+                    reason: format!(
+                        "slab (ordinal {}) has no locally readable sidecar",
+                        entry.slab_id.ordinal
+                    ),
+                },
+            });
+        };
+        slabs.push(bytes);
+    }
+
+    eprintln!(
+        "deepen: recompressing {} slabs with {profile_name} ...",
+        slabs.len()
+    );
+    let slab_refs: Vec<&[u8]> = slabs.iter().map(Vec::as_slice).collect();
+    let result = limnifs_write::deepen::deepen_image(
+        &manifest_bytes,
+        &slab_refs,
+        &config,
+        Some(profile_name),
+    )
+    .map_err(|e| match e {
+        limnifs_write::deepen::DeepenError::Core(source) => CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source,
+        },
+        limnifs_write::deepen::DeepenError::Config(reason)
+        | limnifs_write::deepen::DeepenError::Unsupported(reason) => {
+            CliError::Unsupported { reason }
+        }
+        other => CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source: CoreError::Corrupt {
+                reason: other.to_string(),
+            },
+        },
+    })?;
+
+    // Write the replacement slabs first, then swap the manifest: an
+    // interrupted deepen leaves the old image intact and valid.
+    for slab in &result.slabs {
+        let name = sidecar_name(&slab.locator)?;
+        let slab_path = parent.join(name);
+        std::fs::write(&slab_path, &slab.bytes).map_err(|e| CliError::ReadFailed {
+            path: slab_path,
+            source: e,
+        })?;
+    }
+    std::fs::write(image, &result.manifest_bytes).map_err(|e| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source: e,
+    })?;
+
+    let old_total = manifest_bytes.len() as u64 + result.stored_bytes_before;
+    let new_total = result.manifest_bytes.len() as u64 + result.stored_bytes_after;
+    let delta = if new_total < old_total {
+        format!(
+            "-{:.1}%",
+            (old_total - new_total) as f64 / old_total as f64 * 100.0
+        )
+    } else {
+        format!(
+            "+{:.1}%",
+            (new_total - old_total) as f64 / old_total as f64 * 100.0
+        )
+    };
+    let codec_label = |id: u8| limnifs_core::codec::codec_name(id).unwrap_or("?");
+    let fmt_codecs = |pairs: &[(u8, u32)]| {
+        pairs
+            .iter()
+            .map(|(id, n)| format!("{}:{n}", codec_label(*id)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    println!("deepened: {}", image.display());
+    println!(
+        "  drops:  {} ({} recompressed)",
+        result.drop_count, result.recompressed_drops
+    );
+    println!(
+        "  codecs: {} -> {}",
+        fmt_codecs(&result.codecs_before),
+        fmt_codecs(&result.codecs_after)
+    );
+    println!(
+        "  slabs:  {} ({} -> {} stored bytes)",
+        result.slabs.len(),
+        result.stored_bytes_before,
+        result.stored_bytes_after
+    );
+    println!("  total:  {old_total} -> {new_total} bytes ({delta})");
+    println!(
+        "  root:   {} -> {}",
+        result.previous_root, result.merkle_root
+    );
     Ok(())
 }
 

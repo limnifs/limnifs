@@ -13,13 +13,13 @@
 //! - GC: `compact_image` already drops unreferenced drops.
 //! - Slab re-packing: idempotent in v1 — compaction produces a clean
 //!   single-slab image.
-//! - Deepening re-run: deferred to v2 (the deepening policy is
-//!   per-class; running it again would re-evaluate every drop, which
-//!   is wasteful when the original image already chose correctly).
+//! - Deepening re-run: the staged-compression re-encode lives in
+//!   [`crate::deepen`] (`deepen_image`), a separate pass over the
+//!   existing drops that keeps `DropId`s and metadata untouched —
+//!   `turnover::run` stays compact-only.
 //! - History: compaction records a `HistoryOp::Turnover` entry.
 //!
-//! When deepening re-run lands, it will be a hook on the turnover
-//! struct (builder pattern), defaulting to "skip".
+//! See [`crate::deepen`] for the automatic deepen path (issue #467).
 //!
 //! ## Cancel safety
 //!
@@ -34,8 +34,8 @@ use crate::compaction::{compact_image, CompactionError, CompactionResult};
 /// Run a turnover on the given image.
 ///
 /// Equivalent to [`compact_image`] today; the wrapper exists to give
-/// the operation a stable, spec-named API and to leave room for the
-/// deepening re-run hook (v2).
+/// the operation a stable, spec-named API. The deepen pass is
+/// separate ([`crate::deepen::deepen_image`]).
 ///
 /// # Errors
 ///
