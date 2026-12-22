@@ -988,6 +988,7 @@ fn write_directory_body(
     let carry_index = ctx.carry_index.clone();
     let inline_threshold = ctx.inline_threshold;
     let max_drop_size = config.defaults.max_drop_size as usize;
+    let incompressible_chunk_target = config.chunking.incompressible_chunk_target as usize;
     let seekable_drops = config.defaults.seekable_drops;
     let seekable_drops = config.defaults.seekable_drops;
     let csv_segment_target = config.csv_segment_target();
@@ -1029,6 +1030,7 @@ fn write_directory_body(
                 base_drop_index,
                 inline_threshold,
                 max_drop_size,
+                incompressible_chunk_target,
                 seekable_drops,
                 config.categorizers.as_slice(),
                 &|name| {
@@ -1160,6 +1162,7 @@ fn write_directory_streaming(
     let base_drop_index = ctx.base_drop_index.clone();
     let inline_threshold = config.defaults.inline_threshold as usize;
     let max_drop_size = config.defaults.max_drop_size as usize;
+    let incompressible_chunk_target = config.chunking.incompressible_chunk_target as usize;
     let seekable_drops = config.defaults.seekable_drops;
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
@@ -1260,6 +1263,7 @@ fn write_directory_streaming(
                         base_drop_index.as_deref(),
                         inline_threshold,
                         max_drop_size,
+                        incompressible_chunk_target,
                         seekable_drops,
                         config.categorizers.as_slice(),
                         &|name| {
@@ -1839,6 +1843,63 @@ fn compress_chunk_one(
     }
 }
 
+/// Class-aware chunk target for incompressible payloads (#451).
+///
+/// `chunks` are the base `FastCDC` chunks of `data` (contiguous and
+/// in order, so their concatenation is `data`). Each chunk keeps its
+/// classifier label; runs of adjacent chunks classified
+/// [`classifier::Class::Incompressible`] are coalesced into one
+/// slice of `data` of roughly `target` bytes (the last chunk in a
+/// run may push the total past `target`). Every other chunk passes
+/// through unchanged — only incompressible payloads, which are stored
+/// verbatim anyway, get larger drops, so compressible chunking is
+/// byte-identical.
+///
+/// Returns `(chunk, class)` pairs in file order. The classes are
+/// computed once here and reused by the compression pass, avoiding
+/// a second probe on the (now larger) merged drops.
+fn coalesce_incompressible_chunks<'a>(
+    data: &'a [u8],
+    chunks: Vec<&'a [u8]>,
+    classifier: classifier::Classifier,
+    target: usize,
+) -> Vec<(&'a [u8], classifier::Class)> {
+    use classifier::Class;
+    use rayon::prelude::*;
+
+    let classes: Vec<Class> = chunks
+        .par_iter()
+        .map(|chunk| classifier.classify(chunk))
+        .collect();
+    let mut out: Vec<(&'a [u8], Class)> = Vec::with_capacity(chunks.len());
+    let mut offset = 0usize;
+    // Active run: (file offset of its first chunk, accumulated length).
+    let mut run: Option<(usize, usize)> = None;
+    for (chunk, class) in chunks.iter().zip(classes) {
+        let len = chunk.len();
+        if class == Class::Incompressible {
+            let (start, run_len) = run.unwrap_or((offset, 0));
+            let merged_len = run_len + len;
+            if merged_len >= target {
+                out.push((&data[start..start + merged_len], Class::Incompressible));
+                run = None;
+            } else {
+                run = Some((start, merged_len));
+            }
+        } else {
+            if let Some((start, run_len)) = run.take() {
+                out.push((&data[start..start + run_len], Class::Incompressible));
+            }
+            out.push((&data[offset..offset + len], class));
+        }
+        offset += len;
+    }
+    if let Some((start, run_len)) = run.take() {
+        out.push((&data[start..start + run_len], Class::Incompressible));
+    }
+    out
+}
+
 /// FSST+Brotli for CSV), the whole file is compressed as a single
 /// drop with the categorizer's chosen codec + parameters. Otherwise
 /// falls through to `FastCDC` + per-chunk classify.
@@ -1856,6 +1917,7 @@ fn process_file(
     base_drop_index: Option<&dyn BaseDropSet>,
     inline_threshold: usize,
     max_drop_size: usize,
+    incompressible_chunk_target: usize,
     seekable_drops: bool,
     categorizer_config: &[crate::config::CategorizerConfig],
     codec_name_resolver: &dyn Fn(&str) -> Option<u8>,
@@ -2070,7 +2132,30 @@ fn process_file(
         }
     }
 
-    let chunks = chunker.chunk_slice(&data);
+    // #451: class-aware chunk target. The base FastCDC boundaries are
+    // unchanged; when a target is configured, runs of adjacent chunks
+    // classified `Incompressible` coalesce into one STORE drop of
+    // roughly `incompressible_chunk_target` bytes (the pre-pass also
+    // supplies each group's class so the compress pass skips the
+    // second probe). With the target at 0 this is the raw FastCDC
+    // output with no pre-classification, exactly as before.
+    let chunks: Vec<(&[u8], Option<classifier::Class>)> = if incompressible_chunk_target > 0 {
+        coalesce_incompressible_chunks(
+            &data,
+            chunker.chunk_slice(&data),
+            classifier,
+            incompressible_chunk_target,
+        )
+        .into_iter()
+        .map(|(chunk, class)| (chunk, Some(class)))
+        .collect()
+    } else {
+        chunker
+            .chunk_slice(&data)
+            .into_iter()
+            .map(|chunk| (chunk, None))
+            .collect()
+    };
 
     // Phase 1: hash all chunks in parallel, then build slices + filter
     // duplicates sequentially. Each chunk's BLAKE3 is independent, so
@@ -2081,14 +2166,18 @@ fn process_file(
     // the collect preserves chunk order, so output is byte-identical
     // to the sequential loop.
     use rayon::prelude::*;
-    let drop_ids: Vec<[u8; 32]> = chunks.par_iter().map(|chunk| hash_section(chunk)).collect();
+    let drop_ids: Vec<[u8; 32]> = chunks
+        .par_iter()
+        .map(|(chunk, _)| hash_section(chunk))
+        .collect();
 
     let mut slices = Vec::with_capacity(chunks.len());
     let mut file_offset: u64 = 0;
     let mut seen_in_file: std::collections::HashSet<[u8; 32]> =
         std::collections::HashSet::with_capacity(chunks.len());
-    let mut unique_chunks: Vec<(&[u8], [u8; 32])> = Vec::with_capacity(chunks.len());
-    for (chunk, drop_id) in chunks.iter().zip(drop_ids) {
+    let mut unique_chunks: Vec<(&[u8], [u8; 32], Option<classifier::Class>)> =
+        Vec::with_capacity(chunks.len());
+    for ((chunk, class), drop_id) in chunks.iter().zip(drop_ids) {
         let chunk_len = u64::try_from(chunk.len()).expect("chunk len fits u64");
         slices.push(PendingSlice::whole_drop(
             drop_id,
@@ -2097,7 +2186,7 @@ fn process_file(
         ));
         file_offset += chunk_len;
         if seen_in_file.insert(drop_id) {
-            unique_chunks.push((chunk, drop_id));
+            unique_chunks.push((chunk, drop_id, *class));
         }
     }
 
@@ -2119,7 +2208,7 @@ fn process_file(
     const COMPRESS_CACHE_MAX_ENTRIES: usize = 100_000;
     let drops: Vec<RawDrop> = unique_chunks
         .par_iter()
-        .map(|(chunk, drop_id)| {
+        .map(|(chunk, drop_id, class)| {
             // Layer fast-path: chunk already exists in the base image
             // → skip compress entirely.
             if let Some(base) = base_drop_index {
@@ -2127,7 +2216,7 @@ fn process_file(
                     return (*drop_id, Vec::new(), Vec::new().into(), CODEC_REFERENCED, 0);
                 }
             }
-            let class = classifier.classify(chunk);
+            let class = class.unwrap_or_else(|| classifier.classify(chunk));
             // #355: when solid-window grouping will fold this drop into
             // a 16 MiB group, skip the per-chunk tournament here — the
             // group pass compresses the same plaintext once instead of
@@ -5416,6 +5505,168 @@ mod tests {
             artifact_both.drop_count,
             sum_alone
         );
+    }
+
+    /// #451: adjacent `Incompressible` chunks coalesce into one group
+    /// of roughly the target size; compressible chunks pass through
+    /// unchanged (same slice, same class).
+    #[test]
+    fn coalesce_incompressible_chunks_merges_only_incompressible_runs() {
+        use crate::chunker::Chunker as _;
+
+        let chunker = ParallelFastCDC::new(8192, 131_072, 262_144).expect("valid sizes");
+        let mut data = pseudo_random_bytes(0x451, 900_000);
+        let text = b"the quick brown fox jumps over the lazy dog\n";
+        let text_start = data.len();
+        while data.len() < text_start + 500_000 {
+            data.extend_from_slice(text);
+        }
+        data.extend_from_slice(&pseudo_random_bytes(0x452, 900_000));
+
+        let chunks = chunker.chunk_slice(&data);
+        let classifier = classifier::Classifier;
+        let expected_classes: Vec<classifier::Class> =
+            chunks.iter().map(|c| classifier.classify(c)).collect();
+        assert!(
+            expected_classes
+                .iter()
+                .any(|c| *c == classifier::Class::Incompressible),
+            "fixture must contain incompressible chunks"
+        );
+        assert!(
+            expected_classes
+                .iter()
+                .any(|c| *c != classifier::Class::Incompressible),
+            "fixture must contain a compressible region"
+        );
+
+        let target = 300_000;
+        let groups = coalesce_incompressible_chunks(&data, chunks.clone(), classifier, target);
+
+        // The groups partition the file in order, byte for byte.
+        let joined: Vec<u8> = groups.iter().flat_map(|(g, _)| g.iter().copied()).collect();
+        assert_eq!(joined, data, "coalescing must not change file bytes");
+        assert!(
+            groups.len() < chunks.len(),
+            "expected coalescing to shrink chunk count: {} groups from {} chunks",
+            groups.len(),
+            chunks.len()
+        );
+        // Every compressible chunk survives as one group with the same
+        // slice and class.
+        for (chunk, class) in chunks.iter().zip(&expected_classes) {
+            if *class == classifier::Class::Incompressible {
+                continue;
+            }
+            assert!(
+                groups.iter().any(|(g, gc)| *gc == *class
+                    && std::ptr::eq(g.as_ptr(), chunk.as_ptr())
+                    && g.len() == chunk.len()),
+                "compressible chunk must pass through unchanged"
+            );
+        }
+        // Incompressible groups stay within target + one max chunk.
+        let max_group = target + chunker.scalar().max_size();
+        let mut merged_seen = false;
+        for (group, class) in &groups {
+            if *class == classifier::Class::Incompressible {
+                assert!(
+                    group.len() <= max_group,
+                    "incompressible group {} B exceeds {max_group}",
+                    group.len()
+                );
+                if group.len() > chunker.scalar().max_size() {
+                    merged_seen = true;
+                }
+            }
+        }
+        assert!(
+            merged_seen,
+            "expected at least one merged incompressible group"
+        );
+    }
+
+    /// #451: max-ratio stores an incompressible file in a handful of
+    /// large STORE drops (reading back byte-exact) while a compressible
+    /// file's manifest and slabs are byte-identical with the target on
+    /// and off.
+    #[test]
+    fn incompressible_chunk_target_cuts_drops_and_leaves_compressible_images_identical() {
+        let temp = std::env::temp_dir().join(format!(
+            "limnifs-incomp-target-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+
+        let on = crate::config::profile::max_ratio();
+        assert!(
+            on.chunking.incompressible_chunk_target > 0,
+            "max-ratio must enable the incompressible chunk target"
+        );
+        let off = WriteConfig {
+            chunking: crate::config::ChunkingConfig {
+                incompressible_chunk_target: 0,
+                ..on.chunking.clone()
+            },
+            ..on.clone()
+        };
+
+        // Compressible tree: identical bytes with the target on and off.
+        let text_dir = temp.join("text");
+        std::fs::create_dir_all(&text_dir).expect("mk text dir");
+        let prose = b"the quick brown fox jumps over the lazy dog\n".repeat(40_000);
+        std::fs::write(text_dir.join("prose.txt"), &prose).expect("write prose");
+        let a = write_directory_with_config(&text_dir, &on).expect("pack on");
+        let b = write_directory_with_config(&text_dir, &off).expect("pack off");
+        assert_eq!(
+            a.bytes, b.bytes,
+            "compressible manifest must be byte-identical"
+        );
+        assert_eq!(a.slabs.len(), b.slabs.len());
+        for (sa, sb) in a.slabs.iter().zip(&b.slabs) {
+            assert_eq!(
+                sa.bytes, sb.bytes,
+                "compressible slabs must be byte-identical"
+            );
+        }
+
+        // Incompressible file: coalesced into a few drops, byte-exact readback.
+        let rand_dir = temp.join("rand");
+        std::fs::create_dir_all(&rand_dir).expect("mk rand dir");
+        let noise = pseudo_random_bytes(0x451, 9 * 1024 * 1024 + 123);
+        std::fs::write(rand_dir.join("noise.bin"), &noise).expect("write noise");
+        let on_art = write_directory_with_config(&rand_dir, &on).expect("pack noise on");
+        let off_art = write_directory_with_config(&rand_dir, &off).expect("pack noise off");
+        assert!(
+            on_art.drop_count * 8 <= off_art.drop_count,
+            "expected coalescing to cut drops ≥8x: on={} off={}",
+            on_art.drop_count,
+            off_art.drop_count
+        );
+        assert!(
+            on_art.drop_count <= 4,
+            "9 MiB at the 4 MiB target should be ≤4 drops, got {}",
+            on_art.drop_count
+        );
+
+        let slabs: Vec<Vec<u8>> = on_art.slabs.iter().map(|s| s.bytes.to_vec()).collect();
+        let reader = limnifs_core::read::ImageReader::from_memory(
+            &on_art.bytes,
+            slabs,
+            limnifs_core::read::ReadConfig::default(),
+        )
+        .expect("open image");
+        let mut file = reader.file("/noise.bin").expect("open noise");
+        let mut whole = Vec::new();
+        use std::io::Read as _;
+        file.read_to_end(&mut whole).expect("read noise");
+        assert_eq!(whole, noise, "byte-exact round trip");
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

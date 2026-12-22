@@ -2303,3 +2303,70 @@ otherwise the generic winner stays and is regrouped as before.
 
 `limni verify --deep` clean on both images. Test:
 `pcm_xform_quality_gate_keeps_general_codec_for_noisy_audio`.
+
+## Re-measurement — 2026-12-22 (incompressible framing overhead — #451)
+
+`random` (100 MiB uniform random, 104,857,600 B) at `max-ratio` was
+100.1229% (104,986,444 B) against squashfs 100.00: 104,857,600 B of
+stored payload plus **128,844 B** of framing — 1425 FastCDC drops
+(avg 73.6 KiB) × (50 B DropRecord + 56 B SliceRef) + 2 × 56 B slab
+headers + 57,482 B `img.lim` (57,244 B xz metadata blob + 238 B other
+manifest).
+
+#451 lever: `ChunkingConfig::incompressible_chunk_target` (bytes,
+0 = off; `max-ratio` sets 4 MiB, every other profile keeps 0).
+FastCDC boundaries and per-chunk classes are unchanged; only *runs
+of adjacent chunks the classifier calls `Incompressible`* (high
+entropy, no magic, ZSTD-fast probe does not shrink) coalesce into one
+STORE drop of roughly the target size. Compressible chunks pass
+through untouched, so images with no incompressible runs are
+byte-identical.
+
+Probe (`limni limn <dataset> <out>/img.lim --profile max-ratio`;
+total = `img.lim` + `slab-*.bin` + `metadata-*.bin` sidecar):
+
+| incompressible target | drops | slabs | slab framing | img.lim | total | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| off (before) | 1425 | 2 | 71,362 | 57,482 | 104,986,444 | 100.1229% |
+| 1 MiB | 95 | 2 | 4,862 | 4,310 | 104,866,772 | 100.0087% |
+| 4 MiB (shipped) | 25 | 2 | 1,362 | 1,458 | 104,860,420 | **100.0027%** |
+
+Slab framing = 2 × 56 B slab headers + 50 B × drops. A 1 MiB target
+cannot reach the 100.00% row: 95 drops cost 4,750 B of slab records
+plus 3,040 B of irreducible 32 B DropIds inside the inline SliceRefs
+(7,790 B) before any manifest structure — already above the 5,242 B
+(0.005%) budget that rounds to 100.00%. The 4 MiB target lands at 25
+drops: 100.0027%, displays 100.00% (squashfs parity, −0.12 pp).
+
+Breakdown after (25 drops): slabs 104,858,962 B = 104,857,600
+plaintext + 1,250 B drop records + 112 B slab headers; `img.lim`
+1,458 B = 1,220 B xz metadata blob (raw 1,554 B = 25 × 56 B
+SliceRefs + 2 inodes) + 238 B other manifest. Overhead 2,820 B.
+
+Structural floor: with the v1 record/SliceRef shapes (a 32 B DropId
+in both the 50 B DropRecord and the 56 B SliceRef) the floor at K
+drops is ≈ 50K + 32K + 56S + ~450 B; at K=25 that is ≈ 2.6 KB
+(100.0025%), 1,600 B of it DropIds. The measured 0.0027% is the
+recorded floor. The sibling metadata-transform codec (#450) may
+shrink the non-DropId SliceRef structure (24 B/slice raw = 600 B
+here, ~200 B after xz) but cannot remove the DropIds without a format
+change.
+
+### Regression checks
+
+- `zeros`, `repetitive`, `csv-synthetic`, `tiny-files`,
+  `fits-synthetic`, `wav-synthetic`: byte-identical to the pre-#451
+  baseline (manifest + slab bytes hash-equal); `verify --deep` clean.
+- `php`: 12,675,548 → 12,674,930 B (8.6318% → 8.6314%, 56 → 55
+  drops); `verify --deep` clean, extract byte-exact. `python`:
+  20,607,594 → 20,605,796 B (20.6428% → 20.6410%, 66 → 49 drops);
+  `verify --deep` clean, extract byte-exact. Both move only because
+  same-class incompressible chunks coalesced; no compressible chunk
+  changed.
+- `random`: `verify --deep` clean (25 drops), extract byte-exact,
+  repeated pack byte-identical.
+
+Tests:
+`coalesce_incompressible_chunks_merges_only_incompressible_runs`,
+`incompressible_chunk_target_cuts_drops_and_leaves_compressible_images_identical`;
+`cargo fmt --all -- --check` and clippy clean.

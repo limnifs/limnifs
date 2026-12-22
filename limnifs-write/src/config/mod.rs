@@ -324,6 +324,16 @@ pub struct ChunkingConfig {
     pub min_chunk_size: u32,
     #[serde(default)]
     pub max_chunk_size: u32,
+    /// Target size (bytes) for coalescing runs of adjacent chunks
+    /// classified `Incompressible` (high-entropy payloads the codec
+    /// probe cannot shrink: random/encrypted bytes) into one STORE
+    /// drop. `0` disables coalescing — every class uses the base
+    /// `FastCDC` chunk sizes. The `FastCDC` boundaries themselves are
+    /// never changed; only incompressible neighbours merge (up to
+    /// roughly this many bytes), cutting the fixed per-drop framing
+    /// (50 B slab record + 56 B SliceRef) on stored payloads.
+    #[serde(default)]
+    pub incompressible_chunk_target: u32,
 }
 
 fn default_chunker_name() -> String {
@@ -605,6 +615,7 @@ impl WriteConfig {
                 avg_chunk_size: 262_144,
                 min_chunk_size: 65_536,
                 max_chunk_size: 1_048_576,
+                incompressible_chunk_target: 0,
             },
             tournament: TournamentConfig {
                 codecs: vec![

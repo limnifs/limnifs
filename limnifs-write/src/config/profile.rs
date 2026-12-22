@@ -129,6 +129,13 @@ pub fn max_ratio() -> WriteConfig {
             avg_chunk_size: 131_072,
             min_chunk_size: 8192,
             max_chunk_size: 262_144,
+            // #451: adjacent chunks the classifier calls `Incompressible`
+            // (random/encrypted payloads stored verbatim) coalesce into
+            // ~4 MiB STORE drops. FastCDC boundaries are unchanged and
+            // compressible chunks are untouched; the merge only removes
+            // fixed per-drop framing (50 B record + 56 B SliceRef) from
+            // a payload no codec can shrink.
+            incompressible_chunk_target: 4_194_304,
         },
         tournament: TournamentConfig {
             // #355 archive create budget: the ratio-tier tournament is
@@ -279,6 +286,7 @@ pub fn max_speed() -> WriteConfig {
             avg_chunk_size: 4096,
             min_chunk_size: 512,
             max_chunk_size: 16_384,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into()],
@@ -348,6 +356,7 @@ pub fn balanced() -> WriteConfig {
             avg_chunk_size: 65_536,
             min_chunk_size: 8192,
             max_chunk_size: 262_144,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into(), "zstd".into(), "brotli".into()],
@@ -413,6 +422,7 @@ pub fn max_ratio_fast() -> WriteConfig {
             avg_chunk_size: 65_536,
             min_chunk_size: 8192,
             max_chunk_size: 262_144,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["zstd".into()],
@@ -477,6 +487,7 @@ pub fn competitive() -> WriteConfig {
             avg_chunk_size: 8192,
             min_chunk_size: 1024,
             max_chunk_size: 65_536,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into(), "zstd".into()],
@@ -548,6 +559,7 @@ pub fn max_read() -> WriteConfig {
             avg_chunk_size: 65_536,
             min_chunk_size: 8192,
             max_chunk_size: 262_144,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into(), "zstd".into(), "brotli".into()],
@@ -627,6 +639,7 @@ pub fn max_write() -> WriteConfig {
             avg_chunk_size: 131_072,
             min_chunk_size: 16_384,
             max_chunk_size: 524_288,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into()],
@@ -694,6 +707,7 @@ pub fn max_write_rw() -> WriteConfig {
             avg_chunk_size: 131_072,
             min_chunk_size: 16_384,
             max_chunk_size: 524_288,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into()],
@@ -757,6 +771,7 @@ pub fn max_read_rw() -> WriteConfig {
             avg_chunk_size: 65_536,
             min_chunk_size: 8192,
             max_chunk_size: 262_144,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into(), "zstd".into(), "brotli".into()],
@@ -825,6 +840,7 @@ pub fn balanced_rw() -> WriteConfig {
             avg_chunk_size: 16_384,
             min_chunk_size: 2048,
             max_chunk_size: 65_536,
+            incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
             codecs: vec!["store".into(), "lz4".into(), "zstd".into()],
