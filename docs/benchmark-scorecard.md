@@ -6,6 +6,32 @@ settings each competitor ships. This document is the baseline for the
 2027 program; the nightly job (`.github/workflows/benchmark-scorecard.yml`)
 re-measures the synthetic half and fails on regression.
 
+## Current snapshot — v0.3.88 final merged state (2026-12-22)
+
+Best LimniFS profile (`max-ratio`) vs the best competitor per dataset,
+`limni limn --profile max-ratio`, accounting = manifest + slabs +
+metadata sidecar, `limni verify --deep` clean on all 14 images. This is
+the merged state after the #440–#454 waves (v0.3.87–v0.3.88; v0.3.89 is
+a compatibility release only, #457). The dated sections below are the
+measurement log.
+
+| Dataset | max-ratio | Best competitor | Tool | Verdict |
+|---|---:|---:|---|---|
+| php | 8.5370% | 8.80% | tar+xz-6 | WIN |
+| python | 20.5932% | 20.67% | tar+xz-6 | WIN |
+| linux | 9.9708% | 10.35% | tar+xz-6 | WIN |
+| gpt2 | 83.3523% | 83.69% | tar+xz-6 | WIN |
+| whisper-tiny | 45.1627% | 45.27% | tar+xz-6 | WIN |
+| resnet50 | 92.3061% | 92.51% | tar+xz-6 | WIN |
+| taxi-csv | 11.7230% | 11.98% | tar+xz-6 | WIN |
+| csv-synthetic | 0.0213% | 2.43% | tar+xz-6 | WIN |
+| fits-synthetic | 25.3429% | 29.47% | tar+xz-6 | WIN |
+| wav-synthetic | 0.0221% | 0.03% | tar+zstd-1 | WIN |
+| tiny-files | 13.7341% | 34.59% | squashfs-zstd15 | WIN |
+| zeros | 0.0006% | 0.00% | every tool | tie |
+| random | 100.0026% | 100.00% | squashfs | within 0.003 pp |
+| repetitive | 0.0023% | 0.01% | tar+zstd-1 | WIN |
+
 ## Method
 
 | | |
