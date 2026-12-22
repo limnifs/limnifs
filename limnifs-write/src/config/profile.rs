@@ -352,12 +352,17 @@ pub fn max_speed() -> WriteConfig {
 
 /// Balanced profile. Good ratio + fast create for general use (#281):
 ///
-/// - Text: ZSTD default; tournament promotes to Brotli q4 only on drops
-///   ≥ 8 KiB when ZSTD did not already short-circuit (≤ 40% ratio)
+/// - Text: ZSTD default behind an LZ4 probe (#453: the trailing Brotli
+///   q4 pass was removed — it only ran on chunks ZSTD did not
+///   short-circuit and won 1.6 KB across the scorecard corpus for 2–3%
+///   of create instructions)
 /// - Binary: LZ4 (fast, skips tournament)
-/// - Dictionaries: held-out validated, gated on ≥ 200 drops so small
-///   corpora pay zero dictionary-training overhead
-/// - Chunks: 16 KB
+/// - Dictionaries: off (#453) — held-out validation rejected the
+///   trained dictionary on every measured corpus (php/python/linux
+///   project 88% / 77% / 49% of the 64 KiB section overhead) while
+///   training + validation cost 26% / 24% / 3% of create CPU; the
+///   ratio-tier profiles keep trained dictionaries
+/// - Chunks: 64 KB average (#384)
 #[must_use]
 pub fn balanced() -> WriteConfig {
     WriteConfig {
@@ -381,7 +386,7 @@ pub fn balanced() -> WriteConfig {
             incompressible_chunk_target: 0,
         },
         tournament: TournamentConfig {
-            codecs: vec!["store".into(), "lz4".into(), "zstd".into(), "brotli".into()],
+            codecs: vec!["store".into(), "lz4".into(), "zstd".into()],
             min_size_threshold: 8192,
             skip_for_binary: true,
             short_circuit_threshold: 400,
@@ -398,9 +403,9 @@ pub fn balanced() -> WriteConfig {
             key_wrap: "x25519-hkdf".into(),
         },
         dictionaries: DictionaryConfig {
-            enabled: true,
-            min_class_size: 200,
-            max_dict_size: 65_536,
+            enabled: false,
+            min_class_size: 0,
+            max_dict_size: 0,
             trainer: "frequency".into(),
         },
         mode: crate::config::ImageMode::ReadOnly,
@@ -1023,6 +1028,29 @@ mod tests {
     fn max_ratio_enables_ppmd() {
         let config = max_ratio();
         assert_eq!(config.codec_tunables.ppmd7.memory_budget_mb, 256);
+    }
+
+    #[test]
+    fn balanced_is_the_fast_tier_profile() {
+        // #453: the trailing Brotli tournament pass won 1.6 KB across
+        // the whole scorecard corpus (php 628 B, python 941 B, linux
+        // 0 B) for 2–3% of create instructions, and the dictionary
+        // pass was rejected by held-out validation on every measured
+        // corpus while costing 26% / 24% / 3% of create CPU
+        // (php/python/linux). Both are off in the fast tier.
+        let config = balanced();
+        assert_eq!(
+            config.tournament.codecs,
+            vec!["store".to_string(), "lz4".to_string(), "zstd".to_string()],
+            "balanced runs lz4 then zstd with no trailing brotli pass"
+        );
+        assert_eq!(config.tournament.short_circuit_threshold, 400);
+        assert!(
+            !config.dictionaries.enabled,
+            "balanced must not pay dictionary training (never accepted on the corpus)"
+        );
+        // The whole-file Brotli baseline keeps its tunables.
+        assert_eq!(config.codec_tunables.brotli.quality, 4);
     }
 
     #[test]
