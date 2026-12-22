@@ -20,6 +20,7 @@ mod extractperf;
 mod metrics;
 mod readcompare;
 mod readperf;
+mod realworkloads;
 mod report;
 mod resource;
 mod runners;
@@ -71,6 +72,32 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         datasets: Option<Vec<String>>,
     },
+    /// Real-workload benchmark (#466): layered/versioned workloads
+    /// (OCI image layers, package mirror, ML model distribution) from
+    /// real data prepared by `benchmarks/real_workloads.py`.
+    Realworkloads {
+        /// Directory prepared by `benchmarks/real_workloads.py`
+        /// (holds workloads.json plus per-version content trees).
+        #[arg(long)]
+        data: PathBuf,
+        /// Work directory for generated images/vaults/tarballs
+        /// (default: <data>/work).
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// Output directory for real-workloads.json + .md
+        /// (default: <work>/out).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Comma-separated categories: oci,packages,models (default: all).
+        #[arg(long, value_delimiter = ',')]
+        category: Option<Vec<String>>,
+        /// Extract-timing iterations (median reported).
+        #[arg(long, default_value = "3")]
+        extract_iters: usize,
+        /// Compression profile.
+        #[arg(long, default_value = "balanced")]
+        profile: String,
+    },
     Run {
         #[arg(long)]
         all: bool,
@@ -119,6 +146,32 @@ fn main() {
             spikes::run_spike_abslz();
             spikes::run_spike_xform();
             spikes::run_spike_neural_baseline();
+        }
+        Command::Realworkloads {
+            data,
+            work,
+            out,
+            category,
+            extract_iters,
+            profile,
+        } => {
+            let work_dir = work.unwrap_or_else(|| data.join("work"));
+            let out_dir = out.unwrap_or_else(|| work_dir.join("out"));
+            let opts = realworkloads::Options {
+                data_dir: data,
+                work_dir,
+                out_dir,
+                category,
+                extract_iters: extract_iters.max(1),
+                profile,
+            };
+            match realworkloads::run(&opts) {
+                Ok(_) => println!("\nreal-workloads: wrote {}", opts.out_dir.display()),
+                Err(e) => {
+                    eprintln!("real-workloads: FAILED: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::Readcompare => {
             let scratch = paths.cache_dir.join("readcompare");

@@ -3128,3 +3128,37 @@ host load 70–90. Raw harness rows:
 - Tests: new `specialized_codec_gate_skips_fsst_when_zstd_wins`,
   `limnifs-write` lib 187 passed; `cargo fmt --all -- --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` clean.
+## Real-workload benchmarks — 2026-12-22 (#466)
+
+The scorecard above measures one-shot archive datasets. The workloads a team
+adopts an image format for are layered and versioned. Full recipe, harness and
+tables: [`docs/real-workloads.md`](real-workloads.md);
+harness: `benchmarks/real_workloads.py` + `limnifs-bench realworkloads`.
+Measured on Apple M1 Max (macOS 14.1.1, load avg 86), `limni` 0.3.89,
+profile `balanced`, extract = median of 3; stored-byte accounting follows the
+method above. All 10 standalone images are `limni verify --deep` clean; every
+vault/layer/tar restore was verified against the source tree.
+
+| Workload (real, pinned data) | Logical | Unique plaintext | Dedupe share | LimniFS vault total | Best baseline | Extract (vault vs baseline) |
+|---|---:|---:|---:|---:|---|---|
+| OCI layers — `python:3.12.{0,1,2}-slim-bookworm` (3 versions, 5 layers each) | 368.97 MiB | 160.49 MiB | 56.50% | **71.70 MiB** | 116.90 MiB tar+zstd full (135.76 MiB published OCI blobs) | 0.74–0.91 s vs 2.60–2.87 s |
+| Package mirror — 30 crates.io crates, 29 real version bumps over 3 snapshots | 77.51 MiB | 37.06 MiB | 52.19% | **12.25 MiB** | 13.89 MiB tar+zstd full | 0.31 s vs 0.53–0.63 s |
+| ML model distribution — Whisper-tiny in 4 serializations (safetensors / pytorch / tf / flax) | 576.46 MiB | 224.32 MiB | 61.09% | **216.22 MiB** | 336.46 MiB tar+zstd full | 0.52–0.85 s vs 0.27–0.51 s |
+
+- **OCI updates**: vault new bytes 10.58 / 10.01 MiB per version vs 45.39 /
+  45.40 MiB of published layer blobs (all layer digests change); the
+  path-based tar diff baseline is 7.94 / 8.01 MiB. `write_layer` over the v0
+  base: 10.57 / 14.48 MiB, extract 0.68 s vs 2.24–2.94 s layered tar.
+- **Package updates**: 3.15 / 1.48 MiB vault new bytes vs 9.19 / 3.83 MiB of
+  changed files (66% / 61% less) and 1.68 / 0.78 MiB path-diff tar.
+- **Model download**: adding `pytorch_model.bin` costs 7.90 MiB instead of a
+  84.1 MiB archive (91% less); `flax_model.msgpack` 6.50 MiB (92% less).
+- **Dedupe fix found while measuring**: whole-file categorizer drops (ELF
+  binaries → BCJ) bypassed `base_drop_index` and were re-emitted into every
+  layer/vault slab (63 MiB of duplicated ELF drops per OCI version). Fixed in
+  `limnifs-write` (`referenced_whole_file_drop`) with regression test
+  `limnifs-write/tests/whole_file_base_dedupe.rs`; OCI vault total went
+  129.9 → 71.7 MiB.
+- Timings are single-host and informational (shared, loaded host); byte counts
+  and `verify --deep` results are exact and reproducible with the pinned
+  recipe.
