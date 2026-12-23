@@ -13,6 +13,7 @@ use limnifs_write::config::{CategorizerConfig, SeekablePolicy};
 use limnifs_write::{write_directory_with_config, WriteConfig};
 
 const MIB: usize = 1024 * 1024;
+const MIB_U32: u32 = 1024 * 1024;
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -135,10 +136,7 @@ fn frame_bytes_knob_sets_the_frame_layout() {
     let (image, payload) = write_image(&work, &cfg, 9 * MIB);
     let footer = seekable_footer_of(&work);
     assert_eq!(footer.version, limnifs_core::seekable::SEEKABLE_VERSION);
-    assert_eq!(
-        footer.uncomp_lens,
-        vec![4 * MIB as u32, 4 * MIB as u32, MIB as u32]
-    );
+    assert_eq!(footer.uncomp_lens, vec![4 * MIB_U32, 4 * MIB_U32, MIB_U32]);
 
     // A window inside the second frame decodes exactly one frame; a
     // full read is byte-exact through the stock reader.
@@ -271,7 +269,7 @@ fn solid_groups_are_seekable_only_when_opted_in() {
     let work = scratch("groups");
     let (tree, files) = group_tree(&work);
     let mut cfg = config(None);
-    cfg.solid_group_bytes = 2 * MIB as u32;
+    cfg.solid_group_bytes = 2 * MIB_U32;
     cfg.defaults.seekable_drops = false;
 
     // Default: group drops stay one monolithic solid stream.
