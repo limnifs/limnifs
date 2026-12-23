@@ -3215,3 +3215,18 @@ warm reads are memory hits.
 
 `limnifs-bench readperf`: extract 2543 MB/s (gate ≥ 100), windowed 8 KiB
 7988 MB/s (gate ≥ 200).
+
+## Archive-tier frame size — 2026-12-23 (#477)
+
+Opt-in `defaults.seekable_solid_groups` + `defaults.seekable_frame_bytes`
+(`limnifs-bench framewrite <tree> --out img.lim --profile max-ratio
+--frame-bytes N --solid-groups`, then `readbench`). Python corpus
+(99,829,285 B), max-ratio, 16 windows on the 4.3 MB `Misc/svnmap.txt`;
+CPU time, shared host. Default knobs are byte-identical to v0.3.91.
+
+| group framing | image bytes | ratio | create CPU | random 8 KiB | seq read of 4.3 MB file |
+|---|---:|---:|---:|---:|---:|
+| 32 MiB solid (default) | 20,558,033 | 20.59% | 52.8 s | 0.79 s | 0.72 s |
+| 8 MiB frames | 21,055,091 | 21.09% | 86.2 s | 0.19 s | 0.34 s |
+| 4 MiB frames | 21,326,747 | 21.36% | 84.6 s | 0.14 s | 0.21 s |
+| 2 MiB frames | 21,717,867 | 21.76% | 77.9 s | 0.071 s | 0.18 s |
