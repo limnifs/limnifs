@@ -17,6 +17,7 @@ mod bcj_bench;
 mod createperf;
 mod datasets;
 mod extractperf;
+mod framewrite;
 mod metrics;
 mod readbench;
 mod readcompare;
@@ -73,6 +74,25 @@ enum Command {
         /// Warm random windows (default caches after a sequential warm-up).
         #[arg(long, default_value_t = 256)]
         warm_windows: usize,
+    },
+    /// Write an image under a profile with the seekable frame-size
+    /// knobs (#477) and report image bytes — pair with `readbench`
+    /// on the output to measure the frame-size trade.
+    Framewrite {
+        /// Source tree to pack.
+        source: PathBuf,
+        /// Output image path (sidecars land next to it).
+        #[arg(long)]
+        out: PathBuf,
+        /// Built-in profile name.
+        #[arg(long, default_value = "max-ratio")]
+        profile: String,
+        /// Uncompressed frame size in bytes (unset = 256 KiB).
+        #[arg(long)]
+        frame_bytes: Option<u32>,
+        /// Emit solid-group drops as seekable containers.
+        #[arg(long)]
+        solid_groups: bool,
     },
     /// BCJ vs plain-LZ4 over real ELF64 x86-64 binaries
     /// (informational; `--dir` defaults to /usr/bin).
@@ -207,6 +227,25 @@ fn main() {
                 warm_windows,
             };
             readbench::run(&opts);
+        }
+        Command::Framewrite {
+            source,
+            out,
+            profile,
+            frame_bytes,
+            solid_groups,
+        } => {
+            let opts = framewrite::Options {
+                source,
+                out,
+                profile,
+                frame_bytes,
+                solid_groups,
+            };
+            if let Err(e) = framewrite::run(&opts) {
+                eprintln!("framewrite: FAILED: {e}");
+                std::process::exit(1);
+            }
         }
         Command::Readcompare => {
             let scratch = paths.cache_dir.join("readcompare");

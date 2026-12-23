@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Seekable frame size as a writer knob: bounded random reads at archive-tier ratio, opt-in.
+
+### Added
+
+- **`defaults.seekable_frame_bytes` and `defaults.seekable_solid_groups`** (#477; spec limnifs/spec#43) — `limnifs_core::seekable::encode_seekable_with_frame_size` / `encode_seekable_v2_with_frame_size` frame an LMSK container at any uncompressed size (the footer already records every frame's length, so every released reader decodes it; the 256 KiB constant is the writer default only). The writer resolves the seekable knobs into `SeekablePolicy` (`Defaults::seekable_policy()`), emits solid-group drops as seekable containers when `seekable_solid_groups` is on, and scopes an explicitly set xz dictionary to the frame (`frame_scoped_tunables`). `seekable_frame_bytes = 0` is rejected by config validation. `limnifs-bench framewrite <tree> --out img.lim --profile P --frame-bytes N --solid-groups` writes an image with the knobs; `docs/read-performance.md` records the measured trade (python corpus, max-ratio: 32 MiB solid groups 20.59% / 0.79 s random 8 KiB → 8 MiB frames 21.09% / 0.19 s → 4 MiB 21.36% / 0.14 s → 2 MiB 21.76% / 0.071 s; create CPU +60%).
+
+Compatibility: no wire change; every profile keeps the default knobs and default writer output is byte-identical (the new writer reproduces the v0.3.91 max-ratio python image exactly).
+
 ## [0.3.91] — 2026-12-23
 
 Read-path dimensions: `limnifs-bench readbench`, the per-profile disk / write / read trade-off, and a README refresh.

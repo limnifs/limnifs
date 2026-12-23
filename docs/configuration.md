@@ -26,6 +26,8 @@ shared_inline = true           # dedupe identical inline payloads
 max_drop_size = 4194304        # whole-file drop cap (0 = unlimited)
 seekable_drops = true          # emit LMSK seekable containers
 seekable_v2 = false            # LMSK v2 per-frame commitments (opt-in; default LMSK v1)
+# seekable_frame_bytes = 4194304  # frame size (unset = 256 KiB); see "Seekable containers"
+seekable_solid_groups = false  # seekable solid-group drops (opt-in: costs ratio)
 inline_threshold = 4096        # payloads this small inline into metadata
 
 [tournament]
@@ -97,6 +99,24 @@ are stored as seekable containers of independent ~256 KiB frames — an
   themselves. This is an opt-in format-affecting knob: see
   [format-stability.md](format-stability.md) for the compatibility
   rules and the cross-version reader gate.
+- `defaults.seekable_frame_bytes` (default unset = 256 KiB) — the
+  uncompressed frame size (#477). The footer records every frame's
+  length, so any size is decoded by every released reader without a
+  format change; `0` is rejected at config validation. A larger frame
+  keeps more cross-frame context (ratio) and makes a cold random read
+  decode one whole frame. Drops not larger than one frame stay
+  monolithic (a one-frame container adds a footer and no seekability).
+  All profiles keep the 256 KiB default; the knob is for site-specific
+  archive images. Measure before adopting — `limnifs-bench readbench`
+  reports the per-window cost, and the numbers in
+  [read-performance.md](read-performance.md) are the 256 KiB baseline.
+- `defaults.seekable_solid_groups` (default `false`) — emit
+  **solid-group drops** (`solid_group_bytes`) as seekable containers
+  of `seekable_frame_bytes` frames (#477). A group's ratio comes from
+  cross-drop context, so this trades ratio for bounded random reads on
+  the archive tier; combined with `seekable_frame_bytes = 4194304` it
+  turns a 32 MiB xz group into eight independently decodable 4 MiB
+  frames. Every profile's default output stays unseekable groups.
 
 ## Reproducible imaging
 

@@ -43,8 +43,8 @@ pub mod turnover;
 
 pub use config::{
     profile, CategorizerConfig, ChunkingConfig, CodecRegistry, CodecTunables, Defaults,
-    DictionaryConfig, DmsConfig, DmsShareConfig, EcConfig, EncryptionConfig, TournamentConfig,
-    WriteConfig,
+    DictionaryConfig, DmsConfig, DmsShareConfig, EcConfig, EncryptionConfig, SeekablePolicy,
+    TournamentConfig, WriteConfig,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -981,8 +981,7 @@ fn write_directory_body(
     let inline_threshold = ctx.inline_threshold;
     let max_drop_size = config.defaults.max_drop_size as usize;
     let incompressible_chunk_target = config.chunking.incompressible_chunk_target as usize;
-    let seekable_drops = config.defaults.seekable_drops;
-    let seekable_v2 = config.defaults.seekable_v2;
+    let seekable = config.defaults.seekable_policy();
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
     // Process files in parallel batches so the progress callback can
@@ -1023,8 +1022,7 @@ fn write_directory_body(
                 inline_threshold,
                 max_drop_size,
                 incompressible_chunk_target,
-                seekable_drops,
-                seekable_v2,
+                seekable,
                 config.categorizers.as_slice(),
                 &|name| {
                     config
@@ -1142,8 +1140,7 @@ fn write_directory_streaming(
     let inline_threshold = config.defaults.inline_threshold as usize;
     let max_drop_size = config.defaults.max_drop_size as usize;
     let incompressible_chunk_target = config.chunking.incompressible_chunk_target as usize;
-    let seekable_drops = config.defaults.seekable_drops;
-    let seekable_v2 = config.defaults.seekable_v2;
+    let seekable = config.defaults.seekable_policy();
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
 
@@ -1244,8 +1241,7 @@ fn write_directory_streaming(
                         inline_threshold,
                         max_drop_size,
                         incompressible_chunk_target,
-                        seekable_drops,
-                        seekable_v2,
+                        seekable,
                         config.categorizers.as_slice(),
                         &|name| {
                             config
@@ -1317,6 +1313,7 @@ fn write_directory_streaming(
             binary_codec,
             &tunables,
             &tournament_spec,
+            config.defaults.seekable_policy(),
         );
     } else {
         ctx.train_and_apply_dictionary(&config.dictionaries);
@@ -1424,30 +1421,33 @@ fn chunker_from_config(config: &WriteConfig) -> Result<ParallelFastCDC, WriteErr
 /// Encode `plaintext` as a seekable container when the drop is large
 /// enough to hurt cold random reads and the codec supports
 /// independent frames. Ratio cost is bounded by
-/// per-frame independence; the reader gains 256 KiB-bounded windowed
-/// decode. Emits **LMSK v1** by default (8 B/frame footer, readable
+/// per-frame independence; the reader gains one-frame-bounded windowed
+/// decode (256 KiB by default, `seekable_frame_bytes` otherwise, #477).
+/// Emits **LMSK v1** by default (8 B/frame footer, readable
 /// by every reader); LMSK v2 (per-frame BLAKE3 commitments, 40 B/frame,
-/// frame-auditable for vault drops — PoR-lite #361) only when
-/// `seekable_v2` is set (#457). Encoder failure degrades to the
+/// frame-auditable for vault drops — PoR-lite #361) only when the
+/// policy asks for v2 (#457). Encoder failure degrades to the
 /// monolithic stream — a container problem must never fail the write.
 pub(crate) fn seekable_or_monolithic(
     codec: u8,
     plaintext: &[u8],
     compressed: std::sync::Arc<[u8]>,
     tunables: &limnifs_core::codec::CodecTunables,
-    seekable_drops: bool,
-    seekable_v2: bool,
+    policy: crate::config::SeekablePolicy,
     threshold: usize,
 ) -> (std::sync::Arc<[u8]>, u8) {
     use limnifs_core::seekable::{
-        encode_seekable, encode_seekable_v2, is_seekable_codec, DROP_FLAG_SEEKABLE as FLAG,
-        SEEKABLE_EMISSION_THRESHOLD,
+        encode_seekable_v2_with_frame_size, encode_seekable_with_frame_size, is_seekable_codec,
+        DROP_FLAG_SEEKABLE as FLAG,
     };
-    if seekable_drops && plaintext.len() > threshold && is_seekable_codec(codec) {
-        let container = if seekable_v2 {
-            encode_seekable_v2(codec, plaintext, tunables)
+    if policy.drops
+        && plaintext.len() > policy.emission_threshold(threshold)
+        && is_seekable_codec(codec)
+    {
+        let container = if policy.v2 {
+            encode_seekable_v2_with_frame_size(codec, plaintext, tunables, policy.frame_bytes)
         } else {
-            encode_seekable(codec, plaintext, tunables)
+            encode_seekable_with_frame_size(codec, plaintext, tunables, policy.frame_bytes)
         };
         if let Ok(container) = container {
             return (container.into(), FLAG);
@@ -1571,8 +1571,7 @@ fn process_whole_file_drop(
     data: &[u8],
     cat: file_categorizer::Categorization,
     tunables: &limnifs_core::codec::CodecTunables,
-    seekable_drops: bool,
-    seekable_v2: bool,
+    seekable: crate::config::SeekablePolicy,
     pcm_xform_eager: bool,
 ) -> Result<ChunkedFileResult, WriteError> {
     let _ = pf;
@@ -1705,8 +1704,7 @@ fn process_whole_file_drop(
         data,
         best_compressed,
         tunables,
-        seekable_drops,
-        seekable_v2,
+        seekable,
         limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD,
     );
     Ok(ChunkedFileResult {
@@ -1763,7 +1761,6 @@ fn segmented_csv_drops(
     data: &[u8],
     cat: file_categorizer::Categorization,
     tunables: &limnifs_core::codec::CodecTunables,
-    _seekable_drops: bool,
     segment_target: usize,
 ) -> Result<ChunkedFileResult, WriteError> {
     // Row-boundary split first (sequential, cheap), then compress the
@@ -1976,8 +1973,7 @@ fn process_file(
     inline_threshold: usize,
     max_drop_size: usize,
     incompressible_chunk_target: usize,
-    seekable_drops: bool,
-    seekable_v2: bool,
+    seekable: crate::config::SeekablePolicy,
     categorizer_config: &[crate::config::CategorizerConfig],
     codec_name_resolver: &dyn Fn(&str) -> Option<u8>,
     carry_index: Option<&std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
@@ -2085,8 +2081,7 @@ fn process_file(
             &data,
             compressed,
             tunables,
-            seekable_drops,
-            seekable_v2,
+            seekable,
             SEEKABLE_CHUNK_EMISSION_THRESHOLD,
         );
         return Ok(ChunkedFileResult {
@@ -2143,8 +2138,7 @@ fn process_file(
                         &data,
                         cat,
                         tunables,
-                        seekable_drops,
-                        seekable_v2,
+                        seekable,
                         pcm_xform_eager,
                     );
                 }
@@ -2153,13 +2147,7 @@ fn process_file(
                 {
                     let mut cat = cat;
                     cat.codec_id = codec_id;
-                    return segmented_csv_drops(
-                        &data,
-                        cat,
-                        tunables,
-                        seekable_drops,
-                        csv_segment_target,
-                    );
+                    return segmented_csv_drops(&data, cat, tunables, csv_segment_target);
                 }
             }
         }
@@ -2189,8 +2177,7 @@ fn process_file(
                     &data,
                     cat,
                     tunables,
-                    seekable_drops,
-                    seekable_v2,
+                    seekable,
                     pcm_xform_eager,
                 );
             }
@@ -2200,13 +2187,7 @@ fn process_file(
             if cat.codec_id == limnifs_core::codec::CODEC_CSV_XFORM
                 && file_len > SEGMENTED_CSV_MIN_FILE
             {
-                return segmented_csv_drops(
-                    &data,
-                    cat,
-                    tunables,
-                    seekable_drops,
-                    csv_segment_target,
-                );
+                return segmented_csv_drops(&data, cat, tunables, csv_segment_target);
             }
         }
     }
@@ -2306,7 +2287,9 @@ fn process_file(
                 && !chunk.is_empty()
                 && chunk.len() >= tournament.min_size
                 && !(class == classifier::Class::Binary && tournament.skip_for_binary)
-                && !(seekable_drops && chunk.len() > SEEKABLE_CHUNK_EMISSION_THRESHOLD)
+                && !(seekable.drops
+                    && !seekable.solid_groups
+                    && chunk.len() > seekable.emission_threshold(SEEKABLE_CHUNK_EMISSION_THRESHOLD))
                 && matches!(
                     class,
                     classifier::Class::Text
@@ -2369,8 +2352,7 @@ fn process_file(
                 chunk,
                 compressed,
                 tunables,
-                seekable_drops,
-                seekable_v2,
+                seekable,
                 SEEKABLE_CHUNK_EMISSION_THRESHOLD,
             );
             (*drop_id, chunk.to_vec(), compressed, codec_id, flags)
@@ -3926,6 +3908,11 @@ impl WriteContext {
     /// Group compression runs in parallel batches; results are
     /// re-sequenced by group order so the output is byte-identical to
     /// a sequential pass.
+    ///
+    /// #477: with `seekable.solid_groups`, each group drop is emitted
+    /// as a seekable container of `seekable.frame_bytes` frames — the
+    /// decode unit drops from one group to one frame, at the ratio
+    /// cost of per-frame independence. Off by default.
     fn apply_solid_groups(
         &mut self,
         group_bytes: usize,
@@ -3934,6 +3921,7 @@ impl WriteContext {
         binary_codec: u8,
         tunables: &limnifs_core::codec::CodecTunables,
         tournament: &TournamentSpec,
+        seekable: SeekablePolicy,
     ) {
         use rayon::prelude::*;
         use std::collections::HashMap;
@@ -4196,8 +4184,29 @@ impl WriteContext {
                 .get(&group.first_idx)
                 .expect("group placeholder present");
             let drop = &mut self.drops[idx];
+            let (compressed, flags) = if seekable.solid_groups {
+                let group_tunables = if class == classifier::Class::Binary {
+                    &weight_tunables
+                } else {
+                    tunables
+                };
+                seekable_or_monolithic(
+                    codec_id,
+                    &group.buf,
+                    compressed,
+                    group_tunables,
+                    SeekablePolicy {
+                        drops: true,
+                        ..seekable
+                    },
+                    limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD,
+                )
+            } else {
+                (compressed, 0)
+            };
             drop.codec = codec_id;
             drop.compressed = compressed;
+            drop.flags = flags;
             group.buf = Vec::new();
             group.members = Vec::new();
         }
