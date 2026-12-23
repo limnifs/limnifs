@@ -87,6 +87,33 @@ fixture, 8 KiB windows:
 Synthetic LZ4 fixture (4 × 8 MiB): sequential extract **2543 MB/s** (gate
 ≥ 100), warm windowed 8 KiB **7988 MB/s** (gate ≥ 200).
 
+## Frame size on the archive tier — seekable solid groups
+
+`max-ratio` packs text into 32 MiB xz solid groups and emits no seekable
+containers, so the decode unit — and the cost of a random read — is the
+whole group. `defaults.seekable_solid_groups = true` with
+`defaults.seekable_frame_bytes = N` emits each group as an LMSK container
+of N-byte frames (#477; `limnifs-bench framewrite <tree> --out img.lim
+--profile max-ratio --frame-bytes N --solid-groups`). Per-frame
+independence costs ratio; in exchange a random read decodes one frame, and
+reading one file inside a group decodes only its covering frames. Python
+corpus (99,829,285 B), max-ratio, 16 windows on the 4.3 MB
+`Misc/svnmap.txt`; CPU time, shared host:
+
+| group framing | image bytes | ratio | create CPU | random 8 KiB (CPU) | seq read of the 4.3 MB file (CPU) |
+|---|---:|---:|---:|---:|---:|
+| 32 MiB solid (default) | 20,558,033 | 20.59% | 52.8 s | 0.79 s | 0.72 s |
+| 8 MiB frames | 21,055,091 | 21.09% | 86.2 s | 0.19 s | 0.34 s |
+| 4 MiB frames | 21,326,747 | 21.36% | 84.6 s | 0.14 s | 0.21 s |
+| 2 MiB frames | 21,717,867 | 21.76% | 77.9 s | 0.071 s | 0.18 s |
+
+Every profile keeps the default knobs, so default output is unchanged
+(the new writer reproduces the v0.3.91 max-ratio python image
+byte-for-byte). Seekable groups are an opt-in trade for archive images
+that are read back windowed: +0.5 to +1.2 pp of ratio and ~+60% create
+CPU (the group tournament still encodes the monolithic stream before the
+frame pass) for 4–11× cheaper random reads.
+
 ## Picking a profile
 
 - **balanced** (default) — 64 KiB decode unit: 30–630 µs random 8 KiB reads,
@@ -106,6 +133,8 @@ cargo build --release -p limni --features tar,sparse-index,xattr
 cargo build --release -p limnifs-bench
 ./target/release/limni limn <dataset> img.lim --profile balanced
 ./target/release/limnifs-bench readbench img.lim --file /path/in/image --windows 256 --warm-windows 256
+./target/release/limnifs-bench framewrite <tree> --out mr-4m/img.lim --profile max-ratio --frame-bytes 4194304 --solid-groups
+./target/release/limnifs-bench readbench mr-4m/img.lim --file /path/in/image --windows 16
 ./target/release/limnifs-bench readcompare
 ./target/release/limnifs-bench readperf
 ```

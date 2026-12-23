@@ -450,8 +450,7 @@ pub fn deepen_image(
     let tunables = config.to_core_tunables();
     let tournament = crate::tournament_spec_from_config(config)
         .map_err(|e| DeepenError::Config(e.to_string()))?;
-    let seekable_drops = config.defaults.seekable_drops;
-    let seekable_v2 = config.defaults.seekable_v2;
+    let seekable = config.defaults.seekable_policy();
 
     let dict_map: HashMap<u8, Vec<u8>> = parts
         .dictionary
@@ -554,13 +553,7 @@ pub fn deepen_image(
                     crate::SEEKABLE_CHUNK_EMISSION_THRESHOLD
                 };
                 let (candidate, flags) = crate::seekable_or_monolithic(
-                    codec,
-                    &plaintext,
-                    compressed,
-                    &tunables,
-                    seekable_drops,
-                    seekable_v2,
-                    threshold,
+                    codec, &plaintext, compressed, &tunables, seekable, threshold,
                 );
 
                 let current_len = usize::try_from(record.len_in_window).unwrap_or(usize::MAX);

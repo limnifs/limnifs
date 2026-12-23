@@ -81,9 +81,12 @@ const FOOTER_TAIL_LEN: usize = 10;
 /// output buffer even on a multi-threaded pool.
 const SEQUENTIAL_APPEND_MAX: usize = 64 * 1024 * 1024;
 
-/// Target uncompressed frame size. Matches the zstd seekable format's
-/// recommended frame size: large enough that per-frame codec overhead
-/// is amortised, small enough that a cold random read stays cheap.
+/// Default uncompressed frame size (writer-side only). Matches the zstd
+/// seekable format's recommended frame size: large enough that
+/// per-frame codec overhead is amortised, small enough that a cold
+/// random read stays cheap. Not a wire constant — the footer carries
+/// every frame's length, so writers may choose another size
+/// ([`encode_seekable_with_frame_size`], #477) and every reader decodes it.
 pub const SEEKABLE_FRAME_SIZE: usize = 256 * 1024;
 
 /// Writer emission threshold: drops whose plaintext exceeds this
@@ -138,40 +141,28 @@ pub fn encode_seekable(
     plaintext: &[u8],
     tunables: &CodecTunables,
 ) -> Result<Vec<u8>, CoreError> {
-    let chunks: Vec<&[u8]> = if plaintext.is_empty() {
-        vec![&[][..]]
-    } else {
-        plaintext.chunks(SEEKABLE_FRAME_SIZE).collect()
-    };
-    let frame_count = chunks.len();
-    let mut body = Vec::with_capacity(plaintext.len() / 2 + frame_count * 8);
-    let mut comp_lens = Vec::with_capacity(frame_count);
-    for frame in &chunks {
-        let compressed = codec::compress_with_tunables(codec_id, frame, tunables)?;
-        comp_lens.push(
-            u32::try_from(compressed.len()).map_err(|_| CoreError::Corrupt {
-                reason: "seekable frame compressed length exceeds u32".into(),
-            })?,
-        );
-        body.extend_from_slice(&compressed);
-    }
-    let mut out = body;
-    for (frame, comp_len) in chunks.iter().zip(&comp_lens) {
-        out.extend_from_slice(
-            &u32::try_from(frame.len())
-                .expect("frame plaintext fits u32")
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&comp_len.to_le_bytes());
-    }
-    out.extend_from_slice(&SEEKABLE_MAGIC);
-    out.extend_from_slice(&SEEKABLE_VERSION.to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(frame_count)
-            .expect("frame count fits u32")
-            .to_le_bytes(),
-    );
-    Ok(out)
+    encode_seekable_with_frame_size(codec_id, plaintext, tunables, SEEKABLE_FRAME_SIZE)
+}
+
+/// [`encode_seekable`] with an explicit uncompressed frame size.
+///
+/// The footer records every frame's uncompressed and compressed
+/// length, so any frame size decodes on every LMSK v1 reader — the
+/// constant is only the writer's default (#477). A larger frame spends
+/// random-read cost (one frame per window) to keep cross-frame context
+/// (ratio); the last frame may be shorter.
+///
+/// # Errors
+///
+/// Propagates codec compression errors; [`CoreError::Corrupt`] when
+/// `frame_size` is zero or exceeds `u32`.
+pub fn encode_seekable_with_frame_size(
+    codec_id: u8,
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    frame_size: usize,
+) -> Result<Vec<u8>, CoreError> {
+    encode_container(codec_id, plaintext, tunables, frame_size, false)
 }
 
 /// Encode `plaintext` as an **LMSK v2** seekable container with
@@ -189,43 +180,110 @@ pub fn encode_seekable_v2(
     plaintext: &[u8],
     tunables: &CodecTunables,
 ) -> Result<Vec<u8>, CoreError> {
+    encode_seekable_v2_with_frame_size(codec_id, plaintext, tunables, SEEKABLE_FRAME_SIZE)
+}
+
+/// [`encode_seekable_v2`] with an explicit uncompressed frame size
+/// (see [`encode_seekable_with_frame_size`]).
+///
+/// # Errors
+///
+/// Propagates codec compression errors; [`CoreError::Corrupt`] when
+/// `frame_size` is zero or exceeds `u32`.
+pub fn encode_seekable_v2_with_frame_size(
+    codec_id: u8,
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    frame_size: usize,
+) -> Result<Vec<u8>, CoreError> {
+    encode_container(codec_id, plaintext, tunables, frame_size, true)
+}
+
+fn encode_container(
+    codec_id: u8,
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    frame_size: usize,
+    v2: bool,
+) -> Result<Vec<u8>, CoreError> {
+    if frame_size == 0 || u32::try_from(frame_size).is_err() {
+        return Err(CoreError::Corrupt {
+            reason: format!("seekable frame size {frame_size} is zero or exceeds u32"),
+        });
+    }
     let chunks: Vec<&[u8]> = if plaintext.is_empty() {
         vec![&[][..]]
     } else {
-        plaintext.chunks(SEEKABLE_FRAME_SIZE).collect()
+        plaintext.chunks(frame_size).collect()
     };
     let frame_count = chunks.len();
-    let mut body = Vec::with_capacity(plaintext.len() / 2 + frame_count * FOOTER_ENTRY_LEN_V2);
+    let entry_len = if v2 {
+        FOOTER_ENTRY_LEN_V2
+    } else {
+        FOOTER_ENTRY_LEN_V1
+    };
+    let mut out = Vec::with_capacity(plaintext.len() / 2 + frame_count * entry_len);
     let mut comp_lens = Vec::with_capacity(frame_count);
-    let mut hashes = Vec::with_capacity(frame_count);
+    let mut hashes = Vec::with_capacity(if v2 { frame_count } else { 0 });
+    let frame_tunables = frame_scoped_tunables(tunables, frame_size);
     for frame in &chunks {
-        let compressed = codec::compress_with_tunables(codec_id, frame, tunables)?;
+        let compressed = codec::compress_with_tunables(codec_id, frame, &frame_tunables)?;
         comp_lens.push(
             u32::try_from(compressed.len()).map_err(|_| CoreError::Corrupt {
                 reason: "seekable frame compressed length exceeds u32".into(),
             })?,
         );
-        hashes.push(crate::merkle::hash_section(frame));
-        body.extend_from_slice(&compressed);
+        if v2 {
+            hashes.push(crate::merkle::hash_section(frame));
+        }
+        out.extend_from_slice(&compressed);
     }
-    let mut out = body;
-    for ((frame, comp_len), hash) in chunks.iter().zip(&comp_lens).zip(&hashes) {
+    let body_len = out.len();
+    for (i, (frame, comp_len)) in chunks.iter().zip(&comp_lens).enumerate() {
         out.extend_from_slice(
             &u32::try_from(frame.len())
                 .expect("frame plaintext fits u32")
                 .to_le_bytes(),
         );
         out.extend_from_slice(&comp_len.to_le_bytes());
-        out.extend_from_slice(hash);
+        if v2 {
+            out.extend_from_slice(&hashes[i]);
+        }
     }
     out.extend_from_slice(&SEEKABLE_MAGIC);
-    out.extend_from_slice(&SEEKABLE_VERSION_V2.to_le_bytes());
+    let version_bytes = if v2 {
+        SEEKABLE_VERSION_V2.to_le_bytes()
+    } else {
+        SEEKABLE_VERSION.to_le_bytes()
+    };
+    out.extend_from_slice(&version_bytes);
     out.extend_from_slice(
         &u32::try_from(frame_count)
             .expect("frame count fits u32")
             .to_le_bytes(),
     );
+    debug_assert_eq!(
+        body_len + frame_count * entry_len + FOOTER_TAIL_LEN,
+        out.len()
+    );
     Ok(out)
+}
+
+/// Tunables scoped to one frame. A frame's match history never exceeds
+/// the frame, so an explicitly set xz dictionary larger than the frame
+/// buys nothing and costs the encoder a setup proportional to the
+/// dictionary on every frame (#477: +70% create CPU on 4 MiB frames
+/// under a 32 MiB dictionary). Clamps `xz_dict_mb` up to the frame
+/// size in whole MiB; the compressed stream is unchanged, only the xz
+/// header's dictionary property shrinks. An unset dictionary (codec
+/// default) is left alone.
+fn frame_scoped_tunables(tunables: &CodecTunables, frame_size: usize) -> CodecTunables {
+    let mut scoped = tunables.clone();
+    const MIB: usize = 1024 * 1024;
+    if scoped.xz_dict_mb > 0 && (scoped.xz_dict_mb as usize) * MIB > frame_size {
+        scoped.xz_dict_mb = u32::try_from(frame_size.div_ceil(MIB)).unwrap_or(1);
+    }
+    scoped
 }
 
 /// Parsed container footer.
@@ -755,6 +813,138 @@ mod tests {
         let footer = parse_footer(&container).expect("footer");
         assert_eq!(footer.uncomp_lens.len(), 3);
         assert_eq!(footer.uncomp_lens[0] as usize, SEEKABLE_FRAME_SIZE);
+    }
+
+    #[test]
+    fn explicit_frame_size_lays_out_frames_and_range_reads() {
+        let frame = 4 * 1024 * 1024;
+        let pt = payload(2 * frame + 1234);
+        let container = encode_seekable_with_frame_size(codec::CODEC_ZSTD, &pt, &tunables(), frame)
+            .expect("encode");
+        let footer = parse_footer(&container).expect("footer");
+        assert_eq!(footer.version, SEEKABLE_VERSION);
+        assert_eq!(footer.uncomp_lens, vec![frame as u32, frame as u32, 1234]);
+        assert_eq!(
+            decode_seekable(codec::CODEC_ZSTD, &container, pt.len() as u32).expect("decode"),
+            pt
+        );
+        for (off, len) in [
+            (frame - 8, 16),      // straddles frames 0/1
+            (frame + 4096, 8192), // inside frame 1 only
+            (2 * frame, 1234),    // the short tail frame
+        ] {
+            assert_eq!(
+                decode_seekable_range(codec::CODEC_ZSTD, &container, off as u64, len)
+                    .expect("range"),
+                pt[off..off + len],
+                "off={off} len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_frame_size_v2_keeps_per_frame_commitments() {
+        let frame = 3 * 1024 * 1024;
+        let pt = payload(frame + 777);
+        let container =
+            encode_seekable_v2_with_frame_size(codec::CODEC_ZSTD, &pt, &tunables(), frame)
+                .expect("encode v2");
+        let footer = parse_seek_footer(&container).expect("footer v2");
+        assert_eq!(footer.version, SEEKABLE_VERSION_V2);
+        assert_eq!(footer.frame_count(), 2);
+        assert_eq!(footer.uncomp_lens, vec![frame as u32, 777]);
+        assert_eq!(
+            footer.frame_hashes[0],
+            crate::merkle::hash_section(&pt[..frame])
+        );
+        assert_eq!(
+            decode_seekable_range(codec::CODEC_ZSTD, &container, frame as u64, 777).expect("tail"),
+            pt[frame..]
+        );
+    }
+
+    #[test]
+    fn default_encoders_delegate_at_the_default_frame_size() {
+        let pt = payload(1024 * 1024 + 5);
+        for codec_id in [codec::CODEC_LZ4, codec::CODEC_ZSTD, codec::CODEC_XZ] {
+            assert_eq!(
+                encode_seekable(codec_id, &pt, &tunables()),
+                encode_seekable_with_frame_size(codec_id, &pt, &tunables(), SEEKABLE_FRAME_SIZE),
+                "v1 codec {codec_id}"
+            );
+            assert_eq!(
+                encode_seekable_v2(codec_id, &pt, &tunables()),
+                encode_seekable_v2_with_frame_size(codec_id, &pt, &tunables(), SEEKABLE_FRAME_SIZE),
+                "v2 codec {codec_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_range_frame_size_is_rejected() {
+        let pt = payload(4096);
+        for bad in [0usize, u32::MAX as usize + 1] {
+            assert!(matches!(
+                encode_seekable_with_frame_size(codec::CODEC_LZ4, &pt, &tunables(), bad),
+                Err(CoreError::Corrupt { .. })
+            ));
+            assert!(matches!(
+                encode_seekable_v2_with_frame_size(codec::CODEC_LZ4, &pt, &tunables(), bad),
+                Err(CoreError::Corrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn frame_scoped_tunables_clamp_only_an_explicit_oversized_xz_dict() {
+        const MIB: usize = 1024 * 1024;
+        let mut t = CodecTunables {
+            xz_dict_mb: 32,
+            ..CodecTunables::default()
+        };
+        assert_eq!(frame_scoped_tunables(&t, 4 * MIB).xz_dict_mb, 4);
+        assert_eq!(
+            frame_scoped_tunables(&t, 4 * MIB + 1).xz_dict_mb,
+            5,
+            "ceil keeps the dictionary at least one frame"
+        );
+        assert_eq!(
+            frame_scoped_tunables(&t, 64 * MIB).xz_dict_mb,
+            32,
+            "never grows the dictionary"
+        );
+        assert_eq!(
+            frame_scoped_tunables(&t, 256 * 1024).xz_dict_mb,
+            1,
+            "whole-MiB floor"
+        );
+        t.xz_dict_mb = 0;
+        assert_eq!(
+            frame_scoped_tunables(&t, 256 * 1024).xz_dict_mb,
+            0,
+            "codec-default dictionary untouched"
+        );
+
+        // xz frames encoded under the clamp decode byte-exact, whole
+        // and ranged.
+        let mut t32 = CodecTunables {
+            xz_dict_mb: 32,
+            ..CodecTunables::default()
+        };
+        t32.xz_nice_match = 64;
+        let pt = payload(1024 * 1024 + 5);
+        let container = encode_seekable_with_frame_size(codec::CODEC_XZ, &pt, &t32, 512 * 1024)
+            .expect("encode xz frames");
+        let footer = parse_footer(&container).expect("footer");
+        assert_eq!(footer.frame_count(), 3);
+        assert_eq!(
+            decode_seekable(codec::CODEC_XZ, &container, pt.len() as u32).expect("decode"),
+            pt
+        );
+        assert_eq!(
+            decode_seekable_range(codec::CODEC_XZ, &container, 512 * 1024, 8192).expect("range"),
+            pt[512 * 1024..512 * 1024 + 8192]
+        );
     }
 
     #[test]

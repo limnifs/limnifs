@@ -275,6 +275,24 @@ pub struct Defaults {
     /// (vault snapshots, PoR-lite frame audits #361).
     #[serde(default)]
     pub seekable_v2: bool,
+    /// Uncompressed seekable frame size in bytes; unset means the
+    /// writer's 256 KiB default. Not a wire constant — every LMSK
+    /// reader honors the footer's per-frame lengths, so any size is
+    /// readable by every released reader (#477). A larger frame keeps
+    /// more cross-frame context (ratio) and makes a cold random read
+    /// decode one whole frame: at 4 MiB an 8 KiB window decodes 4 MiB
+    /// instead of 256 KiB.
+    #[serde(default)]
+    pub seekable_frame_bytes: Option<u32>,
+    /// Emit **solid-group drops** (`solid_group_bytes`) as seekable
+    /// containers of `seekable_frame_bytes` frames (#477). Default
+    /// false: the group's whole point is cross-drop context, so a
+    /// seekable group trades ratio (per-frame independence) for
+    /// bounded random reads on the archive tier — every profile's
+    /// default bytes stay unseekable groups. Set
+    /// `solid_group_bytes > 0` for this to have any effect.
+    #[serde(default)]
+    pub seekable_solid_groups: bool,
     /// Maximum plaintext size (bytes) of a drop the writer may emit
     /// from a whole-file path (categorizer claims and the whole-file
     /// fallback). Files larger than the cap fall back to `FastCDC`
@@ -316,6 +334,45 @@ fn default_true() -> bool {
 
 fn default_max_drop_size() -> u32 {
     DEFAULT_MAX_DROP_SIZE
+}
+
+/// Seekable-container emission policy, resolved from [`Defaults`] once
+/// per write and carried through the pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeekablePolicy {
+    /// Emit large general-codec drops as LMSK containers.
+    pub drops: bool,
+    /// Emit LMSK v2 (per-frame commitments) instead of v1.
+    pub v2: bool,
+    /// Uncompressed frame size in bytes.
+    pub frame_bytes: usize,
+    /// Emit solid-group drops as LMSK containers (opt-in: costs ratio).
+    pub solid_groups: bool,
+}
+
+impl SeekablePolicy {
+    /// Emission threshold for this policy: a drop shorter than one
+    /// frame gains nothing from a container, so the effective floor is
+    /// the larger of the caller's threshold and the frame size.
+    #[must_use]
+    pub fn emission_threshold(&self, threshold: usize) -> usize {
+        threshold.max(self.frame_bytes)
+    }
+}
+
+impl Defaults {
+    /// Resolve the seekable knobs into a [`SeekablePolicy`].
+    #[must_use]
+    pub fn seekable_policy(&self) -> SeekablePolicy {
+        SeekablePolicy {
+            drops: self.seekable_drops,
+            v2: self.seekable_v2,
+            frame_bytes: self
+                .seekable_frame_bytes
+                .map_or(limnifs_core::seekable::SEEKABLE_FRAME_SIZE, |n| n as usize),
+            solid_groups: self.seekable_solid_groups,
+        }
+    }
 }
 
 /// `FastCDC` parameters.
@@ -620,6 +677,8 @@ impl WriteConfig {
                 shared_inline: true,
                 seekable_drops: true,
                 seekable_v2: false,
+                seekable_frame_bytes: None,
+                seekable_solid_groups: false,
                 max_drop_size: DEFAULT_MAX_DROP_SIZE,
                 inline_threshold: DEFAULT_INLINE_THRESHOLD,
             },
@@ -797,6 +856,14 @@ impl WriteConfig {
                      drop can form under the cap; raise it or set 0 (unlimited)",
                     self.defaults.max_drop_size
                 ),
+            });
+        }
+        if self.defaults.seekable_frame_bytes == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "defaults.seekable_frame_bytes".into(),
+                reason: "seekable_frame_bytes (0) must name a frame size of at least 1 byte; \
+                         unset the key for the 256 KiB default"
+                    .into(),
             });
         }
         if self.tournament.short_circuit_threshold > 1000 {
