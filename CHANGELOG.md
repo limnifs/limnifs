@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.92] — 2026-12-23
+
 Seekable frame size as a writer knob: bounded random reads at archive-tier ratio, opt-in.
 
 ### Added
