@@ -18,6 +18,7 @@ mod createperf;
 mod datasets;
 mod extractperf;
 mod metrics;
+mod readbench;
 mod readcompare;
 mod readperf;
 mod realworkloads;
@@ -55,6 +56,24 @@ enum Command {
     /// Monolithic vs seekable A/B on the 19.5 MiB #192 fixture
     /// (informational; gates live in readperf).
     Readcompare,
+    /// Read-path dimension benchmark on an existing image: sequential
+    /// read + random window latency (cold and warm), informational.
+    Readbench {
+        /// Path to the `.lim` image manifest.
+        image: PathBuf,
+        /// File path inside the image (e.g. /model.safetensors).
+        #[arg(long)]
+        file: String,
+        /// Window size in bytes for the random-read phase.
+        #[arg(long, default_value_t = 8192)]
+        window: usize,
+        /// Cold random windows (caches bypassed).
+        #[arg(long, default_value_t = 64)]
+        windows: usize,
+        /// Warm random windows (default caches after a sequential warm-up).
+        #[arg(long, default_value_t = 256)]
+        warm_windows: usize,
+    },
     /// BCJ vs plain-LZ4 over real ELF64 x86-64 binaries
     /// (informational; `--dir` defaults to /usr/bin).
     Bcj {
@@ -172,6 +191,22 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        Command::Readbench {
+            image,
+            file,
+            window,
+            windows,
+            warm_windows,
+        } => {
+            let opts = readbench::Options {
+                image,
+                file,
+                window,
+                windows,
+                warm_windows,
+            };
+            readbench::run(&opts);
         }
         Command::Readcompare => {
             let scratch = paths.cache_dir.join("readcompare");

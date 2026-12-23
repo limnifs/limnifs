@@ -151,8 +151,10 @@ and cross-OS metadata preservation. Methodology:
 `benchmarks/README.md`; the read/create gate floors above gate every
 PR and release.
 
-Codec tuning (profiles, the zstd tier map, per-codec quality knobs)
-is documented in [docs/configuration.md](docs/configuration.md). The
+Read-path dimensions — disk size, create, sequential read and random 8 KiB
+read per profile — are in [docs/read-performance.md](docs/read-performance.md)
+(`limnifs-bench readbench`). Codec tuning (profiles, the zstd tier map,
+per-codec quality knobs) is documented in [docs/configuration.md](docs/configuration.md). The
 wire-format compatibility guarantees — which releases may change the
 format, the reader/writer contract, feature-flag negotiation, the
 readability window, and the cross-version gate — are in

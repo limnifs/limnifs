@@ -3162,3 +3162,56 @@ vault/layer/tar restore was verified against the source tree.
 - Timings are single-host and informational (shared, loaded host); byte counts
   and `verify --deep` results are exact and reproducible with the pinned
   recipe.
+
+## Read-path dimensions — 2026-12-23
+
+A format is chosen on disk footprint, write (create), sequential read and
+random read. The sections above cover disk footprint, create and extract;
+this adds the read dimensions, measured with a new `limnifs-bench readbench`
+(sequential `read_to_end` + cache-bypassed random 8 KiB `read_at`),
+`limnifs-bench readcompare` and `limnifs-bench readperf`. Method, definitions
+and the profile guide: [`docs/read-performance.md`](read-performance.md).
+
+### Profile trade-off — gpt2 `model.safetensors` (548,105,171 B / 522.7 MiB)
+
+`limni limn <dataset> img.lim --profile P`; `readbench --file /model.safetensors
+--windows 256 --warm-windows 256` (32 for max-ratio-fast); shared host load
+~80–100; disk bytes exact; CPU times median of 3 runs.
+
+| profile | image bytes | ratio | create user CPU | seq read (CPU) | 8 KiB random, cold (CPU) | decode unit | create peak RSS |
+|---|---:|---:|---:|---:|---:|---|---:|
+| max-speed | 512,811,918 | 93.56% | 4.3 s | 653 MB/s (0.80 s CPU) | 72 µs | 4 KiB chunks | 2.45 GB |
+| balanced | 499,009,115 | 91.04% | 1.7 s | 857 MB/s (0.61 s CPU) | 30 µs | 64 KiB chunks | 2.41 GB |
+| max-ratio-fast | 462,019,589 | 84.29% | 12.5 s | 186 MB/s (2.81 s CPU) | 34 ms | 8 MiB zstd-19 group | 2.48 GB |
+| max-ratio | 456,858,457 | 83.35% | 212.3 s | ~2 MB/s | 0.64 s (python sample; gpt2 wall 5.76 s) | 32 MiB xz group | 3.46 GB |
+
+`max-ratio` weights worst case: near-incompressible 32 MiB xz groups decode at
+~2 MB/s single-thread — 0.6–1 s CPU per random 8 KiB window (gpt2 16-window run:
+5.76 s wall/window at load ~100; python source sample: 0.64 s CPU/window).
+Create wall on that loaded host: 4.1 / 1.2 / 7.7 / 132.6 s.
+
+### Source tree — python corpus (99,829,285 B; `Python-3.12.0/Misc/svnmap.txt`, 4.3 MB)
+
+| profile | image bytes | ratio | 8 KiB random cold (CPU) | warm |
+|---|---:|---:|---:|---:|
+| max-speed | 52,460,404 | 52.55% | 9 µs | 2 µs |
+| balanced | 35,572,071 | 35.63% | 634 µs | 1 µs |
+| max-ratio-fast | 23,954,046 | 24.00% | 20.9 ms | 1 µs |
+| max-ratio | 20,558,033 | 20.59% | 641 ms | 1 µs |
+
+The 4.3 MB file fits the 64 MiB default drop cache after a sequential pass, so
+warm reads are memory hits.
+
+### `limnifs-bench readcompare` — monolithic vs seekable LMSK (19.5 MiB LZ4 fixture)
+
+| metric | monolithic | seekable |
+|---|---:|---:|
+| first 8 KiB window | 46.7 ms | 0.35 ms |
+| cold windowed | 0.2 MB/s | 29.6 MB/s |
+| warm windowed | 5687 MB/s | 5173 MB/s |
+| sequential extract | 340 MB/s | 766 MB/s |
+| frames decoded / window | — | 1.03 |
+| image size | 7.57 MB | 7.60 MB |
+
+`limnifs-bench readperf`: extract 2543 MB/s (gate ≥ 100), windowed 8 KiB
+7988 MB/s (gate ≥ 200).
