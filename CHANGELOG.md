@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.91] — 2026-12-23
+
+Read-path dimensions: `limnifs-bench readbench`, the per-profile disk / write / read trade-off, and a README refresh.
+
+### Added
+
+- **`limnifs-bench readbench <image> --file <path>`** (#474) — sequential read (`read_to_end` through `ImageReader`) and cache-bypassed random 8 KiB `read_at` (cold + warm after a sequential pass), reporting wall/CPU time, MB/s and seekable frames decoded. Adds `docs/read-performance.md`: how each dimension is measured; the gpt2 weights profile trade-off (max-speed 93.56% / 653 MB/s seq / 72 µs random → balanced 91.04% / 857 MB/s / 30 µs → max-ratio-fast 84.29% / 186 MB/s / 34 ms → max-ratio 83.35% / ~2 MB/s / 0.64 s; decode unit 4 KiB chunks → 32 MiB xz group); the python source sample; `readcompare` / `readperf` numbers; a profile guide; and a `## Read-path dimensions` scorecard section.
+
+### Changed
+
+- **README performance section refreshed** (#475) — current gate readings, the four-dimensions summary (disk / write / sequential read / random read), the fresh `readcompare` table, the current profile ladder and the registered codec portfolio (0x00–0x29, including the typed transforms).
+
 ## [0.3.90] — 2026-12-23
 
 Compatibility policy + enforcement, automatic deepen path, real-workload benchmarks, and a create-speed trim (#465–#468).
