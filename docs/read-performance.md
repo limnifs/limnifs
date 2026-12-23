@@ -1,0 +1,111 @@
+# Read-path performance — the dimensions users ask about
+
+A compressed image format is chosen on four dimensions:
+
+| dimension | question | how it is measured |
+|---|---|---|
+| **Disk footprint** | how much space does the image take? | total image bytes (manifest + slab sidecars + metadata sidecar) ÷ input bytes — see the [benchmark scorecard](benchmark-scorecard.md) |
+| **Write (create)** | how long does it take to build? | `limni limn` wall / user CPU / instructions retired |
+| **Sequential read** | how fast can I stream a file out? | `read_to_end` of one file through `ImageReader` (single thread, default caches) |
+| **Random read** | how fast is an 8 KiB read at an arbitrary offset? | `FileReader::read_at` at uniformly random offsets, caches bypassed |
+
+The scorecard covers disk footprint, create and extract. This page adds the two
+read dimensions and the profile trade-off between them, measured with
+`limnifs-bench readbench` (any image), `limnifs-bench readcompare` (monolithic
+vs seekable fixture) and `limnifs-bench readperf` (canaries).
+
+## How to read these numbers
+
+- **Sequential read** — `ImageReader::open` + `read_to_end` of the named file,
+  MB/s = input MiB ÷ wall seconds; `CPU MB/s` = input MiB ÷ CPU seconds.
+  Wall time swings with host load (the measurement host ran at load average
+  ~80–100); CPU time is the stable signal.
+- **Random 8 KiB read** — 256 uniformly random offsets in the file,
+  `FileReader::read_at(offset, buf[8192])` with a **cache-bypassed**
+  `ReadConfig` (`cache_entries=1, cache_bytes=1, frame_cache_bytes=1`) so every
+  window pays its real decode cost. Reported as **CPU µs per window** (median
+  of 3 runs, 256 windows each; 32 windows for `max-ratio-fast`). Wall time on
+  the loaded host was several times higher.
+- **Warm** — the same windows after a sequential pass with the default caches
+  (64 MiB drop cache, 32 MiB frame cache). For a file that fits (the 4.3 MB
+  python sample) a repeat read is a memory hit (~1 µs); for a 548 MB file the
+  cache is a small fraction of the working set, so warm ≈ cold.
+- **Decode unit** — what one 8 KiB window has to decompress. The profile sets
+  it: `max-speed` 4 KiB average chunks (LZ4/STORE), `balanced` 64 KiB average
+  chunks (≤ 256 KiB), `max-ratio-fast` 8 MiB zstd-19 solid group, `max-ratio`
+  32 MiB xz solid group. A small decode unit is fast to read randomly; a large
+  one buys ratio.
+
+## The profile trade-off — gpt2 `model.safetensors` (548,105,171 B / 522.7 MiB)
+
+`limni limn <dataset> img.lim --profile P`, then
+`limnifs-bench readbench img.lim --file /model.safetensors --windows 256 --warm-windows 256`.
+Shared host, load ~80–100; disk bytes are exact.
+
+| profile | image bytes | ratio | create user CPU | seq read (CPU) | 8 KiB random cold (CPU) | decode unit | create peak RSS |
+|---|---:|---:|---:|---:|---:|---|---:|
+| max-speed | 512,811,918 | 93.56% | 4.3 s | 653 MB/s (0.80 s CPU) | 72 µs | 4 KiB chunks | 2.45 GB |
+| balanced | 499,009,115 | 91.04% | 1.7 s | 857 MB/s (0.61 s CPU) | 30 µs | 64 KiB chunks | 2.41 GB |
+| max-ratio-fast | 462,019,589 | 84.29% | 12.5 s | 186 MB/s (2.81 s CPU) | 34 ms | 8 MiB zstd-19 group | 2.48 GB |
+| max-ratio | 456,858,457 | 83.35% | 212.3 s | ~2 MB/s | 0.64 s (python sample; gpt2 wall 5.76 s) | 32 MiB xz group | 3.46 GB |
+
+The `max-ratio` row is the weights worst case: near-incompressible 32 MiB xz
+groups decode at ~2 MB/s on one thread, so a single random 8 KiB read costs
+0.6–1 s of CPU (a 16-window gpt2 run measured 5.76 s wall per window at load
+~100; the python source sample measured 0.64 s CPU per window). Create wall
+on the same loaded host was 4.1 / 1.2 / 7.7 / 132.6 s.
+
+## Source tree — python corpus (99,829,285 B; file `Python-3.12.0/Misc/svnmap.txt`, 4.3 MB)
+
+| profile | image bytes | ratio | 8 KiB random cold (CPU) | warm |
+|---|---:|---:|---:|---:|
+| max-speed | 52,460,404 | 52.55% | 9 µs | 2 µs |
+| balanced | 35,572,071 | 35.63% | 634 µs | 1 µs |
+| max-ratio-fast | 23,954,046 | 24.00% | 20.9 ms | 1 µs |
+| max-ratio | 20,558,033 | 20.59% | 641 ms | 1 µs |
+
+The 4.3 MB file fits the default 64 MiB drop cache after a sequential pass, so
+warm reads are memory hits. Text codecs in `balanced` decode slower per window
+(634 µs) than the weights sample's mostly-STORE chunks (30 µs).
+
+## Why seekable frames — `limnifs-bench readcompare`
+
+Monolithic (one codec stream) vs seekable LMSK container on the 19.5 MiB LZ4
+fixture, 8 KiB windows:
+
+| metric | monolithic | seekable (LMSK) |
+|---|---:|---:|
+| first 8 KiB window | 46.7 ms | 0.35 ms |
+| cold windowed | 0.2 MB/s | 29.6 MB/s |
+| warm windowed | 5687 MB/s | 5173 MB/s |
+| sequential extract | 340 MB/s | 766 MB/s |
+| frames decoded per window | — | 1.03 |
+| image size | 7.57 MB | 7.60 MB |
+
+## Canaries — `limnifs-bench readperf`
+
+Synthetic LZ4 fixture (4 × 8 MiB): sequential extract **2543 MB/s** (gate
+≥ 100), warm windowed 8 KiB **7988 MB/s** (gate ≥ 200).
+
+## Picking a profile
+
+- **balanced** (default) — 64 KiB decode unit: 30–630 µs random 8 KiB reads,
+  ratio within a few pp of `max-ratio` on text. Use for images that are
+  mounted / read interactively.
+- **max-ratio** — smallest disk, but a random read decodes a 32 MiB xz solid
+  group (0.6 s CPU class). Archive / cold tier: write fast with `balanced` and
+  `limni deepen` later.
+- **max-ratio-fast** — 8 MiB zstd-19 groups, 20–34 ms random reads — in
+  between.
+- **max-speed** — 4 KiB chunks, fastest create, largest image.
+
+## Reproduce
+
+```sh
+cargo build --release -p limni --features tar,sparse-index,xattr
+cargo build --release -p limnifs-bench
+./target/release/limni limn <dataset> img.lim --profile balanced
+./target/release/limnifs-bench readbench img.lim --file /path/in/image --windows 256 --warm-windows 256
+./target/release/limnifs-bench readcompare
+./target/release/limnifs-bench readperf
+```
