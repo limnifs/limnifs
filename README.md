@@ -41,8 +41,10 @@ cargo build --release
 - **Pure Rust.** No C dependencies. Air-gapped safe. `#![forbid(unsafe_code)]`.
 - **Parallel.** The writer uses rayon for parallel chunking, hashing,
   and compression.
-- **Six codecs.** Store, LZ4, ZSTD, Brotli, DEFLATE, Snappy — all pure
-  Rust, all behind an OCP codec registry.
+- **Codec registry.** 20+ registered codecs — store, LZ4, ZSTD, XZ/LZMA2,
+  Brotli, DEFLATE, Snappy, FLAC, RICEPP, FSST+Brotli, BCJ filters and the
+  typed transforms (csv-xform, num-xform, pcm-xform, metadata-xform) — all
+  behind an OCP registry (spec §11, ids `0x00`–`0x29`).
 - **Optional crypto.** XChaCha20-Poly1305 AEAD, HPKE key wrap, Ed25519
   signing, Shamir k-of-n secret sharing — each behind a feature flag.
 - **Erasure coding.** Reed-Solomon systematic Vandermonde for
@@ -71,90 +73,93 @@ cargo build --release
 
 ## Codec portfolio
 
-| Id | Codec | Encode | Decode | Pure Rust |
-|---|---|---|---|---|
-| 0x00 | store | yes | yes | yes |
-| 0x01 | LZ4 | yes | yes | yes (`lz4_flex`) |
-| 0x02 | ZSTD | yes (L1) | yes | yes (`ruzstd`) |
-| 0x03 | XZ/LZMA2 | yes (L6) | yes | yes (`omnizip-lzma`) |
-| 0x04 | Brotli | yes (q11) | yes | yes (`brotli`) |
-| 0x05 | DEFLATE | yes (L6) | yes | yes (`miniz_oxide`) |
-| 0x06 | Snappy | yes | yes | yes (`omnizip-snappy` → `snap`) |
+The codec registry (`limnifs-core`, spec §11) is data-driven: adding a codec
+is one new file + one `register()` call — the dispatch code never changes
+(open/closed via [`CodecRegistry`]). Registered ids `0x00`–`0x29`:
 
-Adding a codec is one new file + one `register()` call — the dispatch
-code never changes (open/closed via [`CodecRegistry`]).
+| Id | Codec | Notes |
+|---|---|---|
+| 0x00 | store | mandatory; identity, no transform |
+| 0x01 | lz4 | mandatory; in-tree fast path |
+| 0x02 | zstd | `ruzstd` decode + encoder, tiered quality map |
+| 0x03 | lzma / xz | `omnizip-lzma`; max-ratio runs preset-5 tunables |
+| 0x04 | brotli | q11 |
+| 0x05 / 0x06 | deflate / snappy | RFC 1951 / snappy framing |
+| 0x07–0x0A | flac, ricepp, fsst-brotli, blosc2-shuffle-lz4 | specialist codecs |
+| 0x0B–0x14 | zpaq, ppmd, glza, shuffle-zstd, bitshuffle-lz4, bzip2, deflate64, ppmd8, lz4-hc, libdeflate | extended tournament codecs |
+| 0x20–0x24 | bcj-x86 / bcj-arm64 (+ lz4, zstd) | executable branch-call-jump filters |
+| 0x25 | csv-xform | CSV columnar transform — `CXF1` / `CXF2` containers |
+| 0x27 | num-xform | numeric-array byte/nibble-plane transform (FITS) |
+| 0x28 | pcm-xform | PCM-audio sample-delta transform (WAV/AIFF, `PXF1`) |
+| 0x29 | metadata-xform | metadata-blob columnar transform (`MXF1`) |
+
+Full rows and bit-level containers: [limnifs/spec registries/11-codec.md](https://github.com/limnifs/spec/blob/main/registries/11-codec.md).
 
 ## Performance
 
-**Gated in CI.** Every claim below is a hard gate that runs on every
-pull request and blocks every release (v0.3.52 tag-run readings,
-2-core GitHub runner, median of three):
+**Gated in CI.** Hard gates run on every pull request and block every release:
 
-| Gate | Floor | v0.3.52 reading |
+| Gate | Floor | Latest reading |
 |---|---:|---:|
-| Warm 8 KiB random windows (`readperf`) | ≥ 200 MB/s | **13,638 MB/s** |
-| Sequential extract (`readperf`) | ≥ 100 MB/s | **1,655 MB/s** |
-| Create / pack throughput (`createperf`) | ≥ 50 MB/s | **185 MB/s** |
+| Warm 8 KiB random windows (`readperf`) | ≥ 200 MB/s | **7988 MB/s** |
+| Sequential extract (`readperf`) | ≥ 100 MB/s | **2543 MB/s** |
+| Create / pack throughput (`createperf`) | ≥ 50 MB/s | **328 MB/s** |
 | Content hashes (`verify --deep`, E2E) | all match | green, every PR |
 | BCJ-x86 on real ELF binaries | informational | 4.3% smaller than plain LZ4 |
 | ZSTD dictionary win on text corpora | measured | positive, never larger |
 
-**Why the reads are fast** — shape measured at v0.2.65 (Apple
-M-series) and re-confirmed at v0.3.52: a cold 8 KiB window into a 19.5 MiB
-drop decodes ~1.03 × 256 KiB seekable frames, never the whole drop.
-The failure mode behind limnifs#192 (~48 GiB of wasted decode) is
-gone by construction:
+**Four dimensions** — disk size, write (create), sequential read, random read —
+are measured and published (method: [docs/read-performance.md](docs/read-performance.md),
+14-dataset tables: [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md),
+layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 
-| metric | monolithic | seekable | delta |
-|---|---:|---:|---:|
-| first 8 KiB window | 58.3 ms | 0.60 ms | **98x** |
-| cold windowed | 0.1 MB/s | 11.4 MB/s | **83x** |
-| warm windowed | 9099 MB/s | 6383 MB/s | 0.70x |
-| sequential extract | 336 MB/s | 368 MB/s | 1.10x |
-| image size | 14.52 MiB | 14.49 MiB | 1.00x |
+- **Disk.** At `max-ratio`, 12 of 14 benchmark catalogs beat the best
+  competitor — php 8.54% vs tar+xz-6 8.80, linux 9.97% vs 10.35, python
+  20.59% vs 20.67, tiny-files 13.73% vs squashfs-zstd15 34.59%; zeros ties,
+  random is within 0.003 pp (100.0026%).
+- **Write.** `balanced` create instructions −25–29% (v0.3.88); 1.93 s for a
+  100k-file / 105 MB tree (v0.3.78); `max-ratio` is the archive tier
+  (132 s for 548 MB gpt2 weights on the loaded bench host).
+- **Read.** `limnifs-bench readcompare` — monolithic vs seekable (19.5 MiB LZ4
+  fixture, 8 KiB windows):
 
-**Versus squashfs / tar+zstd / DwarFS** (v0.3.61-era refresh, `python`
-dataset, 2-core ubuntu + macOS arm64 runners, median of 3, `balanced`
-profile; DwarFS from macOS, where Homebrew packages it):
+| metric | monolithic | seekable (LMSK) |
+|---|---:|---:|
+| first 8 KiB window | 46.7 ms | 0.35 ms |
+| cold windowed | 0.2 MB/s | 29.6 MB/s |
+| sequential extract | 340 MB/s | 766 MB/s |
+| frames decoded per window | — | 1.03 |
 
-| Format | Create | Extract | Image size |
-|---|---:|---:|---:|
-| LimniFS (balanced) | 0.68 s | 0.38 s | 32.5 MB |
-| squashfs (zstd) | 0.25 s | 0.18 s | 28.0 MB |
-| tar+zstd | 0.31 s | 0.28 s | 27.2 MB |
-| DwarFS | 22.7 s (macOS) | — | 20.2 MB |
+- **Profile trade-off** — gpt2 `model.safetensors` (548 MB), `limnifs-bench readbench`
+  (CPU time, shared host load ~80–100; disk bytes exact):
 
-Honest read of the refresh (#271/#281): the v0.2-era claim that
-LimniFS was 1.6–2.3× faster and 8% smaller than DwarFS no longer
-holds. DwarFS compresses smaller at ~36× slower create; stock
-squashfs at fast zstd levels beats a Brotli-tournament profile on
-small runners, while at comparable high-ratio levels (`mksquashfs
-zstd-15` on CPython 3.12, 105 MB / 4434 files) LimniFS `balanced`
-packs **3.3× faster** (5.6 s vs 18.6 s) while trading ratio for
-bounded random-access framing.
+| profile | image | ratio | seq read (CPU) | random 8 KiB (CPU) | decode unit |
+|---|---:|---:|---:|---:|---|
+| max-speed | 512.8 MB | 93.56% | 653 MB/s | 72 µs | 4 KiB chunks |
+| balanced | 499.0 MB | 91.04% | 857 MB/s | 30 µs | 64 KiB chunks |
+| max-ratio-fast | 462.0 MB | 84.29% | 186 MB/s | 34 ms | 8 MiB zstd-19 group |
+| max-ratio | 456.9 MB | 83.35% | ~2 MB/s | 0.64 s | 32 MiB xz group |
 
-**Profile ladder** (re-tuned in #281 with 80/20 held-out dictionary
-validation and an 8 KiB small-chunk tournament floor):
+**Profile ladder** (current defaults):
 
 | Profile | Role | Strategy |
 |---|---|---|
-| `max-write` | Fastest ingest | Whole-file LZ4, skip chunking |
-| `competitive` | Fast pack + good ratio | ZSTD text + LZ4 binary, no Brotli tournament drag |
-| `balanced` | Default general use | ZSTD text + LZ4 binary, Brotli q4 tournament only ≥ 8 KiB, held-out validated dicts (≥ 200 drops) |
-| `max-ratio-fast` | High ratio without LZMA/PPMd cost | Brotli q7 + ZSTD over 64 KiB chunks, held-out FastCover dicts, seekable |
-| `max-ratio` | Archival smallest | Brotli q11 + PPMd7 + LZMA monolithic tournament |
+| `max-speed` | Fastest create | small chunks (avg 4 KiB), LZ4/STORE |
+| `balanced` | Default general use | 64 KiB avg chunks, `{store, lz4, zstd}` tournament, no trained dictionaries |
+| `max-ratio-fast` | Near-max ratio at fast-tier speed | ZSTD-19 over 8 MiB solid-window groups |
+| `max-ratio` | Smallest output | xz preset 5 (nice 64, lc 4, pb 0, greedy 64, stride 2) over 32 MiB solid groups — 32 MiB dict for text groups, pb 2 for weight groups; 16 MiB CSV segments; metadata-xform; coalesced incompressible drops; no seekable containers |
+| `competitive`, `max-read`, `max-write`, `*-rw` | workload profiles | see [docs/configuration.md](docs/configuration.md) |
 
 Where LimniFS is unmatched across every profile: content addressing,
-flat vaults with O(1) snapshot lookup, millisecond verification,
-10 GB/s warm windowed reads, per-slab Reed-Solomon offline repair,
-and cross-OS metadata preservation. Methodology:
-`benchmarks/README.md`; the read/create gate floors above gate every
-PR and release.
+flat vaults with O(1) snapshot lookup, millisecond verification, per-slab
+Reed-Solomon offline repair, cross-OS metadata preservation, the typed
+transforms (csv-xform / num-xform / pcm-xform / metadata-xform), and
+`limni deepen` staged compression. Methodology: `benchmarks/README.md`
+and the scorecard; the read/create gate floors above gate every PR and
+release.
 
-Read-path dimensions — disk size, create, sequential read and random 8 KiB
-read per profile — are in [docs/read-performance.md](docs/read-performance.md)
-(`limnifs-bench readbench`). Codec tuning (profiles, the zstd tier map,
-per-codec quality knobs) is documented in [docs/configuration.md](docs/configuration.md). The
+Codec tuning (profiles, the zstd tier map, per-codec quality knobs) is
+documented in [docs/configuration.md](docs/configuration.md). The
 wire-format compatibility guarantees — which releases may change the
 format, the reader/writer contract, feature-flag negotiation, the
 readability window, and the cross-version gate — are in
