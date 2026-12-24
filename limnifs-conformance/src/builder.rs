@@ -29,6 +29,16 @@ pub struct ManifestSpec {
     pub ec_params: Option<EcParamsSpec>,
     pub dms_policy: Option<DmsPolicySpec>,
     pub history: Vec<HistoryEntrySpec>,
+    /// Optional trailer: profile descriptor emitted after history.
+    /// `None` omits the section (pre-trailer byte layout is unchanged).
+    pub profile_descriptor: Option<ProfileDescriptorSpec>,
+    /// Optional trailer: dictionary section emitted after the profile
+    /// descriptor and before delta linkage.
+    pub dictionary_section: Option<DictionarySectionSpec>,
+    /// Optional trailer: delta linkage emitted last (its bytes feed
+    /// the `delta_linkage` Merkle slot; the other trailer sections
+    /// have no Merkle slot).
+    pub delta_linkage: Option<DeltaLinkageSpec>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,6 +161,105 @@ impl HistoryOpSpec {
     }
 }
 
+/// Declarative profile descriptor section (optional trailer).
+///
+/// Wire form: version 1, `name_len` (u8; `0` = no name, otherwise at
+/// most 64 bytes), name bytes, then a flag byte (bit 0 BLAKE3, bit 1
+/// dedup, bit 2 classification, bit 3 integrity verify, bit 4 RW,
+/// bit 5 auto-turnover). The section has **no Merkle slot**.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ProfileDescriptorSpec {
+    /// Profile name. Must be at most 64 bytes; the parser treats `None`
+    /// and an empty string as "no name".
+    pub profile_name: Option<String>,
+    pub blake3_hashing: bool,
+    pub cross_file_dedup: bool,
+    pub content_classification: bool,
+    pub integrity_verify: bool,
+    pub read_write: bool,
+    pub auto_turnover: bool,
+}
+
+impl ProfileDescriptorSpec {
+    /// Writer-default flags: BLAKE3, dedup, classification and
+    /// integrity verify on; RW and auto-turnover off.
+    #[must_use]
+    pub fn with_default_flags(profile_name: Option<&str>) -> Self {
+        Self {
+            profile_name: profile_name.map(str::to_owned),
+            blake3_hashing: true,
+            cross_file_dedup: true,
+            content_classification: true,
+            integrity_verify: true,
+            read_write: false,
+            auto_turnover: false,
+        }
+    }
+}
+
+/// One dictionary entry in a [`DictionarySectionSpec`].
+///
+/// `data` must be at most 1 MiB (the parser's per-dictionary cap).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictionarySpec {
+    pub codec_id: u8,
+    pub class_id: u8,
+    pub data: Vec<u8>,
+}
+
+/// Declarative dictionary section (optional trailer).
+///
+/// Wire form: version 1, `dict_count` (u8), then per dictionary
+/// `codec_id`, `class_id`, `data_len` (u32 LE), `data`. The section
+/// has **no Merkle slot**.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictionarySectionSpec {
+    pub dicts: Vec<DictionarySpec>,
+}
+
+/// Mirror of [`limnifs_core::delta_linkage::TreeOpKind`] for specs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TreeOpKindSpec {
+    Add,
+    Remove,
+    Replace,
+}
+
+impl TreeOpKindSpec {
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::Add => 0x01,
+            Self::Remove => 0x02,
+            Self::Replace => 0x03,
+        }
+    }
+}
+
+/// One delta tree operation.
+///
+/// `inode_number` is required for `Add`/`Replace` and must be `None`
+/// for `Remove` (the wire form has no inode field for `Remove`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreeOpSpec {
+    pub kind: TreeOpKindSpec,
+    pub path: String,
+    pub inode_number: Option<u64>,
+}
+
+/// Declarative delta linkage section (optional trailer).
+///
+/// Wire form: version 1, `base_root` (32 bytes), `tree_op_count`
+/// (u32 LE), then operations. Unlike the profile descriptor and
+/// dictionary sections, delta linkage feeds the `delta_linkage`
+/// Merkle slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeltaLinkageSpec {
+    pub base_root: ManifestRoot,
+    pub tree_ops: Vec<TreeOpSpec>,
+}
+
 /// Builder that encodes a [`ManifestSpec`] into wire bytes and
 /// derives its expected `ManifestRoot`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -197,6 +306,15 @@ impl ManifestBuilder {
         self.encode_history(&mut bytes);
         let history_end = bytes.len();
 
+        // Optional trailer in writer order: profile descriptor →
+        // dictionary section → delta linkage. Only delta linkage has a
+        // Merkle slot; the other two sections are unhashed by design.
+        self.encode_profile_descriptor(&mut bytes);
+        self.encode_dictionary_section(&mut bytes);
+        let delta_start = bytes.len();
+        let has_delta = self.encode_delta_linkage(&mut bytes);
+        let delta_end = bytes.len();
+
         let hashes = SectionHashes {
             metadata: metadata_hash,
             format_header: hash_section(&bytes[header_start..header_end]),
@@ -214,7 +332,11 @@ impl ManifestBuilder {
             } else {
                 hash_empty_section()
             },
-            delta_linkage: hash_empty_section(),
+            delta_linkage: if has_delta {
+                hash_section(&bytes[delta_start..delta_end])
+            } else {
+                hash_empty_section()
+            },
             history: hash_section(&bytes[history_start..history_end]),
         };
         let merkle_root = compute_merkle_root(&hashes);
@@ -347,6 +469,95 @@ impl ManifestBuilder {
         true
     }
 
+    fn encode_profile_descriptor(&self, out: &mut Vec<u8>) {
+        let Some(desc) = &self.spec.profile_descriptor else {
+            return;
+        };
+        out.push(limnifs_core::profile_descriptor::PROFILE_DESCRIPTOR_SECTION_VERSION);
+        let name = desc.profile_name.as_deref().unwrap_or("");
+        let name_bytes = name.as_bytes();
+        assert!(
+            name_bytes.len() <= 64,
+            "profile descriptor name must be at most 64 bytes"
+        );
+        out.push(u8::try_from(name_bytes.len()).expect("profile name fits u8"));
+        out.extend_from_slice(name_bytes);
+        let mut flags = 0u8;
+        if desc.blake3_hashing {
+            flags |= 0x01;
+        }
+        if desc.cross_file_dedup {
+            flags |= 0x02;
+        }
+        if desc.content_classification {
+            flags |= 0x04;
+        }
+        if desc.integrity_verify {
+            flags |= 0x08;
+        }
+        if desc.read_write {
+            flags |= 0x10;
+        }
+        if desc.auto_turnover {
+            flags |= 0x20;
+        }
+        out.push(flags);
+    }
+
+    fn encode_dictionary_section(&self, out: &mut Vec<u8>) {
+        let Some(section) = &self.spec.dictionary_section else {
+            return;
+        };
+        out.push(limnifs_core::dictionary_section::DICTIONARY_SECTION_VERSION);
+        out.push(u8::try_from(section.dicts.len()).expect("dictionary count fits u8"));
+        for dict in &section.dicts {
+            assert!(
+                dict.data.len() <= 1024 * 1024,
+                "dictionary data must be at most 1 MiB"
+            );
+            out.push(dict.codec_id);
+            out.push(dict.class_id);
+            let len = u32::try_from(dict.data.len()).expect("dictionary len fits u32");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&dict.data);
+        }
+    }
+
+    /// Encode the delta-linkage section when present. Returns `true`
+    /// iff bytes were emitted (the caller feeds the section's hash
+    /// into the `delta_linkage` Merkle slot).
+    fn encode_delta_linkage(&self, out: &mut Vec<u8>) -> bool {
+        let Some(delta) = &self.spec.delta_linkage else {
+            return false;
+        };
+        out.push(limnifs_core::delta_linkage::DELTA_LINKAGE_SECTION_VERSION);
+        out.extend_from_slice(delta.base_root.as_bytes());
+        let count = u32::try_from(delta.tree_ops.len()).expect("tree op count fits u32");
+        out.extend_from_slice(&count.to_le_bytes());
+        for op in &delta.tree_ops {
+            out.push(op.kind.to_byte());
+            let path_bytes = op.path.as_bytes();
+            let path_len = u32::try_from(path_bytes.len()).expect("tree op path fits u32");
+            out.extend_from_slice(&path_len.to_le_bytes());
+            out.extend_from_slice(path_bytes);
+            match op.kind {
+                TreeOpKindSpec::Remove => {
+                    assert!(
+                        op.inode_number.is_none(),
+                        "Remove tree op must not carry an inode_number"
+                    );
+                }
+                TreeOpKindSpec::Add | TreeOpKindSpec::Replace => {
+                    let inode = op
+                        .inode_number
+                        .expect("Add/Replace tree op requires an inode_number");
+                    out.extend_from_slice(&inode.to_le_bytes());
+                }
+            }
+        }
+        true
+    }
+
     fn encode_history(&self, out: &mut Vec<u8>) {
         out.push(limnifs_core::HISTORY_SECTION_VERSION);
         let count = u32::try_from(self.spec.history.len()).expect("history count fits u32");
@@ -424,6 +635,9 @@ mod tests {
                 inputs: Vec::new(),
                 params: Vec::new(),
             }],
+            profile_descriptor: None,
+            dictionary_section: None,
+            delta_linkage: None,
         };
         let artifact = ManifestBuilder::new(spec).build();
         // Header (16) + flags (5) + meta_ref (1 + 32 + 4 + 4 + 23 + 4 = 68) + slab_index (5) + history (1 + 4 + 1 + 8 + 4 + 4 = 22) = 116
@@ -451,6 +665,9 @@ mod tests {
                 inputs: Vec::new(),
                 params: Vec::new(),
             }],
+            profile_descriptor: None,
+            dictionary_section: None,
+            delta_linkage: None,
         };
         let artifact = ManifestBuilder::new(spec).build();
         assert_eq!(artifact.section_hashes.metadata, expected_hash);
@@ -480,6 +697,9 @@ mod tests {
                 inputs: Vec::new(),
                 params: Vec::new(),
             }],
+            profile_descriptor: None,
+            dictionary_section: None,
+            delta_linkage: None,
         };
         let a1 = ManifestBuilder::new(spec.clone()).build();
         let a2 = ManifestBuilder::new(spec).build();
