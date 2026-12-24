@@ -26,7 +26,7 @@ use limnifs_core::live_tree::{walk_live_tree, LiveTreeSink};
 use limnifs_core::query;
 use limnifs_core::read::{ImageReader, ReadConfig};
 use limnifs_core::slab_store::SlabStore;
-use limnifs_core::verify;
+use limnifs_core::verify as core_verify;
 use limnifs_core::{
     parse_dms_policy, parse_ec_params, parse_feature_flags_section, parse_history,
     parse_manifest_header, parse_metadata_blob, parse_metadata_reference, parse_slab_index,
@@ -129,7 +129,7 @@ fn parse_manifest(manifest: &[u8]) -> Result<ManifestInfo, String> {
     let meta_ref = parse_metadata_reference(&mut cursor).map_err(|e| e.to_string())?;
     let slab_index = parse_slab_index(&mut cursor).map_err(|e| e.to_string())?;
     // Advance past the flag-gated EC/DMS sections so `parse_history`
-    // starts at the right offset (mirrors `verify::manifest_root` and
+    // starts at the right offset (mirrors `core_verify::manifest_root` and
     // the CLI's manifest reader).
     if flags.is_required(FEATURE_FLAG_EC) || flags.get(FEATURE_FLAG_EC).is_some() {
         parse_ec_params(&mut cursor).map_err(|e| e.to_string())?;
@@ -294,7 +294,7 @@ pub fn verify(manifest: &[u8], packed_slabs: &[u8]) -> Result<String, String> {
 
 fn verify_inner(manifest: &[u8], packed_slabs: &[u8]) -> VerifyResult {
     let mut result = VerifyResult::empty();
-    let report = match verify::manifest_root(manifest) {
+    let report = match core_verify::manifest_root(manifest) {
         Ok(report) => report,
         Err(e) => {
             result.error = Some(e.to_string());
@@ -349,7 +349,7 @@ fn verify_inner(manifest: &[u8], packed_slabs: &[u8]) -> VerifyResult {
     let mut ids: Vec<[u8; 32]> = store.drop_index_keys().copied().collect();
     ids.sort_unstable();
     let drop_ids: Vec<DropId> = ids.iter().map(|id| DropId::from_bytes(*id)).collect();
-    let drops = verify::verify_drops(&store, &drop_ids);
+    let drops = core_verify::verify_drops(&store, &drop_ids);
     result.drops_verified = drops.verified;
     result.drops_failed = drops.failed.iter().map(|d| d.to_text()).collect();
     result.plaintext_bytes = drops.plaintext_bytes;
@@ -423,7 +423,7 @@ struct CodecAcc {
 fn stats_inner(manifest: &[u8], packed_slabs: &[u8]) -> Result<Stats, String> {
     let slabs = unpack_slabs(packed_slabs)?;
     let info = parse_manifest(manifest)?;
-    let report = verify::manifest_root(manifest).map_err(|e| e.to_string())?;
+    let report = core_verify::manifest_root(manifest).map_err(|e| e.to_string())?;
     let store = SlabStore::from_bytes(slabs).map_err(|e| e.to_string())?;
 
     let slabs_count = store.slab_count();
@@ -452,7 +452,7 @@ fn stats_inner(manifest: &[u8], packed_slabs: &[u8]) -> Result<Stats, String> {
         })
         .collect();
 
-    let hints = verify::slab_hints_from_manifest(manifest).ok().flatten();
+    let hints = core_verify::slab_hints_from_manifest(manifest).ok().flatten();
     let summary = query::stored_size_summary(&info.blob, info.root_inode, &store, hints.as_ref())
         .map_err(|e| e.to_string())?;
     let tree = summary.tree;
