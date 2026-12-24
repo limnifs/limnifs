@@ -38,6 +38,7 @@ fn cold_config() -> ReadConfig {
         cache_bytes: 1,
         parallel_decode: false,
         frame_cache_bytes: 1,
+        ..ReadConfig::default()
     }
 }
 

@@ -153,8 +153,9 @@ pub use metadata_reference::{
     METADATA_REFERENCE_SECTION_VERSION_2,
 };
 pub use paged_slab::{
-    parse_slab_record_table, PagedBytes, PagedSlab, PagedSlabSet, PositionedReader,
-    SlabRecordTable, PAGED_CACHE_PAGES, PAGED_PAGE_SIZE,
+    parse_slab_record_table, BoundedPositionedReader, PagedBytes, PagedSlab, PagedSlabSet,
+    PositionedReader, RemoteFetchBudget, SlabRecordTable, DEFAULT_REMOTE_MAX_FETCH_BYTES,
+    DEFAULT_REMOTE_MAX_TOTAL_BYTES, PAGED_CACHE_PAGES, PAGED_PAGE_SIZE,
 };
 pub use prove::{
     parse_root_text, prove_membership, prove_predicate, verify, verify_membership,

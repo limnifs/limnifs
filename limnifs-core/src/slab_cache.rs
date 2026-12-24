@@ -40,9 +40,12 @@
 //!
 //! See `TODO.impl/03-core-reader/03-hot-slab-cache.md`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
+use crate::drop_record::DropRecord;
+use crate::paged_slab::PagedSlabSet;
 use crate::slab_store::SlabStore;
 use crate::CoreError;
 
@@ -71,11 +74,106 @@ pub struct CacheStats {
     pub entry_capacity: usize,
 }
 
-/// Bounded LRU cache wrapping a [`SlabStore`]. Cache hits return
-/// the cached plaintext directly; misses fetch from the inner
-/// store and insert.
+/// What the cache wraps: local slabs (mmap/memory), a remote
+/// positioned-reader slab set (manifest-only / network-first images),
+/// or both (local sidecar present for some slabs, fetched for the
+/// rest). Every variant answers the drop-level questions the cache
+/// needs, so the SIEVE drop cache, the seekable frame cache, and the
+/// decode path are identical for local and remote slabs.
+enum InnerStore {
+    Local(SlabStore),
+    Remote(PagedSlabSet),
+    Mixed {
+        local: SlabStore,
+        remote: PagedSlabSet,
+    },
+}
+
+impl InnerStore {
+    fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
+        match self {
+            Self::Local(store) => store.plaintext_for(drop_id),
+            Self::Remote(set) => set.plaintext_for(drop_id),
+            Self::Mixed { local, remote } => local
+                .plaintext_for(drop_id)
+                .or_else(|| remote.plaintext_for(drop_id)),
+        }
+    }
+
+    fn drop_is_seekable(&self, drop_id: &[u8; 32]) -> Option<bool> {
+        match self {
+            Self::Local(store) => store.drop_is_seekable(drop_id),
+            Self::Remote(set) => set.drop_is_seekable(drop_id),
+            Self::Mixed { local, remote } => local
+                .drop_is_seekable(drop_id)
+                .or_else(|| remote.drop_is_seekable(drop_id)),
+        }
+    }
+
+    /// Raw window bytes + record, borrowed for local slabs and owned
+    /// (fetched on demand) for remote ones.
+    fn raw_window(
+        &self,
+        drop_id: &[u8; 32],
+    ) -> Option<Result<(Cow<'_, [u8]>, &DropRecord), CoreError>> {
+        match self {
+            Self::Local(store) => store
+                .raw_window(drop_id)
+                .map(|(raw, record)| Ok((Cow::Borrowed(raw), record))),
+            Self::Remote(set) => set
+                .raw_window(drop_id)
+                .map(|res| res.map(|(raw, record)| (Cow::Owned(raw), record))),
+            Self::Mixed { local, remote } => {
+                if let Some((raw, record)) = local.raw_window(drop_id) {
+                    Some(Ok((Cow::Borrowed(raw), record)))
+                } else {
+                    remote
+                        .raw_window(drop_id)
+                        .map(|res| res.map(|(raw, record)| (Cow::Owned(raw), record)))
+                }
+            }
+        }
+    }
+
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        match self {
+            Self::Local(store) => SlabStore::decode_slice_to_file(store, drop_id, off, len, file),
+            // Remote slabs have no direct-to-file streaming fast path;
+            // callers fall back to `slice_plaintext`, which fetches and
+            // decodes through the same paged path as local reads.
+            Self::Remote(_) | Self::Mixed { .. } => None,
+        }
+    }
+
+    fn slab_count(&self) -> usize {
+        match self {
+            Self::Local(store) => store.slab_count(),
+            Self::Remote(set) => set.slab_count(),
+            Self::Mixed { local, remote } => local.slab_count() + remote.slab_count(),
+        }
+    }
+
+    fn drop_count(&self) -> usize {
+        match self {
+            Self::Local(store) => store.drop_count(),
+            Self::Remote(set) => set.drop_count(),
+            Self::Mixed { local, remote } => local.drop_count() + remote.drop_count(),
+        }
+    }
+}
+
+/// Bounded LRU cache wrapping a slab backend (local [`SlabStore`], or a
+/// [`PagedSlabSet`] for manifest-only images). Cache hits return the
+/// cached plaintext directly; misses fetch from the inner store and
+/// insert.
 pub struct CachedSlabStore {
-    inner: SlabStore,
+    inner: InnerStore,
     cache: Mutex<SieveCache>,
     /// Parsed container footers, memoized per drop: windowed traffic
     /// re-parses the footer per read otherwise (O(frames) per 8 KiB
@@ -235,6 +333,59 @@ impl CachedSlabStore {
     #[must_use]
     pub fn with_frame_budget(
         inner: SlabStore,
+        entry_capacity: usize,
+        byte_budget: usize,
+        frame_byte_budget: usize,
+    ) -> Self {
+        Self::with_inner(
+            InnerStore::Local(inner),
+            entry_capacity,
+            byte_budget,
+            frame_byte_budget,
+        )
+    }
+
+    /// Wrap a positioned-reader slab set (manifest-only / network-first
+    /// images) with the same drop and seekable-frame caches as
+    /// [`Self::with_frame_budget`]. Payload bytes are fetched on demand
+    /// through the set's positioned readers; the decoded-drop and
+    /// frame-decode paths are unchanged.
+    #[must_use]
+    pub fn with_remote_frame_budget(
+        inner: PagedSlabSet,
+        entry_capacity: usize,
+        byte_budget: usize,
+        frame_byte_budget: usize,
+    ) -> Self {
+        Self::with_inner(
+            InnerStore::Remote(inner),
+            entry_capacity,
+            byte_budget,
+            frame_byte_budget,
+        )
+    }
+
+    /// Wrap a local slab store and a remote positioned-reader set
+    /// together: local slabs resolve first, then remote ones. Used by
+    /// manifest-only opens where some slabs still have local sidecars.
+    #[must_use]
+    pub fn with_local_and_remote_frame_budget(
+        local: SlabStore,
+        remote: PagedSlabSet,
+        entry_capacity: usize,
+        byte_budget: usize,
+        frame_byte_budget: usize,
+    ) -> Self {
+        Self::with_inner(
+            InnerStore::Mixed { local, remote },
+            entry_capacity,
+            byte_budget,
+            frame_byte_budget,
+        )
+    }
+
+    fn with_inner(
+        inner: InnerStore,
         entry_capacity: usize,
         byte_budget: usize,
         frame_byte_budget: usize,
@@ -470,7 +621,11 @@ impl CachedSlabStore {
         off: u64,
         buf: &mut [u8],
     ) -> Option<Result<usize, CoreError>> {
-        let (raw, record) = self.inner.raw_window(drop_id)?;
+        let (raw, record) = match self.inner.raw_window(drop_id)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let raw: &[u8] = raw.as_ref();
         let footer = {
             let mut footers = self.footers.lock().expect("footer cache poisoned");
             if let Some(hit) = footers.get(drop_id) {
@@ -567,7 +722,11 @@ impl CachedSlabStore {
         off: u64,
         len: usize,
     ) -> Option<Result<Vec<u8>, CoreError>> {
-        let (raw, record) = self.inner.raw_window(drop_id)?;
+        let (raw, record) = match self.inner.raw_window(drop_id)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let raw: &[u8] = raw.as_ref();
         let footer = {
             let mut footers = self.footers.lock().expect("footer cache poisoned");
             if let Some(hit) = footers.get(drop_id) {

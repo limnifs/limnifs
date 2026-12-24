@@ -109,6 +109,7 @@ fn v2_image_round_trips_and_cold_windows_decode_one_frame() {
             cache_bytes: 1, // every full drop bypasses -> true cold path
             parallel_decode: false,
             frame_cache_bytes: 1, // ... and frames bypass: cold windows
+            ..ReadConfig::default()
         },
     )
     .expect("open cold");

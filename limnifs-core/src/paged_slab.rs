@@ -45,6 +45,18 @@ pub const PAGED_PAGE_SIZE: u64 = 256 * 1024;
 /// survives alongside sequential drop reads in practice.
 pub const PAGED_CACHE_PAGES: usize = 16;
 
+/// Default per-fetch ceiling for remote slab range reads: the format's
+/// slab ceiling ([`crate::slab::DEFAULT_SLAB_MAX_BYTES`], 64 MiB). A
+/// `PagedBytes` fetch covers at most one slab, so this is the largest
+/// request a well-formed manifest can ever need; callers may tighten
+/// it via [`crate::read::ReadConfig::remote_max_fetch_bytes`].
+pub const DEFAULT_REMOTE_MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default lifetime byte budget for remote slab fetches per reader
+/// (1 GiB). Once a reader has fetched this many bytes remotely,
+/// further remote reads fail closed.
+pub const DEFAULT_REMOTE_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Sentinel for "object length not yet known" (before the slab header
 /// is parsed / EOF is observed).
 const UNKNOWN_LEN: u64 = u64::MAX;
@@ -289,6 +301,133 @@ impl PagedBytes {
 impl PositionedReader for PagedBytes {
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
         PagedBytes::read_at(self, offset, len)
+    }
+}
+
+/// Shared fetch budget for remote (manifest-only) slab reads: a
+/// per-request ceiling plus a lifetime byte total shared across every
+/// slab's positioned reader. Both checks are fail-closed and run
+/// BEFORE the transport is touched, so a hostile manifest cannot make
+/// the reader issue an unbounded range request or drain an unbounded
+/// amount of bandwidth.
+///
+/// `PagedBytes` coalesces missing pages into one underlying `read_at`
+/// call and clamps at the slab's declared length, so the per-request
+/// ceiling bounds the largest single HTTP Range request. The lifetime
+/// total bounds the cumulative bytes one reader may fetch.
+#[derive(Debug)]
+pub struct RemoteFetchBudget {
+    max_fetch_bytes: usize,
+    max_total_bytes: u64,
+    fetched_bytes: AtomicU64,
+}
+
+impl RemoteFetchBudget {
+    /// Create a budget with a per-request ceiling of `max_fetch_bytes`
+    /// and a lifetime cap of `max_total_bytes` fetched bytes.
+    #[must_use]
+    pub fn new(max_fetch_bytes: usize, max_total_bytes: u64) -> Self {
+        Self {
+            max_fetch_bytes,
+            max_total_bytes,
+            fetched_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Bytes fetched so far (charged for every request that was
+    /// allowed through to the transport).
+    #[must_use]
+    pub fn fetched_bytes(&self) -> u64 {
+        self.fetched_bytes.load(Ordering::Acquire)
+    }
+
+    /// The per-request byte ceiling.
+    #[must_use]
+    pub const fn max_fetch_bytes(&self) -> usize {
+        self.max_fetch_bytes
+    }
+
+    /// The lifetime byte cap.
+    #[must_use]
+    pub const fn max_total_bytes(&self) -> u64 {
+        self.max_total_bytes
+    }
+
+    /// Check and charge `len` bytes atomically. Rejects (and charges
+    /// nothing) when the per-request ceiling or the lifetime total
+    /// would be exceeded.
+    fn charge(&self, offset: u64, len: usize) -> Result<(), CoreError> {
+        if len > self.max_fetch_bytes {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "remote fetch of {len} bytes at offset {offset} exceeds per-fetch budget {}",
+                    self.max_fetch_bytes
+                ),
+            });
+        }
+        let Ok(len_u64) = u64::try_from(len) else {
+            return Err(CoreError::Corrupt {
+                reason: format!("remote fetch length {len} exceeds u64"),
+            });
+        };
+        // Add-and-check atomically: concurrent readers cannot race
+        // past the lifetime budget, and a rejected request leaves the
+        // counter untouched.
+        let updated =
+            self.fetched_bytes
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    let next = current.checked_add(len_u64)?;
+                    (next <= self.max_total_bytes).then_some(next)
+                });
+        if updated.is_err() {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "remote fetch of {len} bytes at offset {offset} exceeds lifetime budget {} (fetched {})",
+                    self.max_total_bytes,
+                    self.fetched_bytes()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A [`PositionedReader`] that enforces a [`RemoteFetchBudget`] before
+/// delegating to the transport — the DoS guard for manifest-only
+/// images. An over-budget request fails with [`CoreError::Corrupt`]
+/// naming the budget and never reaches the network.
+pub struct BoundedPositionedReader {
+    inner: Arc<dyn PositionedReader>,
+    budget: Arc<RemoteFetchBudget>,
+}
+
+impl BoundedPositionedReader {
+    /// Wrap `inner`, charging every read against `budget`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn PositionedReader>, budget: Arc<RemoteFetchBudget>) -> Self {
+        Self { inner, budget }
+    }
+
+    /// The shared budget this reader charges against.
+    #[must_use]
+    pub fn budget(&self) -> &Arc<RemoteFetchBudget> {
+        &self.budget
+    }
+}
+
+impl PositionedReader for BoundedPositionedReader {
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
+        self.budget.charge(offset, len)?;
+        let bytes = self.inner.read_at(offset, len)?;
+        if bytes.len() > len {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "bounded remote source over-delivered: {} bytes for a {len}-byte request at offset {offset}",
+                    bytes.len()
+                ),
+            });
+        }
+        Ok(bytes)
     }
 }
 
@@ -627,6 +766,86 @@ impl PagedSlabSet {
         let ordinal = *self.drop_index.get(drop_id)?;
         let slab = self.slabs.get(ordinal)?;
         slab.plaintext_for_with_dict_lookup(drop_id, &|id| self.dictionaries.get(&id).cloned())
+    }
+
+    /// Whether `drop_id` is stored as a seekable (`LMSK`) container —
+    /// the same predicate as
+    /// [`crate::slab_store::SlabStore::drop_is_seekable`]. `None` if
+    /// no slab in the set contains the drop.
+    #[must_use]
+    pub fn drop_is_seekable(&self, drop_id: &[u8; 32]) -> Option<bool> {
+        let ordinal = *self.drop_index.get(drop_id)?;
+        let slab = self.slabs.get(ordinal)?;
+        let record = slab.find_record(drop_id)?;
+        Some(
+            record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
+                && record.representation.aead == 0,
+        )
+    }
+
+    /// Fetch `drop_id`'s raw window bytes on demand through the paged
+    /// source, plus its record — the remote counterpart of the local
+    /// store's `raw_window` (the seekable frame cache decodes frames
+    /// from these bytes). Returns `None` if no slab in the set
+    /// contains the drop.
+    ///
+    /// Only the covering pages are fetched (through each slab's
+    /// [`PagedBytes`] page cache); the read is bounded by the drop's
+    /// `len_in_window`, which the record-table parse already caps at
+    /// the slab's `total_length`.
+    #[must_use]
+    pub fn raw_window(
+        &self,
+        drop_id: &[u8; 32],
+    ) -> Option<Result<(Vec<u8>, &DropRecord), CoreError>> {
+        let ordinal = *self.drop_index.get(drop_id)?;
+        let slab = self.slabs.get(ordinal)?;
+        let record = slab.find_record(drop_id)?;
+        let Some(start) = slab
+            .solid_window_offset()
+            .checked_add(u64::from(record.offset_in_window))
+        else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop window start overflows u64 for drop {:02x?}",
+                    &drop_id[..4]
+                ),
+            }));
+        };
+        let Some(end) = start.checked_add(u64::from(record.len_in_window)) else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop window end overflows u64 for drop {:02x?}",
+                    &drop_id[..4]
+                ),
+            }));
+        };
+        if end > slab.byte_len() {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop range [{start}..{end}] extends past slab length {}",
+                    slab.byte_len()
+                ),
+            }));
+        }
+        let Ok(len) = usize::try_from(record.len_in_window) else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!("drop len_in_window {} exceeds usize", record.len_in_window),
+            }));
+        };
+        let raw = match slab.read_at(start, len) {
+            Ok(raw) => raw,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw.len() != len {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop bytes truncated: {} of {len} bytes at slab offset {start}",
+                    raw.len()
+                ),
+            }));
+        }
+        Some(Ok((raw, record)))
     }
 }
 
@@ -1171,5 +1390,74 @@ mod tests {
         let set = PagedSlabSet::open(Vec::new()).expect("empty set");
         assert_eq!(set.slab_count(), 0);
         assert_eq!(set.drop_count(), 0);
+    }
+
+    // -------------------- remote fetch budget --------------------
+
+    #[test]
+    fn bounded_reader_enforces_per_fetch_and_lifetime_budgets() {
+        let mock = Arc::new(MockBytes::new(vec![0xAB; 64]));
+        let budget = Arc::new(RemoteFetchBudget::new(16, 24));
+        let reader = BoundedPositionedReader::new(
+            Arc::clone(&mock) as Arc<dyn PositionedReader>,
+            Arc::clone(&budget),
+        );
+
+        assert_eq!(reader.read_at(0, 16).expect("within budget").len(), 16);
+        assert_eq!(budget.fetched_bytes(), 16);
+        let calls_before = mock.call_count();
+
+        // Over the per-fetch ceiling: rejected before the transport.
+        match reader.read_at(0, 17) {
+            Err(CoreError::Corrupt { reason }) => {
+                assert!(reason.contains("per-fetch budget"), "got: {reason}");
+            }
+            other => panic!("expected per-fetch budget error, got {other:?}"),
+        }
+        assert_eq!(
+            mock.call_count(),
+            calls_before,
+            "an over-ceiling request must never reach the transport"
+        );
+        assert_eq!(
+            budget.fetched_bytes(),
+            16,
+            "a rejected request charges nothing"
+        );
+
+        // Within the per-fetch ceiling but over the lifetime total.
+        match reader.read_at(0, 16) {
+            Err(CoreError::Corrupt { reason }) => {
+                assert!(reason.contains("lifetime budget"), "got: {reason}");
+            }
+            other => panic!("expected lifetime budget error, got {other:?}"),
+        }
+        assert_eq!(mock.call_count(), calls_before);
+        assert_eq!(budget.fetched_bytes(), 16);
+
+        // A request that fits the remaining lifetime budget passes.
+        assert_eq!(reader.read_at(16, 8).expect("fits remaining").len(), 8);
+        assert_eq!(budget.fetched_bytes(), 24);
+    }
+
+    // -------------------- raw window + seekable query --------------------
+
+    #[test]
+    fn raw_window_and_seekable_query_match_the_slab_bytes() {
+        let (slab, drops) = big_slab();
+        let set = PagedSlabSet::open(vec![
+            Arc::new(MockBytes::new(slab)) as Arc<dyn PositionedReader>
+        ])
+        .expect("set");
+
+        let id = drops[2].0;
+        assert_eq!(set.drop_is_seekable(&id), Some(false));
+        let (raw, record) = set.raw_window(&id).expect("present").expect("raw window");
+        assert_eq!(raw, drops[2].1, "raw window is the stored drop bytes");
+        assert_eq!(raw.len(), record.len_in_window as usize);
+
+        let missing = [0xEE; 32];
+        assert!(set.drop_is_seekable(&missing).is_none());
+        assert!(set.raw_window(&missing).is_none());
     }
 }

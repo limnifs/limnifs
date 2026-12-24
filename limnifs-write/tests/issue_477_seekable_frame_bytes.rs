@@ -145,6 +145,7 @@ fn frame_bytes_knob_sets_the_frame_layout() {
         cache_bytes: 1,
         parallel_decode: false,
         frame_cache_bytes: 1,
+        ..ReadConfig::default()
     };
     let reader = ImageReader::open(&image, cold).expect("open");
     let file = reader.file("/large.bin").expect("file");
@@ -298,6 +299,7 @@ fn solid_groups_are_seekable_only_when_opted_in() {
         cache_bytes: 1,
         parallel_decode: false,
         frame_cache_bytes: 1,
+        ..ReadConfig::default()
     };
     let reader = ImageReader::open(&image, cold).expect("open");
     for (path, data) in &files {
