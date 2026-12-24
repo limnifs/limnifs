@@ -94,7 +94,7 @@ cargo run --release -p limni -- extract out.lim DEST
 Full CLI surface is defined in `limni/src/main.rs` (`verify`, `limn`, `layer`, `ls`, `cat`,
 `cat-multi`, `stat`, `tree`, `tar`, `extract`, `add`, `delete`, `turnover`, `diff`,
 `inspect`, `slab`, `gc`, `history`, `dedup`, `compact`, `check`, `sign-keygen`, `verify-sig`,
-`seal`, `open`, `shamir-split`, `shamir-combine`, `mount`).
+`anchor`, `anchor-verify`, `seal`, `open`, `shamir-split`, `shamir-combine`, `mount`).
 
 ## Architecture
 

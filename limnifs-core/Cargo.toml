@@ -34,7 +34,12 @@ omnizip-snappy = "0.21.117"
 omnizip-zpaq = "0.21.117"
 omnizip-zstd = "0.21.117"
 rayon.workspace = true
-sha2 = { workspace = true, optional = true }
+# SHA-256 backs the anchoring proof ops (OTS `sha256` op + Bitcoin
+# merkle-root path); serde/serde_json back the `limnifs-anchor-v1`
+# JSON proof model. All three are workspace deps (pure Rust).
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 x25519-dalek = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -59,7 +64,7 @@ tempfile = "3"
 [features]
 default = []
 http = []
-key-wrap = ["dep:hkdf", "dep:sha2", "dep:x25519-dalek"]
+key-wrap = ["dep:hkdf", "dep:x25519-dalek"]
 signing = ["dep:ed25519-dalek"]
 
 [lints]

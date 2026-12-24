@@ -405,6 +405,59 @@ enum Command {
         #[arg(long)]
         issuer: Option<String>,
     },
+    /// Record an image's `ManifestRoot` in a timestamp-anchor proof
+    /// (offline; no network calls).
+    ///
+    /// The digest is committed through an OpenTimestamps-style ops
+    /// path to a Bitcoin block header's merkle root. Without
+    /// `--block-height` a pending proof recording the digest is
+    /// written. The JSON `limnifs-anchor-v1` format is the default;
+    /// a `.ots` output path selects the OpenTimestamps binary encoding
+    /// (linear single-digest subset). See `docs/anchoring.md`.
+    Anchor {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Output proof path (default `<image>.anchor.json`).
+        /// A `.ots` extension selects the OTS binary encoding; any
+        /// other extension writes JSON.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Bitcoin block header committing the digest: an 80-byte raw
+        /// file, a hex text file, or a 160-character hex string.
+        #[arg(long)]
+        header: Option<String>,
+        /// Ops path from the manifest digest to the block merkle
+        /// root, comma/whitespace separated: `sha256`, `reverse`,
+        /// `append:<hex>`, `prepend:<hex>`.
+        #[arg(long)]
+        ops: Option<String>,
+        /// Read the ops path from a file (same token syntax as `--ops`).
+        #[arg(long)]
+        ops_file: Option<PathBuf>,
+        /// Bitcoin block height of the attested block.
+        #[arg(long)]
+        block_height: Option<u64>,
+        /// Calendar URI recorded in a pending attestation
+        /// (default: https://a.pool.opentimestamps.org).
+        #[arg(long)]
+        calendar: Option<String>,
+    },
+    /// Verify an anchor proof against an image, offline.
+    ///
+    /// Checks the proof digest against the image's `ManifestRoot`,
+    /// replays the ops path, and — when a block header is embedded in
+    /// the proof or supplied with `--header` — compares the path
+    /// result to the header's merkle root and reports the block time.
+    AnchorVerify {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Path to the anchor proof (`.json` or `.ots`).
+        proof: PathBuf,
+        /// Bitcoin block header (80-byte raw file, hex text file, or
+        /// 160-hex string) when the proof does not embed one.
+        #[arg(long)]
+        header: Option<String>,
+    },
     /// Encrypt a file using XChaCha20-Poly1305.
     Seal {
         input: PathBuf,
@@ -640,6 +693,28 @@ fn run() -> Result<(), CliError> {
                 })
             }
         }
+        Command::Anchor {
+            image,
+            out,
+            header,
+            ops,
+            ops_file,
+            block_height,
+            calendar,
+        } => anchor_cmd(
+            &image,
+            out.as_deref(),
+            header.as_deref(),
+            ops.as_deref(),
+            ops_file.as_deref(),
+            block_height,
+            calendar.as_deref(),
+        ),
+        Command::AnchorVerify {
+            image,
+            proof,
+            header,
+        } => anchor_verify_cmd(&image, &proof, header.as_deref()),
         Command::Seal { input, output, key } => seal_cmd(&input, &output, &key),
         Command::Open { input, output, key } => open_cmd(&input, &output, &key),
         Command::ShamirSplit {
@@ -673,6 +748,10 @@ fn run_with_exit_code() -> ExitCode {
             eprintln!("limni: signature check failed: {reason}");
             ExitCode::FAILURE
         }
+        Err(CliError::AnchorFailed { reason }) => {
+            eprintln!("limni: anchor check failed: {reason}");
+            ExitCode::FAILURE
+        }
         Err(CliError::Unsupported { reason }) => {
             eprintln!("limni: {reason}");
             ExitCode::FAILURE
@@ -700,6 +779,9 @@ enum CliError {
         source: limnifs_write::WriteError,
     },
     SignatureFailed {
+        reason: String,
+    },
+    AnchorFailed {
         reason: String,
     },
     Unsupported {
@@ -835,6 +917,8 @@ fn verify(image: &PathBuf, json: bool) -> Result<(), CliError> {
         None
     };
 
+    let anchor = anchor_sidecar_summary(image, merkle_root.as_bytes());
+
     print_report(
         image,
         header,
@@ -845,8 +929,306 @@ fn verify(image: &PathBuf, json: bool) -> Result<(), CliError> {
         extra_bytes_remaining,
         merkle_root,
         metadata_summary.as_deref(),
+        anchor.as_ref(),
         json,
     );
+    if let Some(AnchorSummary::Failed { reason, .. }) = &anchor {
+        return Err(CliError::AnchorFailed {
+            reason: reason.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Outcome of checking an anchor-proof sidecar (`<image>.anchor.json`
+/// or `<image>.anchor.ots`) sitting beside an image. Reported by
+/// `limni verify` only when the sidecar is present.
+enum AnchorSummary {
+    Verified {
+        proof: PathBuf,
+        merkle_root: [u8; 32],
+        block_height: u64,
+        block_time: u32,
+    },
+    PathOnly {
+        proof: PathBuf,
+        merkle_root: [u8; 32],
+    },
+    Pending {
+        proof: PathBuf,
+    },
+    Failed {
+        proof: PathBuf,
+        reason: String,
+    },
+}
+
+/// Append a dotted suffix to a path (`img.lim` + `anchor.json` →
+/// `img.lim.anchor.json`).
+fn anchor_path_with_suffix(image: &Path, suffix: &str) -> PathBuf {
+    let mut s = image.as_os_str().to_os_string();
+    s.push(".");
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Sidecar lookup order: `<image>.anchor.json`, then `<image>.anchor.ots`.
+fn anchor_sidecar_path(image: &Path) -> Option<PathBuf> {
+    for suffix in ["anchor.json", "anchor.ots"] {
+        let p = anchor_path_with_suffix(image, suffix);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Parse + verify an anchor proof against an image root. Errors carry
+/// the proof path so CLI messages point at the offending file.
+fn check_anchor_proof(
+    proof_path: &Path,
+    image_root: &[u8; 32],
+    header: Option<&limnifs_core::anchor::BitcoinHeader>,
+) -> Result<limnifs_core::anchor::AnchorReport, String> {
+    let bytes = std::fs::read(proof_path).map_err(|e| format!("{}: {e}", proof_path.display()))?;
+    let proof = limnifs_core::anchor::AnchorProof::from_bytes(&bytes)
+        .map_err(|e| format!("{}: {e}", proof_path.display()))?;
+    proof
+        .verify(image_root, header)
+        .map_err(|e| format!("{}: {e}", proof_path.display()))
+}
+
+fn anchor_sidecar_summary(image: &Path, image_root: &[u8; 32]) -> Option<AnchorSummary> {
+    use limnifs_core::anchor::AnchorStatus;
+
+    let proof = anchor_sidecar_path(image)?;
+    let summary = match check_anchor_proof(&proof, image_root, None) {
+        Ok(report) => match report.status {
+            AnchorStatus::Verified {
+                merkle_root,
+                block_height,
+                block_time,
+            } => AnchorSummary::Verified {
+                proof,
+                merkle_root,
+                block_height,
+                block_time,
+            },
+            AnchorStatus::PathVerified { merkle_root } => {
+                AnchorSummary::PathOnly { proof, merkle_root }
+            }
+            AnchorStatus::Pending => AnchorSummary::Pending { proof },
+        },
+        Err(reason) => AnchorSummary::Failed { proof, reason },
+    };
+    Some(summary)
+}
+
+/// Parse the `--header` argument: a 160-character hex string, an
+/// 80-byte raw header file, or a hex text file.
+fn parse_header_arg(arg: &str) -> Result<limnifs_core::anchor::BitcoinHeader, CliError> {
+    use limnifs_core::anchor::BitcoinHeader;
+
+    let trimmed = arg.trim();
+    if trimmed.len() == 160 {
+        return BitcoinHeader::from_hex(trimmed).map_err(|e| CliError::AnchorFailed {
+            reason: e.to_string(),
+        });
+    }
+    let bytes = std::fs::read(arg).map_err(|source| CliError::ReadFailed {
+        path: PathBuf::from(arg),
+        source,
+    })?;
+    if bytes.len() == limnifs_core::anchor::BITCOIN_HEADER_LEN {
+        return BitcoinHeader::parse(&bytes).map_err(|e| CliError::AnchorFailed {
+            reason: e.to_string(),
+        });
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| CliError::AnchorFailed {
+        reason: format!("block header {arg}: expected 80 raw bytes or 160 hex characters"),
+    })?;
+    BitcoinHeader::from_hex(text).map_err(|e| CliError::AnchorFailed {
+        reason: format!("block header {arg}: {e}"),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn anchor_cmd(
+    image: &Path,
+    out: Option<&Path>,
+    header_arg: Option<&str>,
+    ops_arg: Option<&str>,
+    ops_file: Option<&Path>,
+    block_height: Option<u64>,
+    calendar: Option<&str>,
+) -> Result<(), CliError> {
+    use limnifs_core::anchor::{
+        hex_encode, AnchorAttestation, AnchorOp, AnchorProof, BitcoinHeader, DEFAULT_OTS_CALENDAR,
+    };
+
+    let anchor_err = |e: limnifs_core::anchor::AnchorError| CliError::AnchorFailed {
+        reason: e.to_string(),
+    };
+
+    let view = read_manifest(image)?;
+    let digest: [u8; 32] = *view.merkle_root.as_bytes();
+
+    let ops_src = match (ops_arg, ops_file) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::Unsupported {
+                reason: "--ops and --ops-file are mutually exclusive".to_owned(),
+            });
+        }
+        (Some(s), None) => s.to_owned(),
+        (None, Some(path)) => {
+            std::fs::read_to_string(path).map_err(|source| CliError::ReadFailed {
+                path: path.to_path_buf(),
+                source,
+            })?
+        }
+        (None, None) => String::new(),
+    };
+    let ops = AnchorOp::parse_spec_list(&ops_src).map_err(anchor_err)?;
+
+    let header: Option<BitcoinHeader> = match header_arg {
+        Some(s) => Some(parse_header_arg(s)?),
+        None => None,
+    };
+
+    let attestation = match block_height {
+        Some(height) => AnchorAttestation::BitcoinBlockHeader { height },
+        None => {
+            if header.is_some() {
+                return Err(CliError::Unsupported {
+                    reason: "--header requires --block-height (the attestation names the block)"
+                        .to_owned(),
+                });
+            }
+            if !ops.is_empty() {
+                return Err(CliError::Unsupported {
+                    reason: "--ops requires --block-height (ops only belong to a block-header attestation)"
+                        .to_owned(),
+                });
+            }
+            AnchorAttestation::Pending {
+                uri: calendar.unwrap_or(DEFAULT_OTS_CALENDAR).to_owned(),
+            }
+        }
+    };
+
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    let proof = AnchorProof {
+        digest,
+        created,
+        ops,
+        attestation,
+        header,
+    };
+
+    // Replay the path now; when a header is supplied, require the path
+    // to land on its merkle root before writing anything.
+    let computed = proof.compute_root().map_err(anchor_err)?;
+    if let Some(h) = &header {
+        if h.merkle_root != computed {
+            return Err(CliError::AnchorFailed {
+                reason: format!(
+                    "ops path reaches {}, but the block header merkle root is {}",
+                    hex_encode(&computed),
+                    hex_encode(&h.merkle_root)
+                ),
+            });
+        }
+    }
+
+    let out_path = out.map_or_else(
+        || anchor_path_with_suffix(image, "anchor.json"),
+        Path::to_path_buf,
+    );
+    let is_ots = out_path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("ots"));
+    let bytes = if is_ots {
+        proof.to_ots_bytes().map_err(anchor_err)?
+    } else {
+        proof.to_json().map_err(anchor_err)?.into_bytes()
+    };
+    std::fs::write(&out_path, bytes).map_err(|source| CliError::ReadFailed {
+        path: out_path.clone(),
+        source,
+    })?;
+
+    println!("anchored: {}", out_path.display());
+    println!("  digest:      {}", hex_encode(&digest));
+    match &proof.attestation {
+        AnchorAttestation::BitcoinBlockHeader { height } => {
+            println!(
+                "  attestation: Bitcoin block header (height {height}, merkle root {})",
+                hex_encode(&computed)
+            );
+            if is_ots {
+                println!(
+                    "  header:      not embedded in .ots — pass --header to `limni anchor-verify`"
+                );
+            } else if let Some(h) = &proof.header {
+                println!("  header:      embedded (block time {})", h.time);
+            } else {
+                println!("  header:      not embedded — pass --header to `limni anchor-verify`");
+            }
+        }
+        AnchorAttestation::Pending { uri } => {
+            println!("  attestation: pending (calendar {uri}) — no Bitcoin block committed yet");
+        }
+    }
+    println!("  ops:         {}", proof.ops.len());
+    Ok(())
+}
+
+fn anchor_verify_cmd(
+    image: &Path,
+    proof_path: &Path,
+    header_arg: Option<&str>,
+) -> Result<(), CliError> {
+    use limnifs_core::anchor::{hex_encode, AnchorStatus};
+
+    let view = read_manifest(image)?;
+    let root: [u8; 32] = *view.merkle_root.as_bytes();
+    let header = match header_arg {
+        Some(s) => Some(parse_header_arg(s)?),
+        None => None,
+    };
+    let report = check_anchor_proof(proof_path, &root, header.as_ref())
+        .map_err(|reason| CliError::AnchorFailed { reason })?;
+    println!(
+        "anchor proof OK: {} (proof {})",
+        image.display(),
+        proof_path.display()
+    );
+    println!("  digest:       {}", hex_encode(&report.digest));
+    match &report.status {
+        AnchorStatus::Verified {
+            merkle_root,
+            block_height,
+            block_time,
+        } => {
+            println!("  status:       verified against Bitcoin block header");
+            println!("  merkle root:  {}", hex_encode(merkle_root));
+            println!("  block height: {block_height}");
+            println!("  block time:   {block_time}");
+        }
+        AnchorStatus::PathVerified { merkle_root } => {
+            println!(
+                "  status:       path verified to merkle root {} (no block header supplied — pass --header to confirm)",
+                hex_encode(merkle_root)
+            );
+        }
+        AnchorStatus::Pending => {
+            println!("  status:       pending (no Bitcoin block-header attestation yet)");
+        }
+    }
     Ok(())
 }
 
@@ -5406,6 +5788,7 @@ fn print_report(
     extra_bytes_remaining: usize,
     merkle_root: ManifestRoot,
     metadata_summary: Option<&str>,
+    anchor: Option<&AnchorSummary>,
     json: bool,
 ) {
     if json {
@@ -5419,6 +5802,7 @@ fn print_report(
             extra_bytes_remaining,
             merkle_root,
             metadata_summary,
+            anchor,
         );
     } else {
         print_human_report(
@@ -5430,6 +5814,7 @@ fn print_report(
             history_len,
             extra_bytes_remaining,
             merkle_root,
+            anchor,
         );
     }
 }
@@ -5444,6 +5829,7 @@ fn print_human_report(
     history_len: usize,
     extra_bytes_remaining: usize,
     merkle_root: ManifestRoot,
+    anchor: Option<&AnchorSummary>,
 ) {
     println!("{}: valid LimniFS manifest", path.display());
     println!("  magic:               LMFS");
@@ -5482,6 +5868,33 @@ fn print_human_report(
         );
     }
     println!("  merkle root:         {merkle_root}");
+    if let Some(anchor) = anchor {
+        match anchor {
+            AnchorSummary::Verified {
+                proof,
+                merkle_root,
+                block_height,
+                block_time,
+            } => println!(
+                "  anchor:              verified — Bitcoin block {block_height}, time {block_time}, merkle root {} (proof: {})",
+                format_hex(merkle_root),
+                proof.display()
+            ),
+            AnchorSummary::PathOnly { proof, merkle_root } => println!(
+                "  anchor:              path verified to merkle root {} (no block header; proof: {})",
+                format_hex(merkle_root),
+                proof.display()
+            ),
+            AnchorSummary::Pending { proof } => println!(
+                "  anchor:              pending — no Bitcoin block-header attestation yet (proof: {})",
+                proof.display()
+            ),
+            AnchorSummary::Failed { proof, reason } => println!(
+                "  anchor:              FAILED — {reason} (proof: {})",
+                proof.display()
+            ),
+        }
+    }
     println!("  limni version:       {VERSION}");
 }
 
@@ -5496,6 +5909,7 @@ fn print_json_report(
     extra_bytes_remaining: usize,
     merkle_root: ManifestRoot,
     metadata_summary: Option<&str>,
+    anchor: Option<&AnchorSummary>,
 ) {
     let escaped_path = escape_json_path(path);
     print!("{{\"path\":\"{escaped_path}\",\"magic\":\"LMFS\",");
@@ -5518,12 +5932,44 @@ fn print_json_report(
     if let Some(summary) = metadata_summary {
         print!("{summary}");
     }
-    println!("\"merkle_root\":\"{merkle_root}\"}}");
+    print!("\"merkle_root\":\"{merkle_root}\"");
+    if let Some(anchor) = anchor {
+        match anchor {
+            AnchorSummary::Verified {
+                proof,
+                merkle_root,
+                block_height,
+                block_time,
+            } => print!(
+                ",\"anchor\":{{\"status\":\"verified\",\"proof\":\"{}\",\"merkle_root\":\"{}\",\"block_height\":{block_height},\"block_time\":{block_time}}}",
+                escape_json_path(proof),
+                format_hex(merkle_root)
+            ),
+            AnchorSummary::PathOnly { proof, merkle_root } => print!(
+                ",\"anchor\":{{\"status\":\"path-verified\",\"proof\":\"{}\",\"merkle_root\":\"{}\"}}",
+                escape_json_path(proof),
+                format_hex(merkle_root)
+            ),
+            AnchorSummary::Pending { proof } => print!(
+                ",\"anchor\":{{\"status\":\"pending\",\"proof\":\"{}\"}}",
+                escape_json_path(proof)
+            ),
+            AnchorSummary::Failed { proof, reason } => print!(
+                ",\"anchor\":{{\"status\":\"failed\",\"proof\":\"{}\",\"reason\":\"{}\"}}",
+                escape_json_path(proof),
+                escape_json_text(reason)
+            ),
+        }
+    }
+    println!("}}");
+}
+
+fn escape_json_text(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn escape_json_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    escape_json_text(&path.to_string_lossy())
 }
 
 #[cfg(test)]

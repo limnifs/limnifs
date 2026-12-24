@@ -37,6 +37,7 @@
 
 pub mod aead;
 pub mod aead_ops;
+pub mod anchor;
 pub mod categorization_policy;
 pub mod chunking_config;
 pub mod codec;
@@ -99,6 +100,10 @@ pub mod vault;
 pub mod vault_crypto;
 pub mod verify;
 
+pub use anchor::{
+    AnchorAttestation, AnchorError, AnchorOp, AnchorProof, AnchorReport, AnchorStatus,
+    BitcoinHeader, ANCHOR_PROOF_FORMAT, BITCOIN_HEADER_LEN, OTS_MAGIC,
+};
 pub use cursor::ManifestCursor;
 pub use directory_node::{parse_directory_node, DirEntry, DirectoryNode, DIRECTORY_NODE_VERSION};
 pub use dms_policy::{
