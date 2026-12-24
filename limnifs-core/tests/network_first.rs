@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limnifs_core::locator::local_sidecar_name;
-use limnifs_core::read::{ImageReader, ReadConfig};
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget};
 use limnifs_core::{
     parse_feature_flags_section, parse_manifest_header, parse_metadata_reference, parse_slab_index,
     ManifestCursor, SLAB_INDEX_SECTION_VERSION,
@@ -396,8 +396,12 @@ fn manifest_only_image_reads_byte_exact_over_http() {
         fx.slab_total_bytes
     );
 
-    let reader =
-        ImageReader::open_manifest_only(&fx.manifest_path, ReadConfig::default()).expect("open");
+    let reader = ImageReader::open_manifest_only(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open");
     assert!(
         fx.server.requests() > 0,
         "opening must fetch the slab record tables over HTTP"
@@ -473,14 +477,14 @@ fn manifest_alone_verifies_without_fetching() {
 #[test]
 fn remote_per_fetch_budget_refuses_oversized_range_before_network() {
     let fx = build_fixture();
-    let cfg = ReadConfig {
-        // One page: opening (one page-sized fetch) fits; a multi-page
-        // drop read must be refused before the transport is touched.
-        remote_max_fetch_bytes: usize::try_from(limnifs_core::paged_slab::PAGED_PAGE_SIZE)
-            .expect("page size fits usize"),
-        ..ReadConfig::default()
-    };
-    let reader = ImageReader::open_manifest_only(&fx.manifest_path, cfg).expect("open");
+    // One page: opening (one page-sized fetch) fits; a multi-page drop
+    // read must be refused before the transport is touched.
+    let budget = RemoteFetchBudget::new(
+        usize::try_from(limnifs_core::paged_slab::PAGED_PAGE_SIZE).expect("page size fits usize"),
+        limnifs_core::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
+    );
+    let reader = ImageReader::open_manifest_only(&fx.manifest_path, ReadConfig::default(), budget)
+        .expect("open");
     let requests_after_open = fx.server.requests();
 
     // noise.bin's first drop is >= 600 KiB of STORE data — its paged
@@ -509,12 +513,13 @@ fn remote_per_fetch_budget_refuses_oversized_range_before_network() {
 #[test]
 fn remote_lifetime_budget_fails_closed() {
     let fx = build_fixture();
-    let cfg = ReadConfig {
-        // Exactly one page of lifetime budget: opening consumes it.
-        remote_max_total_bytes: limnifs_core::paged_slab::PAGED_PAGE_SIZE,
-        ..ReadConfig::default()
-    };
-    let reader = ImageReader::open_manifest_only(&fx.manifest_path, cfg).expect("open");
+    // Exactly one page of lifetime budget: opening consumes it.
+    let budget = RemoteFetchBudget::new(
+        limnifs_core::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
+        limnifs_core::paged_slab::PAGED_PAGE_SIZE,
+    );
+    let reader = ImageReader::open_manifest_only(&fx.manifest_path, ReadConfig::default(), budget)
+        .expect("open");
     let noise = reader.file("/noise.bin").expect("file");
     let mut buf = vec![0u8; 4096];
     match noise.read_at(0, &mut buf) {
@@ -548,7 +553,11 @@ fn manifest_only_open_rejects_unsupported_locator_schemes() {
     let manifest_path: &Path = &dir.path().join("image.lim");
     std::fs::write(manifest_path, &manifest).expect("write manifest");
 
-    match ImageReader::open_manifest_only(manifest_path, ReadConfig::default()) {
+    match ImageReader::open_manifest_only(
+        manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    ) {
         Err(limnifs_core::CoreError::UnsupportedFeature { feature }) => {
             assert!(feature.contains("https"), "got: {feature}");
         }

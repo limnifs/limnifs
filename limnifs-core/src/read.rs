@@ -70,19 +70,6 @@ pub struct ReadConfig {
     /// [`crate::slab_cache::DEFAULT_FRAME_CACHE_BYTES`]). Repeat
     /// windows on large seekable drops become refcount bumps.
     pub frame_cache_bytes: usize,
-    /// Per-request byte ceiling for remote (manifest-only) slab range
-    /// reads. A request larger than this is refused before any network
-    /// I/O, so a remote manifest cannot cause an unbounded range read.
-    /// Default 64 MiB — the format's slab ceiling
-    /// ([`crate::slab::DEFAULT_SLAB_MAX_BYTES`]); callers may tighten
-    /// it. Used by
-    /// [`ImageReader::open_manifest_only`] / [`ImageReader::from_parts_manifest_only`].
-    pub remote_max_fetch_bytes: usize,
-    /// Lifetime byte budget for remote slab fetches for one reader
-    /// (default 1 GiB,
-    /// [`crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES`]). Once
-    /// exhausted, further remote reads fail closed.
-    pub remote_max_total_bytes: u64,
 }
 
 impl Default for ReadConfig {
@@ -92,8 +79,54 @@ impl Default for ReadConfig {
             cache_entries: crate::slab_cache::DEFAULT_CACHE_CAPACITY,
             parallel_decode: false,
             frame_cache_bytes: crate::slab_cache::DEFAULT_FRAME_CACHE_BYTES,
-            remote_max_fetch_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
-            remote_max_total_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Remote-fetch budgets for manifest-only (network-first) opens — the
+/// DoS guard an untrusted manifest is read under. Passed to
+/// [`ImageReader::open_manifest_only`] /
+/// [`ImageReader::from_parts_manifest_only`] instead of living on
+/// [`ReadConfig`] (local-reader configuration stays unchanged and
+/// exhaustively constructible).
+///
+/// The struct is `#[non_exhaustive]`: build it with
+/// [`RemoteFetchBudget::default`], [`RemoteFetchBudget::new`], or a
+/// `mut` default whose public fields are set after construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemoteFetchBudget {
+    /// Per-request byte ceiling for remote slab range reads. A request
+    /// larger than this is refused before any network I/O, so a remote
+    /// manifest cannot cause an unbounded range read. Default 64 MiB —
+    /// the format's slab ceiling
+    /// ([`crate::slab::DEFAULT_SLAB_MAX_BYTES`]); callers may tighten
+    /// it.
+    pub max_fetch_bytes: usize,
+    /// Lifetime byte budget for remote slab fetches for one reader
+    /// (default 1 GiB,
+    /// [`crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES`]). Once
+    /// exhausted, further remote reads fail closed.
+    pub max_total_bytes: u64,
+}
+
+impl RemoteFetchBudget {
+    /// A budget with an explicit per-request ceiling (bytes) and
+    /// lifetime cap (bytes).
+    #[must_use]
+    pub const fn new(max_fetch_bytes: usize, max_total_bytes: u64) -> Self {
+        Self {
+            max_fetch_bytes,
+            max_total_bytes,
+        }
+    }
+}
+
+impl Default for RemoteFetchBudget {
+    fn default() -> Self {
+        Self {
+            max_fetch_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
+            max_total_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -210,10 +243,9 @@ impl ImageReader {
     /// drop payloads are fetched on demand in 256 KiB pages and go
     /// through the identical drop/frame decode and cache path.
     ///
-    /// Remote fetches are bounded by
-    /// [`ReadConfig::remote_max_fetch_bytes`] (per request) and
-    /// [`ReadConfig::remote_max_total_bytes`] (lifetime), both
-    /// enforced before any network I/O.
+    /// Remote fetches are bounded by the passed [`RemoteFetchBudget`]
+    /// (`max_fetch_bytes` per request, `max_total_bytes` lifetime),
+    /// both enforced before any network I/O.
     ///
     /// For each slab, an existing local sidecar named by a `file:`
     /// locator wins; otherwise the first `http://` locator is used.
@@ -224,16 +256,20 @@ impl ImageReader {
     ///
     /// Same as [`ImageReader::open`], plus [`CoreError::Corrupt`] when
     /// a slab has neither a local sidecar nor a supported remote
-    /// locator or when remote fetches exceed the configured budgets,
-    /// and [`CoreError::UnsupportedFeature`] for an `https://` slab
+    /// locator or when remote fetches exceed the passed budgets, and
+    /// [`CoreError::UnsupportedFeature`] for an `https://` slab
     /// locator.
     #[cfg(feature = "http")]
-    pub fn open_manifest_only(path: &Path, config: ReadConfig) -> Result<Self, CoreError> {
+    pub fn open_manifest_only(
+        path: &Path,
+        config: ReadConfig,
+        budget: RemoteFetchBudget,
+    ) -> Result<Self, CoreError> {
         let bytes = std::fs::read(path).map_err(|e| CoreError::Corrupt {
             reason: format!("read {}: {e}", path.display()),
         })?;
         let image_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        Self::from_parts_manifest_only(&bytes, image_dir, config)
+        Self::from_parts_manifest_only(&bytes, image_dir, config, budget)
     }
 
     /// [`ImageReader::open_manifest_only`] from in-memory manifest
@@ -249,10 +285,11 @@ impl ImageReader {
         manifest: &[u8],
         image_dir: &Path,
         config: ReadConfig,
+        budget: RemoteFetchBudget,
     ) -> Result<Self, CoreError> {
         use crate::fetch::LocatorPositionedReader;
         use crate::paged_slab::{
-            BoundedPositionedReader, PagedSlabSet, PositionedReader, RemoteFetchBudget,
+            BoundedPositionedReader, FetchBudget, PagedSlabSet, PositionedReader,
         };
         use std::sync::Arc;
 
@@ -288,9 +325,9 @@ impl ImageReader {
 
         let http: Arc<dyn crate::fetch::Locator> =
             Arc::new(crate::http_locator::HttpLocator::new());
-        let budget = Arc::new(RemoteFetchBudget::new(
-            config.remote_max_fetch_bytes,
-            config.remote_max_total_bytes,
+        let budget = Arc::new(FetchBudget::new(
+            budget.max_fetch_bytes,
+            budget.max_total_bytes,
         ));
         let mut local_sources: Vec<crate::slab_store::SlabSource> = Vec::new();
         let mut remote_readers: Vec<Arc<dyn PositionedReader>> = Vec::new();
@@ -786,6 +823,36 @@ pub fn slices_of(inode: &Inode) -> &[SliceRef] {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// The public reader types must keep the auto traits they had in
+    /// the published release (`cargo semver-checks` enforces it against
+    /// crates.io; this pins it between releases). `Send + Sync +
+    /// Unpin` for every slab backend and reader, and — for the types
+    /// that had it in 0.3.93 — `UnwindSafe + RefUnwindSafe`, which the
+    /// remote backend's `Arc<dyn PositionedReader>` would otherwise
+    /// silently drop.
+    #[test]
+    fn public_reader_types_keep_their_auto_traits() {
+        fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+        assert_send_sync_unpin::<ReadConfig>();
+        assert_send_sync_unpin::<RemoteFetchBudget>();
+        assert_send_sync_unpin::<ImageReader>();
+        assert_send_sync_unpin::<FileReader<'static>>();
+        assert_send_sync_unpin::<crate::slab_cache::CachedSlabStore>();
+        assert_send_sync_unpin::<crate::slab_store::SlabStore>();
+        assert_send_sync_unpin::<crate::paged_slab::PagedSlabSet>();
+        assert_send_sync_unpin::<crate::paged_slab::BoundedPositionedReader>();
+        assert_send_sync_unpin::<crate::paged_slab::FetchBudget>();
+        assert_send_sync_unpin::<crate::fetch::LocatorPositionedReader>();
+
+        assert_unwind_safe::<ReadConfig>();
+        assert_unwind_safe::<ImageReader>();
+        assert_unwind_safe::<FileReader<'static>>();
+        assert_unwind_safe::<crate::slab_cache::CachedSlabStore>();
+        assert_unwind_safe::<crate::slab_store::SlabStore>();
+    }
 
     struct Fixture {
         dir: std::path::PathBuf,

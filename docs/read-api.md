@@ -27,8 +27,8 @@ corrupt slabs fail at `open`, never mid-read.
 |---|---|
 | `ImageReader::open(path, config)` | Open an image from disk. |
 | `ImageReader::from_parts(bytes, dir, config)` | Open from in-memory manifest bytes plus the sidecar directory. |
-| `ImageReader::open_manifest_only(path, config)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://` locators (`http` feature). See [Manifest-only mode](#manifest-only-mode-network-first). |
-| `ImageReader::from_parts_manifest_only(bytes, dir, config)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
+| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://` locators (`http` feature). See [Manifest-only mode](#manifest-only-mode-network-first). |
+| `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
 | `reader.file(path)` | Resolve `/separated/path` to a `FileReader`. Errors on missing paths and non-regular inodes. |
 | `FileReader::read_at(offset, buf)` | Positional read — decode only what the window touches. |
 | `impl Read for FileReader` | Sequential streaming; tracks a cursor. |
@@ -44,8 +44,23 @@ corrupt slabs fail at `open`, never mid-read.
 | `cache_entries` | 1024 | Entry cap (whichever bound hits first evicts). |
 | `parallel_decode` | false | `extract_file` decodes drops on rayon. |
 | `frame_cache_bytes` | 32 MiB | Byte budget of the seekable frame cache. |
-| `remote_max_fetch_bytes` | 64 MiB | Per-request ceiling for remote slab range reads (the slab ceiling, `DEFAULT_SLAB_MAX_BYTES`); an over-ceiling request fails closed before network I/O. |
-| `remote_max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; once exhausted, further remote reads fail closed. |
+
+### RemoteFetchBudget
+
+The remote-fetch budgets live in their own `#[non_exhaustive]` struct
+(`limnifs_core::read::RemoteFetchBudget`), passed to the manifest-only
+open — `ReadConfig` is unchanged (and stays exhaustively
+constructible).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_fetch_bytes` | 64 MiB | Per-request ceiling for remote slab range reads (the slab ceiling, `DEFAULT_SLAB_MAX_BYTES`); an over-ceiling request fails closed before network I/O. |
+| `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; once exhausted, further remote reads fail closed. |
+
+Construct it with `RemoteFetchBudget::default()`,
+`RemoteFetchBudget::new(max_fetch_bytes, max_total_bytes)`, or a `mut`
+default whose public fields are set after construction
+(`let mut b = RemoteFetchBudget::default(); b.max_fetch_bytes = 1 << 20;`).
 
 ## What happens under a windowed read
 
@@ -134,7 +149,7 @@ paged-slab machinery — no local slab sidecars, no full-image
 download.
 
 ```rust
-use limnifs_core::read::{ImageReader, ReadConfig};
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget};
 use std::io::Read;
 
 // manifest.lim + (when external) metadata sidecar in the same directory;
@@ -142,6 +157,7 @@ use std::io::Read;
 let reader = ImageReader::open_manifest_only(
     std::path::Path::new("manifest.lim"),
     ReadConfig::default(),
+    RemoteFetchBudget::default(),
 )?;
 let mut f = reader.file("/big.bin")?;
 let mut window = [0u8; 8192];
@@ -179,13 +195,13 @@ An untrusted manifest controls the slab locators, the slab headers,
 and the drop records, so remote reads are bounded before any network
 I/O:
 
-- `ReadConfig::remote_max_fetch_bytes` (default 64 MiB, the format's
+- `RemoteFetchBudget::max_fetch_bytes` (default 64 MiB, the format's
   slab ceiling) caps every underlying range request. `PagedBytes`
   clamps at the slab's declared length, so no manifest can ask for an
   unbounded range; an over-ceiling request fails with a
   `CoreError::Corrupt` naming the budget and never reaches the
   transport.
-- `ReadConfig::remote_max_total_bytes` (default 1 GiB) caps the
+- `RemoteFetchBudget::max_total_bytes` (default 1 GiB) caps the
   lifetime bytes one reader may fetch, shared across all slabs'
   positioned readers.
 - Slab ordinals must be dense from 0 in manifest-only mode
@@ -194,9 +210,10 @@ I/O:
   64 MiB parse ceiling (`DEFAULT_SLAB_MAX_BYTES`), and the record-table
   walk bounds each drop's `len_in_window` by that slab length.
 
-Both budgets live on `RemoteFetchBudget` / `BoundedPositionedReader`
-in `limnifs_core::paged_slab`; they are reusable with any
-`PositionedReader`.
+The caller-facing budget is `limnifs_core::read::RemoteFetchBudget`;
+at runtime it becomes a shared `FetchBudget` enforced by
+`BoundedPositionedReader` in `limnifs_core::paged_slab` — reusable
+with any `PositionedReader`.
 
 ### Limits of this first slice
 
@@ -217,7 +234,7 @@ in `limnifs_core::paged_slab`; they are reusable with any
 - **`limni verify` and `limni inspect` work on the manifest alone**;
   `limni verify --deep` needs slab bytes and reports the remote
   requirement cleanly instead of failing inside slab loading.
-- **No server-response cap.** `remote_max_fetch_bytes` bounds the
+- **No server-response cap.** `max_fetch_bytes` bounds the
   *requested* range; the HTTP/1.1 client still trusts the server's
   `Content-Length` for the response body, so point manifest-only reads
   at servers you trust or bound at the transport/proxy layer.

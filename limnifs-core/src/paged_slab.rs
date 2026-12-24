@@ -49,7 +49,7 @@ pub const PAGED_CACHE_PAGES: usize = 16;
 /// slab ceiling ([`crate::slab::DEFAULT_SLAB_MAX_BYTES`], 64 MiB). A
 /// `PagedBytes` fetch covers at most one slab, so this is the largest
 /// request a well-formed manifest can ever need; callers may tighten
-/// it via [`crate::read::ReadConfig::remote_max_fetch_bytes`].
+/// it via [`crate::read::RemoteFetchBudget::max_fetch_bytes`].
 pub const DEFAULT_REMOTE_MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default lifetime byte budget for remote slab fetches per reader
@@ -304,25 +304,26 @@ impl PositionedReader for PagedBytes {
     }
 }
 
-/// Shared fetch budget for remote (manifest-only) slab reads: a
-/// per-request ceiling plus a lifetime byte total shared across every
-/// slab's positioned reader. Both checks are fail-closed and run
-/// BEFORE the transport is touched, so a hostile manifest cannot make
-/// the reader issue an unbounded range request or drain an unbounded
-/// amount of bandwidth.
+/// Shared runtime fetch budget for remote (manifest-only) slab reads:
+/// a per-request ceiling plus a lifetime byte total shared across every
+/// slab's positioned reader. Built from the caller-facing
+/// [`crate::read::RemoteFetchBudget`] config; both checks are
+/// fail-closed and run BEFORE the transport is touched, so a hostile
+/// manifest cannot make the reader issue an unbounded range request or
+/// drain an unbounded amount of bandwidth.
 ///
 /// `PagedBytes` coalesces missing pages into one underlying `read_at`
 /// call and clamps at the slab's declared length, so the per-request
 /// ceiling bounds the largest single HTTP Range request. The lifetime
 /// total bounds the cumulative bytes one reader may fetch.
 #[derive(Debug)]
-pub struct RemoteFetchBudget {
+pub struct FetchBudget {
     max_fetch_bytes: usize,
     max_total_bytes: u64,
     fetched_bytes: AtomicU64,
 }
 
-impl RemoteFetchBudget {
+impl FetchBudget {
     /// Create a budget with a per-request ceiling of `max_fetch_bytes`
     /// and a lifetime cap of `max_total_bytes` fetched bytes.
     #[must_use]
@@ -392,25 +393,25 @@ impl RemoteFetchBudget {
     }
 }
 
-/// A [`PositionedReader`] that enforces a [`RemoteFetchBudget`] before
+/// A [`PositionedReader`] that enforces a [`FetchBudget`] before
 /// delegating to the transport — the DoS guard for manifest-only
 /// images. An over-budget request fails with [`CoreError::Corrupt`]
 /// naming the budget and never reaches the network.
 pub struct BoundedPositionedReader {
     inner: Arc<dyn PositionedReader>,
-    budget: Arc<RemoteFetchBudget>,
+    budget: Arc<FetchBudget>,
 }
 
 impl BoundedPositionedReader {
     /// Wrap `inner`, charging every read against `budget`.
     #[must_use]
-    pub fn new(inner: Arc<dyn PositionedReader>, budget: Arc<RemoteFetchBudget>) -> Self {
+    pub fn new(inner: Arc<dyn PositionedReader>, budget: Arc<FetchBudget>) -> Self {
         Self { inner, budget }
     }
 
     /// The shared budget this reader charges against.
     #[must_use]
-    pub fn budget(&self) -> &Arc<RemoteFetchBudget> {
+    pub fn budget(&self) -> &Arc<FetchBudget> {
         &self.budget
     }
 }
@@ -1397,7 +1398,7 @@ mod tests {
     #[test]
     fn bounded_reader_enforces_per_fetch_and_lifetime_budgets() {
         let mock = Arc::new(MockBytes::new(vec![0xAB; 64]));
-        let budget = Arc::new(RemoteFetchBudget::new(16, 24));
+        let budget = Arc::new(FetchBudget::new(16, 24));
         let reader = BoundedPositionedReader::new(
             Arc::clone(&mock) as Arc<dyn PositionedReader>,
             Arc::clone(&budget),

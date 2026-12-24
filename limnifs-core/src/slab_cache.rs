@@ -888,6 +888,22 @@ impl crate::slab_source::SlabSource for CachedSlabStore {
     }
 }
 
+// 0.3.93's `CachedSlabStore` (and through it `ImageReader` /
+// `FileReader`) was `UnwindSafe` + `RefUnwindSafe` by auto derivation.
+// The remote backend holds `Arc<dyn PositionedReader>`, and trait
+// objects do not get unwind-safe auto impls even when the trait is
+// `Send + Sync`, so the 0.3.93 guarantee is restated explicitly rather
+// than silently dropped. It holds because every interior-mutable cell
+// in the store is a `Mutex` (a poisoned lock panics on the next use
+// instead of exposing a broken invariant), the slab sources are
+// immutable, and a `PositionedReader` — being `Send + Sync` — can only
+// mutate through thread-safe shared-state primitives, which are
+// themselves `RefUnwindSafe`. A panic can therefore never leave the
+// store usable-but-inconsistent. Pinned by the auto-trait test in
+// `read::tests` and by `cargo semver-checks` against the published crate.
+impl std::panic::UnwindSafe for CachedSlabStore {}
+impl std::panic::RefUnwindSafe for CachedSlabStore {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
