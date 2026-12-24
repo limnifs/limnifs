@@ -41,5 +41,10 @@ xattr = ["limnifs-write/xattr", "dep:xattr"]
 sparse-index = ["limnifs-write/sparse-index"]
 signing-mldsa = ["limnifs-core/signing-mldsa"]
 
+[dev-dependencies]
+# Integration tests build per-drop-key sealed vaults (#498), which need
+# the HPKE key-envelope helpers.
+limnifs-write = { workspace = true, features = ["key-wrap"] }
+
 [lints]
 workspace = true

@@ -57,6 +57,7 @@ pub mod ec_repair;
 pub mod ec_scheme;
 pub mod encryption_descriptor;
 pub mod epoch;
+pub mod erasure;
 pub mod error;
 pub mod feature_flags;
 pub mod fetch;

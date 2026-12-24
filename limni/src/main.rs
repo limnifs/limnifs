@@ -524,6 +524,50 @@ enum Command {
         /// 64-character hex key (32 bytes).
         key: String,
     },
+    /// Cryptographically erase a file from a per-drop-key sealed vault:
+    /// destroy the per-drop key envelopes that decrypt its drops,
+    /// leaving the ciphertext unrecoverable, and append a verifiable
+    /// audit record to `<vault>/erasure.log`.
+    ///
+    /// The slab bytes are never rewritten. A vault is eligible when it
+    /// was sealed with per-drop key envelopes
+    /// (`commit_vault_snapshot_with_drop_keys`), i.e. it has a
+    /// `drop-keys/` directory.
+    ///
+    /// Threat-model limits: backups, replicas, or any copy of the key
+    /// envelopes (or an already-unwrapped keyring) still decrypt the
+    /// ciphertext — if keys may have been copied, treat the data as
+    /// compromised and re-encrypt rather than merely erase. Metadata
+    /// (paths, sizes, drop ids) stays readable, and drops are
+    /// content-addressed: erasing a path also breaks every other file
+    /// or snapshot that shares one of its drops.
+    Erase {
+        /// A snapshot manifest (`.lim`) whose parent directory is the
+        /// vault, or a vault directory (with `--manifest`).
+        target: PathBuf,
+        /// Slash-separated file path inside the snapshot.
+        #[arg(long)]
+        path: String,
+        /// Snapshot manifest when `target` is a vault directory.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Vault directory holding `drop-keys/` and `erasure.log`
+        /// (default: the manifest's parent directory).
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a vault's erasure audit log (`erasure.log`): hash-chain
+    /// integrity and that every recorded drop's key envelope is absent.
+    VerifyErasure {
+        /// Vault directory holding `erasure.log` and `drop-keys/`.
+        vault: PathBuf,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Split a file into `n` Shamir shares, any `k` of which reconstruct it.
     ///
     /// Each share is written to `<output_prefix>.share-<i>` for i in 1..=n.
@@ -895,6 +939,14 @@ fn run() -> Result<(), CliError> {
         } => anchor_verify_cmd(&image, &proof, header.as_deref()),
         Command::Seal { input, output, key } => seal_cmd(&input, &output, &key),
         Command::Open { input, output, key } => open_cmd(&input, &output, &key),
+        Command::Erase {
+            target,
+            path,
+            manifest,
+            vault,
+            json,
+        } => erase_cmd(&target, &path, manifest.as_deref(), vault.as_deref(), json),
+        Command::VerifyErasure { vault, json } => verify_erasure_cmd(&vault, json),
         Command::ShamirSplit {
             input,
             output_prefix,
@@ -6422,6 +6474,156 @@ fn open_cmd(input: &Path, output: &Path, key_hex: &str) -> Result<(), CliError> 
         data.len(),
         plaintext.len()
     );
+    Ok(())
+}
+
+fn resolve_erase_targets(
+    target: &Path,
+    manifest: Option<&Path>,
+    vault: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), CliError> {
+    if target.is_dir() {
+        let manifest_path = manifest.ok_or_else(|| CliError::Unsupported {
+            reason: "erase: a directory target is a vault; pass its snapshot manifest \
+                     with --manifest <FILE>"
+                .to_owned(),
+        })?;
+        let vault_dir = vault.unwrap_or(target);
+        Ok((manifest_path.to_path_buf(), vault_dir.to_path_buf()))
+    } else {
+        if manifest.is_some() {
+            return Err(CliError::Unsupported {
+                reason: "erase: --manifest is only valid when the target is a vault directory"
+                    .to_owned(),
+            });
+        }
+        let vault_dir = match vault {
+            Some(v) => v.to_path_buf(),
+            None => target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+        };
+        Ok((target.to_path_buf(), vault_dir))
+    }
+}
+
+/// Cryptographically erase one file from a per-drop-key sealed vault
+/// (#498): destroy its drop key envelopes and append an audit record.
+fn erase_cmd(
+    target: &Path,
+    path: &str,
+    manifest: Option<&Path>,
+    vault: Option<&Path>,
+    json: bool,
+) -> Result<(), CliError> {
+    let (manifest_path, vault_dir) = resolve_erase_targets(target, manifest, vault)?;
+    let manifest_bytes = std::fs::read(&manifest_path).map_err(|source| CliError::ReadFailed {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let timestamp_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let record = limnifs_core::erasure::erase_path(
+        &vault_dir,
+        &manifest_bytes,
+        &manifest_path,
+        path,
+        timestamp_unix,
+    )
+    .map_err(|source| CliError::FormatFailed {
+        path: target.to_path_buf(),
+        source,
+    })?;
+
+    let log_path = vault_dir.join(limnifs_core::erasure::ERASURE_LOG_FILE);
+    if json {
+        let drops: Vec<String> = record.drops.iter().map(|d| format_hex(d)).collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "path": record.path,
+                "drops": drops,
+                "removed": record.removed,
+                "already_erased": record.already_erased,
+                "timestamp_unix": record.timestamp_unix,
+                "record_hash": format_hex(&record.hash),
+                "erasure_log": log_path.display().to_string(),
+            })
+        );
+    } else {
+        println!(
+            "erased \"{}\": destroyed {} key envelope(s), {} already absent, {} drop(s)",
+            record.path,
+            record.removed,
+            record.already_erased,
+            record.drops.len()
+        );
+        for drop_id in &record.drops {
+            println!("  drop {}", format_hex(drop_id));
+        }
+        println!(
+            "audit record {} → {}",
+            format_hex(&record.hash),
+            log_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Verify a vault's erasure audit log: hash-chain integrity plus that
+/// no recorded erased drop still has a key envelope.
+fn verify_erasure_cmd(vault: &Path, json: bool) -> Result<(), CliError> {
+    if !vault.is_dir() {
+        return Err(CliError::Unsupported {
+            reason: format!(
+                "verify-erasure: vault directory {} does not exist",
+                vault.display()
+            ),
+        });
+    }
+    let report = limnifs_core::erasure::verify_erasure_log(vault).map_err(|source| {
+        CliError::FormatFailed {
+            path: vault.to_path_buf(),
+            source,
+        }
+    })?;
+    if json {
+        let remaining: Vec<String> = report
+            .remaining_key_envelopes
+            .iter()
+            .map(|d| format_hex(d))
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "records": report.records,
+                "erased_drops": report.erased_drops,
+                "remaining_key_envelopes": remaining,
+                "clean": report.is_clean(),
+            })
+        );
+    } else {
+        println!(
+            "erasure audit: {} record(s), {} erased drop(s), {} key envelope(s) remaining",
+            report.records,
+            report.erased_drops,
+            report.remaining_key_envelopes.len()
+        );
+        for drop_id in &report.remaining_key_envelopes {
+            println!("  key envelope still present: {}", format_hex(drop_id));
+        }
+    }
+    if !report.is_clean() {
+        return Err(CliError::Unsupported {
+            reason: format!(
+                "erasure audit: {} erased drop(s) still have a key envelope",
+                report.remaining_key_envelopes.len()
+            ),
+        });
+    }
     Ok(())
 }
 
