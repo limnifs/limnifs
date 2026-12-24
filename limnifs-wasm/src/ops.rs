@@ -452,7 +452,9 @@ fn stats_inner(manifest: &[u8], packed_slabs: &[u8]) -> Result<Stats, String> {
         })
         .collect();
 
-    let hints = core_verify::slab_hints_from_manifest(manifest).ok().flatten();
+    let hints = core_verify::slab_hints_from_manifest(manifest)
+        .ok()
+        .flatten();
     let summary = query::stored_size_summary(&info.blob, info.root_inode, &store, hints.as_ref())
         .map_err(|e| e.to_string())?;
     let tree = summary.tree;
@@ -797,14 +799,20 @@ mod tests {
         assert_eq!(verified["extra_bytes"], 0);
         assert_eq!(verified["slabs"], artifact.slabs.len());
         assert_eq!(verified["drops_verified"], artifact.drop_count);
-        assert!(verified["drops_failed"]
-            .as_array()
-            .expect("failed")
-            .is_empty(), "no failed drops");
-        assert!(verified["missing_drops"]
-            .as_array()
-            .expect("missing")
-            .is_empty(), "no missing drops");
+        assert!(
+            verified["drops_failed"]
+                .as_array()
+                .expect("failed")
+                .is_empty(),
+            "no failed drops"
+        );
+        assert!(
+            verified["missing_drops"]
+                .as_array()
+                .expect("missing")
+                .is_empty(),
+            "no missing drops"
+        );
         assert_eq!(verified["plaintext_bytes"], 120_000);
 
         // stats: slabs, drops, codecs, and tree accounting.
@@ -887,25 +895,34 @@ mod tests {
             parse_json(&verify(&artifact.bytes, &pack_slabs(&bad_slabs)).expect("verify corrupt"));
         assert_eq!(corrupted["ok"], false, "{corrupted}");
         assert_eq!(corrupted["error"], serde_json::Value::Null, "{corrupted}");
-        assert!(!corrupted["drops_failed"]
-            .as_array()
-            .expect("failed")
-            .is_empty(), "corruption reported");
+        assert!(
+            !corrupted["drops_failed"]
+                .as_array()
+                .expect("failed")
+                .is_empty(),
+            "corruption reported"
+        );
         assert_eq!(corrupted["drops_verified"], 0);
 
         // Missing slab: referenced drops are reported, not panicked on.
         let missing =
             parse_json(&verify(&artifact.bytes, &pack_slabs(&[])).expect("verify missing"));
         assert_eq!(missing["ok"], false);
-        assert!(!missing["missing_drops"]
-            .as_array()
-            .expect("missing")
-            .is_empty(), "missing slabs reported");
+        assert!(
+            !missing["missing_drops"]
+                .as_array()
+                .expect("missing")
+                .is_empty(),
+            "missing slabs reported"
+        );
 
         // Malformed manifest: reported as ok:false with an error, not thrown.
         let malformed = parse_json(&verify(b"not a manifest", &pack_slabs(&[])).expect("verify"));
         assert_eq!(malformed["ok"], false);
-        assert!(!malformed["error"].as_str().expect("error").is_empty(), "error message present");
+        assert!(
+            !malformed["error"].as_str().expect("error").is_empty(),
+            "error message present"
+        );
         assert!(malformed["merkle_root"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
