@@ -93,6 +93,7 @@ pub fn try_round_trip(vector: &Vector) -> Result<HarnessReport, String> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_and_recompute_root(
     artifact: &ManifestArtifact,
 ) -> Result<limnifs_format::ManifestRoot, String> {
@@ -111,7 +112,7 @@ fn parse_and_recompute_root(
     let meta_ref_end = cursor.position();
 
     let slab_index_start = cursor.position();
-    let _slab_index = parse_slab_index(&mut cursor).map_err(|e| e.to_string())?;
+    let slab_index = parse_slab_index(&mut cursor).map_err(|e| e.to_string())?;
     let slab_index_end = cursor.position();
 
     // Optional sections: parse based on feature flags. The spec section
@@ -136,6 +137,73 @@ fn parse_and_recompute_root(
     let _history = parse_history(&mut cursor).map_err(|e| e.to_string())?;
     let history_end = cursor.position();
 
+    // Optional trailer, probed in `limnifs_core::verify::manifest_root`
+    // order: slab hints (strict) → profile descriptor → dictionary →
+    // slab hints again → vault ref → delta linkage (tail-anchored
+    // retry). Only delta linkage feeds a Merkle slot.
+    let bytes = &artifact.bytes;
+    let mut offset = history_end;
+    let has_vault_ref = flags
+        .get(limnifs_core::vault::FEATURE_FLAG_VAULT_REF)
+        .is_some();
+    if has_vault_ref
+        && bytes.len().saturating_sub(offset) == limnifs_core::vault::VAULT_REF_SECTION_LEN
+    {
+        let mut probe = ManifestCursor::new(&bytes[offset..]);
+        if limnifs_core::vault::parse_vault_ref(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    if let Some(end) = probe_hints_strict(bytes, offset, &slab_index) {
+        offset = end;
+    }
+    if offset < bytes.len() {
+        let mut probe = ManifestCursor::new(&bytes[offset..]);
+        if limnifs_core::profile_descriptor::parse_profile_descriptor(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    if offset < bytes.len() {
+        let mut probe = ManifestCursor::new(&bytes[offset..]);
+        if limnifs_core::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    if let Some(end) = probe_hints_strict(bytes, offset, &slab_index) {
+        offset = end;
+    }
+    if has_vault_ref && offset < bytes.len() {
+        let mut probe = ManifestCursor::new(&bytes[offset..]);
+        if limnifs_core::vault::parse_vault_ref(&mut probe).is_ok() {
+            offset += probe.position();
+        }
+    }
+    let mut delta_start = None;
+    if offset < bytes.len() {
+        let mut probe = ManifestCursor::new(&bytes[offset..]);
+        if limnifs_core::delta_linkage::parse_delta_linkage(&mut probe).is_ok()
+            && offset + probe.position() == bytes.len()
+        {
+            delta_start = Some(offset);
+        }
+    }
+    if delta_start.is_none()
+        && offset < bytes.len()
+        && bytes.len() >= limnifs_core::verify::WRITER_DELTA_LINKAGE_LEN
+    {
+        let tail = bytes.len() - limnifs_core::verify::WRITER_DELTA_LINKAGE_LEN;
+        let mut probe = ManifestCursor::new(&bytes[tail..]);
+        if limnifs_core::delta_linkage::parse_delta_linkage(&mut probe).is_ok()
+            && probe.position() == limnifs_core::verify::WRITER_DELTA_LINKAGE_LEN
+        {
+            delta_start = Some(tail);
+        }
+    }
+    let delta_linkage_hash = match delta_start {
+        Some(start) => hash_section(&bytes[start..]),
+        None => hash_empty_section(),
+    };
+
     let ec_hash = if has_ec {
         hash_section(&artifact.bytes[ec_params_start..ec_params_end])
     } else {
@@ -156,10 +224,32 @@ fn parse_and_recompute_root(
         crypto_params: hash_empty_section(),
         ec_params: ec_hash,
         dms_policy: dms_hash,
-        delta_linkage: hash_empty_section(),
+        delta_linkage: delta_linkage_hash,
         history: hash_section(&artifact.bytes[history_start..history_end]),
     };
     Ok(compute_merkle_root(&hashes))
+}
+
+/// Strict slab-hints probe: every parsed hint's `slab_id` must resolve
+/// in the manifest's slab index (mirrors `limnifs_core::verify`).
+fn probe_hints_strict(
+    buffer: &[u8],
+    offset: usize,
+    slab_index: &limnifs_core::SlabIndex,
+) -> Option<usize> {
+    if offset >= buffer.len() {
+        return None;
+    }
+    let mut probe = ManifestCursor::new(&buffer[offset..]);
+    let hints = limnifs_core::slab_hints::parse_slab_hints(&mut probe).ok()?;
+    if hints
+        .entries
+        .iter()
+        .any(|entry| slab_index.find(&entry.slab_id).is_none())
+    {
+        return None;
+    }
+    Some(offset + probe.position())
 }
 
 fn parse_summary(bytes: &[u8]) -> Result<(Vec<FeatureFlag>, bool, usize, usize), String> {
@@ -196,6 +286,24 @@ mod tests {
             assert_eq!(
                 report.encoded_root, report.parsed_root,
                 "vector {}: encoded != parsed",
+                vector.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_vector_matches_core_verify_root() {
+        // The library verifier walks the same required sections plus the
+        // optional trailer (profile descriptor → dictionary → slab hints
+        // → delta linkage). Its independently computed root must match
+        // the builder's expected root for every vector.
+        for vector in all_vectors() {
+            let artifact = crate::builder::ManifestBuilder::new(vector.spec.clone()).build();
+            let report = limnifs_core::verify::manifest_root(&artifact.bytes)
+                .unwrap_or_else(|e| panic!("vector {}: core verify rejected: {e}", vector.name));
+            assert_eq!(
+                report.root, artifact.merkle_root,
+                "vector {}: core verify root mismatch",
                 vector.name
             );
         }

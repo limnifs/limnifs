@@ -13,6 +13,20 @@
 //! | [`vectors`] | The declarative vectors themselves |
 //! | [`harness`] | Round-trip harness: encode → parse → assert identity |
 //!
+//! ## Vector families
+//!
+//! [`vectors::all_vectors`] carries 200+ declarative manifest vectors:
+//! header version boundaries, feature-flag combinations (every
+//! `KNOWN_FEATURE_FLAGS` id as optional and required, plus groups and
+//! unknown-optional flags), metadata reference locator/checksum/inline
+//! variants, slab index counts and ordinals, EC params and per-slab
+//! overrides, DMS policies, every `HistoryOp` with timestamp/input/params/
+//! chain boundaries, and the optional trailer sections (profile
+//! descriptor, dictionary section, delta linkage). Drop-record and
+//! slab-header vectors live in `tests/slab_record_vectors.rs` (codec ids
+//! `0x00..=0x29`, record and header boundaries); negative manifest
+//! vectors assert fail-closed rejection.
+//!
 //! ## Black-box invariant
 //!
 //! The conformance harness never links the reader-under-test as a
