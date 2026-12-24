@@ -3235,3 +3235,86 @@ Create CPU is measured after the #482 frame-sized codec probe (the group
 is never encoded monolithically first; image bytes are byte-identical to
 the first framed measurements). `max-ratio-seekable` is the built-in
 profile for the 4 MiB row (#481).
+
+## Silesia corpus — 2026-12-24
+
+The classic compression benchmark corpus joins the catalog (#490):
+`silesia` (`https://mattmahoney.net/dc/silesia.zip`, 12 files, flat
+tree) and `enwik9` (`https://mattmahoney.net/dc/enwik9.zip`, one
+1,000,000,000 B XML file) are registered in `limnifs-bench` with pinned
+SHA-256 archive hashes. Silesia is measured below; the full enwik9 run
+is pending.
+
+| | |
+|---|---|
+| Engine | `main` @ `9f4cd11` (v0.3.93), `limnifs-bench` release build |
+| Machine | macOS 14, arm64 (Apple Silicon), shared dev machine, load ~80 |
+| Command | `limnifs-bench run --datasets silesia --iterations 1 --profile max-ratio,max-ratio-seekable,balanced` |
+| Raw run | [`benchmarks/scorecard/2026-12-24-silesia-macos-arm64.json`](../benchmarks/scorecard/2026-12-24-silesia-macos-arm64.json) |
+| Denominator | bench `dir_size` over the extracted tree = **211,938,580 B** (12 files: `dickens`, `mozilla`, `mr`, `nci`, `ooffice`, `osdb`, `reymont`, `samba`, `sao`, `webster`, `x-ray`, `xml`) |
+| Accounting | LimniFS: manifest + slab sidecars + metadata sidecar; competitors: image file size |
+| Verify | `limni verify --deep` clean on all three images (max-ratio 12 drops, max-ratio-seekable 12 drops, balanced 3,553 drops); extraction byte-exact (`diff -r`) |
+
+### Identity of the corpus
+
+- `silesia.zip` — 67,633,896 B, sha256
+  `7d1dd71bfecda66a0ca30d863ed031809f67ecf12717a60fe72c1cc39e28434e`.
+  Fetched twice independently (https direct, and http → https redirect)
+  and byte-identical (`cmp`); all 12 extracted files match the MD5s
+  published on the Silesia page.
+- `enwik9.zip` — 322,592,222 B, sha256
+  `99cdb5ac84392252d3f0912ccedd195bc95bd80cbef3b0cdf2eee4ad9a3b7a51`
+  (two independent fetches, `cmp` identical). The archive holds a single
+  `enwik9` file of exactly 1,000,000,000 B. **Full enwik9 measurement is
+  pending** — the registry entry, pinned hash, download and extraction
+  path are in place; no limnifs or competitor figure is claimed here.
+
+### Compression ratio (%, lower is better)
+
+| Format | Exact bytes | Ratio |
+|---|---:|---:|
+| **LimniFS `max-ratio`** | **49,502,383** | **23.3570%** |
+| tar+xz-6 | 49,498,264 | 23.3550% |
+| LimniFS `max-ratio-seekable` | 51,251,729 | 24.1823% |
+| dwarfs -l6 | 53,188,686 | 25.0963% |
+| squashfs-zstd15 | 63,025,152 | 29.7375% |
+| tar+zstd-1 | 73,310,424 | 34.5904% |
+| squashfs (zstd-1) | 75,509,760 | 35.6281% |
+| erofs (lz4hc) | 90,128,384 | 42.5257% |
+| LimniFS `balanced` | 93,161,573 | 43.9569% |
+
+### Verdict
+
+- **`max-ratio` ties tar+xz-6**: 23.3570% vs 23.3550% (+0.0019 pp,
+  +4,119 B) — the archive tier lands on the classic solid-xz baseline.
+  It beats every other competitor: dwarfs -l6 25.10% (−1.74 pp),
+  squashfs-zstd15 29.74% (−6.38 pp), tar+zstd-1 34.59% (−11.23 pp),
+  squashfs 35.63% (−12.27 pp), erofs 42.53% (−19.17 pp).
+- **`max-ratio-seekable`** costs +0.83 pp over `max-ratio` (24.1823%
+  vs 23.3570%, +1,749,346 B) and still beats dwarfs -l6. Extract
+  7.085 s vs 19.783 s for `max-ratio` (single-shot, loaded host).
+- **`balanced` is a fast-tier loss**: 43.9569% vs squashfs 35.6281%
+  (+8.33 pp) and tar+zstd-1 34.5904% (+9.37 pp). Same fast-tier shape
+  as the source trees (per-64 KiB-chunk tournament, no long-range
+  match), magnified here because `mozilla` + `nci` + `webster` +
+  `samba` are ~70% of the corpus and carry most of the redundancy.
+- **Create timings** are single-shot on the shared host (load ~80):
+  `max-ratio` 60.2 s wall / 109.9 s user CPU, `max-ratio-seekable`
+  30.0 s / 95.1 s, `balanced` 0.54 s / 1.7 s. Not a timing authority —
+  ratios are exact and reproducible.
+
+### Classic-corpus methodology notes
+
+- The Silesia site's own table compresses the 12 files **individually**
+  (7zip -mx=9 48,792,760 B; brotli -q11 50,297,179 B; bzip2 54,506,769 B;
+  gzip -9 67,631,990 B). The scorecard baseline is a single tar stream
+  compressed with xz -6 (8 MiB dictionary): 49,498,264 B was measured on
+  this tree; a one-off `xz -9` on the same tar measured 48,783,032 B
+  (23.02%), so the xz-6 dictionary is only ~0.34 pp behind xz-9 here.
+- Silesia is a flat 12-file tree (no subdirectories); chunking,
+  classification and directory metadata are exercised as on the other
+  corpora. enwik9 differs: one 1 GB file, no directory tree, one
+  chunk/drop stream — its run needs the single-file read path (already
+  covered by gpt2/resnet50/whisper-tiny) and has no metadata
+  amortisation. It is registered, pinned and downloadable, pending
+  measurement.
