@@ -104,7 +104,7 @@ fn membership_proof_verifies_against_the_root() {
         verified.content_digest.unwrap().as_bytes(),
         &hash_section(VISIBLE)
     );
-    assert!(verified.drop_ids.is_empty());
+    assert!(verified.drop_ids.is_empty(), "no drop ids revealed");
 
     // The generic entry point accepts the same proof.
     let verified = verify(image.root, &Proof::Membership(proof)).expect("verify generic");
@@ -134,7 +134,7 @@ fn nested_path_and_slice_backed_file_verify() {
     assert!(!verified.drop_ids.is_empty(), "slice map references drops");
     match &big.inode.content {
         limnifs_core::prove::ContentStatement::Slices { slices } => {
-            assert!(!slices.is_empty());
+            assert!(!slices.is_empty(), "slices present");
             assert!(slices[0].drop_id.starts_with("b3:"));
         }
         other @ limnifs_core::prove::ContentStatement::Inline { .. } => {
