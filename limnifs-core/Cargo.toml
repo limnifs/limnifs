@@ -14,6 +14,7 @@ aes-gcm.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek = { workspace = true, optional = true }
+fips204 = { workspace = true, optional = true }
 hkdf = { workspace = true, optional = true }
 omnizip-blosc = "0.21.117"
 omnizip-brotli = "0.21.117"
@@ -66,6 +67,7 @@ default = []
 http = []
 key-wrap = ["dep:hkdf", "dep:x25519-dalek"]
 signing = ["dep:ed25519-dalek"]
+signing-mldsa = ["signing", "dep:fips204"]
 
 [lints]
 workspace = true

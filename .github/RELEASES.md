@@ -24,11 +24,14 @@ LimniFS releases are tag-driven. Push a `v*` tag to `main` and the
 
 ## Signing
 
-LimniFS ships both Ed25519 keypair signatures (`limni limn --sign-key` /
-`limni verify-sig --pubkey`) and offline-verifiable keyless Sigstore
-bundles (`limnifs_core::sigstore`, `limni verify-sig --bundle` with
-Fulcio-style CA certificates and RFC 6962 Rekor Merkle inclusion proofs;
-air-gapped safe).
+LimniFS ships Ed25519 keypair signatures (`limni limn --sign-key` /
+`limni verify-sig --pubkey`) and, behind the opt-in `signing-mldsa`
+feature, post-quantum ML-DSA-65 / ML-DSA-87 signatures (FIPS 204;
+`limni sign-keygen --scheme mldsa|mldsa87`, same `--sign-key` /
+`verify-sig` flow, scheme-tagged `.limsig` v2). It also ships
+offline-verifiable keyless Sigstore bundles (`limnifs_core::sigstore`,
+`limni verify-sig --bundle` with Fulcio-style CA certificates and
+RFC 6962 Rekor Merkle inclusion proofs; air-gapped safe).
 
 ## Cut a release
 
