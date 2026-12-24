@@ -83,6 +83,54 @@ impl Default for ReadConfig {
     }
 }
 
+/// Remote-fetch budgets for manifest-only (network-first) opens — the
+/// DoS guard an untrusted manifest is read under. Passed to
+/// [`ImageReader::open_manifest_only`] /
+/// [`ImageReader::from_parts_manifest_only`] instead of living on
+/// [`ReadConfig`] (local-reader configuration stays unchanged and
+/// exhaustively constructible).
+///
+/// The struct is `#[non_exhaustive]`: build it with
+/// [`RemoteFetchBudget::default`], [`RemoteFetchBudget::new`], or a
+/// `mut` default whose public fields are set after construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemoteFetchBudget {
+    /// Per-request byte ceiling for remote slab range reads. A request
+    /// larger than this is refused before any network I/O, so a remote
+    /// manifest cannot cause an unbounded range read. Default 64 MiB —
+    /// the format's slab ceiling
+    /// ([`crate::slab::DEFAULT_SLAB_MAX_BYTES`]); callers may tighten
+    /// it.
+    pub max_fetch_bytes: usize,
+    /// Lifetime byte budget for remote slab fetches for one reader
+    /// (default 1 GiB,
+    /// [`crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES`]). Once
+    /// exhausted, further remote reads fail closed.
+    pub max_total_bytes: u64,
+}
+
+impl RemoteFetchBudget {
+    /// A budget with an explicit per-request ceiling (bytes) and
+    /// lifetime cap (bytes).
+    #[must_use]
+    pub const fn new(max_fetch_bytes: usize, max_total_bytes: u64) -> Self {
+        Self {
+            max_fetch_bytes,
+            max_total_bytes,
+        }
+    }
+}
+
+impl Default for RemoteFetchBudget {
+    fn default() -> Self {
+        Self {
+            max_fetch_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
+            max_total_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
+        }
+    }
+}
+
 /// An open image: parsed metadata + slab store behind the bounded
 /// decoded-drop cache. Cheap to clone handles out of; the cache is
 /// shared for the lifetime of the reader.
@@ -150,34 +198,8 @@ impl ImageReader {
                 if path.exists() {
                     let idx =
                         usize::try_from(entry.slab_id.ordinal).expect("slab ordinal fits usize");
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let bytes = std::fs::read(&path).map_err(|e| CoreError::Corrupt {
-                            reason: format!("read slab {}: {e}", path.display()),
-                        })?;
-                        sources[idx] = Some(crate::slab_store::SlabSource::Memory(bytes));
-                        break;
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let file = std::fs::File::open(&path).map_err(|e| CoreError::Corrupt {
-                            reason: format!("open slab {}: {e}", path.display()),
-                        })?;
-                        // SAFETY: mirror of `SlabStore::load_mmap` — the
-                        // slab is opened read-only and LimniFS images
-                        // are immutable once written; the mapping is
-                        // only read.
-                        #[allow(unsafe_code)]
-                        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| {
-                            CoreError::Corrupt {
-                                reason: format!("mmap slab {}: {e}", path.display()),
-                            }
-                        })?;
-                        #[cfg(unix)]
-                        let _ = mmap.advise(memmap2::Advice::Random);
-                        sources[idx] = Some(crate::slab_store::SlabSource::Mapped(mmap));
-                        break;
-                    }
+                    sources[idx] = Some(open_local_slab(&path)?);
+                    break;
                 }
             }
         }
@@ -192,6 +214,208 @@ impl ImageReader {
             config.cache_bytes,
             config.frame_cache_bytes,
         );
+
+        let root_inode_number = blob.root_inode_number().ok_or_else(|| CoreError::Corrupt {
+            reason: "no unique root directory inode".into(),
+        })?;
+        // Slab hints (spec §5.11): advisory placement metadata; an
+        // unhinted or unparseable trailer leaves this None.
+        let slab_hints = crate::verify::slab_hints_from_manifest(manifest)
+            .ok()
+            .flatten();
+        Ok(Self {
+            blob,
+            root_inode_number,
+            store,
+            slab_hints,
+        })
+    }
+
+    /// Open a manifest-only (network-first) image: the manifest's slab
+    /// index locators are resolved through an `http://` range transport
+    /// when no local slab sidecar is present next to the manifest.
+    ///
+    /// Requires the `http` feature. The manifest is parsed exactly as
+    /// in [`ImageReader::open`]; external metadata sidecars are still
+    /// read locally from the image directory. Each slab's record table
+    /// is parsed eagerly over HTTP (header + drop records — at most one
+    /// 256 KiB page fetch per slab when the table fits in page 0);
+    /// drop payloads are fetched on demand in 256 KiB pages and go
+    /// through the identical drop/frame decode and cache path.
+    ///
+    /// Remote fetches are bounded by the passed [`RemoteFetchBudget`]
+    /// (`max_fetch_bytes` per request, `max_total_bytes` lifetime),
+    /// both enforced before any network I/O.
+    ///
+    /// For each slab, an existing local sidecar named by a `file:`
+    /// locator wins; otherwise the first `http://` locator is used.
+    /// `https://` locators fail closed (the `http` feature implements
+    /// plain HTTP/1.1 only), as do other schemes (`s3:`, `ipfs:`).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ImageReader::open`], plus [`CoreError::Corrupt`] when
+    /// a slab has neither a local sidecar nor a supported remote
+    /// locator or when remote fetches exceed the passed budgets, and
+    /// [`CoreError::UnsupportedFeature`] for an `https://` slab
+    /// locator.
+    #[cfg(feature = "http")]
+    pub fn open_manifest_only(
+        path: &Path,
+        config: ReadConfig,
+        budget: RemoteFetchBudget,
+    ) -> Result<Self, CoreError> {
+        let bytes = std::fs::read(path).map_err(|e| CoreError::Corrupt {
+            reason: format!("read {}: {e}", path.display()),
+        })?;
+        let image_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        Self::from_parts_manifest_only(&bytes, image_dir, config, budget)
+    }
+
+    /// [`ImageReader::open_manifest_only`] from in-memory manifest
+    /// bytes plus the directory an external metadata sidecar (if any)
+    /// is read from.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ImageReader::open_manifest_only`].
+    #[cfg(feature = "http")]
+    #[allow(clippy::too_many_lines)]
+    pub fn from_parts_manifest_only(
+        manifest: &[u8],
+        image_dir: &Path,
+        config: ReadConfig,
+        budget: RemoteFetchBudget,
+    ) -> Result<Self, CoreError> {
+        use crate::fetch::LocatorPositionedReader;
+        use crate::paged_slab::{
+            BoundedPositionedReader, FetchBudget, PagedSlabSet, PositionedReader,
+        };
+        use std::sync::Arc;
+
+        let mut cursor = ManifestCursor::new(manifest);
+        parse_manifest_header(&mut cursor)?;
+        parse_feature_flags_section(&mut cursor)?;
+        let meta_ref = parse_metadata_reference(&mut cursor)?;
+        let blob_wire: Vec<u8> = match meta_ref.inline_metadata.as_deref() {
+            Some(inline) => inline.to_vec(),
+            None => read_external_metadata(&meta_ref, &image_dir.join("image.lim"))?,
+        };
+        let blob = parse_metadata_blob(&mut ManifestCursor::new(&blob_wire))?;
+        let slab_index = parse_slab_index(&mut cursor)?;
+
+        // Order slabs by ordinal and require dense ordinals 0..n (the
+        // slab-index contract). Sorting also bounds all per-slab
+        // bookkeeping by the number of actual entries — a hostile
+        // ordinal cannot force a huge allocation.
+        let mut ordered: Vec<&crate::slab_index::SlabIndexEntry> =
+            slab_index.entries.iter().collect();
+        ordered.sort_by_key(|entry| entry.slab_id.ordinal);
+        for (ordinal, entry) in ordered.iter().enumerate() {
+            let expected = u64::try_from(ordinal).unwrap_or(u64::MAX);
+            if entry.slab_id.ordinal != expected {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "slab_index ordinals must be dense from 0 in manifest-only mode: expected ordinal {expected}, found {}",
+                        entry.slab_id.ordinal
+                    ),
+                });
+            }
+        }
+
+        let http: Arc<dyn crate::fetch::Locator> =
+            Arc::new(crate::http_locator::HttpLocator::new());
+        let budget = Arc::new(FetchBudget::new(
+            budget.max_fetch_bytes,
+            budget.max_total_bytes,
+        ));
+        let mut local_sources: Vec<crate::slab_store::SlabSource> = Vec::new();
+        let mut remote_readers: Vec<Arc<dyn PositionedReader>> = Vec::new();
+        for (ordinal, entry) in ordered.iter().enumerate() {
+            // 1. An existing local sidecar wins (same precedence as
+            //    `from_parts`); a `file:` locator naming a missing
+            //    file falls through to the remote locators.
+            let mut loaded_local = false;
+            for locator in &entry.locators {
+                let Ok(name) = crate::locator::local_sidecar_name(&locator.uri) else {
+                    continue;
+                };
+                let path = image_dir.join(name);
+                if path.exists() {
+                    local_sources.push(open_local_slab(&path)?);
+                    loaded_local = true;
+                    break;
+                }
+            }
+            if loaded_local {
+                continue;
+            }
+            // 2. Otherwise the first `http://` locator becomes a
+            //    range-read positioned reader behind the fetch budget.
+            let mut selected: Option<&str> = None;
+            for locator in &entry.locators {
+                match locator.scheme() {
+                    Some("http") => {
+                        selected = Some(locator.uri.as_str());
+                        break;
+                    }
+                    Some("https") => {
+                        return Err(CoreError::UnsupportedFeature {
+                            feature: format!(
+                                "slab_index entry {ordinal}: https locator {:?} — the http feature implements plain HTTP/1.1 only; use an http:// URL (e.g. a TLS-terminating proxy)",
+                                locator.uri
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let Some(uri) = selected else {
+                let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator (http://) among {uris:?}",
+                        image_dir.display()
+                    ),
+                });
+            };
+            let positioned: Arc<dyn PositionedReader> =
+                Arc::new(LocatorPositionedReader::new(Arc::clone(&http), uri));
+            remote_readers.push(Arc::new(BoundedPositionedReader::new(
+                positioned,
+                Arc::clone(&budget),
+            )));
+        }
+
+        let has_local = !local_sources.is_empty();
+        let has_remote = !remote_readers.is_empty();
+        let store = match (has_local, has_remote) {
+            (true, false) => CachedSlabStore::with_frame_budget(
+                SlabStore::from_sources(local_sources)?,
+                config.cache_entries,
+                config.cache_bytes,
+                config.frame_cache_bytes,
+            ),
+            (false, true) => CachedSlabStore::with_remote_frame_budget(
+                PagedSlabSet::open(remote_readers)?,
+                config.cache_entries,
+                config.cache_bytes,
+                config.frame_cache_bytes,
+            ),
+            (true, true) => CachedSlabStore::with_local_and_remote_frame_budget(
+                SlabStore::from_sources(local_sources)?,
+                PagedSlabSet::open(remote_readers)?,
+                config.cache_entries,
+                config.cache_bytes,
+                config.frame_cache_bytes,
+            ),
+            (false, false) => CachedSlabStore::with_frame_budget(
+                SlabStore::default(),
+                config.cache_entries,
+                config.cache_bytes,
+                config.frame_cache_bytes,
+            ),
+        };
 
         let root_inode_number = blob.root_inode_number().ok_or_else(|| CoreError::Corrupt {
             reason: "no unique root directory inode".into(),
@@ -344,6 +568,35 @@ impl ImageReader {
     /// [`Self::file`]).
     pub fn decoded(&self, drop_id: &[u8; 32]) -> Option<Result<std::sync::Arc<[u8]>, CoreError>> {
         self.store.decoded(drop_id)
+    }
+}
+
+/// Open one local slab sidecar: mmap on native targets (pages enter
+/// RSS on demand), eager read on wasm. Shared by the local and
+/// manifest-only open paths.
+fn open_local_slab(path: &Path) -> Result<crate::slab_store::SlabSource, CoreError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = std::fs::read(path).map_err(|e| CoreError::Corrupt {
+            reason: format!("read slab {}: {e}", path.display()),
+        })?;
+        Ok(crate::slab_store::SlabSource::Memory(bytes))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let file = std::fs::File::open(path).map_err(|e| CoreError::Corrupt {
+            reason: format!("open slab {}: {e}", path.display()),
+        })?;
+        // SAFETY: mirror of `SlabStore::load_mmap` — the slab is
+        // opened read-only and LimniFS images are immutable once
+        // written; the mapping is only read.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| CoreError::Corrupt {
+            reason: format!("mmap slab {}: {e}", path.display()),
+        })?;
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Random);
+        Ok(crate::slab_store::SlabSource::Mapped(mmap))
     }
 }
 
@@ -570,6 +823,36 @@ pub fn slices_of(inode: &Inode) -> &[SliceRef] {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// The public reader types must keep the auto traits they had in
+    /// the published release (`cargo semver-checks` enforces it against
+    /// crates.io; this pins it between releases). `Send + Sync +
+    /// Unpin` for every slab backend and reader, and — for the types
+    /// that had it in 0.3.93 — `UnwindSafe + RefUnwindSafe`, which the
+    /// remote backend's `Arc<dyn PositionedReader>` would otherwise
+    /// silently drop.
+    #[test]
+    fn public_reader_types_keep_their_auto_traits() {
+        fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+        assert_send_sync_unpin::<ReadConfig>();
+        assert_send_sync_unpin::<RemoteFetchBudget>();
+        assert_send_sync_unpin::<ImageReader>();
+        assert_send_sync_unpin::<FileReader<'static>>();
+        assert_send_sync_unpin::<crate::slab_cache::CachedSlabStore>();
+        assert_send_sync_unpin::<crate::slab_store::SlabStore>();
+        assert_send_sync_unpin::<crate::paged_slab::PagedSlabSet>();
+        assert_send_sync_unpin::<crate::paged_slab::BoundedPositionedReader>();
+        assert_send_sync_unpin::<crate::paged_slab::FetchBudget>();
+        assert_send_sync_unpin::<crate::fetch::LocatorPositionedReader>();
+
+        assert_unwind_safe::<ReadConfig>();
+        assert_unwind_safe::<ImageReader>();
+        assert_unwind_safe::<FileReader<'static>>();
+        assert_unwind_safe::<crate::slab_cache::CachedSlabStore>();
+        assert_unwind_safe::<crate::slab_store::SlabStore>();
+    }
 
     struct Fixture {
         dir: std::path::PathBuf,

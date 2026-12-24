@@ -1402,6 +1402,33 @@ fn verify_deep(image: &Path) -> Result<(), CliError> {
         return Ok(());
     }
 
+    // Deep verification hashes every drop, so it needs the slab bytes.
+    // A manifest-only (network-first) image has no local sidecars: say
+    // so cleanly instead of failing inside slab loading. Plain
+    // `limni verify` already works on the manifest alone.
+    let parent = image.parent().unwrap_or_else(|| Path::new("."));
+    let has_local_sidecar = |entry: &limnifs_core::SlabIndexEntry| {
+        entry.locators.iter().any(|loc| {
+            limnifs_core::locator::local_sidecar_name(&loc.uri)
+                .is_ok_and(|name| parent.join(name).exists())
+        })
+    };
+    if let Some((i, entry)) = slab_index
+        .entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| !has_local_sidecar(entry))
+    {
+        let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
+        return Err(CliError::Unsupported {
+            reason: format!(
+                "verify --deep needs the slab bytes: slab[{i}] is remote ({}) and has no local sidecar in {} — fetch the slabs next to the manifest or verify a local copy; plain `limni verify` works on the manifest alone",
+                uris.join(", "),
+                parent.display()
+            ),
+        });
+    }
+
     let mut store =
         limnifs_core::slab_store::SlabStore::load_mmap(image, &slab_index).map_err(map_err)?;
     if let Some(d) = &dict_section {
@@ -3662,10 +3689,16 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
         println!("  slab index: {} entries", slab_index.len());
     }
 
-    // Try to load and inspect slabs
+    // Try to load and inspect slabs. A slab whose locators are not
+    // flat `file:` names (for example an `http://` locator in a
+    // manifest-only image) is reported without fetching it — inspect
+    // works on the manifest alone.
     for (i, entry) in slab_index.entries.iter().enumerate() {
-        let locator = entry.locators.first();
-        if let Some(loc) = locator {
+        let local_locator = entry
+            .locators
+            .iter()
+            .find(|loc| limnifs_core::locator::local_sidecar_name(&loc.uri).is_ok());
+        if let Some(loc) = local_locator {
             let name = sidecar_name(&loc.uri)?;
             let slab_path = image
                 .parent()
@@ -3742,6 +3775,21 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
                     });
                 }
             }
+        } else if let Some(loc) = entry.locators.first() {
+            if !json {
+                println!(
+                    "    slab[{i}]: remote locator {} (not fetched; inspect reads the manifest alone)",
+                    loc.uri
+                );
+            }
+            slab_infos.push(SlabInfo {
+                index: i,
+                drops: 0,
+                bytes_on_disk: 0,
+                plaintext_bytes: 0,
+                ratio: 1.0,
+                file: None,
+            });
         }
     }
 

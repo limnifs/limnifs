@@ -27,6 +27,8 @@ corrupt slabs fail at `open`, never mid-read.
 |---|---|
 | `ImageReader::open(path, config)` | Open an image from disk. |
 | `ImageReader::from_parts(bytes, dir, config)` | Open from in-memory manifest bytes plus the sidecar directory. |
+| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://` locators (`http` feature). See [Manifest-only mode](#manifest-only-mode-network-first). |
+| `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
 | `reader.file(path)` | Resolve `/separated/path` to a `FileReader`. Errors on missing paths and non-regular inodes. |
 | `FileReader::read_at(offset, buf)` | Positional read — decode only what the window touches. |
 | `impl Read for FileReader` | Sequential streaming; tracks a cursor. |
@@ -42,6 +44,23 @@ corrupt slabs fail at `open`, never mid-read.
 | `cache_entries` | 1024 | Entry cap (whichever bound hits first evicts). |
 | `parallel_decode` | false | `extract_file` decodes drops on rayon. |
 | `frame_cache_bytes` | 32 MiB | Byte budget of the seekable frame cache. |
+
+### RemoteFetchBudget
+
+The remote-fetch budgets live in their own `#[non_exhaustive]` struct
+(`limnifs_core::read::RemoteFetchBudget`), passed to the manifest-only
+open — `ReadConfig` is unchanged (and stays exhaustively
+constructible).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_fetch_bytes` | 64 MiB | Per-request ceiling for remote slab range reads (the slab ceiling, `DEFAULT_SLAB_MAX_BYTES`); an over-ceiling request fails closed before network I/O. |
+| `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; once exhausted, further remote reads fail closed. |
+
+Construct it with `RemoteFetchBudget::default()`,
+`RemoteFetchBudget::new(max_fetch_bytes, max_total_bytes)`, or a `mut`
+default whose public fields are set after construction
+(`let mut b = RemoteFetchBudget::default(); b.max_fetch_bytes = 1 << 20;`).
 
 ## What happens under a windowed read
 
@@ -119,6 +138,106 @@ containers; whole-stream codecs (FLAC, RICEPP) and trained-dictionary
 drops stay monolithic and rely on `max_drop_size` for bounding.
 `defaults.seekable_drops = false` opts out entirely (maximum ratio;
 `max-ratio` profile sets it).
+
+## Manifest-only mode (network-first)
+
+A manifest-only image is a `.lim` manifest whose slab payloads are not
+present locally: `ImageReader::open_manifest_only` (requires the
+`http` feature) resolves each slab through the slab index's locator
+chain and fetches bytes on demand through the existing locator and
+paged-slab machinery — no local slab sidecars, no full-image
+download.
+
+```rust
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget};
+use std::io::Read;
+
+// manifest.lim + (when external) metadata sidecar in the same directory;
+// slab_index locators are http:// URLs. Requires the `http` feature.
+let reader = ImageReader::open_manifest_only(
+    std::path::Path::new("manifest.lim"),
+    ReadConfig::default(),
+    RemoteFetchBudget::default(),
+)?;
+let mut f = reader.file("/big.bin")?;
+let mut window = [0u8; 8192];
+f.read_at(4_194_304, &mut window)?;   // decompresses the covering frame only
+let mut all = Vec::new();
+f.read_to_end(&mut all)?;
+```
+
+How it works:
+
+1. **Manifest + metadata parse** are identical to the local open path;
+   an external metadata sidecar is still read locally from the image
+   directory.
+2. **Slab resolution:** for each slab index entry, an existing local
+   sidecar named by a flat `file:` locator wins (same precedence as
+   the local path); otherwise the first `http://` locator becomes a
+   `LocatorPositionedReader` over `HttpLocator` (HTTP/1.1 byte
+   ranges, connection-close, one request per coalesced page run), and
+   the slab is opened as a `PagedSlab` (`PagedSlabSet` when any slab
+   is remote). Each slab's record table is parsed eagerly — header +
+   drop records fit in the first 256 KiB page for normal slabs, so
+   that is one request per slab at `open`.
+3. **On-demand payload fetch:** drop payloads are fetched in 256 KiB
+   pages through a per-slab 16-page LRU (`PagedBytes`; 4 MiB per
+   slab). Consecutive missing pages coalesce into one range request.
+4. **Identical decode path:** the decoded-drop SIEVE cache, the
+   seekable frame cache, and the drop/frame decode code are the same
+   `CachedSlabStore` paths used for local images. The remote store
+   supplies `plaintext_for`, `drop_is_seekable`, and `raw_window`
+   through the paged reader; nothing above the store changes.
+
+### DoS guard
+
+An untrusted manifest controls the slab locators, the slab headers,
+and the drop records, so remote reads are bounded before any network
+I/O:
+
+- `RemoteFetchBudget::max_fetch_bytes` (default 64 MiB, the format's
+  slab ceiling) caps every underlying range request. `PagedBytes`
+  clamps at the slab's declared length, so no manifest can ask for an
+  unbounded range; an over-ceiling request fails with a
+  `CoreError::Corrupt` naming the budget and never reaches the
+  transport.
+- `RemoteFetchBudget::max_total_bytes` (default 1 GiB) caps the
+  lifetime bytes one reader may fetch, shared across all slabs'
+  positioned readers.
+- Slab ordinals must be dense from 0 in manifest-only mode
+  (per-entry bookkeeping is bounded by the actual entry count).
+- The slab header `total_length` is still validated by the existing
+  64 MiB parse ceiling (`DEFAULT_SLAB_MAX_BYTES`), and the record-table
+  walk bounds each drop's `len_in_window` by that slab length.
+
+The caller-facing budget is `limnifs_core::read::RemoteFetchBudget`;
+at runtime it becomes a shared `FetchBudget` enforced by
+`BoundedPositionedReader` in `limnifs_core::paged_slab` — reusable
+with any `PositionedReader`.
+
+### Limits of this first slice
+
+- **HTTP only, plain transport.** Only `http://` slab locators are
+  wired into manifest-only open. `https://` fails closed with
+  `UnsupportedFeature` (the `http` feature has no TLS adapter yet —
+  terminate TLS in a local proxy and point at `http://`) and `s3:` /
+  `ipfs:` locators are not resolved by this path yet.
+- **Writer/CLI do not emit remote locators yet.** The writer still
+  emits `file:` slab locators; a manifest-only manifest is produced by
+  rewriting the slab-index locator URIs. There is no CLI `--manifest-only`
+  / `cat`-over-HTTP flag yet — the library API is the seam.
+- **Seekable drops fetch their raw window.** For an LMSK container the
+  frame cache's `raw_window` fetches the drop's full compressed window
+  (in 256 KiB pages, bounded by the slab ceiling) and then decodes only
+  the covering frame; per-frame remote fetch (footer + one frame)
+  remains future work. The decode/cache work is still frame-bounded.
+- **`limni verify` and `limni inspect` work on the manifest alone**;
+  `limni verify --deep` needs slab bytes and reports the remote
+  requirement cleanly instead of failing inside slab loading.
+- **No server-response cap.** `max_fetch_bytes` bounds the
+  *requested* range; the HTTP/1.1 client still trusts the server's
+  `Content-Length` for the response body, so point manifest-only reads
+  at servers you trust or bound at the transport/proxy layer.
 
 ## FUSE mount
 
