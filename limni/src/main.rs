@@ -946,7 +946,16 @@ fn run_with_exit_code() -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    run_with_exit_code()
+    // The clap-generated parser and the anchor code path can exceed the
+    // 1 MiB default main-thread stack on Windows debug builds; run the
+    // CLI on a thread with an explicit stack.
+    std::thread::Builder::new()
+        .name("limni".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_with_exit_code)
+        .expect("spawn limni main thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
 }
 
 #[derive(Debug)]
