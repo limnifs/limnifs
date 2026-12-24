@@ -29,8 +29,14 @@ pub struct Options {
 pub fn run(opts: &Options) -> Result<u64, String> {
     let mut cfg = limnifs_write::profile::select(&opts.profile)
         .ok_or_else(|| format!("unknown profile {}", opts.profile))?;
-    cfg.defaults.seekable_frame_bytes = opts.frame_bytes;
-    cfg.defaults.seekable_solid_groups = opts.solid_groups;
+    // Flags override the profile; unset flags keep the profile's own
+    // knobs (e.g. max-ratio-seekable sets both).
+    if let Some(frame_bytes) = opts.frame_bytes {
+        cfg.defaults.seekable_frame_bytes = Some(frame_bytes);
+    }
+    if opts.solid_groups {
+        cfg.defaults.seekable_solid_groups = true;
+    }
 
     let started = std::time::Instant::now();
     let before = crate::resource::ResourceSnapshot::now();
@@ -52,14 +58,15 @@ pub fn run(opts: &Options) -> Result<u64, String> {
         total += side.bytes.len() as u64;
     }
 
-    let frame_label = opts
-        .frame_bytes
-        .map_or_else(|| "256 KiB (default)".to_string(), |n| format!("{n} B"));
+    let policy = cfg.defaults.seekable_policy();
     println!(
-        "framewrite: {} profile={} frame_bytes={frame_label} solid_groups={} -> image {total} B, {} drops, wall {:.1}s cpu {:.2}s -> {}",
+        "framewrite: {} profile={} frame_bytes={} solid_groups={} seekable_drops={} v2={} -> image {total} B, {} drops, wall {:.1}s cpu {:.2}s -> {}",
         opts.source.display(),
         opts.profile,
-        opts.solid_groups,
+        policy.frame_bytes,
+        policy.solid_groups,
+        policy.drops,
+        policy.v2,
         artifact.drop_count,
         started.elapsed().as_secs_f64(),
         (after.user_secs + after.system_secs) - (before.user_secs + before.system_secs),

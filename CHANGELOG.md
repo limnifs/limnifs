@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`max-ratio-seekable` profile** (#481) — `max-ratio` with its solid groups emitted as 4 MiB LMSK frames (`seekable_frame_bytes = 4194304` + `seekable_solid_groups = true`): the archive tier with bounded random reads. Measured on the python corpus: 21.36% (vs 20.59% for `max-ratio`), random 8 KiB 0.14 s CPU (vs 0.79 s), sequential read of a 4.3 MB file in a group 0.21 s CPU (vs 0.72 s). Listed in `limni --profile` help, `docs/configuration.md`, README ladder, `docs/read-performance.md`.
+
+### Changed
+
+- **Seekable solid groups pick the group codec on a frame-sized probe** (#482) — with `seekable_solid_groups`, `apply_solid_groups` no longer runs the monolithic tournament encode and then re-encodes the frames; it picks the codec by running the tournament rules on the first frame and encodes only the frames (falling back to the monolithic tournament when the probed codec is not seekable). Removes the discarded encode from create; output is byte-identical to the previous framed images on the measured corpora. Default profiles unchanged.
+
 ## [0.3.92] — 2026-12-23
 
 Seekable frame size as a writer knob: bounded random reads at archive-tier ratio, opt-in.

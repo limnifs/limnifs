@@ -4141,7 +4141,12 @@ impl WriteContext {
             weight_tunables.xz_pb = Some(2);
         }
         weight_tunables.xz_dict_mb = 0;
-        let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>)> = groups
+        // #482: with `seekable.solid_groups` the group is emitted as a
+        // frame container, so the monolithic tournament encode would be
+        // discarded. Pick the group codec on a frame-sized probe
+        // (the tournament's rules applied to the first frame) and
+        // encode only the frames — never the monolithic stream.
+        let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>, bool)> = groups
             .par_iter()
             .map(|group| {
                 let class = classifier.classify_solid_majority(&group.buf);
@@ -4150,6 +4155,43 @@ impl WriteContext {
                 } else {
                     tunables
                 };
+                if seekable.solid_groups
+                    && group.buf.len()
+                        > seekable
+                            .emission_threshold(limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD)
+                {
+                    let probe_len = group.buf.len().min(seekable.frame_bytes);
+                    let (codec_id, _) = compress_chunk_with_tournament(
+                        &group.buf[..probe_len],
+                        classifier::Class::Text,
+                        text_codec,
+                        binary_codec,
+                        group_tunables,
+                        tournament,
+                    );
+                    if limnifs_core::seekable::is_seekable_codec(codec_id) {
+                        let encoded = if seekable.v2 {
+                            limnifs_core::seekable::encode_seekable_v2_with_frame_size(
+                                codec_id,
+                                &group.buf,
+                                group_tunables,
+                                seekable.frame_bytes,
+                            )
+                        } else {
+                            limnifs_core::seekable::encode_seekable_with_frame_size(
+                                codec_id,
+                                &group.buf,
+                                group_tunables,
+                                seekable.frame_bytes,
+                            )
+                        };
+                        if let Ok(container) = encoded {
+                            return (class, codec_id, container.into(), true);
+                        }
+                    }
+                    // Probed codec is not seekable or the encode failed:
+                    // fall through to the monolithic tournament.
+                }
                 // Drive the tournament unconditionally (Class::Text):
                 // the group's members are already known-compressible
                 // drops, so a class-based STORE short-circuit would
@@ -4162,51 +4204,36 @@ impl WriteContext {
                     group_tunables,
                     tournament,
                 );
-                (class, codec_id, compressed)
+                (class, codec_id, compressed, false)
             })
             .collect();
         if trace_solid {
             eprintln!("[trace] solid phase compress: {:?}", t_phase.elapsed());
             t_phase = std::time::Instant::now();
         }
-        for (group, (class, codec_id, compressed)) in groups.iter_mut().zip(results) {
+        for (group, (class, codec_id, compressed, framed)) in groups.iter_mut().zip(results) {
             if trace_solid {
                 eprintln!(
-                    "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={}",
+                    "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={} framed={}",
                     group.buf.len(),
                     group.members.len(),
                     class,
                     limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
-                    compressed.len()
+                    compressed.len(),
+                    framed
                 );
             }
             let idx = *group_pos
                 .get(&group.first_idx)
                 .expect("group placeholder present");
             let drop = &mut self.drops[idx];
-            let (compressed, flags) = if seekable.solid_groups {
-                let group_tunables = if class == classifier::Class::Binary {
-                    &weight_tunables
-                } else {
-                    tunables
-                };
-                seekable_or_monolithic(
-                    codec_id,
-                    &group.buf,
-                    compressed,
-                    group_tunables,
-                    SeekablePolicy {
-                        drops: true,
-                        ..seekable
-                    },
-                    limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD,
-                )
-            } else {
-                (compressed, 0)
-            };
             drop.codec = codec_id;
             drop.compressed = compressed;
-            drop.flags = flags;
+            drop.flags = if framed {
+                limnifs_core::seekable::DROP_FLAG_SEEKABLE
+            } else {
+                0
+            };
             group.buf = Vec::new();
             group.members = Vec::new();
         }
