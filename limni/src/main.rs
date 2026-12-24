@@ -387,6 +387,20 @@ enum Command {
         /// Path to the `.lim` image.
         image: PathBuf,
     },
+    /// Proof-of-replication spot checks over LMSK v2 frame commitments.
+    ///
+    /// LMSK v2 seekable containers (opt-in: `defaults.seekable_v2` in
+    /// the writer; vault snapshots enable it) carry a per-frame
+    /// `BLAKE3` commitment in the footer. `challenge` derives
+    /// deterministic frame indices from a fresh seed, `respond`
+    /// decodes only those frames, and `verify` checks the returned
+    /// plaintext against the footer commitments without decoding the
+    /// drop. This is a spot check, not a full proof of replication:
+    /// see `docs/por.md`.
+    Por {
+        #[command(subcommand)]
+        action: PorAction,
+    },
     /// Offline Reed-Solomon slab repair using `.ec` parity sidecars.
     Repair {
         /// Path to the `.lim` image.
@@ -602,6 +616,67 @@ enum Command {
     },
 }
 
+/// Subcommands of `limni por`: spot-check proof-of-replication over
+/// LMSK v2 per-frame BLAKE3 commitments. All three derive the same
+/// challenge from `--seed` and `--n`, so the flow is reproducible:
+/// `challenge` -> holder runs `respond` -> verifier runs `verify`.
+#[derive(Debug, Subcommand)]
+enum PorAction {
+    /// Derive the deterministic challenge for a file's LMSK v2 drops.
+    Challenge {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Slash-separated file path inside the image.
+        #[arg(long)]
+        path: String,
+        /// 32-byte challenge seed, hex (64 chars).
+        #[arg(long)]
+        seed: String,
+        /// Frames to challenge per LMSK v2 drop.
+        #[arg(long)]
+        n: usize,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a challenge: decode only the challenged frames and print
+    /// the JSON response document on stdout.
+    Respond {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Slash-separated file path inside the image.
+        #[arg(long)]
+        path: String,
+        /// 32-byte challenge seed, hex (64 chars).
+        #[arg(long)]
+        seed: String,
+        /// Frames to challenge per LMSK v2 drop.
+        #[arg(long)]
+        n: usize,
+    },
+    /// Verify a response document against the image's LMSK v2 frame
+    /// commitments (footer parse + BLAKE3 only; no frame decode).
+    Verify {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Slash-separated file path inside the image.
+        #[arg(long)]
+        path: String,
+        /// 32-byte challenge seed, hex (64 chars).
+        #[arg(long)]
+        seed: String,
+        /// Frames to challenge per LMSK v2 drop.
+        #[arg(long)]
+        n: usize,
+        /// Response JSON produced by `limni por respond` (`-` = stdin).
+        #[arg(long)]
+        response: PathBuf,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
     match cli.command {
@@ -733,6 +808,29 @@ fn run() -> Result<(), CliError> {
         Command::Dedup { image } => dedup_cmd(&image),
         Command::Compact { source, output } => compact(&source, &output),
         Command::Check { image } => check_cmd(&image),
+        Command::Por { action } => match action {
+            PorAction::Challenge {
+                image,
+                path,
+                seed,
+                n,
+                json,
+            } => por_challenge(&image, &path, &seed, n, json),
+            PorAction::Respond {
+                image,
+                path,
+                seed,
+                n,
+            } => por_respond(&image, &path, &seed, n),
+            PorAction::Verify {
+                image,
+                path,
+                seed,
+                n,
+                response,
+                json,
+            } => por_verify(&image, &path, &seed, n, &response, json),
+        },
         Command::Repair { image } => repair_cmd(&image),
         Command::Benchmark => benchmark(),
         Command::Keygen => keygen(),
@@ -5624,6 +5722,400 @@ fn check_cmd(image: &Path) -> Result<(), CliError> {
     }
     println!("  status:         all drops verified");
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Proof-of-replication spot checks over LMSK v2 frame commitments (#496)
+// ---------------------------------------------------------------------------
+
+/// Wire tag of the `por` CLI document formats (challenge/response).
+const POR_FORMAT: &str = "limnifs-por-v1";
+
+#[derive(serde::Serialize)]
+struct PorChallengeDoc {
+    format: &'static str,
+    seed: String,
+    n: usize,
+    drops: Vec<PorDropChallengeDoc>,
+}
+
+#[derive(serde::Serialize)]
+struct PorDropChallengeDoc {
+    drop_id: String,
+    frame_count: u32,
+    indices: Vec<u32>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PorResponseDoc {
+    format: String,
+    seed: String,
+    n: usize,
+    drops: Vec<PorDropResponseDoc>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PorDropResponseDoc {
+    drop_id: String,
+    frame_count: u32,
+    frames: Vec<PorFrameDoc>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PorFrameDoc {
+    index: u32,
+    plaintext: String,
+}
+
+#[derive(serde::Serialize)]
+struct PorVerifyDoc {
+    ok: bool,
+    seed: String,
+    n: usize,
+    drops: Vec<PorDropVerdictDoc>,
+}
+
+#[derive(serde::Serialize)]
+struct PorDropVerdictDoc {
+    drop_id: String,
+    frame_count: u32,
+    verified: usize,
+    failed: Vec<u32>,
+}
+
+/// Decode an even-length hex string (upper- or lowercase).
+fn decode_hex_str(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+fn por_parse_seed(hex_seed: &str) -> Result<[u8; limnifs_core::por::POR_SEED_LEN], CliError> {
+    const SEED_LEN: usize = limnifs_core::por::POR_SEED_LEN;
+    let hex_seed = hex_seed.trim();
+    let bad = || CliError::Unsupported {
+        reason: format!(
+            "--seed must be {} hex chars ({SEED_LEN} bytes)",
+            SEED_LEN * 2
+        ),
+    };
+    let bytes = decode_hex_str(hex_seed).ok_or_else(bad)?;
+    let got = bytes.len();
+    let seed: [u8; SEED_LEN] = bytes.try_into().map_err(|_| CliError::Unsupported {
+        reason: format!(
+            "--seed must be {} hex chars ({SEED_LEN} bytes), got {got}",
+            SEED_LEN * 2
+        ),
+    })?;
+    Ok(seed)
+}
+
+fn por_json<T: serde::Serialize>(value: &T) -> Result<String, CliError> {
+    serde_json::to_string_pretty(value).map_err(|e| CliError::Unsupported {
+        reason: format!("por: JSON serialization failed: {e}"),
+    })
+}
+
+/// Open `image`, resolve `path` to its file drops, and derive the
+/// challenge for every LMSK v2 drop in file order.
+fn por_prepare(
+    image: &Path,
+    path: &str,
+    seed: &[u8; limnifs_core::por::POR_SEED_LEN],
+    n: usize,
+) -> Result<
+    (
+        limnifs_core::slab_store::SlabStore,
+        Vec<limnifs_core::por::DropChallenge>,
+    ),
+    CliError,
+> {
+    if n == 0 {
+        return Err(CliError::Unsupported {
+            reason: "por: --n must be at least 1".to_owned(),
+        });
+    }
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let (blob, root_inode_number, slab_index, dict_section) =
+        load_image(&manifest_bytes, image, map_err)?;
+    let root_inode = blob.inode_by_number(root_inode_number).expect("validated");
+    let inode = resolve_path(&blob, root_inode, path).ok_or_else(|| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source: CoreError::Corrupt {
+            reason: format!("path {path:?} not found"),
+        },
+    })?;
+    let drops = limnifs_core::query::file_drops(inode);
+    let mut store =
+        limnifs_core::slab_store::SlabStore::load_mmap(image, &slab_index).map_err(map_err)?;
+    if let Some(d) = &dict_section {
+        install_dicts(&mut store, d);
+    }
+    let challenges =
+        limnifs_core::por::challenge_drops(&store, &drops, seed, n).map_err(|source| {
+            CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source,
+            }
+        })?;
+    if challenges.is_empty() {
+        return Err(CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source: CoreError::Corrupt {
+                reason: format!(
+                    "path {path:?}: no LMSK v2 seekable drop to challenge (small/inline files have no drops; LMSK v2 frame commitments are opt-in via defaults.seekable_v2 = true, and vault snapshots enable it)"
+                ),
+            },
+        });
+    }
+    Ok((store, challenges))
+}
+
+fn por_challenge(
+    image: &Path,
+    path: &str,
+    seed_hex: &str,
+    n: usize,
+    json: bool,
+) -> Result<(), CliError> {
+    let seed = por_parse_seed(seed_hex)?;
+    let (_store, challenges) = por_prepare(image, path, &seed, n)?;
+    if json {
+        let doc = PorChallengeDoc {
+            format: POR_FORMAT,
+            seed: hex_encode(&seed),
+            n,
+            drops: challenges
+                .iter()
+                .map(|c| PorDropChallengeDoc {
+                    drop_id: c.drop_id.to_text(),
+                    frame_count: c.frame_count,
+                    indices: c.indices.clone(),
+                })
+                .collect(),
+        };
+        println!("{}", por_json(&doc)?);
+    } else {
+        println!("por challenge: {} path={path:?}", image.display());
+        println!("  seed: {}", hex_encode(&seed));
+        println!("  n:    {n}");
+        for c in &challenges {
+            println!(
+                "  drop {}  frames={}  indices={:?}",
+                c.drop_id.to_text(),
+                c.frame_count,
+                c.indices
+            );
+        }
+    }
+    Ok(())
+}
+
+fn por_respond(image: &Path, path: &str, seed_hex: &str, n: usize) -> Result<(), CliError> {
+    let seed = por_parse_seed(seed_hex)?;
+    let (store, challenges) = por_prepare(image, path, &seed, n)?;
+    let mut drops = Vec::with_capacity(challenges.len());
+    for c in &challenges {
+        let frames = limnifs_core::por::respond(&store, c.drop_id.as_bytes(), &c.indices).map_err(
+            |source| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source,
+            },
+        )?;
+        drops.push(PorDropResponseDoc {
+            drop_id: c.drop_id.to_text(),
+            frame_count: c.frame_count,
+            frames: frames
+                .iter()
+                .map(|f| PorFrameDoc {
+                    index: f.index,
+                    plaintext: format_hex(&f.plaintext),
+                })
+                .collect(),
+        });
+    }
+    let doc = PorResponseDoc {
+        format: POR_FORMAT.to_owned(),
+        seed: hex_encode(&seed),
+        n,
+        drops,
+    };
+    println!("{}", por_json(&doc)?);
+    Ok(())
+}
+
+fn por_verify(
+    image: &Path,
+    path: &str,
+    seed_hex: &str,
+    n: usize,
+    response_path: &Path,
+    json: bool,
+) -> Result<(), CliError> {
+    let seed = por_parse_seed(seed_hex)?;
+    let (store, challenges) = por_prepare(image, path, &seed, n)?;
+    let response_text = if response_path == Path::new("-") {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|source| {
+            CliError::ReadFailed {
+                path: response_path.to_path_buf(),
+                source,
+            }
+        })?;
+        text
+    } else {
+        std::fs::read_to_string(response_path).map_err(|source| CliError::ReadFailed {
+            path: response_path.to_path_buf(),
+            source,
+        })?
+    };
+    let bad_response = |reason: String| CliError::FormatFailed {
+        path: response_path.to_path_buf(),
+        source: CoreError::Corrupt { reason },
+    };
+    let doc: PorResponseDoc = serde_json::from_str(&response_text)
+        .map_err(|e| bad_response(format!("por response is not valid JSON: {e}")))?;
+    if doc.format != POR_FORMAT {
+        return Err(bad_response(format!(
+            "unsupported response format {:?} (expected {POR_FORMAT:?})",
+            doc.format
+        )));
+    }
+    let doc_seed = decode_hex_str(&doc.seed)
+        .ok_or_else(|| bad_response("response seed is not valid hex".to_owned()))?;
+    if doc_seed.as_slice() != seed.as_slice() {
+        return Err(bad_response(
+            "response seed does not match --seed".to_owned(),
+        ));
+    }
+    if doc.n != n {
+        return Err(bad_response(format!(
+            "response n {} does not match --n {n}",
+            doc.n
+        )));
+    }
+
+    let challenged_texts: Vec<String> = challenges.iter().map(|c| c.drop_id.to_text()).collect();
+    let mut by_drop: std::collections::HashMap<&str, &PorDropResponseDoc> =
+        std::collections::HashMap::new();
+    for d in &doc.drops {
+        if by_drop.insert(d.drop_id.as_str(), d).is_some() {
+            return Err(bad_response(format!("response repeats drop {}", d.drop_id)));
+        }
+        if !challenged_texts.iter().any(|t| t == &d.drop_id) {
+            return Err(bad_response(format!(
+                "response includes unchallenged drop {}",
+                d.drop_id
+            )));
+        }
+    }
+
+    let mut verdicts = Vec::with_capacity(challenges.len());
+    let mut total_failed = 0usize;
+    for (c, drop_text) in challenges.iter().zip(&challenged_texts) {
+        let Some(dresp) = by_drop.get(drop_text.as_str()) else {
+            return Err(bad_response(format!(
+                "response omits challenged drop {drop_text}"
+            )));
+        };
+        if dresp.frame_count != c.frame_count {
+            return Err(bad_response(format!(
+                "drop {drop_text}: response frame_count {} does not match current frame_count {}",
+                dresp.frame_count, c.frame_count
+            )));
+        }
+        let mut frames = Vec::with_capacity(dresp.frames.len());
+        for f in &dresp.frames {
+            let plaintext = decode_hex_str(&f.plaintext).ok_or_else(|| {
+                bad_response(format!(
+                    "drop {drop_text}: frame {} plaintext is not valid hex",
+                    f.index
+                ))
+            })?;
+            frames.push(limnifs_core::por::FrameResponse {
+                index: f.index,
+                plaintext,
+            });
+        }
+        let verdict =
+            limnifs_core::por::verify_response(&store, c.drop_id.as_bytes(), &c.indices, &frames)
+                .map_err(|source| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source,
+            })?;
+        total_failed += verdict.failed_frames.len();
+        verdicts.push(PorDropVerdictDoc {
+            drop_id: drop_text.clone(),
+            frame_count: c.frame_count,
+            verified: verdict.verified,
+            failed: verdict.failed_frames,
+        });
+    }
+
+    let ok = total_failed == 0;
+    if json {
+        let doc = PorVerifyDoc {
+            ok,
+            seed: hex_encode(&seed),
+            n,
+            drops: verdicts,
+        };
+        println!("{}", por_json(&doc)?);
+    } else {
+        println!("por verify: {} path={path:?}", image.display());
+        for v in &verdicts {
+            let total = v.verified + v.failed.len();
+            if v.failed.is_empty() {
+                println!(
+                    "  drop {}  verified {}/{} frames",
+                    v.drop_id, v.verified, total
+                );
+            } else {
+                println!(
+                    "  drop {}  verified {}/{} frames  FAILED frames={:?}",
+                    v.drop_id, v.verified, total, v.failed
+                );
+            }
+        }
+        if ok {
+            println!("  status: OK");
+        } else {
+            println!(
+                "  status: FAILED ({total_failed} challenged frame(s) did not match their footer commitments)"
+            );
+        }
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source: CoreError::Corrupt {
+                reason: format!("{total_failed} challenged frame(s) failed PoR verification"),
+            },
+        })
+    }
 }
 
 /// Offline Reed-Solomon slab repair using `.ec` parity sidecars (#270).
