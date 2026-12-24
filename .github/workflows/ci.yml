@@ -39,6 +39,29 @@ jobs:
       # enforces it on every PR.
       msrv: "1.85"
 
+  # API stability gate (#488, docs/api-stability.md). Compares the
+  # published library crates (limnifs-format, limnifs-ocb3,
+  # limnifs-core, limnifs-write) against their latest crates.io release
+  # with all features; `publish = false` crates are skipped and `limni`
+  # has no library target. A breaking change fails unless the version
+  # bump absorbs it: a 0.(y+1) minor pre-1.0, a major from 1.0 on.
+  semver:
+    name: Semver checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: semver-checks
+      - name: Install cargo-semver-checks
+        run: cargo install --locked cargo-semver-checks --version ^0.52
+      - name: Check public API against the latest crates.io release
+        run: cargo semver-checks --workspace --all-features
+
   # Native Windows build check. The Linux+macOS matrices above do not
   # compile Windows-only cfg branches; v0.3.2 shipped a broken Windows
   # build (unix-only memmap2::Advice) through 14 green PR checks

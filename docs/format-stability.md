@@ -16,6 +16,46 @@ readability window is every release back to the oldest reader pinned in
 the cross-version gate (currently `0.3.66`), and — once 1.0 ships — the
 current and previous major versions.
 
+## v1.0 wire-format freeze
+
+1.0 turns the per-release policy below into a compatibility promise for
+the whole 1.x series:
+
+- **The manifest header is closed.** The three header layer versions
+  (`drop_store_version`, `metadata_version`, `manifest_version`) are
+  fixed at **(1, 1, 1)** for every 1.x release. A 1.x writer never
+  emits another value; a header-version bump is a 2.0 change.
+- **Existing section layouts are closed.** Every section the 1.x
+  writer emits keeps its 1.0 layout, field offsets, and IDs: manifest
+  order (header → feature flags → metadata reference → slab index →
+  optional EC/DMS → history → optional trailer), the trailing optional
+  trailer sections (profile descriptor, dictionary section, delta
+  linkage), the `LIM1` slab header, the 50-byte drop record, and the
+  container footers on the default path (LMSK v1; LMSK v2 stays
+  opt-in). IDs and field offsets are never reused.
+- **New format behaviour is opt-in only.** A capability 1.0 does not
+  emit may be added during 1.x only behind a registered feature-flag id
+  (spec §14 registry, `KNOWN_FEATURE_FLAGS` in
+  `limnifs-core/src/feature_flags.rs`) and/or a configuration knob
+  defaulting to off — leaving default writer output byte-identical.
+  Anything that cannot be expressed that way waits for a major bump
+  (2.0).
+- **An opt-in default cannot flip in 1.x.** Turning an opt-in
+  capability into the default (e.g. LMSK v2 via
+  `defaults.seekable_v2`) requires the readability window to no longer
+  include readers that cannot decode it — a major-release decision.
+
+The freeze is machine-checked, not aspirational:
+`limnifs-write/tests/v1_freeze_pin.rs` writes a canonical deterministic
+fixture tree with `WriteConfig::default_v0_1()` under a pinned
+`SOURCE_DATE_EPOCH` and canonicalized metadata, then fails if the
+digest of any emitted byte stream (manifest, slabs, metadata sidecar)
+changes. Updating those digests is a major-version event, not a routine
+test refresh.
+
+The library API compatibility contract for the published crates is
+separate: [docs/api-stability.md](api-stability.md).
+
 ## Which releases may change the wire format
 
 | Release | May change default writer output? | What is allowed |

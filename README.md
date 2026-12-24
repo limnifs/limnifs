@@ -171,6 +171,9 @@ format, the reader/writer contract, feature-flag negotiation, the
 readability window, and the cross-version gate — are in
 [docs/format-stability.md](docs/format-stability.md) (normative source:
 [spec §17](https://github.com/limnifs/spec/blob/main/versioning/17-versioning.md)).
+The Rust API semver contract for the published crates — public surface,
+breaking-change definition, and the one-minor deprecation window — is in
+[docs/api-stability.md](docs/api-stability.md).
 
 ## Crate structure
 

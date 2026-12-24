@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **v1.0 wire-format freeze declaration** (#487) — `docs/format-stability.md` states the 1.x compatibility promise: the manifest header versions (1, 1, 1) and existing section layouts are closed, and new format behaviour must be opt-in behind a registered feature flag (spec §14) or wait for a major bump. `limnifs-write/tests/v1_freeze_pin.rs` machine-checks it: a canonical fixture tree written with `WriteConfig::default_v0_1()` under a pinned `SOURCE_DATE_EPOCH` with normalized metadata fails the test if the BLAKE3 digest of the manifest, slabs, or metadata sidecar changes.
+- **API stability policy** (#488) — `docs/api-stability.md`: what is public API for the published crates (`limnifs-format`, `limnifs-ocb3`, `limnifs-core`, `limnifs-write`; `limni` binary noted separately), the semver rules pre-1.0 and from 1.0, the breaking-change definition, and the one-minor deprecation window. Linked from `README.md` and `docs/format-stability.md`. CI job `Semver checks` runs `cargo semver-checks --workspace --all-features` against the latest crates.io release.
+
 ## [0.3.93] — 2026-12-24
 
 ### Added
