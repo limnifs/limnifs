@@ -154,6 +154,7 @@ their metadata and can already pass fixed values.
 | `balanced` (default) | all-round | The v0.1 defaults; 64 KiB average chunks |
 | `max-ratio-fast` | near-max ratio at balanced-class speed | ZSTD quality 19 over 8 MiB solid-window groups (deterministic deferred compression) |
 | `max-ratio` | smallest output | `{xz, zstd-19}` tournament — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2 first, ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 32 MiB solid-window groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
+| `max-ratio-seekable` | archive tier with bounded random reads (#481) | `max-ratio` with `seekable_frame_bytes = 4194304` and `seekable_solid_groups = true`: each solid group is an LMSK container of 4 MiB frames — python 21.36% (vs 20.59%) with random 8 KiB 0.14 s CPU (vs 0.79 s) and a 4.3 MB file read at 0.21 s (vs 0.72 s); the group codec is picked on a frame-sized probe (#482) so the group is never encoded monolithically first |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |
 | `competitive` | benchmark posture | Tournament-first |
 | `max-read` / `max-write` | read / write path | Read: seekable everywhere |

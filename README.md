@@ -140,6 +140,11 @@ layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 | max-ratio-fast | 462.0 MB | 84.29% | 186 MB/s | 34 ms | 8 MiB zstd-19 group |
 | max-ratio | 456.9 MB | 83.35% | ~2 MB/s | 0.64 s | 32 MiB xz group |
 
+- **Archive tier with bounded random reads** — `max-ratio-seekable` is `max-ratio` with its
+  solid groups emitted as 4 MiB LMSK frames: on the python corpus 21.36% (vs 20.59%) with
+  random 8 KiB 0.14 s CPU (vs 0.79 s) and a 4.3 MB file read at 0.21 s CPU (vs 0.72 s);
+  see [docs/read-performance.md](docs/read-performance.md).
+
 **Profile ladder** (current defaults):
 
 | Profile | Role | Strategy |
@@ -148,6 +153,7 @@ layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 | `balanced` | Default general use | 64 KiB avg chunks, `{store, lz4, zstd}` tournament, no trained dictionaries |
 | `max-ratio-fast` | Near-max ratio at fast-tier speed | ZSTD-19 over 8 MiB solid-window groups |
 | `max-ratio` | Smallest output | xz preset 5 (nice 64, lc 4, pb 0, greedy 64, stride 2) over 32 MiB solid groups — 32 MiB dict for text groups, pb 2 for weight groups; 16 MiB CSV segments; metadata-xform; coalesced incompressible drops; no seekable containers |
+| `max-ratio-seekable` | Archive tier, bounded random reads | `max-ratio` with its solid groups emitted as 4 MiB seekable frames (`seekable_frame_bytes` 4 MiB + `seekable_solid_groups`) |
 | `competitive`, `max-read`, `max-write`, `*-rw` | workload profiles | see [docs/configuration.md](docs/configuration.md) |
 
 Where LimniFS is unmatched across every profile: content addressing,

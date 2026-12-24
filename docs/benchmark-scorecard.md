@@ -3227,6 +3227,11 @@ CPU time, shared host. Default knobs are byte-identical to v0.3.91.
 | group framing | image bytes | ratio | create CPU | random 8 KiB | seq read of 4.3 MB file |
 |---|---:|---:|---:|---:|---:|
 | 32 MiB solid (default) | 20,558,033 | 20.59% | 52.8 s | 0.79 s | 0.72 s |
-| 8 MiB frames | 21,055,091 | 21.09% | 86.2 s | 0.19 s | 0.34 s |
-| 4 MiB frames | 21,326,747 | 21.36% | 84.6 s | 0.14 s | 0.21 s |
-| 2 MiB frames | 21,717,867 | 21.76% | 77.9 s | 0.071 s | 0.18 s |
+| 8 MiB frames | 21,055,091 | 21.09% | 54.1 s | 0.19 s | 0.34 s |
+| 4 MiB frames | 21,326,747 | 21.36% | 42.8 s | 0.14 s | 0.21 s |
+| 2 MiB frames | 21,717,867 | 21.76% | 39.6 s | 0.071 s | 0.18 s |
+
+Create CPU is measured after the #482 frame-sized codec probe (the group
+is never encoded monolithically first; image bytes are byte-identical to
+the first framed measurements). `max-ratio-seekable` is the built-in
+profile for the 4 MiB row (#481).

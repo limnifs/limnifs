@@ -42,6 +42,7 @@ use crate::config::{
 /// Built-in profile names.
 pub const MAX_RATIO: &str = "max-ratio";
 pub const MAX_RATIO_FAST: &str = "max-ratio-fast";
+pub const MAX_RATIO_SEEKABLE: &str = "max-ratio-seekable";
 pub const MAX_SPEED: &str = "max-speed";
 pub const BALANCED: &str = "balanced";
 pub const COMPETITIVE: &str = "competitive";
@@ -58,6 +59,7 @@ pub fn select(name: &str) -> Option<WriteConfig> {
     match name {
         MAX_RATIO => Some(max_ratio()),
         MAX_RATIO_FAST => Some(max_ratio_fast()),
+        MAX_RATIO_SEEKABLE => Some(max_ratio_seekable()),
         MAX_SPEED => Some(max_speed()),
         BALANCED => Some(balanced()),
         COMPETITIVE => Some(competitive()),
@@ -277,6 +279,23 @@ pub fn max_ratio() -> WriteConfig {
         source_date_epoch: None,
         normalize_metadata: false,
     }
+}
+
+/// Archive-tier ratio with bounded random reads (#481): [`max_ratio`]
+/// with its solid groups emitted as LMSK containers of 4 MiB frames
+/// (`seekable_frame_bytes` + `seekable_solid_groups`, #477).
+///
+/// Measured on the python corpus (99,829,285 B): 21.36% vs 20.59% for
+/// plain `max-ratio`, random 8 KiB 0.14 s CPU vs 0.79 s, sequential
+/// read of a 4.3 MB file inside a group 0.21 s vs 0.72 s. Sits between
+/// `max-ratio-fast` (24.00% / 20.9 ms) and `max-ratio` (20.59% / 0.79 s);
+/// reads decode one 4 MiB frame instead of a 32 MiB group.
+#[must_use]
+pub fn max_ratio_seekable() -> WriteConfig {
+    let mut cfg = max_ratio();
+    cfg.defaults.seekable_frame_bytes = Some(4 * 1024 * 1024);
+    cfg.defaults.seekable_solid_groups = true;
+    cfg
 }
 
 /// Maximum speed. Single-codec per content class, no tournament.
@@ -1253,5 +1272,26 @@ mod tests {
             let cfg = select(name).expect("profile exists");
             assert!(!cfg.pcm_xform_eager, "{name} keeps the general-ratio gate");
         }
+    }
+
+    #[test]
+    fn max_ratio_seekable_is_framed_max_ratio() {
+        // #481: the framed archive tier is max-ratio with 4 MiB seekable
+        // solid groups; everything else is max-ratio byte-for-byte.
+        let base = select(MAX_RATIO).expect("max-ratio exists");
+        let framed = select(MAX_RATIO_SEEKABLE).expect("max-ratio-seekable exists");
+        assert_eq!(
+            framed.defaults.seekable_policy(),
+            crate::config::SeekablePolicy {
+                drops: false,
+                v2: false,
+                frame_bytes: 4 * 1024 * 1024,
+                solid_groups: true,
+            }
+        );
+        let mut stripped = framed.clone();
+        stripped.defaults.seekable_frame_bytes = base.defaults.seekable_frame_bytes;
+        stripped.defaults.seekable_solid_groups = base.defaults.seekable_solid_groups;
+        assert_eq!(stripped, base, "only the two seekable knobs differ");
     }
 }

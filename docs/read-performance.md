@@ -103,16 +103,18 @@ corpus (99,829,285 B), max-ratio, 16 windows on the 4.3 MB
 | group framing | image bytes | ratio | create CPU | random 8 KiB (CPU) | seq read of the 4.3 MB file (CPU) |
 |---|---:|---:|---:|---:|---:|
 | 32 MiB solid (default) | 20,558,033 | 20.59% | 52.8 s | 0.79 s | 0.72 s |
-| 8 MiB frames | 21,055,091 | 21.09% | 86.2 s | 0.19 s | 0.34 s |
-| 4 MiB frames | 21,326,747 | 21.36% | 84.6 s | 0.14 s | 0.21 s |
-| 2 MiB frames | 21,717,867 | 21.76% | 77.9 s | 0.071 s | 0.18 s |
+| 8 MiB frames | 21,055,091 | 21.09% | 54.1 s | 0.19 s | 0.34 s |
+| 4 MiB frames | 21,326,747 | 21.36% | 42.8 s | 0.14 s | 0.21 s |
+| 2 MiB frames | 21,717,867 | 21.76% | 39.6 s | 0.071 s | 0.18 s |
 
 Every profile keeps the default knobs, so default output is unchanged
 (the new writer reproduces the v0.3.91 max-ratio python image
-byte-for-byte). Seekable groups are an opt-in trade for archive images
-that are read back windowed: +0.5 to +1.2 pp of ratio and ~+60% create
-CPU (the group tournament still encodes the monolithic stream before the
-frame pass) for 4–11× cheaper random reads.
+byte-for-byte). Seekable groups trade +0.5 to +1.2 pp of ratio for
+4–11× cheaper random reads; create is no penalty at 2–4 MiB frames — the
+group codec is picked on a frame-sized probe and only the frames are
+encoded (#482), and the smaller per-frame dictionary more than offsets the
+frame headers. `max-ratio-seekable` is the built-in profile with 4 MiB
+frames (#481).
 
 ## Picking a profile
 
@@ -122,6 +124,9 @@ frame pass) for 4–11× cheaper random reads.
 - **max-ratio** — smallest disk, but a random read decodes a 32 MiB xz solid
   group (0.6 s CPU class). Archive / cold tier: write fast with `balanced` and
   `limni deepen` later.
+- **max-ratio-seekable** — `max-ratio` with solid groups as 4 MiB LMSK frames
+  (#481): python 21.36% / 0.14 s random 8 KiB, between max-ratio-fast and
+  max-ratio (table above).
 - **max-ratio-fast** — 8 MiB zstd-19 groups, 20–34 ms random reads — in
   between.
 - **max-speed** — 4 KiB chunks, fastest create, largest image.
