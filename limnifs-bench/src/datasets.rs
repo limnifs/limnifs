@@ -15,6 +15,8 @@ pub enum Category {
     AiModel,
     Binary,
     Synthetic,
+    /// Classic compression benchmark corpora (Silesia, enwik9).
+    Corpus,
 }
 
 #[derive(Clone, Debug)]
@@ -22,6 +24,10 @@ pub struct Dataset {
     pub name: &'static str,
     pub category: Category,
     pub url: Option<&'static str>,
+    /// SHA-256 of the downloaded artifact (the archive when the URL is
+    /// an archive, the payload otherwise). Checked after every download;
+    /// a mismatch deletes the file and fails the ensure.
+    pub sha256: Option<&'static str>,
     pub approx_size_mb: usize,
     pub description: &'static str,
 }
@@ -32,6 +38,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "php",
         category: Category::Source,
         url: Some("https://www.php.net/distributions/php-8.3.0.tar.gz"),
+        sha256: None,
         approx_size_mb: 70,
         description: "PHP 8.3.0 source tree (DwarFS's primary benchmark dataset)",
     },
@@ -39,6 +46,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "python",
         category: Category::Source,
         url: Some("https://www.python.org/ftp/python/3.12.0/Python-3.12.0.tgz"),
+        sha256: None,
         approx_size_mb: 95,
         description: "Python 3.12.0 CPython source tree",
     },
@@ -46,14 +54,35 @@ pub const DATASETS: &[Dataset] = &[
         name: "linux",
         category: Category::Source,
         url: Some("https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.tar.xz"),
+        sha256: None,
         approx_size_mb: 1300,
         description: "Linux 6.6 kernel source tree (stress test)",
+    },
+    // --- Classic compression benchmark corpora ---
+    Dataset {
+        name: "silesia",
+        category: Category::Corpus,
+        url: Some("https://mattmahoney.net/dc/silesia.zip"),
+        sha256: Some("7d1dd71bfecda66a0ca30d863ed031809f67ecf12717a60fe72c1cc39e28434e"),
+        approx_size_mb: 202,
+        description: "Silesia compression corpus — 12 files, 211,938,580 B (text, binary, \
+                      x-ray, XML); the classic compressor benchmark (mattmahoney.net)",
+    },
+    Dataset {
+        name: "enwik9",
+        category: Category::Corpus,
+        url: Some("https://mattmahoney.net/dc/enwik9.zip"),
+        sha256: Some("99cdb5ac84392252d3f0912ccedd195bc95bd80cbef3b0cdf2eee4ad9a3b7a51"),
+        approx_size_mb: 954,
+        description: "English Wikipedia 1 GB XML corpus (enwik9, exactly 1,000,000,000 B, \
+                      single file — one drop/chunk stream, no directory tree)",
     },
     // --- AI models ---
     Dataset {
         name: "gpt2",
         category: Category::AiModel,
         url: Some("https://huggingface.co/openai-community/gpt2/resolve/main/model.safetensors"),
+        sha256: None,
         approx_size_mb: 548,
         description: "GPT-2 117M model weights (safetensors format)",
     },
@@ -61,6 +90,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "whisper-tiny",
         category: Category::AiModel,
         url: Some("https://huggingface.co/openai/whisper-tiny/resolve/main/model.safetensors"),
+        sha256: None,
         approx_size_mb: 151,
         description: "OpenAI Whisper-tiny speech recognition model weights",
     },
@@ -68,6 +98,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "resnet50",
         category: Category::AiModel,
         url: Some("https://huggingface.co/Xenova/resnet-50/resolve/main/onnx/model.onnx"),
+        sha256: None,
         approx_size_mb: 102,
         description: "ResNet-50 image classification model (ONNX format)",
     },
@@ -76,6 +107,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "zeros",
         category: Category::Synthetic,
         url: None,
+        sha256: None,
         approx_size_mb: 100,
         description: "100 MB of all-zero bytes (maximum compressibility)",
     },
@@ -83,6 +115,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "random",
         category: Category::Synthetic,
         url: None,
+        sha256: None,
         approx_size_mb: 100,
         description: "100 MB of random bytes (zero compressibility — store test)",
     },
@@ -90,6 +123,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "tiny-files",
         category: Category::Synthetic,
         url: None,
+        sha256: None,
         approx_size_mb: 50,
         description: "50,000 tiny 1 KB files (inode/metadata stress)",
     },
@@ -97,6 +131,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "repetitive",
         category: Category::Synthetic,
         url: None,
+        sha256: None,
         approx_size_mb: 100,
         description: "100 MB of repetitive text (pattern compression stress)",
     },
@@ -105,6 +140,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "taxi-csv",
         category: Category::Source,
         url: Some("https://huggingface.co/datasets/koorukuroo/yellow_tripdata/resolve/main/yellow_tripdata_2025-01.csv"),
+        sha256: None,
         approx_size_mb: 360,
         description: "NYC Taxi & Limousine Commission yellow trip data, 2025-01 (CSV, repetitive \
                       column headers + structured numeric data — FSST preprocessor baseline)",
@@ -113,6 +149,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "csv-synthetic",
         category: Category::Synthetic,
         url: None,
+        sha256: None,
         approx_size_mb: 50,
         description: "50 MB synthetic CSV with repeated column values (FSST target workload)",
     },
@@ -121,6 +158,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "fits-synthetic",
         category: Category::Synthetic,
         url: None,
+        sha256: None,
         approx_size_mb: 50,
         description: "50 MB synthetic FITS-like 16-bit pixel data with smooth gradients \
                       (Rice++ target workload)",
@@ -130,6 +168,7 @@ pub const DATASETS: &[Dataset] = &[
         name: "wav-synthetic",
         category: Category::Synthetic,
         url: None,
+        sha256: None,
         approx_size_mb: 50,
         description: "50 MB synthetic 16-bit PCM WAV with sine-wave audio (FLAC target workload)",
     },
@@ -153,26 +192,26 @@ pub fn ensure(dataset: &Dataset, cache_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(&ds_dir)?;
 
     match dataset.category {
-        Category::Source => {
+        Category::Source | Category::Corpus => {
             let url = dataset.url.unwrap();
-            println!("  Downloading {} from {}…", dataset.name, url);
-            if is_tarball_url(url) {
-                let tarball = cache_dir.join(format!("{}.tar", dataset.name));
-                download(url, &tarball)?;
+            println!("  Downloading {} from {url}…", dataset.name);
+            if let Some(kind) = archive_kind(url) {
+                let archive = cache_dir.join(format!("{}.{}", dataset.name, kind.extension()));
+                download(url, &archive, dataset.sha256)?;
                 println!("  Extracting…");
-                extract_tarball(&tarball, &ds_dir)?;
-                let _ = std::fs::remove_file(&tarball);
+                extract_archive(kind, &archive, &ds_dir)?;
+                let _ = std::fs::remove_file(&archive);
             } else {
                 let filename = url.rsplit('/').next().unwrap_or("data");
-                download(url, &ds_dir.join(filename))?;
+                download(url, &ds_dir.join(filename), dataset.sha256)?;
             }
         }
         Category::AiModel => {
             let url = dataset.url.unwrap();
-            println!("  Downloading {} from {}…", dataset.name, url);
+            println!("  Downloading {} from {url}…", dataset.name);
             let filename = url.rsplit('/').next().unwrap_or("model");
             let dest = ds_dir.join(filename);
-            download(url, &dest)?;
+            download(url, &dest, dataset.sha256)?;
         }
         Category::Binary => {
             // Use this workspace's release build
@@ -190,15 +229,37 @@ pub fn ensure(dataset: &Dataset, cache_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(ds_dir)
 }
 
-/// Archive URLs are extracted into the dataset directory; anything
-/// else is a single data file stored under its own name.
-fn is_tarball_url(url: &str) -> bool {
-    [".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar"]
-        .iter()
-        .any(|suffix| url.ends_with(suffix))
+/// Archive URL kinds the prepare path can extract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArchiveKind {
+    Tar,
+    Zip,
 }
 
-fn download(url: &str, dest: &Path) -> std::io::Result<()> {
+impl ArchiveKind {
+    /// Archive filename suffix (the cache path uses `{name}.{suffix}`).
+    fn extension(self) -> &'static str {
+        match self {
+            ArchiveKind::Tar => "tar",
+            ArchiveKind::Zip => "zip",
+        }
+    }
+}
+
+/// Archive URLs are extracted into the dataset directory; anything
+/// else is a single data file stored under its own name.
+fn archive_kind(url: &str) -> Option<ArchiveKind> {
+    let lower = url.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        return Some(ArchiveKind::Zip);
+    }
+    [".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+        .then_some(ArchiveKind::Tar)
+}
+
+fn download(url: &str, dest: &Path, expected_sha256: Option<&str>) -> std::io::Result<()> {
     // `-f`: an HTTP error must fail the download, never be cached as
     // the dataset body.
     let status = Command::new("curl")
@@ -209,7 +270,60 @@ fn download(url: &str, dest: &Path) -> std::io::Result<()> {
     if !status.success() {
         return Err(std::io::Error::other(format!("curl failed for {url}")));
     }
+    if let Some(expected) = expected_sha256 {
+        verify_sha256(dest, expected)?;
+    }
     Ok(())
+}
+
+/// Verify a downloaded file against its pinned SHA-256. On mismatch the
+/// unverified body is deleted and an error returned: never leave a bad
+/// body in the cache where the next `ensure` would treat it as prepared.
+fn verify_sha256(path: &Path, expected: &str) -> std::io::Result<()> {
+    let actual = sha256_file(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = std::fs::remove_file(path);
+        return Err(std::io::Error::other(format!(
+            "sha256 mismatch for {}: expected {expected}, got {actual}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// SHA-256 of a file as lowercase hex (pinned dataset verification).
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn extract_archive(kind: ArchiveKind, archive: &Path, dest: &Path) -> std::io::Result<()> {
+    match kind {
+        ArchiveKind::Tar => extract_tarball(archive, dest),
+        ArchiveKind::Zip => extract_zip(archive, dest),
+    }
 }
 
 fn extract_tarball(tarball: &Path, dest: &Path) -> std::io::Result<()> {
@@ -221,6 +335,21 @@ fn extract_tarball(tarball: &Path, dest: &Path) -> std::io::Result<()> {
         .status()?;
     if !status.success() {
         return Err(std::io::Error::other("tar extraction failed"));
+    }
+    Ok(())
+}
+
+/// Extract a zip archive with the system `unzip` (the bench harness is
+/// already a subprocess driver: curl, tar, mksquashfs, xz).
+fn extract_zip(zip: &Path, dest: &Path) -> std::io::Result<()> {
+    let status = Command::new("unzip")
+        .args(["-q", "-o"])
+        .arg(zip)
+        .args(["-d"])
+        .arg(dest)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("unzip extraction failed"));
     }
     Ok(())
 }
@@ -421,4 +550,71 @@ pub fn file_count(path: &Path) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "limnifs-bench-datasets-{tag}-{}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn sha256_file_matches_abc_vector() {
+        let path = temp_path("sha256-abc");
+        std::fs::write(&path, b"abc").expect("write vector");
+        let digest = sha256_file(&path).expect("hash");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn verify_sha256_rejects_and_deletes_mismatch() {
+        let path = temp_path("sha256-bad");
+        std::fs::write(&path, b"abc").expect("write vector");
+        let err = verify_sha256(&path, &"0".repeat(64)).expect_err("mismatch must fail");
+        assert!(err.to_string().contains("sha256 mismatch"));
+        assert!(!path.exists(), "unverified body must be deleted");
+    }
+
+    #[test]
+    fn verify_sha256_accepts_match_case_insensitively() {
+        let path = temp_path("sha256-good");
+        std::fs::write(&path, b"abc").expect("write vector");
+        verify_sha256(
+            &path,
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+        )
+        .expect("matching digest must pass");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn classic_corpora_are_registered_and_pinned() {
+        let silesia = find("silesia").expect("silesia entry");
+        assert_eq!(silesia.category, Category::Corpus);
+        assert_eq!(silesia.sha256.map(str::len), Some(64));
+        assert_eq!(archive_kind(silesia.url.unwrap()), Some(ArchiveKind::Zip));
+
+        let enwik9 = find("enwik9").expect("enwik9 entry");
+        assert_eq!(enwik9.category, Category::Corpus);
+        assert_eq!(enwik9.sha256.map(str::len), Some(64));
+        assert_eq!(archive_kind(enwik9.url.unwrap()), Some(ArchiveKind::Zip));
+    }
+
+    #[test]
+    fn archive_kind_detects_tar_and_zip() {
+        assert_eq!(archive_kind("https://x/y.tar.gz"), Some(ArchiveKind::Tar));
+        assert_eq!(archive_kind("https://x/y.tgz"), Some(ArchiveKind::Tar));
+        assert_eq!(archive_kind("https://x/y.tar.xz"), Some(ArchiveKind::Tar));
+        assert_eq!(archive_kind("https://x/y.zip"), Some(ArchiveKind::Zip));
+        assert_eq!(archive_kind("https://x/y.csv"), None);
+    }
 }

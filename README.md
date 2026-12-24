@@ -110,13 +110,16 @@ Full rows and bit-level containers: [limnifs/spec registries/11-codec.md](https:
 
 **Four dimensions** — disk size, write (create), sequential read, random read —
 are measured and published (method: [docs/read-performance.md](docs/read-performance.md),
-14-dataset tables: [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md),
+16-dataset catalog tables (Silesia measured, enwik9 registered):
+[docs/benchmark-scorecard.md](docs/benchmark-scorecard.md),
 layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 
 - **Disk.** At `max-ratio`, 12 of 14 benchmark catalogs beat the best
   competitor — php 8.54% vs tar+xz-6 8.80, linux 9.97% vs 10.35, python
   20.59% vs 20.67, tiny-files 13.73% vs squashfs-zstd15 34.59%; zeros ties,
-  random is within 0.003 pp (100.0026%).
+  random is within 0.003 pp (100.0026%). The Silesia corpus (added
+  2026-12-24) ties tar+xz-6 at 23.3570% vs 23.3550% and beats dwarfs -l6
+  (25.10%) and squashfs-zstd15 (29.74%).
 - **Write.** `balanced` create instructions −25–29% (v0.3.88); 1.93 s for a
   100k-file / 105 MB tree (v0.3.78); `max-ratio` is the archive tier
   (132 s for 548 MB gpt2 weights on the loaded bench host).

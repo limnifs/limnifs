@@ -99,6 +99,7 @@ fn group(results: &[BenchmarkSummary]) -> Vec<CategoryView> {
         Category::AiModel => 1,
         Category::Binary => 2,
         Category::Synthetic => 3,
+        Category::Corpus => 4,
     });
     out
 }
@@ -109,6 +110,7 @@ fn category_title(c: Category) -> &'static str {
         Category::AiModel => "AI Models",
         Category::Binary => "Binaries",
         Category::Synthetic => "Synthetic",
+        Category::Corpus => "Benchmark Corpora",
     }
 }
 

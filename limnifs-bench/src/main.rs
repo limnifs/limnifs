@@ -354,6 +354,7 @@ fn run_benchmarks(
             "ai-model" => datasets::Category::AiModel,
             "binary" => datasets::Category::Binary,
             "synthetic" => datasets::Category::Synthetic,
+            "corpus" => datasets::Category::Corpus,
             other => {
                 eprintln!("Unknown category: {other}");
                 std::process::exit(1);
@@ -659,6 +660,7 @@ fn category_str(cat: datasets::Category) -> &'static str {
         datasets::Category::AiModel => "ai-model",
         datasets::Category::Binary => "binary",
         datasets::Category::Synthetic => "synthetic",
+        datasets::Category::Corpus => "corpus",
     }
 }
 
