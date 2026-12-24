@@ -558,6 +558,48 @@ enum Command {
         /// Mount point directory (must exist).
         mountpoint: PathBuf,
     },
+    /// Produce a selective-disclosure proof for a file in an image.
+    ///
+    /// Emits a JSON proof that an independent verifier holding only
+    /// the image's `ManifestRoot` can check without the image: the
+    /// file at `--path` exists (BLAKE3 chunk inclusion of its
+    /// metadata records into the metadata blob hash, plus the
+    /// manifest section-hash chain to the root) and, when predicates
+    /// are given, that the file meets them (`size<=N`,
+    /// `hash-prefix=<hex>` of BLAKE3(content)). Slice-backed content
+    /// is not revealed; inline files (≤ the inline threshold) sit in
+    /// the revealed inode record. No zero-knowledge machinery; see
+    /// `docs/selective-disclosure.md` for what is disclosed.
+    Prove {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Slash-separated path of the regular file to prove.
+        #[arg(long)]
+        path: String,
+        /// Predicate to prove, repeatable: `size<=N` or
+        /// `hash-prefix=<hex>` (BLAKE3 of the file content starts
+        /// with the hex prefix, 1..=32 bytes).
+        #[arg(long)]
+        predicate: Vec<String>,
+        /// Write the proof JSON here (stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a selective-disclosure proof JSON.
+    ///
+    /// Recomputes the manifest root from the proof's section hashes,
+    /// checks every BLAKE3 inclusion path into the metadata blob,
+    /// replays the directory chain, and evaluates claimed predicates.
+    /// Exits 0 only when every check passes.
+    ProveVerify {
+        /// Proof JSON produced by `limni prove`.
+        proof: PathBuf,
+        /// Expected manifest root: 64-character hex or `b3:<base32>`.
+        /// When omitted the proof is checked for internal consistency
+        /// and the root it binds is printed.
+        #[arg(long)]
+        root: Option<String>,
+    },
 }
 
 fn run() -> Result<(), CliError> {
@@ -762,6 +804,13 @@ fn run() -> Result<(), CliError> {
             shares,
         } => shamir_split(&input, &output_prefix, threshold, shares),
         Command::ShamirCombine { shares, output } => shamir_combine(&shares, &output),
+        Command::Prove {
+            image,
+            path,
+            predicate,
+            out,
+        } => prove_cmd(&image, &path, &predicate, out.as_deref()),
+        Command::ProveVerify { proof, root } => prove_verify_cmd(&proof, root.as_deref()),
         #[cfg(all(feature = "fuse", unix))]
         Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
     }
@@ -3997,6 +4046,172 @@ fn stat(image: &Path, path: &str) -> Result<(), CliError> {
         ContentHandle::Symlink(t) => println!("  content: symlink -> {t:?}"),
         ContentHandle::Device(d) => println!("  content: device ({d})"),
         ContentHandle::Pipe(p) => println!("  content: pipe ({p})"),
+    }
+    Ok(())
+}
+
+/// Load the uncompressed metadata blob bytes from a manifest's bytes
+/// (inline bytes, or the external sidecar next to `image`).
+fn metadata_blob_bytes(manifest_bytes: &[u8], image: &Path) -> Result<Vec<u8>, CoreError> {
+    let mut cursor = ManifestCursor::new(manifest_bytes);
+    parse_manifest_header(&mut cursor)?;
+    let _ = parse_feature_flags_section(&mut cursor)?;
+    let mut meta_ref = parse_metadata_reference(&mut cursor)?;
+    match meta_ref.inline_metadata.take() {
+        Some(inline) => Ok(inline),
+        None => limnifs_core::read_external_metadata(&meta_ref, image),
+    }
+}
+
+/// Hash one file's plaintext by reading it through `ImageReader`.
+fn file_content_hash(image: &Path, path: &str) -> Result<[u8; 32], CoreError> {
+    let reader =
+        limnifs_core::read::ImageReader::open(image, limnifs_core::read::ReadConfig::default())?;
+    let mut file = reader.file(path)?;
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)
+        .map_err(|e| CoreError::Corrupt {
+            reason: format!("read {path:?}: {e}"),
+        })?;
+    Ok(hash_section(&content))
+}
+
+fn proof_kind(proof: &limnifs_core::prove::Proof) -> &'static str {
+    match proof {
+        limnifs_core::prove::Proof::Membership(_) => "membership",
+        limnifs_core::prove::Proof::Predicate(_) => "predicate",
+    }
+}
+
+/// `limni prove` — emit a selective-disclosure proof JSON.
+fn prove_cmd(
+    image: &Path,
+    path: &str,
+    predicates: &[String],
+    out: Option<&Path>,
+) -> Result<(), CliError> {
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let blob = metadata_blob_bytes(&manifest_bytes, image).map_err(map_err)?;
+    let parsed: Vec<limnifs_core::prove::Predicate> = predicates
+        .iter()
+        .map(|text| limnifs_core::prove::Predicate::parse(text))
+        .collect::<Result<_, _>>()
+        .map_err(map_err)?;
+    let proof = if parsed.is_empty() {
+        limnifs_core::prove::Proof::Membership(
+            limnifs_core::prove::prove_membership(&manifest_bytes, &blob, path).map_err(map_err)?,
+        )
+    } else {
+        let needs_content_hash = parsed
+            .iter()
+            .any(|p| matches!(p, limnifs_core::prove::Predicate::HashPrefix { .. }));
+        let content_hash = if needs_content_hash {
+            Some(file_content_hash(image, path).map_err(map_err)?)
+        } else {
+            None
+        };
+        limnifs_core::prove::Proof::Predicate(
+            limnifs_core::prove::prove_predicate(
+                &manifest_bytes,
+                &blob,
+                path,
+                &parsed,
+                content_hash,
+            )
+            .map_err(map_err)?,
+        )
+    };
+    let json = serde_json::to_string_pretty(&proof).map_err(|e| CliError::Unsupported {
+        reason: format!("serialize proof: {e}"),
+    })?;
+    match out {
+        Some(out_path) => {
+            std::fs::write(out_path, format!("{json}\n")).map_err(|source| {
+                CliError::ReadFailed {
+                    path: out_path.to_path_buf(),
+                    source,
+                }
+            })?;
+            println!(
+                "wrote {} proof for {:?} to {} (root {})",
+                proof_kind(&proof),
+                path,
+                out_path.display(),
+                proof.declared_root().to_text()
+            );
+        }
+        None => println!("{json}"),
+    }
+    Ok(())
+}
+
+/// `limni prove-verify` — verify a selective-disclosure proof JSON.
+fn prove_verify_cmd(proof_path: &Path, root: Option<&str>) -> Result<(), CliError> {
+    let text = std::fs::read_to_string(proof_path).map_err(|source| CliError::ReadFailed {
+        path: proof_path.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: proof_path.to_path_buf(),
+        source,
+    };
+    let proof: limnifs_core::prove::Proof =
+        serde_json::from_str(&text).map_err(|e| CliError::FormatFailed {
+            path: proof_path.to_path_buf(),
+            source: CoreError::Corrupt {
+                reason: format!("invalid proof JSON: {e}"),
+            },
+        })?;
+    let (expected_root, pinned) = match root {
+        Some(text) => (
+            limnifs_core::prove::parse_root_text(text).map_err(map_err)?,
+            true,
+        ),
+        None => (proof.declared_root(), false),
+    };
+    let verified = limnifs_core::prove::verify(expected_root, &proof).map_err(map_err)?;
+    let anchor = if pinned {
+        "pinned"
+    } else {
+        "from proof; pass --root to pin"
+    };
+    match verified {
+        limnifs_core::prove::VerifiedProof::Membership(m) => {
+            println!("proof verified: membership");
+            println!("  root:     {} [{anchor}]", m.root.to_text());
+            println!("  path:     {}", m.path);
+            println!("  inode:    {}", m.inode_number);
+            println!("  size:     {} bytes", m.size);
+            if let Some(digest) = &m.content_digest {
+                println!("  digest:   {digest}");
+            }
+            if !m.drop_ids.is_empty() {
+                println!("  drop ids: {}", m.drop_ids.len());
+                for id in &m.drop_ids {
+                    println!("    {id}");
+                }
+            }
+        }
+        limnifs_core::prove::VerifiedProof::Predicate(p) => {
+            println!("proof verified: predicate");
+            println!("  root:     {} [{anchor}]", p.membership.root.to_text());
+            println!("  path:     {}", p.membership.path);
+            println!("  inode:    {}", p.membership.inode_number);
+            println!("  size:     {} bytes", p.membership.size);
+            if let Some(digest) = &p.content_digest {
+                println!("  digest:   {digest}");
+            }
+            for predicate in &p.predicates {
+                println!("  holds:    {predicate}");
+            }
+        }
     }
     Ok(())
 }

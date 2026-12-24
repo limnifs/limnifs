@@ -145,6 +145,31 @@ fn probe_hints_strict(
 ///
 /// Returns [`CoreError`] for any malformed required section.
 pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
+    let (section_hashes, extra_bytes_remaining) = section_hashes_and_extra(buffer)?;
+    Ok(ManifestReport {
+        root: compute_merkle_root(&section_hashes),
+        extra_bytes_remaining,
+    })
+}
+
+/// The ten section hashes a manifest's `ManifestRoot` commits to,
+/// computed exactly as [`manifest_root`] does (including the
+/// optional-trailer probe chain for the delta-linkage slot).
+///
+/// Selective-disclosure proofs (`crate::prove`) carry these hashes so
+/// an independent verifier can recompute the root from a proof alone.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] for any malformed required section.
+pub fn section_hashes(buffer: &[u8]) -> Result<SectionHashes, CoreError> {
+    Ok(section_hashes_and_extra(buffer)?.0)
+}
+
+/// Shared body of [`manifest_root`] and [`section_hashes`]: returns
+/// the ten section hashes plus the count of trailing bytes the parser
+/// could not attribute to any known section.
+fn section_hashes_and_extra(buffer: &[u8]) -> Result<(SectionHashes, usize), CoreError> {
     let walk = walk_required_sections(buffer)?;
     let history_end = walk.history_range.1;
 
@@ -230,7 +255,7 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
         buffer.len() - history_end
     };
 
-    let root = compute_merkle_root(&SectionHashes {
+    let hashes = SectionHashes {
         metadata: walk.metadata_reference.metadata_hash,
         format_header: hash_section(&buffer[walk.header_range.0..walk.header_range.1]),
         feature_flags: hash_section(&buffer[walk.flags_range.0..walk.flags_range.1]),
@@ -249,12 +274,9 @@ pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
         },
         delta_linkage: delta_linkage_hash,
         history: hash_section(&buffer[walk.history_range.0..walk.history_range.1]),
-    });
+    };
 
-    Ok(ManifestReport {
-        root,
-        extra_bytes_remaining,
-    })
+    Ok((hashes, extra_bytes_remaining))
 }
 
 /// Extract the slab-hints section from a manifest, if present.
