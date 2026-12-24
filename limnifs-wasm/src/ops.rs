@@ -800,11 +800,11 @@ mod tests {
         assert!(verified["drops_failed"]
             .as_array()
             .expect("failed")
-            .is_empty());
+            .is_empty(), "no failed drops");
         assert!(verified["missing_drops"]
             .as_array()
             .expect("missing")
-            .is_empty());
+            .is_empty(), "no missing drops");
         assert_eq!(verified["plaintext_bytes"], 120_000);
 
         // stats: slabs, drops, codecs, and tree accounting.
@@ -833,7 +833,7 @@ mod tests {
         assert_eq!(st["unique_drops"], artifact.drop_count as u64);
         assert_eq!(st["unresolved_drops"], 0);
         let codecs = st["codecs"].as_array().expect("codecs");
-        assert!(!codecs.is_empty());
+        assert!(!codecs.is_empty(), "codec summary present");
         let codec_drops: u64 = codecs
             .iter()
             .map(|c| c["drops"].as_u64().expect("drops"))
@@ -890,7 +890,7 @@ mod tests {
         assert!(!corrupted["drops_failed"]
             .as_array()
             .expect("failed")
-            .is_empty());
+            .is_empty(), "corruption reported");
         assert_eq!(corrupted["drops_verified"], 0);
 
         // Missing slab: referenced drops are reported, not panicked on.
@@ -900,12 +900,12 @@ mod tests {
         assert!(!missing["missing_drops"]
             .as_array()
             .expect("missing")
-            .is_empty());
+            .is_empty(), "missing slabs reported");
 
         // Malformed manifest: reported as ok:false with an error, not thrown.
         let malformed = parse_json(&verify(b"not a manifest", &pack_slabs(&[])).expect("verify"));
         assert_eq!(malformed["ok"], false);
-        assert!(!malformed["error"].as_str().expect("error").is_empty());
+        assert!(!malformed["error"].as_str().expect("error").is_empty(), "error message present");
         assert!(malformed["merkle_root"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
