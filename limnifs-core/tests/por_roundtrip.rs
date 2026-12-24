@@ -147,7 +147,7 @@ fn por_round_trip_decodes_only_the_challenged_frames() {
     );
     assert!(verdict.is_ok());
     assert_eq!(verdict.verified, c.indices.len());
-    assert!(verdict.failed_frames.is_empty());
+    assert!(verdict.failed_frames.is_empty(), "all responses verified");
 
     // 4. A tampered response fails on exactly the tampered frame.
     let mut tampered = response.clone();
