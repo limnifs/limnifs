@@ -574,8 +574,9 @@ mod tests {
     }
 
     /// A 32 MiB-dictionary stream with a match more than 16 MiB back
-    /// fails in the upstream decoder (fixed 16 MiB window) and round
-    /// trips through the declared-dictionary fallback.
+    /// round trips through both the upstream decoder (it honours the
+    /// block-header dictionary property, omnizip-rs#884) and the
+    /// LimniFS codec path.
     #[test]
     fn xz_dict_32_round_trips_beyond_16mib_distance() {
         let plain = far_repeat_plain();
@@ -585,8 +586,14 @@ mod tests {
             ..CodecTunables::default()
         };
         let compressed = compress_with_tunables(CODEC_XZ, &plain, &t).expect("xz dict 32 compress");
-        // The upstream decoder cannot read this stream.
-        assert!(omnizip_lzma::xz_container::xz_decompress(&compressed).is_err());
+        // The upstream decoder honours the 32 MiB dictionary property
+        // (omnizip-rs#884). Builds resolving an older omnizip-lzma still
+        // reject the stream (fixed 16 MiB window), so only assert the
+        // round trip when the decoder accepts it; the LimniFS codec
+        // path below must round-trip either way.
+        if let Ok(via_upstream) = omnizip_lzma::xz_container::xz_decompress(&compressed) {
+            assert_eq!(via_upstream, plain);
+        }
         let decoded = decompress(
             CODEC_XZ,
             &compressed,
