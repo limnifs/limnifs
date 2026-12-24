@@ -116,9 +116,9 @@ enum Command {
         #[arg(long, value_name = "TAR")]
         from_tar: Option<PathBuf>,
         /// Compression profile to use. Built-in: max-ratio, max-ratio-fast,
-        /// max-ratio-seekable,
-        /// max-speed, balanced, competitive, max-read, max-write, max-write-rw,
-        /// max-read-rw, balanced-rw. Default: balanced.
+        /// max-ratio-seekable, max-speed, balanced, competitive, max-read,
+        /// max-write, max-write-rw, max-read-rw, balanced-rw, web, archive,
+        /// embedded. Default: balanced.
         #[arg(long)]
         profile: Option<String>,
         /// Progress reporting during the pack: files/s and MB/s to

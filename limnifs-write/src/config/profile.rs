@@ -51,6 +51,10 @@ pub const MAX_WRITE: &str = "max-write";
 pub const MAX_WRITE_RW: &str = "max-write-rw";
 pub const MAX_READ_RW: &str = "max-read-rw";
 pub const BALANCED_RW: &str = "balanced-rw";
+/// Roadmap named presets (#485).
+pub const WEB: &str = "web";
+pub const ARCHIVE: &str = "archive";
+pub const EMBEDDED: &str = "embedded";
 
 /// Select a built-in profile by name. Returns a complete [`WriteConfig`]
 /// configured for that profile's strategy.
@@ -68,6 +72,9 @@ pub fn select(name: &str) -> Option<WriteConfig> {
         MAX_WRITE_RW => Some(max_write_rw()),
         MAX_READ_RW => Some(max_read_rw()),
         BALANCED_RW => Some(balanced_rw()),
+        WEB => Some(web()),
+        ARCHIVE => Some(archive()),
+        EMBEDDED => Some(embedded()),
         _ => None,
     }
 }
@@ -298,6 +305,17 @@ pub fn max_ratio_seekable() -> WriteConfig {
     cfg
 }
 
+/// Archive tier preset (#485): [`max_ratio_seekable`] under its role
+/// name — `max-ratio`'s smallest-output policy (xz preset 5 + zstd-19
+/// tournament, 32 MiB solid groups, metadata-xform) with each solid
+/// group emitted as 4 MiB LMSK frames (#481). The decode unit is a frame
+/// instead of a 32 MiB group; for cold storage / publication where
+/// output size leads and random reads stay bounded.
+#[must_use]
+pub fn archive() -> WriteConfig {
+    max_ratio_seekable()
+}
+
 /// Maximum speed. Single-codec per content class, no tournament.
 /// Matches SquashFS LZ4 speed on binary data.
 ///
@@ -451,6 +469,59 @@ pub fn balanced() -> WriteConfig {
         source_date_epoch: None,
         normalize_metadata: false,
     }
+}
+
+/// Web / static-site serving preset (#485): [`balanced`] — the fast
+/// tier (ZSTD text / LZ4 binary, no trained dictionaries) — with a
+/// smaller decode unit:
+///
+/// - Chunks: 32 KiB average, 4–128 KiB (half of `balanced`'s 64–256 KiB)
+///   so a cold window on a chunked asset decodes a smaller drop
+/// - Seekable frames: 64 KiB (`seekable_frame_bytes`) instead of the
+///   256 KiB default, so a framed whole-file drop decodes one 64 KiB
+///   frame
+/// - Everything else (codecs, tournament, categorizers, dictionaries)
+///   is `balanced` byte-for-byte: balanced-class ratio, fast-tier
+///   create CPU
+#[must_use]
+pub fn web() -> WriteConfig {
+    let mut cfg = balanced();
+    cfg.chunking.avg_chunk_size = 32 * 1024;
+    cfg.chunking.min_chunk_size = 4096;
+    cfg.chunking.max_chunk_size = 131_072;
+    cfg.defaults.seekable_frame_bytes = Some(64 * 1024);
+    cfg
+}
+
+/// Embedded / constrained-reader preset (#485): tiny decode footprint
+/// for tebiki/tebako-class runtimes.
+///
+/// - Base: [`balanced`] codec policy at the low tiers — ZSTD Fastest
+///   (quality 2) for text, LZ4 for binary, ZSTD q3 metadata
+/// - Categorizers: disabled — only store/lz4/zstd are ever emitted (no
+///   bzip2, brotli, or transform decode paths)
+/// - Chunks: 16 KiB average, 2–64 KiB — the largest chunk drop is
+///   64 KiB, so every chunk decode is bounded by 64 KiB
+/// - Whole-file drops: capped at 1 MiB (`max_drop_size`); with
+///   categorizers off the chunk path emits only ≤ 64 KiB drops, and the
+///   cap bounds any whole-file drop if a categorizer is re-enabled
+/// - Seekable frames: 64 KiB (`seekable_frame_bytes`) — a framed drop
+///   decodes a 64 KiB frame; with the 64 KiB chunk cap no container forms
+/// - Dictionaries and solid groups: off
+#[must_use]
+pub fn embedded() -> WriteConfig {
+    let mut cfg = balanced();
+    cfg.categorizers = Vec::new();
+    cfg.chunking = ChunkingConfig {
+        name: "fastcdc".into(),
+        avg_chunk_size: 16 * 1024,
+        min_chunk_size: 2048,
+        max_chunk_size: 65_536,
+        incompressible_chunk_target: 0,
+    };
+    cfg.defaults.max_drop_size = 1024 * 1024;
+    cfg.defaults.seekable_frame_bytes = Some(64 * 1024);
+    cfg
 }
 
 /// High-ratio ladder rung between `balanced` and `max-ratio` (#281/#283):
@@ -1041,6 +1112,8 @@ mod tests {
     fn all_builtins_resolve() {
         for name in [
             MAX_RATIO,
+            MAX_RATIO_FAST,
+            MAX_RATIO_SEEKABLE,
             MAX_SPEED,
             BALANCED,
             COMPETITIVE,
@@ -1049,6 +1122,9 @@ mod tests {
             MAX_WRITE_RW,
             MAX_READ_RW,
             BALANCED_RW,
+            WEB,
+            ARCHIVE,
+            EMBEDDED,
         ] {
             let config = select(name).expect("profile exists");
             config.validate().expect("validates");
@@ -1293,5 +1369,84 @@ mod tests {
         stripped.defaults.seekable_frame_bytes = base.defaults.seekable_frame_bytes;
         stripped.defaults.seekable_solid_groups = base.defaults.seekable_solid_groups;
         assert_eq!(stripped, base, "only the two seekable knobs differ");
+    }
+
+    #[test]
+    fn web_is_balanced_with_64kib_frames() {
+        // #485: the serving preset is `balanced` with a smaller decode
+        // unit — 32 KiB average chunks (4–128 KiB) and 64 KiB seekable
+        // frames (4× smaller than the 256 KiB default). Everything else
+        // is `balanced` byte-for-byte, so the ratio class and create
+        // CPU stay at the fast tier.
+        let base = select(BALANCED).expect("balanced exists");
+        let web = select(WEB).expect("web exists");
+        assert_eq!(
+            web.defaults.seekable_policy(),
+            crate::config::SeekablePolicy {
+                drops: true,
+                v2: false,
+                frame_bytes: 64 * 1024,
+                solid_groups: false,
+            }
+        );
+        assert_eq!(web.chunking.avg_chunk_size, 32 * 1024);
+        assert_eq!(web.chunking.min_chunk_size, 4096);
+        assert_eq!(web.chunking.max_chunk_size, 131_072);
+        let mut stripped = web.clone();
+        stripped.defaults.seekable_frame_bytes = base.defaults.seekable_frame_bytes;
+        stripped.chunking = base.chunking.clone();
+        assert_eq!(
+            stripped, base,
+            "only the frame-size and chunk-size knobs differ from balanced"
+        );
+    }
+
+    #[test]
+    fn archive_is_framed_max_ratio() {
+        // #485: the archive preset is the framed archive tier (#481)
+        // under its role name: max-ratio with 4 MiB seekable solid
+        // groups, byte-for-byte equal to `max-ratio-seekable`.
+        let archive = select(ARCHIVE).expect("archive exists");
+        let framed = select(MAX_RATIO_SEEKABLE).expect("max-ratio-seekable exists");
+        assert_eq!(archive, framed);
+        assert_eq!(
+            archive.defaults.seekable_policy(),
+            crate::config::SeekablePolicy {
+                drops: false,
+                v2: false,
+                frame_bytes: 4 * 1024 * 1024,
+                solid_groups: true,
+            }
+        );
+    }
+
+    #[test]
+    fn embedded_is_a_tiny_decode_footprint() {
+        // #485: small drops/frames, LZ4/zstd low tiers, no dictionaries,
+        // bounded whole-drop memory.
+        let cfg = select(EMBEDDED).expect("embedded exists");
+        assert_eq!(cfg.chunking.avg_chunk_size, 16 * 1024);
+        assert_eq!(cfg.chunking.min_chunk_size, 2048);
+        assert_eq!(cfg.chunking.max_chunk_size, 65_536);
+        assert_eq!(cfg.chunking.incompressible_chunk_target, 0);
+        assert_eq!(cfg.defaults.max_drop_size, 1024 * 1024);
+        assert_eq!(cfg.defaults.seekable_frame_bytes, Some(64 * 1024));
+        assert_eq!(cfg.defaults.seekable_policy().frame_bytes, 64 * 1024);
+        assert!(!cfg.defaults.seekable_v2);
+        assert_eq!(cfg.defaults.text_codec, "zstd");
+        assert_eq!(cfg.defaults.binary_codec, "lz4");
+        assert_eq!(cfg.defaults.metadata_codec, "zstd");
+        assert_eq!(cfg.codec_tunables.zstd.quality, 2, "ZSTD Fastest tier");
+        assert_eq!(
+            cfg.tournament.codecs,
+            vec!["store".to_string(), "lz4".to_string(), "zstd".to_string()],
+            "only low-tier codecs, no brotli/xz excursions"
+        );
+        assert!(cfg.categorizers.is_empty(), "no categorizer decode paths");
+        assert!(!cfg.dictionaries.enabled, "no trained dictionaries");
+        assert_eq!(cfg.dictionaries.max_dict_size, 0);
+        assert_eq!(cfg.solid_group_bytes, 0);
+        assert_eq!(cfg.csv_segment_bytes, 0);
+        assert!(!cfg.pcm_xform_eager);
     }
 }

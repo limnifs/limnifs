@@ -1143,6 +1143,9 @@ mod tests {
             "max-write-rw",
             "max-read-rw",
             "balanced-rw",
+            "web",
+            "archive",
+            "embedded",
         ] {
             let profile = WriteConfig::from_profile(name).expect("known profile");
             assert_eq!(profile.source_date_epoch, None, "profile {name}");

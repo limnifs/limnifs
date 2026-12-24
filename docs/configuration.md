@@ -2,8 +2,8 @@
 
 LimniFS's tuning surface lives in `WriteConfig`. Two ways to reach it:
 
-- **CLI** — `limni limn --profile <name>` selects one of nine built-in
-  profiles, with `--text-codec` and `--chunk-size` overrides.
+- **CLI** — `limni limn --profile <name>` selects a built-in profile,
+  with `--text-codec` and `--chunk-size` overrides.
 - **Library** — `limnifs_write::write_directory_with_config` takes a
   full `WriteConfig`, deserializable from TOML. Every field below.
 
@@ -116,7 +116,8 @@ are stored as seekable containers of independent ~256 KiB frames — an
   cross-drop context, so this trades ratio for bounded random reads on
   the archive tier; combined with `seekable_frame_bytes = 4194304` it
   turns a 32 MiB xz group into eight independently decodable 4 MiB
-  frames. Every profile's default output stays unseekable groups.
+  frames. Every profile except `max-ratio-seekable` / `archive` keeps
+  unseekable groups.
 
 ## Reproducible imaging
 
@@ -152,10 +153,13 @@ their metadata and can already pass fixed values.
 | Profile | Optimizes | Notes |
 |---|---|---|
 | `balanced` (default) | all-round | The v0.1 defaults; 64 KiB average chunks |
+| `web` | serving preset for static-site / web-asset trees | `balanced` with a smaller decode unit: 32 KiB average chunks (4–128 KiB) and 64 KiB seekable frames (`seekable_frame_bytes = 65536`); ZSTD text / LZ4 binary, no trained dictionaries, fast-tier create CPU |
 | `max-ratio-fast` | near-max ratio at balanced-class speed | ZSTD quality 19 over 8 MiB solid-window groups (deterministic deferred compression) |
 | `max-ratio` | smallest output | `{xz, zstd-19}` tournament — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2 first, ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 32 MiB solid-window groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
+| `archive` | archive tier: smallest output with bounded random reads | alias of `max-ratio-seekable`: `max-ratio` with solid groups emitted as 4 MiB LMSK frames — python 21.36%, random 8 KiB 0.14 s CPU, 4.3 MB file read 0.21 s CPU |
 | `max-ratio-seekable` | archive tier with bounded random reads (#481) | `max-ratio` with `seekable_frame_bytes = 4194304` and `seekable_solid_groups = true`: each solid group is an LMSK container of 4 MiB frames — python 21.36% (vs 20.59%) with random 8 KiB 0.14 s CPU (vs 0.79 s) and a 4.3 MB file read at 0.21 s (vs 0.72 s); the group codec is picked on a frame-sized probe (#482) so the group is never encoded monolithically first |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |
+| `embedded` | tiny decode footprint for constrained readers (tebiki/tebako class) | `balanced` codec policy at low tiers (ZSTD Fastest q2 text, LZ4 binary), categorizers off (only store/lz4/zstd emitted), 16 KiB average chunks (2–64 KiB), `max_drop_size = 1048576`, 64 KiB seekable frames, no trained dictionaries, no solid groups |
 | `competitive` | benchmark posture | Tournament-first |
 | `max-read` / `max-write` | read / write path | Read: seekable everywhere |
 | `max-write-rw` / `max-read-rw` / `balanced-rw` | RW layer variants | Staging-store tuned |
