@@ -116,8 +116,8 @@ fn erase_one_files_keys_other_files_stay_readable_and_audit_records() {
     let (blob, root) = parse_blob(&snap.thin_manifest);
     let secret_drops = drops_of(&blob, root, "secret.bin");
     let public_drops = drops_of(&blob, root, "public.bin");
-    assert!(!secret_drops.is_empty());
-    assert!(!public_drops.is_empty());
+    assert!(!secret_drops.is_empty(), "secret drops sealed");
+    assert!(!public_drops.is_empty(), "public drops present");
     assert!(
         secret_drops.iter().all(|d| !public_drops.contains(d)),
         "distinct files must have distinct drops for this test"
