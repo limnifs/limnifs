@@ -70,6 +70,11 @@ cargo build --release
   ~256 KiB frames (zstd-seekable-style); a cold 8 KiB window decodes
   one frame, not the drop. SIEVE-evicted drop and frame caches make
   repeat windows zero-copy. See [docs/read-api.md](docs/read-api.md).
+- **Timestamp anchoring.** `limni anchor` / `limni anchor-verify`
+  emit and verify offline OpenTimestamps-shaped proofs (ops path to a
+  Bitcoin block header) for the manifest root; `limni verify` reports
+  anchor status when a proof sidecar is present. See
+  [docs/anchoring.md](docs/anchoring.md).
 
 ## Codec portfolio
 
