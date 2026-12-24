@@ -130,6 +130,14 @@ frames (#481).
 - **max-ratio-fast** — 8 MiB zstd-19 groups, 20–34 ms random reads — in
   between.
 - **max-speed** — 4 KiB chunks, fastest create, largest image.
+- **web** — `balanced` with a smaller decode unit (32 KiB avg chunks,
+  4–128 KiB, plus 64 KiB seekable frames): the serving preset for
+  static-site / web-asset trees (fast cold windows, fast create).
+- **archive** — the archive tier: `max-ratio-seekable` (smallest output with
+  bounded random reads, 4 MiB frames).
+- **embedded** — tiny decode footprint for constrained readers (tebiki/tebako
+  class): 16 KiB avg chunks (≤ 64 KiB drops), zstd Fastest / LZ4, categorizers
+  and dictionaries off, 1 MiB drop cap, 64 KiB frames.
 
 ## Reproduce
 
