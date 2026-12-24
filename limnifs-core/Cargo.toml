@@ -60,6 +60,7 @@ getrandom = { version = "0.2", features = ["js"] }
 [dev-dependencies]
 getrandom = { workspace = true }
 limnifs-write = { path = "../limnifs-write" }
+serde_json.workspace = true
 tempfile = "3"
 
 [features]

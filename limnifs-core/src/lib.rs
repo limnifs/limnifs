@@ -78,6 +78,7 @@ pub mod metadata_ext;
 pub mod metadata_reference;
 pub mod paged_slab;
 pub mod profile_descriptor;
+pub mod prove;
 pub mod query;
 pub mod read;
 pub mod reed_solomon;
@@ -154,6 +155,13 @@ pub use metadata_reference::{
 pub use paged_slab::{
     parse_slab_record_table, PagedBytes, PagedSlab, PagedSlabSet, PositionedReader,
     SlabRecordTable, PAGED_CACHE_PAGES, PAGED_PAGE_SIZE,
+};
+pub use prove::{
+    parse_root_text, prove_membership, prove_predicate, verify, verify_membership,
+    verify_predicate, ChunkProof, ContentStatement, Hash32, InodeStatement, MembershipProof,
+    PathStep, PathWitness, Predicate, PredicateProof, Proof, RecordSpan, SectionHashProof,
+    SharedInlineWitness, SliceStatement, VerifiedMembership, VerifiedPredicate, VerifiedProof,
+    PROOF_VERSION,
 };
 pub use slab::{
     parse_slab_header, parse_slab_header_with_ceiling, SlabHeader, CRYPTO_HINT_EXTENDED,
