@@ -71,6 +71,30 @@ struct Cli {
     command: Command,
 }
 
+/// Signature scheme accepted by `sign-keygen --scheme`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SchemeArg {
+    /// Ed25519 (classical; the existing default).
+    Ed25519,
+    /// ML-DSA-65 (FIPS 204, NIST security category 3).
+    #[value(alias = "ml-dsa-65", alias = "mldsa65", alias = "ml-dsa")]
+    Mldsa,
+    /// ML-DSA-87 (FIPS 204, NIST security category 5).
+    #[value(alias = "ml-dsa-87", alias = "mldsa87")]
+    Mldsa87,
+}
+
+impl SchemeArg {
+    fn sign_scheme(self) -> limnifs_core::signing::SignScheme {
+        use limnifs_core::signing::SignScheme;
+        match self {
+            Self::Ed25519 => SignScheme::Ed25519,
+            Self::Mldsa => SignScheme::MlDsa65,
+            Self::Mldsa87 => SignScheme::MlDsa87,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Validate a manifest and compute its `ManifestRoot`.
@@ -131,8 +155,10 @@ enum Command {
         /// Override average chunk size in bytes.
         #[arg(long)]
         chunk_size: Option<u32>,
-        /// Ed25519 private key (PKCS#8 PEM) to sign the image's
-        /// `ManifestRoot` after writing. Produces `<output>.limsig`.
+        /// Private key (PKCS#8 PEM for Ed25519, or scheme-tagged
+        /// ML-DSA PEM) to sign the image's `ManifestRoot` after
+        /// writing. The scheme is detected from the PEM label.
+        /// Produces `<output>.limsig`.
         #[arg(long)]
         sign_key: Option<PathBuf>,
         /// Per-slab Reed-Solomon erasure coding: number of data shards (k).
@@ -263,9 +289,10 @@ enum Command {
         /// resolves from these bases' slab sidecars.
         #[arg(long = "base")]
         bases: Vec<PathBuf>,
-        /// Ed25519 public key (SPKI PEM). When given, the image's
-        /// `.limsig` sidecar is verified against this key before
-        /// extraction starts; a missing or invalid signature aborts.
+        /// Trusted public key (SPKI PEM for Ed25519, or scheme-tagged
+        /// ML-DSA PEM). When given, the image's `.limsig` sidecar is
+        /// verified against this key before extraction starts; a
+        /// missing or invalid signature aborts.
         #[arg(long)]
         verify_key: Option<PathBuf>,
         /// Rate-limited extraction progress on stderr (files, bytes).
@@ -369,24 +396,35 @@ enum Command {
     Benchmark,
     /// Generate a random AEAD key (XChaCha20-Poly1305, 32 bytes).
     Keygen,
-    /// Generate an Ed25519 signing keypair for `limni limn --sign-key`.
+    /// Generate a manifest-signing keypair for `limni limn --sign-key`.
     ///
-    /// Writes `signing.pem` (PKCS#8 private) and `signing-pub.pem`
-    /// (SPKI public) into the target directory. Keep the private key
-    /// offline; distribute the public key to verifiers.
+    /// Ed25519 (the default) writes `signing.pem` (PKCS#8 private) and
+    /// `signing-pub.pem` (SPKI public). ML-DSA (`--scheme mldsa` =
+    /// ML-DSA-65, `--scheme mldsa87` = ML-DSA-87) writes
+    /// `signing-ml-dsa-65.pem` / `signing-ml-dsa-65-pub.pem` (or the
+    /// 87 variants) and requires a build with the `signing-mldsa`
+    /// feature. Keep the private key offline; distribute the public
+    /// key to verifiers.
     SignKeygen {
         /// Directory for the key files (default: current directory).
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Signature scheme: `ed25519` (default), `mldsa` (ML-DSA-65),
+        /// or `mldsa87` (ML-DSA-87). Aliases: `ml-dsa-65`, `ml-dsa-87`.
+        #[arg(long, value_enum, default_value_t = SchemeArg::Ed25519)]
+        scheme: SchemeArg,
     },
-    /// Verify a `.lim` image's signature — either Ed25519 keypair mode
-    /// (`--pubkey`) or offline Sigstore keyless bundle mode (`--bundle`
+    /// Verify a `.lim` image's signature — either keypair mode
+    /// (`--pubkey`: Ed25519 or ML-DSA, auto-detected from the
+    /// `.limsig` version and scheme tag and matched against the PEM
+    /// key) or offline Sigstore keyless bundle mode (`--bundle`
     /// + `--fulcio-pubkey` + `--identity` + `--issuer`, with optional
     /// `--rekor-pubkey`).
     VerifySig {
         /// Path to the `.lim` image.
         image: PathBuf,
-        /// Path to the trusted Ed25519 public key (SPKI PEM) for keypair mode.
+        /// Path to the trusted public key for keypair mode: SPKI PEM
+        /// for Ed25519, or scheme-tagged ML-DSA PEM.
         #[arg(long)]
         pubkey: Option<PathBuf>,
         /// Path to a `.limbundle` keyless Sigstore bundle (#268).
@@ -656,7 +694,7 @@ fn run() -> Result<(), CliError> {
         Command::Repair { image } => repair_cmd(&image),
         Command::Benchmark => benchmark(),
         Command::Keygen => keygen(),
-        Command::SignKeygen { out_dir } => sign_keygen_cmd(out_dir.as_deref()),
+        Command::SignKeygen { out_dir, scheme } => sign_keygen_cmd(out_dir.as_deref(), scheme),
         Command::VerifySig {
             image,
             pubkey,
@@ -1405,13 +1443,16 @@ fn limsig_path(image: &Path) -> PathBuf {
 
 /// Verify `<image>.limsig` against a trusted external public key.
 ///
-/// Three checks, all must pass:
-/// 1. the signed `ManifestRoot` equals the root recomputed from the
+/// Four checks, all must pass:
+/// 1. the `.limsig` is a valid v1 (Ed25519) or v2 (scheme-tagged)
+///    sidecar,
+/// 2. the signed `ManifestRoot` equals the root recomputed from the
 ///    image on disk (any byte flipped in the manifest fails here),
-/// 2. the embedded signer key equals the trusted key,
-/// 3. the Ed25519 signature verifies.
+/// 3. the trusted key's scheme matches the sidecar scheme and the
+///    embedded signer key equals the trusted key,
+/// 4. the signature verifies under the sidecar's scheme.
 fn check_signature(image: &Path, pubkey_pem_path: &Path) -> Result<(), CliError> {
-    use limnifs_core::signing::{self, SignatureBundle};
+    use limnifs_core::signing;
 
     let sig = std::fs::read(limsig_path(image)).map_err(|source| CliError::SignatureFailed {
         reason: format!(
@@ -1419,7 +1460,7 @@ fn check_signature(image: &Path, pubkey_pem_path: &Path) -> Result<(), CliError>
             limsig_path(image).display()
         ),
     })?;
-    let bundle = SignatureBundle::from_limsig(&sig).map_err(|e| CliError::SignatureFailed {
+    let bundle = signing::decode_limsig(&sig).map_err(|e| CliError::SignatureFailed {
         reason: format!("{e}"),
     })?;
 
@@ -1437,21 +1478,53 @@ fn check_signature(image: &Path, pubkey_pem_path: &Path) -> Result<(), CliError>
         path: pubkey_pem_path.to_path_buf(),
         source,
     })?;
-    let trusted = signing::decode_public_spki_pem(&pem).map_err(|e| CliError::SignatureFailed {
+    let trusted = signing::decode_public_key_pem(&pem).map_err(|e| CliError::SignatureFailed {
         reason: format!("{e}"),
     })?;
-    if bundle.public_key != trusted {
+    if trusted.scheme != bundle.scheme {
+        return Err(CliError::SignatureFailed {
+            reason: format!(
+                "trusted key is {} but the signature uses {}",
+                trusted.scheme.name(),
+                bundle.scheme.name()
+            ),
+        });
+    }
+    if bundle.public_key != trusted.bytes {
         return Err(CliError::SignatureFailed {
             reason: "image signed by a different key than the trusted public key".into(),
         });
     }
 
-    signing::verify(&bundle).map_err(|e| CliError::SignatureFailed {
+    signing::verify_manifest_signature(&bundle).map_err(|e| CliError::SignatureFailed {
         reason: format!("{e}"),
     })
 }
 
-fn sign_keygen_cmd(out_dir: Option<&Path>) -> Result<(), CliError> {
+fn sign_keygen_cmd(out_dir: Option<&Path>, scheme: SchemeArg) -> Result<(), CliError> {
+    match scheme {
+        SchemeArg::Ed25519 => ed25519_sign_keygen_cmd(out_dir),
+        SchemeArg::Mldsa | SchemeArg::Mldsa87 => {
+            #[cfg(feature = "signing-mldsa")]
+            {
+                mldsa_sign_keygen_cmd(out_dir, scheme.sign_scheme())
+            }
+            #[cfg(not(feature = "signing-mldsa"))]
+            {
+                let _ = out_dir;
+                Err(CliError::Unsupported {
+                    reason: format!(
+                        "{} signing requires a build with the `signing-mldsa` feature: \
+                         cargo build -p limni --features signing-mldsa",
+                        scheme.sign_scheme().name()
+                    ),
+                })
+            }
+        }
+    }
+}
+
+fn ed25519_sign_keygen_cmd(out_dir: Option<&Path>) -> Result<(), CliError> {
     use limnifs_core::signing::{encode_private_pkcs8_pem, encode_public_spki_pem, SigningKeyPair};
 
     let dir = out_dir.unwrap_or_else(|| std::path::Path::new("."));
@@ -1492,24 +1565,69 @@ fn sign_keygen_cmd(out_dir: Option<&Path>) -> Result<(), CliError> {
     Ok(())
 }
 
+#[cfg(feature = "signing-mldsa")]
+fn mldsa_sign_keygen_cmd(
+    out_dir: Option<&Path>,
+    scheme: limnifs_core::signing::SignScheme,
+) -> Result<(), CliError> {
+    use limnifs_core::signing::{encode_private_key_pem, encode_public_key_pem, MlDsaKeyPair};
+
+    let dir = out_dir.unwrap_or_else(|| std::path::Path::new("."));
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).map_err(|e| CliError::SignatureFailed {
+        reason: format!("keygen: CSPRNG failed: {e}"),
+    })?;
+    let kp = MlDsaKeyPair::from_seed(scheme, &seed).map_err(|e| CliError::SignatureFailed {
+        reason: format!("{e}"),
+    })?;
+    let secret = kp.to_bytes();
+    let public = kp.public_bytes();
+    let slug = scheme.name().to_ascii_lowercase();
+    let priv_path = dir.join(format!("signing-{slug}.pem"));
+    let pub_path = dir.join(format!("signing-{slug}-pub.pem"));
+
+    let priv_pem =
+        encode_private_key_pem(scheme, &secret).map_err(|e| CliError::SignatureFailed {
+            reason: format!("{e}"),
+        })?;
+    let pub_pem =
+        encode_public_key_pem(scheme, &public).map_err(|e| CliError::SignatureFailed {
+            reason: format!("{e}"),
+        })?;
+    std::fs::write(&priv_path, priv_pem).map_err(|source| CliError::ReadFailed {
+        path: priv_path.clone(),
+        source,
+    })?;
+    std::fs::write(&pub_path, pub_pem).map_err(|source| CliError::ReadFailed {
+        path: pub_path.clone(),
+        source,
+    })?;
+    println!("{} signing keypair:", scheme.name());
+    println!("  private: {}", priv_path.display());
+    println!("  public:  {}", pub_path.display());
+    Ok(())
+}
+
 /// Sign an already-written image: recomputes the `ManifestRoot` from
 /// the file on disk, signs it, writes `<image>.limsig`.
+///
+/// The key scheme (Ed25519 or ML-DSA) is detected from the PEM label;
+/// Ed25519 keeps the byte-exact v1 sidecar layout, ML-DSA writes the
+/// scheme-tagged v2 layout.
 fn sign_image(image: &Path, key_pem_path: &Path) -> Result<(), CliError> {
-    use limnifs_core::signing::{decode_private_pkcs8_pem, sign, SignatureBundle, SigningKeyPair};
+    use limnifs_core::signing;
 
     let pem = std::fs::read_to_string(key_pem_path).map_err(|source| CliError::ReadFailed {
         path: key_pem_path.to_path_buf(),
         source,
     })?;
-    let seed = decode_private_pkcs8_pem(&pem).map_err(|e| CliError::SignatureFailed {
-        reason: format!("{e}"),
-    })?;
-    let kp = SigningKeyPair::from_bytes(seed);
 
     let view = read_manifest(image)?;
     let root: [u8; 32] = *view.merkle_root.as_bytes();
-    let bundle: SignatureBundle = sign(&kp, &root).map_err(|e| CliError::SignatureFailed {
-        reason: format!("{e}"),
+    let bundle = signing::sign_manifest_with_key_pem(&pem, &root).map_err(|e| {
+        CliError::SignatureFailed {
+            reason: format!("{e}"),
+        }
     })?;
     let out = limsig_path(image);
     std::fs::write(&out, bundle.to_limsig()).map_err(|source| CliError::ReadFailed {
@@ -6042,6 +6160,86 @@ mod tests {
         )
         .expect("other pem");
         assert!(verify_sig_cmd(&image, &dir.join("other-pub.pem")).is_err());
+    }
+
+    #[cfg(feature = "signing-mldsa")]
+    #[test]
+    fn mldsa_sign_then_verify_workflow_round_trip() {
+        use limnifs_core::signing::{MlDsaKeyPair, SignScheme};
+
+        let dir = std::env::temp_dir().join(format!(
+            "limni-pqsigtest-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+        std::fs::write(dir.join("src/main.rs"), b"fn main() {}").expect("write");
+
+        // keygen via the same code path as the CLI
+        sign_keygen_cmd(Some(&dir), SchemeArg::Mldsa).expect("mldsa keygen");
+        let priv_key = dir.join("signing-ml-dsa-65.pem");
+        let pub_key = dir.join("signing-ml-dsa-65-pub.pem");
+        assert!(priv_key.exists());
+        assert!(pub_key.exists());
+
+        let image = dir.join("app.lim");
+        limn_with_profile(
+            &dir.join("src"),
+            &image,
+            None,
+            None,
+            None,
+            Some(&priv_key),
+            None,
+        )
+        .expect("limn with mldsa sign-key");
+        let limsig = image.with_file_name("app.lim.limsig");
+        assert!(limsig.exists());
+        let limsig_bytes = std::fs::read(&limsig).expect("read limsig");
+        assert_eq!(limsig_bytes[4], 2, "scheme-tagged v2 sidecar");
+        assert_eq!(limsig_bytes[5], SignScheme::MlDsa65.id());
+
+        // verify-sig auto-detects the scheme from sidecar + pubkey.
+        verify_sig_cmd(&image, &pub_key).expect("verify mldsa");
+
+        // tampering the manifest must fail the root check
+        let bytes = std::fs::read(&image).expect("read image");
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xAA;
+        std::fs::write(&image, &tampered).expect("write tampered");
+        assert!(verify_sig_cmd(&image, &pub_key).is_err());
+        std::fs::write(&image, &bytes).expect("restore");
+
+        // a different ML-DSA key must fail the signer check
+        let other = MlDsaKeyPair::from_seed(SignScheme::MlDsa65, &[0x99u8; 32]).expect("other");
+        std::fs::write(
+            dir.join("other-pq-pub.pem"),
+            limnifs_core::signing::encode_public_key_pem(
+                SignScheme::MlDsa65,
+                &other.public_bytes(),
+            )
+            .expect("pem"),
+        )
+        .expect("write other pub");
+        assert!(verify_sig_cmd(&image, &dir.join("other-pq-pub.pem")).is_err());
+
+        // an Ed25519 key must fail the scheme match check
+        let ed = limnifs_core::signing::SigningKeyPair::from_bytes([7u8; 32]);
+        std::fs::write(
+            dir.join("ed-pub.pem"),
+            limnifs_core::signing::encode_public_spki_pem(&ed.public().to_bytes()),
+        )
+        .expect("ed pem");
+        assert!(verify_sig_cmd(&image, &dir.join("ed-pub.pem")).is_err());
+
+        // ML-DSA-87 keygen writes its own scheme-tagged file names.
+        let dir87 = dir.join("mldsa87");
+        std::fs::create_dir_all(&dir87).expect("mkdir 87");
+        sign_keygen_cmd(Some(&dir87), SchemeArg::Mldsa87).expect("mldsa87 keygen");
+        assert!(dir87.join("signing-ml-dsa-87.pem").exists());
+        assert!(dir87.join("signing-ml-dsa-87-pub.pem").exists());
     }
 
     #[test]

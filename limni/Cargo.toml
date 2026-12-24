@@ -39,6 +39,7 @@ fuse = ["dep:fuser"]
 tar = ["dep:tar", "dep:memmap2", "dep:sha2"]
 xattr = ["limnifs-write/xattr", "dep:xattr"]
 sparse-index = ["limnifs-write/sparse-index"]
+signing-mldsa = ["limnifs-core/signing-mldsa"]
 
 [lints]
 workspace = true

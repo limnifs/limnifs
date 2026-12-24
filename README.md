@@ -46,7 +46,8 @@ cargo build --release
   typed transforms (csv-xform, num-xform, pcm-xform, metadata-xform) — all
   behind an OCP registry (spec §11, ids `0x00`–`0x29`).
 - **Optional crypto.** XChaCha20-Poly1305 AEAD, HPKE key wrap, Ed25519
-  signing, Shamir k-of-n secret sharing — each behind a feature flag.
+  and post-quantum ML-DSA signing, Shamir k-of-n secret sharing — each
+  behind a feature flag.
 - **Erasure coding.** Reed-Solomon systematic Vandermonde for
   per-slab redundancy and offline repair.
 - **Remote locators.** HTTP range streaming, S3, IPFS/CAR — slabs can
@@ -208,9 +209,36 @@ breaking-change definition, and the one-minor deprecation window — is in
 | `xattr` | capture/restore extended attributes | unix filesystems |
 | `key-wrap` | HPKE X25519 key wrap | yes |
 | `signing` | Ed25519 manifest signing | yes |
+| `signing-mldsa` | ML-DSA-65 / ML-DSA-87 post-quantum manifest signing (FIPS 204) | yes |
 
 Official release binaries are built with `tar`, `sparse-index`, and
 `xattr` enabled; the default `cargo build` stays minimal.
+
+## Manifest signing
+
+`limni limn --sign-key <KEY.pem>` signs the image's 32-byte
+`ManifestRoot` and writes a `<image>.limsig` sidecar;
+`limni verify-sig --pubkey <PUB.pem>` recomputes the root from the
+image and verifies the signature offline; `limni extract --verify-key`
+gates extraction on the same check.
+
+- **Ed25519** (default, scheme id 1). `limni sign-keygen` writes
+  `signing.pem` (PKCS#8 private) and `signing-pub.pem` (SPKI public).
+  Ed25519 sidecars keep the canonical 134-byte v1 layout
+  (`LMSG | 1 | mode | root [32] | pk [32] | sig [64]`), unchanged.
+- **ML-DSA-65 / ML-DSA-87** (FIPS 204, NIST categories 3/5; scheme ids
+  2/3), opt-in behind the `signing-mldsa` feature
+  (`cargo build -p limni --features signing-mldsa`).
+  `limni sign-keygen --scheme mldsa` (or `mldsa87`) writes
+  `signing-ml-dsa-65.pem` / `signing-ml-dsa-65-pub.pem` (or
+  `signing-ml-dsa-87.pem` / `signing-ml-dsa-87-pub.pem`). ML-DSA signs
+  the raw root with the FIPS 204 deterministic variant
+  (`rnd = 0^32`, empty context) and writes the scheme-tagged v2
+  layout (`LMSG | 2 | scheme u8 | mode u8 | root [32] | pk | sig`).
+
+Signing and verification auto-detect the scheme from the key file's
+PEM label and the sidecar's version/scheme bytes; a scheme or key
+mismatch fails closed.
 
 ## Installation
 
