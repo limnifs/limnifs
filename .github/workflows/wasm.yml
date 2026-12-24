@@ -63,6 +63,27 @@ jobs:
         if: steps.wasm_crate.outputs.present == 'true'
         run: ls -la limnifs-wasm/pkg/
 
+      - name: Set up Node.js (JS smoke)
+        if: steps.wasm_crate.outputs.present == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Build nodejs package for JS smoke
+        if: steps.wasm_crate.outputs.present == 'true'
+        run: |
+          wasm-pack build limnifs-wasm \
+            --target nodejs --dev --scope limnifs \
+            --out-dir "$GITHUB_WORKSPACE/target/wasm-pkg-node"
+
+      - name: Generate JS smoke fixture
+        if: steps.wasm_crate.outputs.present == 'true'
+        run: cargo run -p limnifs-wasm --example make_smoke_fixture -- target/wasm-smoke-fixture
+
+      - name: JS smoke test
+        if: steps.wasm_crate.outputs.present == 'true'
+        run: node limnifs-wasm/js/smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
+
       - name: Upload artifact
         if: steps.wasm_crate.outputs.present == 'true'
         uses: actions/upload-artifact@v7

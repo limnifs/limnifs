@@ -1,6 +1,6 @@
-//! WebAssembly bindings for reading and verifying `LimniFS` (`.lim`)
-//! images in browsers and JavaScript runtimes (`@limnifs/limni-wasm`,
-//! #267).
+//! WebAssembly bindings for reading, verifying, and operating on
+//! `LimniFS` (`.lim`) images in browsers and JavaScript runtimes
+//! (`@limnifs/limni-wasm`, #267, #494).
 //!
 //! Pure Rust, zero C dependencies, zero filesystem calls: opens a
 //! manifest plus in-memory slab buffers via
@@ -8,8 +8,17 @@
 //! roots via [`limnifs_core::verify::manifest_root`], lists entries via
 //! [`limnifs_core::query::path_map`], and serves full-file or bounded
 //! ranged reads (seekable LMSK v1/v2 frames).
+//!
+//! Two surfaces share that reader:
+//!
+//! - [`WasmImage`] — an opened image handle (`openSingle`/`openPacked`,
+//!   `listJson`, `statJson`, `readFile`, `readRange`).
+//! - Programmable ops ([`ops`], re-exported to JS as `list`, `cat`,
+//!   `verify`, `stats`, `diff`) — deterministic one-shot functions
+//!   over `(manifest bytes, packed slab bundle)`: list paths + sizes,
+//!   read a file, verify the manifest root and every drop hash,
+//!   summarize drops/slabs/codecs, and diff two images.
 
-use std::io::Read;
 use std::path::Path;
 
 use limnifs_core::query;
@@ -17,6 +26,8 @@ use limnifs_core::read::{ImageReader, ReadConfig};
 use limnifs_core::verify;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
+
+pub mod ops;
 
 /// JSON-serialized directory entry returned by [`WasmImage::list_json`]
 /// and [`WasmImage::stat_json`].
@@ -28,12 +39,6 @@ pub struct WasmEntry {
     pub size: u64,
     pub mtime_ns: u64,
     pub kind: &'static str,
-}
-
-/// Normalize a platform path to forward slashes (the JS/wasm convention
-/// — `path_map` keys carry the host separator, `\` on Windows).
-fn normalize_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
 }
 
 /// An in-memory `.lim` image reader exposed to JavaScript via
@@ -68,39 +73,8 @@ impl WasmImage {
     /// # Errors
     ///
     /// Returns an error string on truncated input or excessive counts.
-    ///
-    /// # Panics
-    ///
-    /// Never panics: every slice conversion is bounded to 4 bytes.
     pub fn unpack_slabs(packed: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-        if packed.is_empty() {
-            return Ok(Vec::new());
-        }
-        if packed.len() < 4 {
-            return Err("packed slabs: truncated count".into());
-        }
-        let count = u32::from_le_bytes(packed[..4].try_into().expect("4")) as usize;
-        let mut pos = 4usize;
-        if packed.len().saturating_sub(pos) < count.saturating_mul(4) {
-            return Err("packed slabs: count exceeds buffer".into());
-        }
-        let mut slabs = Vec::with_capacity(count);
-        for _ in 0..count {
-            let len = u32::from_le_bytes(
-                packed
-                    .get(pos..pos + 4)
-                    .ok_or("packed slabs: truncated slab length")?
-                    .try_into()
-                    .expect("4"),
-            ) as usize;
-            pos += 4;
-            let body = packed
-                .get(pos..pos + len)
-                .ok_or("packed slabs: truncated slab body")?;
-            pos += len;
-            slabs.push(body.to_vec());
-        }
-        Ok(slabs)
+        ops::unpack_slabs(packed)
     }
 
     /// List every live path in the image.
@@ -114,20 +88,12 @@ impl WasmImage {
         Ok(map
             .into_iter()
             .map(|(path, e)| WasmEntry {
-                path: normalize_path(&path),
+                path: ops::normalize_path(&path),
                 inode: e.inode_number,
                 mode: e.mode,
                 size: e.size,
                 mtime_ns: e.mtime_ns,
-                kind: if query::is_directory(e.mode) {
-                    "dir"
-                } else if query::is_symlink(e.mode) {
-                    "symlink"
-                } else if query::is_regular_file(e.mode) {
-                    "file"
-                } else {
-                    "other"
-                },
+                kind: ops::entry_kind(e.mode),
             })
             .collect())
     }
@@ -139,10 +105,7 @@ impl WasmImage {
     /// Returns an error string if the path is missing, non-regular, or
     /// corrupt.
     pub fn read_file_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
-        let mut file = self.reader.file(path).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0));
-        file.read_to_end(&mut out).map_err(|e| e.to_string())?;
-        Ok(out)
+        ops::read_file_bytes(&self.reader, path)
     }
 
     /// Read up to `len` bytes starting at `offset` from a regular file.
@@ -172,20 +135,12 @@ impl WasmImage {
             .get(Path::new(trimmed))
             .ok_or_else(|| format!("path not found: {path}"))?;
         Ok(WasmEntry {
-            path: normalize_path(Path::new(trimmed)),
+            path: ops::normalize_path(Path::new(trimmed)),
             inode: e.inode_number,
             mode: e.mode,
             size: e.size,
             mtime_ns: e.mtime_ns,
-            kind: if query::is_directory(e.mode) {
-                "dir"
-            } else if query::is_symlink(e.mode) {
-                "symlink"
-            } else if query::is_regular_file(e.mode) {
-                "file"
-            } else {
-                "other"
-            },
+            kind: ops::entry_kind(e.mode),
         })
     }
 }
@@ -282,6 +237,75 @@ impl WasmImage {
 pub fn verify_manifest(manifest: &[u8]) -> Result<String, JsValue> {
     let report = verify::manifest_root(manifest).map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(report.root.to_string())
+}
+
+/// `list(image)` — every live path with its logical size, as a JSON
+/// array `[{"path","size","kind"}]` sorted by path (the root
+/// directory is omitted).
+///
+/// `manifest` is the `.lim` manifest bytes and `packedSlabs` the
+/// length-prefixed slab bundle (`openPacked` format).
+///
+/// # Errors
+///
+/// Returns a JS string error on malformed manifest/slab bytes.
+#[wasm_bindgen(js_name = list)]
+pub fn op_list(manifest: &[u8], packed_slabs: &[u8]) -> Result<String, JsValue> {
+    ops::list(manifest, packed_slabs).map_err(|e| JsValue::from_str(&e))
+}
+
+/// `cat(image, path)` — a regular file's full plaintext bytes.
+///
+/// # Errors
+///
+/// Returns a JS string error if the path is missing, non-regular, or
+/// corrupt, or the manifest/slab bytes are malformed.
+#[wasm_bindgen(js_name = cat)]
+pub fn op_cat(manifest: &[u8], packed_slabs: &[u8], path: &str) -> Result<Vec<u8>, JsValue> {
+    ops::cat(manifest, packed_slabs, path).map_err(|e| JsValue::from_str(&e))
+}
+
+/// `verify(image)` — recompute the manifest Merkle root and deep-verify
+/// every drop, as a JSON object (`ok`, `error`, `merkle_root`,
+/// `extra_bytes`, `slabs`, `drops_verified`, `drops_failed`,
+/// `missing_drops`, `plaintext_bytes`). Parse failures come back as
+/// `ok: false` with an `error` string.
+///
+/// # Errors
+///
+/// Returns a JS string error only if the result cannot be serialized.
+#[wasm_bindgen(js_name = verify)]
+pub fn op_verify(manifest: &[u8], packed_slabs: &[u8]) -> Result<String, JsValue> {
+    ops::verify(manifest, packed_slabs).map_err(|e| JsValue::from_str(&e))
+}
+
+/// `stats(image)` — drops/slabs/codecs summary plus tree byte
+/// accounting, as a JSON object.
+///
+/// # Errors
+///
+/// Returns a JS string error on malformed manifest/slab bytes.
+#[wasm_bindgen(js_name = stats)]
+pub fn op_stats(manifest: &[u8], packed_slabs: &[u8]) -> Result<String, JsValue> {
+    ops::stats(manifest, packed_slabs).map_err(|e| JsValue::from_str(&e))
+}
+
+/// `diff(imageA, imageB)` — added/removed/changed paths between two
+/// images, as JSON `{"added":[],"removed":[],"changed":[]}` (flat,
+/// sorted; `changed` compares content and mode, not timestamps).
+///
+/// # Errors
+///
+/// Returns a JS string error on malformed manifest/slab bytes.
+#[wasm_bindgen(js_name = diff)]
+pub fn op_diff(
+    manifest_a: &[u8],
+    packed_slabs_a: &[u8],
+    manifest_b: &[u8],
+    packed_slabs_b: &[u8],
+) -> Result<String, JsValue> {
+    ops::diff(manifest_a, packed_slabs_a, manifest_b, packed_slabs_b)
+        .map_err(|e| JsValue::from_str(&e))
 }
 
 #[cfg(test)]

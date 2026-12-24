@@ -113,3 +113,41 @@ jobs:
         # suite. Recalibrate from measured runs, not guesses.
         timeout-minutes: 25
         run: cargo test --workspace --quiet
+
+  # wasm32 build + JS smoke. Without this, the wasm crate is only built
+  # by the tag-time release workflow, so a wasm32-only break (e.g. a
+  # codec touching a std API that panics off-wasm — omnizip-brotli's
+  # Instant::now) would land on main unseen. Runs the native op tests,
+  # the wasm32 check, and the Node smoke against a wasm-pack nodejs
+  # build (#494).
+  wasm:
+    name: WASM check + JS smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-check
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: cargo test -p limnifs-wasm (native)
+        run: cargo test -p limnifs-wasm --quiet
+      - name: cargo check -p limnifs-wasm --target wasm32-unknown-unknown
+        run: cargo check -p limnifs-wasm --target wasm32-unknown-unknown
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+      - name: Build nodejs WASM package
+        run: >-
+          wasm-pack build limnifs-wasm --target nodejs --dev --scope limnifs
+          --out-dir "$GITHUB_WORKSPACE/target/wasm-pkg-node"
+      - name: Generate JS smoke fixture
+        run: cargo run -p limnifs-wasm --example make_smoke_fixture -- target/wasm-smoke-fixture
+      - name: JS smoke test
+        run: node limnifs-wasm/js/smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
