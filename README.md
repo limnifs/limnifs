@@ -49,7 +49,8 @@ cargo build --release
   and post-quantum ML-DSA signing, Shamir k-of-n secret sharing — each
   behind a feature flag.
 - **Erasure coding.** Reed-Solomon systematic Vandermonde for
-  per-slab redundancy and offline repair.
+  per-slab redundancy, offline repair, and `verify --deep --repair`
+  self-healing.
 - **Remote locators.** HTTP range streaming, S3, IPFS/CAR — slabs can
   live anywhere.
 - **FUSE mount.** Read-only mount on Linux and macOS.

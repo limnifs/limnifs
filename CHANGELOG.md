@@ -28,6 +28,7 @@ Compatibility: no wire change and no default-writer change — LMSK v2 stays opt
 ### Fixed
 
 - **Brotli decode on `wasm32-unknown-unknown`** (#494) — the `omnizip-brotli` decoder reads the clock (`std::time::Instant::now`) in its Huffman-table path, and `Instant::now` is unimplemented on `wasm32-unknown-unknown` (it panics), so opening any default-profile image in wasm aborted during metadata decode. On `wasm32` only, `limnifs-core` now decodes Brotli through `brotli-decompressor` (pure Rust, no-std-capable, clock-free; wasm32-only dependency) with bounded output (exact `plaintext_len`, and a 128 MiB ceiling for the `u32::MAX` unknown-length FSSTBrotli sentinel); native builds keep the omnizip path.
+- **Self-healing verification: `limni verify --deep --repair`** (#492) — opt-in flag on `verify --deep`: when a slab's drops fail BLAKE3 verification and the image declares erasure coding (`limni limn --ec-k/--ec-m`), the existing offline Reed-Solomon repair path (`repair_slab_bytes`, #270) rebuilds the slab from its `.ec` parity sidecar, rewrites the slab + parity sidecars atomically (temp + rename), re-hashes the repaired slab, and reports `repaired: N slab(s)` instead of failing. Default `verify --deep` stays strictly read-only; a corrupted slab with no EC data still fails. No wire-format change.
 
 ## [0.3.93] — 2026-12-24
 

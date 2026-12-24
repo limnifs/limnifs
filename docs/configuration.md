@@ -259,4 +259,17 @@ limni verify image.lim --deep   # + every drop decompressed and
                                 #   BLAKE3-checked against its
                                 #   content-addressed id (one
                                 #   extraction pass)
+limni verify image.lim --deep --repair
+                                # + heal BLAKE3-mismatching slabs
+                                #   from their `.ec` parity sidecars
 ```
+
+`verify --deep` is read-only by default. `--repair` is opt-in (it
+mutates the image directory): when a slab's drops fail BLAKE3
+verification and the image declares erasure coding (`limni limn
+--ec-k/--ec-m`, which emits a `<slab>.ec` parity sidecar per slab),
+it runs the same Reed-Solomon path as `limni repair`, rewrites the
+slab and parity sidecars atomically (temp + rename), re-hashes the
+repaired slab, and reports `repaired: N slab(s)` instead of failing.
+A corrupted slab with no EC parity still fails. The pass is
+idempotent; a healthy image is left untouched.
