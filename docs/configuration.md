@@ -251,6 +251,68 @@ trade — measure with the `createperf` canary
 is independent (`zstd.quality` never reads brotli's scale); a pinned
 test in `limnifs-core/src/codec/zstd.rs` guards the map.
 
+## Planning a build without writing
+
+```bash
+limni limn SRC --dry-run          # text report on stdout
+limni limn SRC --dry-run --json   # machine-readable
+```
+
+`--dry-run` runs the writer's own survey walk, FastCDC chunking, seine
+classification, and whole-file categorizer pass over the source tree
+and prints the plan — no manifest, no sidecars, nothing written.
+`--profile`, `--text-codec`, and `--chunk-size` apply as for a real
+build; a second `<OUTPUT>` positional is accepted and ignored.
+
+Reported: files/directories visited, inline files and bytes, total
+input bytes, predicted unique drops (after in-tree dedup), and a
+per-class tally with the codec *decision* for each class — `store`
+(no compression attempted), a single codec name (tried, falling back
+to store when it does not shrink the chunk), or
+`tournament[lz4,zstd,brotli]` (every candidate tried, smallest wins).
+Whole-file categorizer claims (e.g. the `pcm_audio` rule on `.wav`)
+are listed separately with their category, files, drops, and codecs.
+
+**Exact vs predicted.** Drop ids and counts are exact for the
+configured chunker — `BLAKE3` over the chunked plaintext, the same ids
+the writer dedups on (`limnifs-write::plan` has a test pinning the
+plan against the written artifact's drop count). Codec decisions name
+the candidates the writer will try; the tournament winner is only
+known by compressing, which a dry run skips. The one approximation is
+solid-window grouping (`solid_group_bytes > 0`, e.g. `max-ratio`): the
+writer folds compressible chunks into group drops after
+classification, so the final drop count is lower than the chunk-level
+tally — the report flags this.
+
+Library entry point: `limnifs_write::plan::plan_directory(root, &config)`
+returns a `DryRunPlan`.
+
+## Converting archives
+
+```bash
+limni convert tree.tar tree.lim
+limni convert tree.tar.gz tree.lim   # or .tgz
+```
+
+`convert` detects the container by magic (extension as fallback) and
+packs it through the same streaming path as `limni limn --from-tar`:
+entries stage off the (mmap'd or gzip-decoded) archive and pack across
+cores; nothing is materialised on disk. `--profile`, `--text-codec`,
+`--chunk-size`, `--sign-key`, `--slab-uri-prefix`, and
+`--manifest-only` apply as for `limn`. Requires the `tar` feature
+(the release binaries ship it); without it the command still detects
+formats and reports the missing feature.
+
+`.tar.gz` / `.tgz` inputs are gzip-decoded in memory by a pure-Rust
+RFC 1952 reader (`limni/src/gzip.rs`: header flags, raw inflate via
+`omnizip-libdeflate`, CRC-32 and ISIZE trailer checks, concatenated
+members). The decompressed tar is held in memory for the pack, so
+prefer plain tar for multi-GB archives.
+
+**SquashFS and DwarFS are detected and rejected** with a clear message:
+no reader for either ships yet. Extract them first and pack the
+directory with `limni limn`.
+
 ## Verifying images
 
 ```bash

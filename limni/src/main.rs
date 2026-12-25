@@ -16,6 +16,10 @@
 
 pub mod vfs;
 
+mod convert;
+#[cfg(feature = "tar")]
+mod gzip;
+
 #[cfg(all(feature = "fuse", unix))]
 pub mod fuse_vfs;
 
@@ -95,8 +99,77 @@ impl SchemeArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CompletionShell {
+    /// Bourne Again SHell.
+    Bash,
+    /// Z shell.
+    Zsh,
+    /// Friendly Interactive SHell.
+    Fish,
+}
+
+impl CompletionShell {
+    fn clap_complete(self) -> clap_complete::Shell {
+        match self {
+            Self::Bash => clap_complete::Shell::Bash,
+            Self::Zsh => clap_complete::Shell::Zsh,
+            Self::Fish => clap_complete::Shell::Fish,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Generate shell completion code for `limni` on stdout.
+    ///
+    /// bash: `source <(limni completions bash)`
+    /// zsh:  `limni completions zsh > _limni` (place in `$fpath`)
+    /// fish: `limni completions fish > ~/.config/fish/completions/limni.fish`
+    Completions {
+        /// Shell to emit completions for: bash, zsh, or fish.
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+    /// Convert an archive into a `.lim` image.
+    ///
+    /// Supported inputs: tar and tar.gz/tgz (the gzip path requires a
+    /// build with the `tar` feature; the decompressed tar is packed
+    /// through the same streaming `--from-tar` path). SquashFS and
+    /// DwarFS inputs are detected and rejected with a clear message —
+    /// no reader for either ships yet.
+    Convert {
+        /// Input archive (tar, tar.gz, or tgz).
+        input: PathBuf,
+        /// Output `.lim` image path (sidecars are written next to it).
+        output: PathBuf,
+        /// Compression profile to use. Default: balanced.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Progress reporting during the pack: files/s and MB/s to
+        /// stderr, rate-limited to ~4 Hz.
+        #[arg(long)]
+        verbose: bool,
+        /// Override text codec (e.g. "brotli", "zstd", "lz4").
+        #[arg(long)]
+        text_codec: Option<String>,
+        /// Override average chunk size in bytes.
+        #[arg(long)]
+        chunk_size: Option<u32>,
+        /// Private key (PKCS#8 PEM) to sign the image's `ManifestRoot`
+        /// after writing. Produces `<output>.limsig`.
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        /// Emit a remote slab locator `<PREFIX>/<sidecar-name>` next to
+        /// the local `file:` locator in each slab-index entry.
+        #[arg(long, value_name = "URI")]
+        slab_uri_prefix: Option<String>,
+        /// Manifest-only image: write the manifest (plus metadata
+        /// sidecar when one is emitted) and skip the local slab
+        /// sidecars. Requires `--slab-uri-prefix`.
+        #[arg(long)]
+        manifest_only: bool,
+    },
     /// Validate a manifest and compute its `ManifestRoot`.
     ///
     /// Parses every required section (header, feature flags, metadata
@@ -189,6 +262,20 @@ enum Command {
         /// resolves the slabs remotely.
         #[arg(long)]
         manifest_only: bool,
+        /// Plan only: walk, chunk, classify, and whole-file categorize
+        /// the source without writing any output (no manifest, no
+        /// sidecars), reporting the predicted drop count, total input
+        /// bytes, and per-class codec decisions. Drop ids and counts
+        /// are exact (BLAKE3 over the chunked plaintext, deduped);
+        /// codec decisions name the candidates the writer would try —
+        /// the tournament winner is chosen by compressing, which a
+        /// dry run skips. Directory sources only.
+        #[arg(long)]
+        dry_run: bool,
+        /// With `--dry-run`: emit machine-readable JSON instead of
+        /// human text.
+        #[arg(long, requires = "dry_run")]
+        json: bool,
     },
     /// List the contents of a directory inside a `.lim` image.
     ///
@@ -790,6 +877,42 @@ fn run() -> Result<(), CliError> {
             }
             Ok(())
         }
+        Command::Completions { shell } => completions(shell),
+        Command::Convert {
+            input,
+            output,
+            profile,
+            verbose,
+            text_codec,
+            chunk_size,
+            sign_key,
+            slab_uri_prefix,
+            manifest_only,
+        } => {
+            let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if verbose {
+                limnifs_write::progress::set_sink(std::sync::Arc::new(RateLimitedReporter::new(
+                    reported.clone(),
+                )));
+            }
+            let result = convert_archive(
+                &input,
+                &output,
+                profile,
+                text_codec,
+                chunk_size,
+                sign_key.as_deref(),
+                slab_uri_prefix,
+                manifest_only,
+            );
+            if verbose {
+                limnifs_write::progress::clear_sink();
+                if reported.load(std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!();
+                }
+            }
+            result
+        }
         Command::Limn {
             paths,
             from_tar,
@@ -802,7 +925,19 @@ fn run() -> Result<(), CliError> {
             ec_m,
             slab_uri_prefix,
             manifest_only,
+            dry_run,
+            json,
         } => {
+            if dry_run {
+                return limn_dry_run(
+                    paths,
+                    from_tar.as_deref(),
+                    profile,
+                    text_codec,
+                    chunk_size,
+                    json,
+                );
+            }
             let ec = match (ec_k, ec_m) {
                 (Some(k), Some(m)) => Some(limnifs_write::EcConfig { k, m }),
                 (None, None) => None,
@@ -1041,6 +1176,23 @@ fn run() -> Result<(), CliError> {
         #[cfg(all(feature = "fuse", unix))]
         Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
     }
+}
+
+/// Emit a completion script for `shell` on stdout, generated from the
+/// same clap derive tree that parses the CLI — a new subcommand or
+/// flag is picked up without touching this function.
+#[allow(clippy::unnecessary_wraps)]
+fn completions(shell: CompletionShell) -> Result<(), CliError> {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let bin_name = cmd.get_name().to_owned();
+    clap_complete::generate(
+        shell.clap_complete(),
+        &mut cmd,
+        bin_name,
+        &mut std::io::stdout(),
+    );
+    Ok(())
 }
 
 fn run_with_exit_code() -> ExitCode {
@@ -2460,6 +2612,188 @@ fn limn_dispatch_source(
     }
 }
 
+/// `limni limn --dry-run`: plan a directory build and report the
+/// predicted drops and per-class codec decisions without writing
+/// anything (no manifest, no sidecars, no image).
+///
+/// Usage is `limni limn <SOURCE> --dry-run`; a second `<OUTPUT>`
+/// positional is tolerated (the habit from a real build) and never
+/// written. `--from-tar` has no dry-run path and is rejected.
+fn limn_dry_run(
+    paths: Vec<PathBuf>,
+    tar: Option<&Path>,
+    profile: Option<String>,
+    text_codec: Option<String>,
+    chunk_size: Option<u32>,
+    json: bool,
+) -> Result<(), CliError> {
+    if tar.is_some() {
+        return Err(CliError::Unsupported {
+            reason: "--dry-run supports directory sources only; --from-tar has no dry-run path"
+                .to_owned(),
+        });
+    }
+    if paths.is_empty() || paths.len() > 2 {
+        return Err(CliError::Unsupported {
+            reason: "usage: limni limn <SOURCE> --dry-run".to_owned(),
+        });
+    }
+    let source = paths[0].clone();
+    let mut config = match &profile {
+        Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
+            eprintln!("warning: unknown profile '{name}', using balanced");
+            limnifs_write::profile::balanced()
+        }),
+        None => limnifs_write::WriteConfig::default_v0_1(),
+    };
+    if let Some(codec) = &text_codec {
+        config = config.with_text_codec(codec);
+    }
+    if let Some(size) = chunk_size {
+        config = config.with_chunk_size(size);
+    }
+    let plan = limnifs_write::plan::plan_directory(&source, &config)
+        .map_err(|source| CliError::WriteFailed { source })?;
+    if json {
+        print_dry_run_json(&source, &plan)
+    } else {
+        if let Some(output) = paths.get(1) {
+            eprintln!("dry run: {} is not written (--dry-run)", output.display());
+        }
+        print_dry_run_text(&source, &plan);
+        Ok(())
+    }
+}
+
+/// Render `decision label x count` pairs (`lz4 x3, store x1`).
+fn fmt_decisions(decisions: &std::collections::BTreeMap<String, u64>) -> String {
+    decisions
+        .iter()
+        .map(|(label, n)| format!("{label} x{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn print_dry_run_text(source: &Path, plan: &limnifs_write::plan::DryRunPlan) {
+    println!("dry run: {} (nothing written)", source.display());
+    println!(
+        "  files: {}  dirs: {}  inline files: {} ({} bytes)",
+        plan.files, plan.dirs, plan.inline_files, plan.inline_bytes
+    );
+    println!(
+        "  input bytes: {} ({} fed to chunking / whole-file categorizers)",
+        plan.total_input_bytes, plan.chunked_input_bytes
+    );
+    println!(
+        "  predicted drops: {}  (unique drop bytes {}; {} duplicate references deduped)",
+        plan.predicted_drops, plan.unique_drop_bytes, plan.duplicate_drops
+    );
+    if plan.classes.is_empty() {
+        println!("  per-class codec decisions: none (no chunked drops)");
+    } else {
+        println!("  per-class codec decisions:");
+        for (class, tally) in &plan.classes {
+            println!(
+                "    {class:<14} {:>7} drops  {:>12} bytes  {}",
+                tally.drops,
+                tally.bytes,
+                fmt_decisions(&tally.decisions)
+            );
+        }
+    }
+    if plan.categories.is_empty() {
+        println!("  whole-file categorizers: none claimed");
+    } else {
+        println!("  whole-file categorizers:");
+        for (category, tally) in &plan.categories {
+            println!(
+                "    {category:<20} {:>5} files  {:>6} drops  {:>12} bytes  {}",
+                tally.files,
+                tally.drops,
+                tally.bytes,
+                fmt_decisions(&tally.codecs)
+            );
+        }
+    }
+    println!("  note: drop ids and counts are exact for this config (BLAKE3 over the chunked");
+    println!("  plaintext, deduped); codec decisions name the candidates the writer tries —");
+    println!("  a chunk that does not shrink is stored, and the tournament winner is chosen by");
+    println!("  compressing, which a dry run skips.");
+    if plan.solid_groups {
+        println!("  note: solid-window grouping is on (solid_group_bytes > 0): the final drop");
+        println!("  count will be lower than the chunk-level tally above.");
+    }
+}
+
+fn print_dry_run_json(
+    source: &Path,
+    plan: &limnifs_write::plan::DryRunPlan,
+) -> Result<(), CliError> {
+    let classes: serde_json::Map<String, serde_json::Value> = plan
+        .classes
+        .iter()
+        .map(|(class, tally)| {
+            (
+                class.clone(),
+                serde_json::json!({
+                    "drops": tally.drops,
+                    "bytes": tally.bytes,
+                    "decisions": tally.decisions,
+                }),
+            )
+        })
+        .collect();
+    let categories: serde_json::Map<String, serde_json::Value> = plan
+        .categories
+        .iter()
+        .map(|(category, tally)| {
+            (
+                category.clone(),
+                serde_json::json!({
+                    "files": tally.files,
+                    "drops": tally.drops,
+                    "bytes": tally.bytes,
+                    "codecs": tally.codecs,
+                }),
+            )
+        })
+        .collect();
+    let mut notes = vec![
+        "drop ids and counts are exact for this config (BLAKE3 over the chunked plaintext, deduped)"
+            .to_owned(),
+        "codec decisions name the candidates the writer tries: a chunk that does not shrink is stored, and the tournament winner is chosen by compressing, which a dry run skips"
+            .to_owned(),
+    ];
+    if plan.solid_groups {
+        notes.push(
+            "solid-window grouping is on (solid_group_bytes > 0): the final drop count will be lower than the chunk-level tally"
+                .to_owned(),
+        );
+    }
+    let out = serde_json::json!({
+        "source": source.display().to_string(),
+        "dry_run": true,
+        "files": plan.files,
+        "dirs": plan.dirs,
+        "inline_files": plan.inline_files,
+        "inline_bytes": plan.inline_bytes,
+        "total_input_bytes": plan.total_input_bytes,
+        "chunked_input_bytes": plan.chunked_input_bytes,
+        "predicted_drops": plan.predicted_drops,
+        "unique_drop_bytes": plan.unique_drop_bytes,
+        "duplicate_drops": plan.duplicate_drops,
+        "solid_groups": plan.solid_groups,
+        "classes": classes,
+        "categories": categories,
+        "notes": notes,
+    });
+    let body = serde_json::to_string_pretty(&out).map_err(|e| CliError::Unsupported {
+        reason: format!("json: {e}"),
+    })?;
+    println!("{body}");
+    Ok(())
+}
+
 /// Load one slab-source chain: the image's own slabs (cached,
 /// dictionaries installed) first, then each base image's slabs
 /// (innermost first, dictionaries installed per image). This is the
@@ -2701,21 +3035,6 @@ fn limn_from_tar(
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
 ) -> Result<(), CliError> {
-    let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
-    let mut config = match &profile {
-        Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
-            eprintln!("warning: unknown profile '{name}', using balanced");
-            limnifs_write::profile::balanced()
-        }),
-        None => limnifs_write::WriteConfig::default_v0_1(),
-    };
-    if let Some(codec) = &text_codec {
-        config = config.with_text_codec(codec);
-    }
-    if let Some(size) = chunk_size {
-        config = config.with_chunk_size(size);
-    }
-
     // mmap the archive once: every regular entry's data is a slice
     // (raw_file_position + size), so entries stage for the parallel
     // flush in StreamWriter::finish — the whole tree packs across
@@ -2734,7 +3053,172 @@ fn limn_from_tar(
             path: tar_path.to_path_buf(),
             source,
         })?;
-    let mut archive = tar::Archive::new(&archive_bytes[..]);
+    limn_from_tar_bytes(
+        &archive_bytes,
+        tar_path,
+        output,
+        profile,
+        text_codec,
+        chunk_size,
+        sign_key,
+        slab_uri_prefix,
+        manifest_only,
+    )
+}
+
+/// `limni convert <INPUT> <OUTPUT.lim>`: detect the archive container
+/// and pack it through the tar streaming path.
+///
+/// tar → the mmap'd `--from-tar` path; tar.gz/tgz → gzip-decoded in
+/// memory (pure Rust, `gzip.rs`), then the same path. `SquashFS` and
+/// `DwarFS` are detected by magic and rejected: no reader for either
+/// ships.
+#[cfg(feature = "tar")]
+#[allow(clippy::too_many_arguments)]
+fn convert_archive(
+    input: &Path,
+    output: &Path,
+    profile: Option<String>,
+    text_codec: Option<String>,
+    chunk_size: Option<u32>,
+    sign_key: Option<&Path>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
+) -> Result<(), CliError> {
+    let format = convert::detect(input).map_err(|source| CliError::ReadFailed {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    match format {
+        Some(convert::ArchiveFormat::Tar) => limn_from_tar(
+            input,
+            output,
+            profile,
+            text_codec,
+            chunk_size,
+            sign_key,
+            slab_uri_prefix,
+            manifest_only,
+        ),
+        Some(convert::ArchiveFormat::TarGz) => {
+            let compressed = std::fs::read(input).map_err(|source| CliError::ReadFailed {
+                path: input.to_path_buf(),
+                source,
+            })?;
+            let tar_bytes =
+                gzip::decompress(&compressed).map_err(|reason| CliError::Unsupported {
+                    reason: format!("{}: {reason}", input.display()),
+                })?;
+            limn_from_tar_bytes(
+                &tar_bytes,
+                input,
+                output,
+                profile,
+                text_codec,
+                chunk_size,
+                sign_key,
+                slab_uri_prefix,
+                manifest_only,
+            )
+        }
+        Some(unsupported) => Err(convert_unsupported(input, unsupported)),
+        None => Err(convert_unrecognized(input)),
+    }
+}
+
+/// `limni convert` without the `tar` feature: detection still runs so
+/// SquashFS / DwarFS inputs get the precise message, then tar-family
+/// inputs report the missing feature.
+#[cfg(not(feature = "tar"))]
+#[allow(clippy::too_many_arguments)]
+fn convert_archive(
+    input: &Path,
+    _output: &Path,
+    _profile: Option<String>,
+    _text_codec: Option<String>,
+    _chunk_size: Option<u32>,
+    _sign_key: Option<&Path>,
+    _slab_uri_prefix: Option<String>,
+    _manifest_only: bool,
+) -> Result<(), CliError> {
+    let format = convert::detect(input).map_err(|source| CliError::ReadFailed {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    match format {
+        Some(unsupported @ (convert::ArchiveFormat::SquashFs | convert::ArchiveFormat::DwarFs)) => {
+            Err(convert_unsupported(input, unsupported))
+        }
+        Some(_) => Err(CliError::Unsupported {
+            reason: format!(
+                "convert: {} is a tar-family archive; converting it requires a build with \
+                 the `tar` feature: {}",
+                input.display(),
+                "cargo build --features tar"
+            ),
+        }),
+        None => Err(convert_unrecognized(input)),
+    }
+}
+
+/// Rejection for a detected-but-unreadable archive container.
+fn convert_unsupported(input: &Path, format: convert::ArchiveFormat) -> CliError {
+    CliError::Unsupported {
+        reason: format!(
+            "convert: {} is a {} image; no {} reader ships in this build — convert supports \
+             tar and tar.gz/tgz (extract the image first and pack the directory with \
+             `limni limn` instead)",
+            input.display(),
+            format.name(),
+            format.name(),
+        ),
+    }
+}
+
+/// Rejection for an input that matches no known archive container.
+fn convert_unrecognized(input: &Path) -> CliError {
+    CliError::Unsupported {
+        reason: format!(
+            "convert: unrecognized archive format for {} — convert supports tar and \
+             tar.gz/tgz; squashfs and dwarfs images are detected but not supported",
+            input.display(),
+        ),
+    }
+}
+
+/// Pack the uncompressed tar archive in `archive_bytes` into a `.lim`
+/// image — the shared seam behind `limn --from-tar` (mmap'd file) and
+/// `convert` (gzip-decoded tar). `tar_path` names the source for
+/// error messages.
+#[cfg(feature = "tar")]
+#[allow(clippy::too_many_arguments)]
+fn limn_from_tar_bytes(
+    archive_bytes: &[u8],
+    tar_path: &Path,
+    output: &Path,
+    profile: Option<String>,
+    text_codec: Option<String>,
+    chunk_size: Option<u32>,
+    sign_key: Option<&Path>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
+) -> Result<(), CliError> {
+    let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
+    let mut config = match &profile {
+        Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
+            eprintln!("warning: unknown profile '{name}', using balanced");
+            limnifs_write::profile::balanced()
+        }),
+        None => limnifs_write::WriteConfig::default_v0_1(),
+    };
+    if let Some(codec) = &text_codec {
+        config = config.with_text_codec(codec);
+    }
+    if let Some(size) = chunk_size {
+        config = config.with_chunk_size(size);
+    }
+
+    let mut archive = tar::Archive::new(archive_bytes);
     let mut writer = limnifs_write::stream::StreamWriter::new(&config)
         .map_err(|source| CliError::WriteFailed { source })?;
 
