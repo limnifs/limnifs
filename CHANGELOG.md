@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **enwik9 measured — the 1 GB single-file classic corpus** (#513) — the full run on the 1,000,000,000 B XML file (one-file directory tree, `limnifs-bench framewrite`): `max-ratio` 226,898,983 B / 22.6899% (beats tar+xz-6 23.3402% by 0.65 pp and tar+zstd-19 23.5333% by 0.84 pp), `max-ratio-seekable` 24.6577%, `balanced` 38.0468%; `limni verify --deep` clean on all three images, `max-ratio` extraction byte-exact. Recorded in `docs/benchmark-scorecard.md` (`## enwik9 — 2026-12-25`) with the single-file chunking and solid-group decode-unit method notes.
+
 ## [0.3.94] — 2026-12-25
 
 The SOTA 2027 roadmap wave (limnifs#499): v0.4 profiles + network-first reader, the v1.0 freeze + API stability + 230 conformance vectors + Silesia parity, and the v2.0 primitives — self-healing, post-quantum signatures, WASM ops, timestamp anchoring, proof-of-replication, selective disclosure, cryptographic erasure.
