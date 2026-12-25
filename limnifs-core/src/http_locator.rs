@@ -3,14 +3,29 @@
 //!
 //! ## Design
 //!
-//! Hand-rolled HTTP/1.1 client over `std::net::TcpStream`. No TLS,
-//! no async, no external HTTP crate. The wire format is small enough
-//! that a focused implementation is both clearer and dependency-free
-//! than wrapping `reqwest` or `ureq`.
+//! Hand-rolled HTTP/1.1 client over `std::net::TcpStream`. No async,
+//! no external HTTP crate. The request/response code is generic over
+//! any `Read + Write` transport ([`Transport`]), so plain TCP and TLS
+//! share one code path. The wire format is small enough that a focused
+//! implementation is both clearer and dependency-free than wrapping
+//! `reqwest` or `ureq`.
 //!
-//! For HTTPS support, callers wrap the URI with a TLS-terminating
-//! proxy or wait for the optional `https` feature (planned: rustls
-//! adapter). The CI tests use a local HTTP server.
+//! ## TLS (`http-tls` feature, #515)
+//!
+//! With the opt-in `http-tls` feature, `https://` URIs go through
+//! the `rustls` crate with its `ring` crypto provider (the provider is
+//! passed explicitly, so no process-global `CryptoProvider` is
+//! installed) and `webpki-roots` (Mozilla's root bundle) as the
+//! default trust store; the server name for SNI and certificate
+//! validation comes from the URI host. Private CAs are trusted through
+//! `HttpLocator::with_root_store` (replaces the defaults) or
+//! `HttpLocator::with_extra_trust_anchors` (adds to them). `ring`
+//! builds C and assembly, so the feature needs a C toolchain — that is
+//! why it is opt-in and default builds stay C-free.
+//!
+//! Without the feature `https://` fails closed with
+//! [`LocatorError::UnsupportedScheme`]: terminate TLS at a local proxy
+//! and point the manifest at `http://`.
 //!
 //! ## Wire details
 //!
@@ -24,31 +39,46 @@
 
 #![cfg(feature = "http")]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use crate::fetch::{Locator, LocatorError};
 
-/// Connect/read timeout for HTTP requests.
+#[cfg(feature = "http-tls")]
+use rustls::pki_types::ServerName;
+#[cfg(feature = "http-tls")]
+use std::sync::Arc;
+
+/// Connect/read timeout for HTTP requests (covers the TLS handshake
+/// too: the timeouts live on the socket underneath the TLS stream).
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A locator that fetches bytes over HTTP/1.1.
 ///
 /// Use [`HttpLocator::new`] for the default instance, or
 /// [`HttpLocator::with_agent`] to set a custom User-Agent.
+///
+/// `http://` URIs need only the `http` feature. `https://` URIs
+/// additionally need the `http-tls` feature (rustls + webpki-roots);
+/// without it they fail closed with [`LocatorError::UnsupportedScheme`].
 #[derive(Debug, Clone)]
 pub struct HttpLocator {
     agent: String,
+    /// Trust anchors for `https://` — webpki-roots by default, replaced
+    /// or extended through the `http-tls` constructors below.
+    #[cfg(feature = "http-tls")]
+    roots: Arc<rustls::RootCertStore>,
 }
 
 impl HttpLocator {
     /// Create an HTTP locator with the default User-Agent.
+    ///
+    /// With the `http-tls` feature this trusts the webpki root bundle
+    /// for `https://` URIs.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            agent: format!("limnifs/{}", env!("CARGO_PKG_VERSION")),
-        }
+        Self::with_agent(format!("limnifs/{}", env!("CARGO_PKG_VERSION")))
     }
 
     /// Create an HTTP locator with a custom User-Agent string.
@@ -56,6 +86,57 @@ impl HttpLocator {
     pub fn with_agent(agent: impl Into<String>) -> Self {
         Self {
             agent: agent.into(),
+            #[cfg(feature = "http-tls")]
+            roots: default_root_store(),
+        }
+    }
+
+    /// Create an HTTP locator that trusts **only** `certs` — DER-encoded
+    /// X.509 certificates (typically a private CA) — for `https://`
+    /// URIs; the webpki roots are not consulted.
+    ///
+    /// One request per range read still performs a full TLS handshake;
+    /// the trust decision is the standard webpki chain validation
+    /// against this store.
+    ///
+    /// # Errors
+    ///
+    /// [`LocatorError::Io`] if a certificate cannot be parsed as a trust
+    /// anchor.
+    #[cfg(feature = "http-tls")]
+    pub fn with_root_store(certs: Vec<Vec<u8>>) -> Result<Self, LocatorError> {
+        let mut store = rustls::RootCertStore::empty();
+        add_trust_anchors(&mut store, &certs)?;
+        let mut locator = Self::with_agent(format!("limnifs/{}", env!("CARGO_PKG_VERSION")));
+        locator.roots = Arc::new(store);
+        Ok(locator)
+    }
+
+    /// Add DER-encoded X.509 trust anchors (a private CA) on top of the
+    /// default webpki roots, so both public and private servers
+    /// validate.
+    ///
+    /// # Errors
+    ///
+    /// [`LocatorError::Io`] if a certificate cannot be parsed as a trust
+    /// anchor.
+    #[cfg(feature = "http-tls")]
+    pub fn with_extra_trust_anchors(mut self, certs: Vec<Vec<u8>>) -> Result<Self, LocatorError> {
+        add_trust_anchors(Arc::make_mut(&mut self.roots), &certs)?;
+        Ok(self)
+    }
+
+    /// The trust anchors `https://` requests validate against (an
+    /// empty placeholder without `http-tls`, where `https://` never
+    /// reaches the transport).
+    fn roots(&self) -> RootStoreRef {
+        #[cfg(feature = "http-tls")]
+        {
+            RootStoreRef::Tls(Arc::clone(&self.roots))
+        }
+        #[cfg(not(feature = "http-tls"))]
+        {
+            RootStoreRef::Plain
         }
     }
 }
@@ -68,7 +149,7 @@ impl Default for HttpLocator {
 
 impl Locator for HttpLocator {
     fn fetch(&self, uri: &str) -> Result<Vec<u8>, LocatorError> {
-        let response = HttpRequest::new(uri, self.agent.clone())?.send()?;
+        let response = HttpRequest::new(uri, self.agent.clone())?.send(self.roots())?;
         response.into_body(uri)
     }
 
@@ -82,7 +163,7 @@ impl Locator for HttpLocator {
         let range = format!("bytes={offset}-{end}");
         let response = HttpRequest::new(uri, self.agent.clone())?
             .with_range(range)
-            .send()?;
+            .send(self.roots())?;
         // 206 Partial Content is expected for a range request; a
         // server that ignores Range (returning 200) is also tolerated
         // — we slice in memory to honour the caller's contract.
@@ -112,6 +193,62 @@ impl Locator for HttpLocator {
     fn scheme(&self) -> &'static str {
         "http"
     }
+
+    /// `http` always; `https` too once the `http-tls` feature is on.
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        if cfg!(feature = "http-tls") {
+            matches!(scheme, "http" | "https")
+        } else {
+            scheme == "http"
+        }
+    }
+}
+
+/// The trust anchors a request validates `https://` against.
+enum RootStoreRef {
+    /// No TLS build: `https://` was already rejected at URI parsing.
+    #[cfg(not(feature = "http-tls"))]
+    Plain,
+    /// The locator's trust anchors (`http-tls`).
+    #[cfg(feature = "http-tls")]
+    Tls(Arc<rustls::RootCertStore>),
+}
+
+/// The connected transport: plain TCP or TLS over TCP. Both are
+/// `Read + Write`, so the request/response code never needs to know
+/// which one it is talking to.
+enum Transport {
+    Plain(TcpStream),
+    #[cfg(feature = "http-tls")]
+    Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            #[cfg(feature = "http-tls")]
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            #[cfg(feature = "http-tls")]
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            #[cfg(feature = "http-tls")]
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
 }
 
 /// A single HTTP/1.1 request, accumulated as a builder.
@@ -119,6 +256,7 @@ struct HttpRequest {
     host: String,
     port: u16,
     path: String,
+    scheme: Scheme,
     range: Option<String>,
     agent: String,
 }
@@ -126,11 +264,19 @@ struct HttpRequest {
 impl HttpRequest {
     /// Parse `uri` into a request.
     fn new(uri: &str, agent: String) -> Result<Self, LocatorError> {
-        let (host, port, path) = parse_http_url(uri)?;
+        let (scheme, host, port, path) = parse_http_url(uri)?;
+        if scheme == Scheme::Https && !cfg!(feature = "http-tls") {
+            // Fail closed before any socket is opened: without the
+            // `http-tls` feature there is no TLS transport.
+            return Err(LocatorError::UnsupportedScheme {
+                scheme: "https".into(),
+            });
+        }
         Ok(Self {
             host,
             port,
             path,
+            scheme,
             range: None,
             agent,
         })
@@ -141,10 +287,20 @@ impl HttpRequest {
         self
     }
 
-    /// Serialise, send, read response.
-    fn send(self) -> Result<RawResponse, LocatorError> {
+    /// Connect (plain or TLS), serialise, send, read response.
+    fn send(self, roots: RootStoreRef) -> Result<RawResponse, LocatorError> {
+        let mut transport = self.connect(roots)?;
+        self.write_request(&mut transport)?;
+        read_response(&mut transport)
+    }
+
+    /// Open the TCP connection (timeouts included) and wrap it in TLS
+    /// for `https://`. The rustls handshake itself runs lazily inside
+    /// the first write/read on the returned stream, under the same
+    /// socket timeouts.
+    fn connect(&self, roots: RootStoreRef) -> Result<Transport, LocatorError> {
         let target = format!("{}:{}", self.host, self.port);
-        let mut stream = TcpStream::connect_timeout(
+        let stream = TcpStream::connect_timeout(
             &target
                 .to_socket_addrs_first()
                 .ok_or_else(|| LocatorError::InvalidUri {
@@ -155,6 +311,18 @@ impl HttpRequest {
         stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
         stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
 
+        match (self.scheme, roots) {
+            (Scheme::Http, _) => Ok(Transport::Plain(stream)),
+            #[cfg(feature = "http-tls")]
+            (Scheme::Https, RootStoreRef::Tls(roots)) => tls_connect(stream, &self.host, &roots),
+            #[cfg(not(feature = "http-tls"))]
+            (Scheme::Https, _) => Err(LocatorError::UnsupportedScheme {
+                scheme: "https".into(),
+            }),
+        }
+    }
+
+    fn write_request(&self, transport: &mut impl Write) -> Result<(), LocatorError> {
         let range_header = self
             .range
             .as_ref()
@@ -168,23 +336,31 @@ impl HttpRequest {
             agent = self.agent,
             range_header = range_header,
         );
-        stream.write_all(request.as_bytes())?;
-        stream.flush()?;
-
-        read_response(&mut stream)
+        transport.write_all(request.as_bytes())?;
+        transport.flush()?;
+        Ok(())
     }
+}
+
+/// URI scheme of a locator URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
 }
 
 /// Parse an `http(s)://host[:port]/path` URI.
 ///
-/// Returns `(host, port, path)`. Port defaults to 80 for http, 443 for
-/// https. Path defaults to `/` when absent. https is accepted by the
-/// parser (so callers can detect the scheme) but the actual transport
-/// only supports plain TCP — see module docs.
-fn parse_http_url(uri: &str) -> Result<(String, u16, String), LocatorError> {
-    let rest = uri
+/// Returns `(scheme, host, port, path)`. Port defaults to 80 for http,
+/// 443 for https. Path defaults to `/` when absent.
+fn parse_http_url(uri: &str) -> Result<(Scheme, String, u16, String), LocatorError> {
+    let (scheme, rest) = uri
         .strip_prefix("http://")
-        .or_else(|| uri.strip_prefix("https://"))
+        .map(|rest| (Scheme::Http, rest))
+        .or_else(|| {
+            uri.strip_prefix("https://")
+                .map(|rest| (Scheme::Https, rest))
+        })
         .ok_or_else(|| LocatorError::UnsupportedScheme {
             scheme: scheme_of(uri).to_owned(),
         })?;
@@ -197,6 +373,10 @@ fn parse_http_url(uri: &str) -> Result<(String, u16, String), LocatorError> {
             reason: "http URI has empty authority".into(),
         });
     }
+    let default_port = match scheme {
+        Scheme::Http => 80,
+        Scheme::Https => 443,
+    };
     let (host, port) = match authority.find(':') {
         Some(pos) => {
             let h = &authority[..pos];
@@ -206,9 +386,91 @@ fn parse_http_url(uri: &str) -> Result<(String, u16, String), LocatorError> {
             })?;
             (h.to_owned(), port)
         }
-        None => (authority.to_owned(), 80),
+        None => (authority.to_owned(), default_port),
     };
-    Ok((host, port, path.to_owned()))
+    Ok((scheme, host, port, path.to_owned()))
+}
+
+/// The webpki root bundle as the default `https://` trust store.
+#[cfg(feature = "http-tls")]
+fn default_root_store() -> Arc<rustls::RootCertStore> {
+    let mut store = rustls::RootCertStore::empty();
+    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Arc::new(store)
+}
+
+/// Add DER-encoded certificates to a root store.
+#[cfg(feature = "http-tls")]
+fn add_trust_anchors(
+    store: &mut rustls::RootCertStore,
+    certs: &[Vec<u8>],
+) -> Result<(), LocatorError> {
+    for der in certs {
+        store
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .map_err(tls_error)?;
+    }
+    Ok(())
+}
+
+/// The ring-backed [`rustls::crypto::CryptoProvider`] for `https://`.
+///
+/// `#[allow(deprecated)]`: rustls 0.23.48 deprecates its ring provider
+/// because it has no post-quantum key exchange — that needs the
+/// `aws-lc-rs` provider, a much heavier C build (AWS-LC via cmake/C++).
+/// #515 chose ring deliberately: the smaller C/assembly footprint, and
+/// it builds on every platform CI covers (Linux/macOS/Windows, x86_64
+/// and aarch64).
+#[cfg(feature = "http-tls")]
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Build the TLS client configuration for `roots`.
+///
+/// Built per connection rather than cached on the locator: the cost is
+/// negligible next to the handshake it precedes, and it keeps the
+/// constructors infallible (the fallible provider/version negotiation
+/// surfaces as a request error instead of a constructor panic).
+#[cfg(feature = "http-tls")]
+fn tls_client_config(
+    roots: Arc<rustls::RootCertStore>,
+) -> Result<rustls::ClientConfig, LocatorError> {
+    Ok(rustls::ClientConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(tls_error)?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Wrap a connected TCP stream in a TLS client session for `host`
+/// (SNI + certificate name validation both use it).
+#[cfg(feature = "http-tls")]
+fn tls_connect(
+    stream: TcpStream,
+    host: &str,
+    roots: &Arc<rustls::RootCertStore>,
+) -> Result<Transport, LocatorError> {
+    let server_name =
+        ServerName::try_from(host.to_owned()).map_err(|_| LocatorError::InvalidUri {
+            reason: format!("https URI host {host:?} is not a valid TLS server name"),
+        })?;
+    let conn =
+        rustls::ClientConnection::new(Arc::new(tls_client_config(Arc::clone(roots))?), server_name)
+            .map_err(tls_error)?;
+    Ok(Transport::Tls(rustls::StreamOwned::new(conn, stream)))
+}
+
+/// Map a rustls error onto [`LocatorError::Io`], keeping the rustls
+/// description (e.g. `invalid peer certificate: UnknownIssuer`) in the
+/// message.
+#[cfg(feature = "http-tls")]
+fn tls_error(e: rustls::Error) -> LocatorError {
+    LocatorError::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("TLS: {e}"),
+    ))
 }
 
 fn scheme_of(uri: &str) -> &str {
@@ -218,10 +480,14 @@ fn scheme_of(uri: &str) -> &str {
     }
 }
 
-/// Read and parse the HTTP/1.1 response. Body is read until EOF
-/// (Connection: close). Supports both Content-Length and chunked
-/// transfer encoding.
-fn read_response(stream: &mut TcpStream) -> Result<RawResponse, LocatorError> {
+/// Read and parse the HTTP/1.1 response from any byte stream. Body is
+/// read until EOF (`Connection: close`) unless `Content-Length` or
+/// chunked transfer encoding says where it ends.
+///
+/// Over TLS a server that closes without a `close_notify` alert makes
+/// the EOF-terminated case an `UnexpectedEof` error — servers that
+/// answer with `Content-Length` (or chunked) are unaffected.
+fn read_response(stream: &mut impl Read) -> Result<RawResponse, LocatorError> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     reader.read_line(&mut status_line)?;
@@ -372,10 +638,77 @@ impl ToSocketAddrsFirst for String {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
 
-    /// A minimal HTTP/1.1 server for tests. Honours `Range` requests.
-    /// Supports Content-Length and chunked encoding (to exercise both).
+    /// Serve exactly one HTTP/1.1 request on `stream`. Honours `Range`
+    /// requests; supports Content-Length and chunked encoding (to
+    /// exercise both). Transport-agnostic — the plain and the TLS test
+    /// servers both call it. A read/write error (e.g. a client that
+    /// aborted the TLS handshake) ends the exchange quietly instead of
+    /// panicking the server thread.
+    fn serve_one(stream: &mut (impl Read + Write), body: &[u8], chunked: bool) {
+        let mut reader = BufReader::new(stream);
+        let mut range: Option<(u64, u64)> = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(value) = trimmed.strip_prefix("Range:") {
+                let value = value.trim();
+                if let Some(rest) = value.strip_prefix("bytes=") {
+                    if let Some((s, e)) = rest.split_once('-') {
+                        let start = s.parse::<u64>().unwrap_or(0);
+                        let end = e.parse::<u64>().unwrap_or(body.len() as u64);
+                        range = Some((start, end));
+                    }
+                }
+            }
+        }
+        let stream = reader.get_mut();
+        if let Some((start, end)) = range {
+            let start_us = usize::try_from(start).unwrap_or(usize::MAX);
+            if start_us > body.len() {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            let end_plus_one = end
+                .checked_add(1)
+                .map_or(usize::MAX, |v| usize::try_from(v).unwrap_or(usize::MAX));
+            let e = end_plus_one.min(body.len());
+            let chunk = &body[start_us..e];
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\n\r\n",
+                total = body.len(),
+                len = chunk.len(),
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(chunk);
+        } else if chunked {
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = stream.write_all(header.as_bytes());
+            let line = format!("{:x}\r\n", body.len());
+            let _ = stream.write_all(line.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.write_all(b"\r\n0\r\n\r\n");
+        } else {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len(),
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        }
+        let _ = stream.flush();
+    }
+
+    /// A minimal plain HTTP/1.1 server for tests.
     struct MiniHttp {
         listener: TcpListener,
         body: Vec<u8>,
@@ -397,78 +730,86 @@ mod tests {
             self
         }
 
-        fn local_addr(&self) -> std::net::SocketAddr {
+        fn local_addr(&self) -> SocketAddr {
             self.listener.local_addr().expect("addr")
         }
 
         fn serve_fully(&self) {
-            let (mut sock, _) = self.listener.accept().expect("accept");
-            let mut reader = BufReader::new(sock.try_clone().unwrap());
-            let mut range: Option<(u64, u64)> = None;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some(value) = trimmed.strip_prefix("Range:") {
-                    let value = value.trim();
-                    if let Some(rest) = value.strip_prefix("bytes=") {
-                        if let Some((s, e)) = rest.split_once('-') {
-                            let start = s.parse::<u64>().unwrap_or(0);
-                            let end = e.parse::<u64>().unwrap_or(self.body.len() as u64);
-                            range = Some((start, end));
-                        }
-                    }
-                }
+            let Ok((mut sock, _)) = self.listener.accept() else {
+                return;
+            };
+            serve_one(&mut sock, &self.body, self.chunked);
+        }
+    }
+
+    /// A minimal TLS HTTP/1.1 server for tests: a self-signed
+    /// certificate (SAN `localhost` + `127.0.0.1`) presented through a
+    /// rustls `ServerConnection`. The certificate's DER bytes are the
+    /// trust anchor the client side is handed.
+    #[cfg(feature = "http-tls")]
+    struct MiniTls {
+        listener: TcpListener,
+        body: Vec<u8>,
+        config: Arc<rustls::ServerConfig>,
+    }
+
+    #[cfg(feature = "http-tls")]
+    fn self_signed_server() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("cert params");
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let key_pair = rcgen::KeyPair::generate().expect("key pair");
+        let cert = params.self_signed(&key_pair).expect("self-signed cert");
+        let key = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der())
+            .expect("PKCS#8 key");
+        let config = rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .expect("server config");
+        (cert.der().to_vec(), Arc::new(config))
+    }
+
+    #[cfg(feature = "http-tls")]
+    impl MiniTls {
+        fn bind(body: Vec<u8>, config: Arc<rustls::ServerConfig>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            Self {
+                listener,
+                body,
+                config,
             }
-            if let Some((start, end)) = range {
-                let start_us = usize::try_from(start).unwrap_or(usize::MAX);
-                if start_us > self.body.len() {
-                    let header = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n";
-                    sock.write_all(header.as_bytes()).unwrap();
-                    return;
-                }
-                let end_plus_one = end
-                    .checked_add(1)
-                    .map_or(usize::MAX, |v| usize::try_from(v).unwrap_or(usize::MAX));
-                let e = end_plus_one.min(self.body.len());
-                let chunk = &self.body[start_us..e];
-                let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n\
-                     Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\n\r\n",
-                    total = self.body.len(),
-                    len = chunk.len(),
-                );
-                sock.write_all(header.as_bytes()).unwrap();
-                sock.write_all(chunk).unwrap();
-            } else {
-                let body = &self.body;
-                if self.chunked {
-                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-                    sock.write_all(header.as_bytes()).unwrap();
-                    let line = format!("{:x}\r\n", body.len());
-                    sock.write_all(line.as_bytes()).unwrap();
-                    sock.write_all(body).unwrap();
-                    sock.write_all(b"\r\n0\r\n\r\n").unwrap();
-                } else {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-                        body.len(),
-                    );
-                    sock.write_all(header.as_bytes()).unwrap();
-                    sock.write_all(body).unwrap();
-                }
-            }
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            self.listener.local_addr().expect("addr")
+        }
+
+        /// Accept one connection, run the handshake while reading the
+        /// request, serve it, and close politely (`close_notify`).
+        fn serve_fully(&self) {
+            let Ok((sock, _)) = self.listener.accept() else {
+                return;
+            };
+            let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&self.config)) else {
+                return;
+            };
+            let mut stream = rustls::StreamOwned::new(conn, sock);
+            serve_one(&mut stream, &self.body, false);
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
         }
     }
 
     #[test]
     fn parse_http_url_default_port() {
-        let (h, p, path) = parse_http_url("http://example.com/foo").unwrap();
+        let (scheme, h, p, path) = parse_http_url("http://example.com/foo").unwrap();
+        assert_eq!(scheme, Scheme::Http);
         assert_eq!(h, "example.com");
         assert_eq!(p, 80);
         assert_eq!(path, "/foo");
@@ -476,7 +817,7 @@ mod tests {
 
     #[test]
     fn parse_http_url_explicit_port() {
-        let (h, p, path) = parse_http_url("http://localhost:8080/bar").unwrap();
+        let (_scheme, h, p, path) = parse_http_url("http://localhost:8080/bar").unwrap();
         assert_eq!(h, "localhost");
         assert_eq!(p, 8080);
         assert_eq!(path, "/bar");
@@ -484,8 +825,24 @@ mod tests {
 
     #[test]
     fn parse_http_url_no_path() {
-        let (_h, _p, path) = parse_http_url("http://example.com").unwrap();
+        let (_scheme, _h, _p, path) = parse_http_url("http://example.com").unwrap();
         assert_eq!(path, "/");
+    }
+
+    #[test]
+    fn parse_https_url_defaults_to_port_443() {
+        let (scheme, h, p, path) = parse_http_url("https://example.com/slab.bin").unwrap();
+        assert_eq!(scheme, Scheme::Https);
+        assert_eq!(h, "example.com");
+        assert_eq!(p, 443);
+        assert_eq!(path, "/slab.bin");
+    }
+
+    #[test]
+    fn parse_https_url_explicit_port() {
+        let (scheme, _h, p, _path) = parse_http_url("https://127.0.0.1:8443/x").unwrap();
+        assert_eq!(scheme, Scheme::Https);
+        assert_eq!(p, 8443);
     }
 
     #[test]
@@ -639,6 +996,7 @@ mod tests {
     fn http_locator_reports_http_scheme() {
         let locator = HttpLocator::new();
         assert_eq!(locator.scheme(), "http");
+        assert!(locator.supports_scheme("http"));
     }
 
     #[test]
@@ -656,6 +1014,115 @@ mod tests {
         match locator.fetch("http:///path-only") {
             Err(LocatorError::InvalidUri { .. }) => {}
             other => panic!("expected InvalidUri, got {other:?}"),
+        }
+    }
+
+    /// Without the `http-tls` feature an `https://` URI fails closed
+    /// before any socket is opened (the port below is never dialled).
+    #[cfg(not(feature = "http-tls"))]
+    #[test]
+    fn https_fails_closed_without_the_tls_feature() {
+        let locator = HttpLocator::new();
+        assert!(!locator.supports_scheme("https"));
+        match locator.fetch("https://127.0.0.1:9/slab.bin") {
+            Err(LocatorError::UnsupportedScheme { scheme }) => assert_eq!(scheme, "https"),
+            other => panic!("expected UnsupportedScheme, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "http-tls")]
+    mod tls {
+        use super::*;
+
+        #[test]
+        fn https_full_fetch_through_a_private_root() {
+            let payload = b"tls: the quick brown fox".to_vec();
+            let (root, config) = self_signed_server();
+            let server = MiniTls::bind(payload, config);
+            let addr = server.local_addr();
+            let uri = format!("https://{addr}/slab.bin");
+
+            let handle = std::thread::spawn(move || server.serve_fully());
+            let locator = HttpLocator::with_root_store(vec![root]).expect("root store");
+            let data = locator.fetch(&uri).expect("https fetch");
+            handle.join().unwrap();
+            assert_eq!(data, b"tls: the quick brown fox");
+        }
+
+        #[test]
+        fn https_range_fetch_through_a_private_root() {
+            let payload = b"0123456789ABCDEFGHIJ".to_vec(); // 20 bytes
+            let (root, config) = self_signed_server();
+            let server = MiniTls::bind(payload, config);
+            let addr = server.local_addr();
+            let uri = format!("https://{addr}/slab.bin");
+
+            let handle = std::thread::spawn(move || server.serve_fully());
+            let locator = HttpLocator::with_root_store(vec![root]).expect("root store");
+            let data = locator.fetch_range(&uri, 5, 10).expect("https fetch_range");
+            handle.join().unwrap();
+            assert_eq!(data, b"56789ABCDE");
+        }
+
+        /// `with_extra_trust_anchors` keeps the webpki roots and adds
+        /// the private CA — the deployment shape for images split
+        /// between a public CDN and an internal server.
+        #[test]
+        fn https_range_fetch_with_extra_trust_anchor_beside_webpki() {
+            let payload = b"0123456789ABCDEFGHIJ".to_vec();
+            let (root, config) = self_signed_server();
+            let server = MiniTls::bind(payload, config);
+            let addr = server.local_addr();
+            let uri = format!("https://{addr}/slab.bin");
+
+            let handle = std::thread::spawn(move || server.serve_fully());
+            let locator = HttpLocator::with_agent("limnifs-test")
+                .with_extra_trust_anchors(vec![root])
+                .expect("trust anchor");
+            let data = locator.fetch_range(&uri, 3, 6).expect("https fetch_range");
+            handle.join().unwrap();
+            assert_eq!(data, b"345678");
+        }
+
+        /// Fail closed: with only the public webpki roots, a self-signed
+        /// server is rejected as `UnknownIssuer` and no bytes are
+        /// returned.
+        #[test]
+        fn https_self_signed_fails_closed_with_public_roots_only() {
+            let (_root, config) = self_signed_server();
+            let server = MiniTls::bind(b"must never be returned".to_vec(), config);
+            let addr = server.local_addr();
+            let uri = format!("https://{addr}/slab.bin");
+
+            let handle = std::thread::spawn(move || server.serve_fully());
+            let locator = HttpLocator::new();
+            let err = locator
+                .fetch(&uri)
+                .expect_err("self-signed must fail closed");
+            handle.join().unwrap();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("UnknownIssuer"),
+                "expected an UnknownIssuer rejection, got: {msg}"
+            );
+        }
+
+        /// The right root with the wrong DER bytes is refused up front.
+        #[test]
+        fn https_root_store_rejects_malformed_der() {
+            match HttpLocator::with_root_store(vec![b"not a certificate".to_vec()]) {
+                Err(LocatorError::Io(e)) => assert!(e.to_string().contains("TLS"), "{e}"),
+                other => panic!("expected Io error, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn https_locator_supports_both_schemes() {
+            let locator = HttpLocator::new();
+            assert_eq!(locator.scheme(), "http");
+            assert!(locator.supports_scheme("http"));
+            assert!(locator.supports_scheme("https"));
+            assert!(!locator.supports_scheme("s3"));
         }
     }
 }

@@ -10,7 +10,8 @@
 //! | Scheme | Implementation | Notes |
 //! |---|---|---|
 //! | `file:` | [`FileLocator`] | Local path relative to manifest |
-//! | `http:` / `https:` | [`crate::http_locator::HttpLocator`] | HTTP range streaming (08-locators) |
+//! | `http:` | [`crate::http_locator::HttpLocator`] | HTTP range streaming (08-locators) |
+//! | `https:` | [`crate::http_locator::HttpLocator`] | Same client over rustls — needs the `http-tls` feature (#515) |
 //! | `s3:` | _future_ | S3 GetObject (08-locators) |
 //! | `ipfs:` | _future_ | IPFS CAR (Phase 3) |
 
@@ -106,6 +107,17 @@ pub trait Locator: Send + Sync {
 
     /// The URI scheme this locator handles (e.g. `"file"`).
     fn scheme(&self) -> &'static str;
+
+    /// Whether this locator accepts URIs of `scheme`.
+    ///
+    /// Defaults to `scheme == self.scheme()`. A locator that serves
+    /// more than one scheme overrides this — [`HttpLocator`] under the
+    /// `http-tls` feature takes `https` as well as `http`. Dispatchers
+    /// ([`MultiLocator`], manifest-only slab selection) route by this,
+    /// never by string-comparing [`Locator::scheme`].
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.scheme() == scheme
+    }
 }
 
 /// A locator that reads from the local filesystem.
@@ -200,7 +212,7 @@ impl Locator for MultiLocator {
     fn fetch(&self, uri: &str) -> Result<Vec<u8>, LocatorError> {
         let scheme = scheme_of(uri);
         for locator in &self.locators {
-            if locator.scheme() == scheme {
+            if locator.supports_scheme(scheme) {
                 return locator.fetch(uri);
             }
         }

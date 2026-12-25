@@ -5,16 +5,24 @@
 //! dependencies), copy only the manifest (plus the external metadata
 //! sidecar when the writer emits one) into a manifest-only directory,
 //! and read files through `ImageReader::open_manifest_only`.
+//!
+//! With the `http-tls` feature the same server also speaks TLS (a
+//! self-signed certificate from the dev-only `rcgen` crate, presented
+//! through a rustls `ServerConnection`), exercising the manifest-only
+//! open over `https://` locators with a private trust anchor — all
+//! in-process, 127.0.0.1 only.
 #![cfg(feature = "http")]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "http-tls")]
+use limnifs_core::http_locator::HttpLocator;
 use limnifs_core::locator::local_sidecar_name;
 use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocatorEndpoints};
 use limnifs_core::{
@@ -30,6 +38,9 @@ struct SlabServer {
     served_bytes: Arc<AtomicU64>,
     requests: Arc<AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// Present when the server speaks TLS (`http-tls` feature).
+    #[cfg(feature = "http-tls")]
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl SlabServer {
@@ -41,6 +52,29 @@ impl SlabServer {
     /// Serve on an already-bound listener (lets a test learn the port
     /// before the writer embeds it in slab locators).
     fn start_on(listener: TcpListener, files: HashMap<String, Vec<u8>>) -> Self {
+        #[cfg(feature = "http-tls")]
+        {
+            Self::spawn(listener, files, None)
+        }
+        #[cfg(not(feature = "http-tls"))]
+        {
+            Self::spawn(listener, files)
+        }
+    }
+
+    /// Serve the same byte range protocol over TLS with `config`
+    /// (`http-tls` feature).
+    #[cfg(feature = "http-tls")]
+    fn start_tls(files: HashMap<String, Vec<u8>>, config: Arc<rustls::ServerConfig>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        Self::spawn(listener, files, Some(config))
+    }
+
+    fn spawn(
+        listener: TcpListener,
+        files: HashMap<String, Vec<u8>>,
+        #[cfg(feature = "http-tls")] tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> Self {
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("local addr");
         let stop = Arc::new(AtomicBool::new(false));
@@ -50,6 +84,8 @@ impl SlabServer {
         let thread_stop = Arc::clone(&stop);
         let thread_served = Arc::clone(&served_bytes);
         let thread_requests = Arc::clone(&requests);
+        #[cfg(feature = "http-tls")]
+        let thread_tls = tls.clone();
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -57,6 +93,17 @@ impl SlabServer {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        #[cfg(feature = "http-tls")]
+                        if let Some(config) = thread_tls.as_ref() {
+                            serve_tls_connection(
+                                stream,
+                                Arc::clone(config),
+                                &files,
+                                &thread_served,
+                                &thread_requests,
+                            );
+                            continue;
+                        }
                         serve_connection(stream, &files, &thread_served, &thread_requests);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -72,11 +119,22 @@ impl SlabServer {
             served_bytes,
             requests,
             handle: Some(handle),
+            #[cfg(feature = "http-tls")]
+            tls,
         }
     }
 
+    /// `http` or `https` depending on how this server was started.
+    fn scheme(&self) -> &'static str {
+        #[cfg(feature = "http-tls")]
+        if self.tls.is_some() {
+            return "https";
+        }
+        "http"
+    }
+
     fn url(&self, name: &str) -> String {
-        format!("http://{}/{name}", self.addr)
+        format!("{}://{}/{name}", self.scheme(), self.addr)
     }
 
     fn requests(&self) -> u64 {
@@ -97,37 +155,59 @@ impl Drop for SlabServer {
     }
 }
 
+/// Serve one HTTP/1.1 range request on a plain TCP stream.
 fn serve_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     files: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
     served_bytes: &Arc<AtomicU64>,
     requests: &Arc<AtomicU64>,
 ) {
-    let Ok(clone) = stream.try_clone() else {
+    serve_connection_on(stream, files, served_bytes, requests);
+}
+
+/// Serve one request over TLS: the handshake runs inside the first
+/// read; the connection is closed politely (`close_notify`) after the
+/// response.
+#[cfg(feature = "http-tls")]
+fn serve_tls_connection(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    files: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    served_bytes: &Arc<AtomicU64>,
+    requests: &Arc<AtomicU64>,
+) {
+    let Ok(conn) = rustls::ServerConnection::new(config) else {
         return;
     };
-    let mut reader = BufReader::new(clone);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/")
-        .trim_start_matches('/')
-        .to_owned();
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    serve_connection_on(&mut tls, files, served_bytes, requests);
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}
+
+/// Transport-agnostic request handling for any `Read + Write` stream.
+/// A read error (e.g. a client that rejected our certificate during
+/// the handshake) ends the exchange quietly.
+fn serve_connection_on(
+    mut stream: impl Read + Write,
+    files: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    served_bytes: &Arc<AtomicU64>,
+    requests: &Arc<AtomicU64>,
+) {
     let mut range: Option<(u64, u64)> = None;
+    let mut request_line: Option<String> = None;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        let Some(line) = read_line(&mut stream) else {
+            return;
+        };
+        if line.trim_end().is_empty() {
             break;
         }
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            break;
+        if request_line.is_none() {
+            request_line = Some(line);
+            continue;
         }
-        if let Some(value) = trimmed.strip_prefix("Range:") {
+        if let Some(value) = line.trim_end().strip_prefix("Range:") {
             if let Some(rest) = value.trim().strip_prefix("bytes=") {
                 if let Some((start, end)) = rest.split_once('-') {
                     let s = start.parse::<u64>().unwrap_or(0);
@@ -137,11 +217,18 @@ fn serve_connection(
             }
         }
     }
+    let path = request_line
+        .as_deref()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .trim_start_matches('/')
+        .to_owned();
     requests.fetch_add(1, Ordering::AcqRel);
 
     let body = files.lock().expect("files lock").get(&path).cloned();
     let Some(body) = body else {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        let _ = stream.flush();
         return;
     };
 
@@ -149,6 +236,7 @@ fn serve_connection(
         if start >= body.len() as u64 {
             let _ = stream
                 .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+            let _ = stream.flush();
             return;
         }
         let s = usize::try_from(start).unwrap_or(usize::MAX);
@@ -181,6 +269,71 @@ fn serve_connection(
         let _ = stream.flush();
         served_bytes.fetch_add(body.len() as u64, Ordering::AcqRel);
     }
+}
+
+/// Read one CRLF-terminated line (terminator stripped) from a blocking
+/// byte stream. `None` on EOF before any byte or on a read error.
+///
+/// Byte-at-a-time on purpose: a generic stream (TLS or TCP) cannot be
+/// cloned for a `BufReader` the way `TcpStream` can, and request heads
+/// are a few hundred bytes.
+fn read_line(stream: &mut impl Read) -> Option<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut read_any = false;
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                read_any = true;
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    line.push(byte[0]);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    if !read_any {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// The ring-backed crypto provider — deprecated in rustls 0.23.48 only
+/// for lacking post-quantum key exchange (the `aws-lc-rs` provider
+/// would need a far heavier C build); #515 chose ring on purpose.
+#[cfg(feature = "http-tls")]
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// A self-signed server certificate (SAN `localhost` + `127.0.0.1`)
+/// and the rustls server configuration presenting it. The DER bytes
+/// become the client's trust anchor.
+#[cfg(feature = "http-tls")]
+fn tls_server_config() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("cert params");
+    params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        )));
+    let key_pair = rcgen::KeyPair::generate().expect("key pair");
+    let cert = params.self_signed(&key_pair).expect("self-signed cert");
+    let key =
+        rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).expect("PKCS#8 key");
+    let config = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .expect("server config");
+    (cert.der().to_vec(), Arc::new(config))
 }
 
 // -------------------- manifest rewriting --------------------
@@ -329,6 +482,25 @@ fn build_fixture_with(
     key_prefix: &str,
     remote_locator: impl Fn(&SlabServer, &str) -> String,
 ) -> Fixture {
+    build_fixture_serving(key_prefix, remote_locator, SlabServer::start)
+}
+
+/// The same fixture served over TLS by a self-signed test certificate
+/// (`http-tls` feature); the returned root is the certificate's DER.
+#[cfg(feature = "http-tls")]
+fn build_fixture_tls() -> (Vec<u8>, Fixture) {
+    let (root, config) = tls_server_config();
+    let fx = build_fixture_serving("", SlabServer::url, move |files| {
+        SlabServer::start_tls(files, config)
+    });
+    (root, fx)
+}
+
+fn build_fixture_serving(
+    key_prefix: &str,
+    remote_locator: impl Fn(&SlabServer, &str) -> String,
+    start: impl FnOnce(HashMap<String, Vec<u8>>) -> SlabServer,
+) -> Fixture {
     let files = source_files();
     let src = tempfile::tempdir().expect("src tempdir");
     for file in &files {
@@ -356,7 +528,7 @@ fn build_fixture_with(
         slab_total_bytes += slab.bytes.len() as u64;
         slab_files.insert(format!("{key_prefix}{name}"), slab.bytes.clone());
     }
-    let server = SlabServer::start(slab_files);
+    let server = start(slab_files);
 
     let remote_manifest = rewrite_slab_locators(&artifact.bytes, |uri| {
         let name = local_sidecar_name(uri).expect("writer emits flat file: locators");
@@ -551,10 +723,11 @@ fn remote_lifetime_budget_fails_closed() {
     }
 }
 
+/// An `https://` slab locator without the `http-tls` feature fails
+/// closed with a named error before any socket is opened.
+#[cfg(not(feature = "http-tls"))]
 #[test]
-fn manifest_only_open_rejects_unsupported_locator_schemes() {
-    // An `https://` slab locator fails closed with a named error (the
-    // http feature implements plain HTTP/1.1 only).
+fn manifest_only_open_rejects_https_locator_without_tls_feature() {
     let files = source_files();
     let src = tempfile::tempdir().expect("src tempdir");
     for file in &files {
@@ -580,6 +753,181 @@ fn manifest_only_open_rejects_unsupported_locator_schemes() {
         }
         Err(other) => panic!("expected UnsupportedFeature, got {other:?}"),
         Ok(_) => panic!("https locator must fail closed"),
+    }
+}
+
+/// With `http-tls` the same `https://` locator is *attempted*: the
+/// failure moves from `UnsupportedFeature` to a transport error naming
+/// the host (127.0.0.1:9 is closed — no DNS, no network beyond
+/// loopback).
+#[cfg(feature = "http-tls")]
+#[test]
+fn manifest_only_open_attempts_https_locators_with_tls_feature() {
+    let files = source_files();
+    let src = tempfile::tempdir().expect("src tempdir");
+    for file in &files {
+        std::fs::write(src.path().join(file.name), &file.bytes).expect("write source");
+    }
+    let artifact = limnifs_write::write_directory_with_config(src.path(), &write_config())
+        .expect("write image");
+    let manifest = rewrite_slab_locators(&artifact.bytes, |uri| {
+        let name = local_sidecar_name(uri).expect("flat");
+        format!("https://127.0.0.1:9/{name}")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest_path: &Path = &dir.path().join("image.lim");
+    std::fs::write(manifest_path, &manifest).expect("write manifest");
+
+    match ImageReader::open_manifest_only(
+        manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    ) {
+        Err(limnifs_core::CoreError::Corrupt { reason }) => {
+            assert!(
+                reason.contains("https://127.0.0.1:9/"),
+                "the https locator must be attempted, got: {reason}"
+            );
+        }
+        Err(limnifs_core::CoreError::UnsupportedFeature { feature }) => {
+            panic!("https must be supported under http-tls, got UnsupportedFeature: {feature}")
+        }
+        Err(other) => panic!("expected Corrupt from the closed port, got {other:?}"),
+        Ok(_) => panic!("expected the closed port to fail the open"),
+    }
+}
+
+/// Schemes no locator handles (`ftp:`) fail closed regardless of TLS.
+#[test]
+fn manifest_only_open_rejects_unsupported_locator_schemes() {
+    let files = source_files();
+    let src = tempfile::tempdir().expect("src tempdir");
+    for file in &files {
+        std::fs::write(src.path().join(file.name), &file.bytes).expect("write source");
+    }
+    let artifact = limnifs_write::write_directory_with_config(src.path(), &write_config())
+        .expect("write image");
+    let manifest = rewrite_slab_locators(&artifact.bytes, |uri| {
+        let name = local_sidecar_name(uri).expect("flat");
+        format!("ftp://example.invalid/{name}")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest_path: &Path = &dir.path().join("image.lim");
+    std::fs::write(manifest_path, &manifest).expect("write manifest");
+
+    match ImageReader::open_manifest_only(
+        manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    ) {
+        Err(limnifs_core::CoreError::Corrupt { reason }) => {
+            assert!(
+                reason.contains("no supported remote locator"),
+                "got: {reason}"
+            );
+            assert!(
+                reason.contains("ipfs://"),
+                "names the supported schemes: {reason}"
+            );
+        }
+        Err(other) => panic!("expected Corrupt, got {other:?}"),
+        Ok(_) => panic!("an ftp locator must fail closed"),
+    }
+}
+
+#[cfg(feature = "http-tls")]
+#[test]
+fn manifest_only_image_reads_byte_exact_over_https() {
+    let (root, fx) = build_fixture_tls();
+    assert_eq!(fx.server.scheme(), "https", "fixture must serve over TLS");
+    assert!(
+        fx.has_seekable_drop,
+        "fixture must include a seekable (LMSK) drop so the frame path is exercised"
+    );
+    assert!(
+        fx.slab_total_bytes > limnifs_core::paged_slab::PAGED_PAGE_SIZE,
+        "fixture slab must span more than one page (got {} bytes)",
+        fx.slab_total_bytes
+    );
+
+    // The private test root replaces the public webpki bundle through
+    // the caller-supplied locator seam.
+    let locator = HttpLocator::with_root_store(vec![root]).expect("private root store");
+    let reader = ImageReader::open_manifest_only_with_locator(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+        &RemoteLocatorEndpoints::default(),
+        Arc::new(locator),
+    )
+    .expect("open over https");
+    assert!(
+        fx.server.requests() > 0,
+        "opening must fetch the slab record tables over HTTPS"
+    );
+
+    for file in &fx.files {
+        let path = format!("/{}", file.name);
+        let mut got = Vec::new();
+        reader
+            .file(&path)
+            .expect("file resolves")
+            .read_to_end(&mut got)
+            .expect("read_to_end over https");
+        assert_eq!(&got, &file.bytes, "{path} byte-exact over https");
+        // Windowed reads — including a page-boundary probe on files
+        // large enough — hit the https range path.
+        let f = reader.file(&path).expect("file resolves");
+        let probes: [(u64, usize); 3] = [
+            (0, 8192),
+            (file.bytes.len() as u64 / 2, 8192),
+            (262_144 - 7, 8192),
+        ];
+        for (offset, len) in probes {
+            if offset > file.bytes.len() as u64 {
+                continue;
+            }
+            let got = read_window(&f, offset, len);
+            let start = usize::try_from(offset).expect("probe offset fits usize");
+            let end = (start + len).min(file.bytes.len());
+            assert_eq!(
+                &got,
+                &file.bytes[start..end],
+                "{path} window offset={offset}"
+            );
+        }
+    }
+
+    assert!(
+        fx.server.served_bytes() > 0,
+        "payload bytes must have come from the TLS server"
+    );
+    assert!(
+        reader.cache_stats().hits + reader.cache_stats().misses > 0,
+        "the decoded-drop cache path must be active"
+    );
+}
+
+#[cfg(feature = "http-tls")]
+#[test]
+fn manifest_only_https_self_signed_fails_closed_without_private_root() {
+    // Default locator = public webpki roots only: the self-signed
+    // server is rejected (UnknownIssuer) before any slab byte is
+    // decoded, and the open fails.
+    let (_root, fx) = build_fixture_tls();
+    match ImageReader::open_manifest_only(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    ) {
+        Err(limnifs_core::CoreError::Corrupt { reason }) => {
+            assert!(
+                reason.contains("UnknownIssuer"),
+                "expected an UnknownIssuer rejection, got: {reason}"
+            );
+        }
+        Err(other) => panic!("expected Corrupt from the TLS rejection, got {other:?}"),
+        Ok(_) => panic!("a self-signed server must not be trusted by the public roots"),
     }
 }
 

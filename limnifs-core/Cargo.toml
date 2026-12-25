@@ -38,6 +38,22 @@ rayon.workspace = true
 # SHA-256 backs the anchoring proof ops (OTS `sha256` op + Bitcoin
 # merkle-root path); serde/serde_json back the `limnifs-anchor-v1`
 # JSON proof model. All three are workspace deps (pure Rust).
+ring = { version = "0.17", optional = true }
+# `http-tls` (#515): TLS for network-first reads. rustls is the
+# protocol; `ring` is its crypto provider (the explicit provider is
+# passed to `ClientConfig::builder_with_provider`, so no process-global
+# `CryptoProvider::install_default` is needed). `ring` is also a direct
+# dependency so the provider's version is pinned here rather than
+# floating with rustls' requirement (one ring in the tree). webpki-roots
+# is the default trust store (Mozilla's root bundle, compiled in).
+# NOTE: ring builds C and assembly (a C toolchain is required); the
+# feature is opt-in so default builds stay C-free.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+], optional = true }
+webpki-roots = { version = "1.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -64,12 +80,20 @@ brotli-decompressor = "5"
 [dev-dependencies]
 getrandom = { workspace = true }
 limnifs-write = { path = "../limnifs-write" }
+# Self-signed test certificates for the in-process TLS servers in the
+# `http-tls` tests (dev-only; `ring` provider so no second crypto
+# library enters the test build).
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 serde_json.workspace = true
 tempfile = "3"
 
 [features]
 default = []
 http = []
+# TLS for the `http` locators: `https://` URIs through rustls (ring
+# provider) with webpki-roots as the default trust store (#515). Builds
+# C/assembly via ring — opt-in, never in the default set.
+http-tls = ["http", "dep:rustls", "dep:ring", "dep:webpki-roots"]
 key-wrap = ["dep:hkdf", "dep:x25519-dalek"]
 signing = ["dep:ed25519-dalek"]
 signing-mldsa = ["signing", "dep:fips204"]
