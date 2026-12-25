@@ -54,8 +54,16 @@ cargo build --release
 - **Erasure coding.** Reed-Solomon systematic Vandermonde for
   per-slab redundancy, offline repair, and `verify --deep --repair`
   self-healing.
-- **Remote locators.** HTTP range streaming, S3, IPFS/CAR — slabs can
-  live anywhere.
+- **Remote locators (network-first).** HTTP range streaming, S3, IPFS/CAR,
+  and `https://` (opt-in `http-tls`) — slabs can live anywhere.
+  `ImageReader::open_manifest_only` reads a manifest whose slab sidecars
+  are absent, fetching only the bytes a read touches, bounded by
+  `RemoteFetchBudget`. Emit the remote locators with `limni limn/layer
+  --slab-uri-prefix <uri>` (plus `--manifest-only`), rewrite an existing
+  local image's manifest with `limni export-manifest <image> --out m.lim
+  --slab-uri-prefix <uri>`, or record them in the vault registry through
+  `commit_vault_snapshot_with_slab_uri_prefix`. See
+  [docs/read-api.md](docs/read-api.md).
 - **FUSE mount.** Read-only mount on Linux and macOS.
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
   (mmap'd, staged, packed across cores — nothing materialised);

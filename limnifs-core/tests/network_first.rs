@@ -1133,6 +1133,106 @@ fn writer_emitted_remote_locators_read_manifest_only() {
     );
 }
 
+#[test]
+fn exported_manifest_reads_byte_exact_manifest_only() {
+    // `limni export-manifest` in library form: take a LOCAL image on
+    // disk (manifest + slab sidecars + external metadata sidecar),
+    // rewrite its manifest through `rewrite_with_slab_uri_prefix` — the
+    // exact call the CLI makes — and read the exported manifest with
+    // `open_manifest_only` while the ORIGINAL sidecars are served over
+    // the local HTTP fixture.
+    let files = source_files();
+    let src = tempfile::tempdir().expect("src tempdir");
+    for file in &files {
+        std::fs::write(src.path().join(file.name), &file.bytes).expect("write source");
+    }
+    // Force the metadata blob external so the exported manifest's
+    // metadata-sidecar reference is exercised too (the reader still
+    // resolves it locally next to the manifest). The threshold is
+    // compared against the COMPRESSED metadata blob, so use 1 byte.
+    let mut cfg = write_config();
+    cfg.defaults.metadata_externalize_threshold = 1;
+    let artifact =
+        limnifs_write::write_directory_with_config(src.path(), &cfg).expect("write image");
+    assert!(!artifact.slabs.is_empty(), "fixture must produce slabs");
+    let sidecar = artifact
+        .metadata_sidecar
+        .as_ref()
+        .expect("metadata externalized at 1 byte");
+
+    // The local source image on disk: manifest + slab sidecars +
+    // metadata sidecar together.
+    let local_dir = tempfile::tempdir().expect("local image dir");
+    let local_manifest_path = local_dir.path().join("image.lim");
+    std::fs::write(&local_manifest_path, &artifact.bytes).expect("write local manifest");
+    let mut served_files: HashMap<String, Vec<u8>> = HashMap::new();
+    for slab in &artifact.slabs {
+        let name = local_sidecar_name(&slab.locator)
+            .expect("flat slab locator")
+            .to_owned();
+        std::fs::write(local_dir.path().join(&name), &slab.bytes).expect("write local slab");
+        served_files.insert(format!("slabs/{name}"), slab.bytes.clone());
+    }
+    let meta_name = local_sidecar_name(&sidecar.locator)
+        .expect("flat metadata locator")
+        .to_owned();
+    std::fs::write(local_dir.path().join(&meta_name), &sidecar.bytes)
+        .expect("write local metadata");
+
+    // Bind first so the exported locators embed the real server URL.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let prefix = format!("http://{addr}/slabs");
+
+    let (exported, exported_root) =
+        limnifs_write::rewrite_with_slab_uri_prefix(&artifact.bytes, &prefix).expect("export");
+    assert_ne!(
+        exported_root, artifact.merkle_root,
+        "the slab index is hashed into the root, so the export changes it"
+    );
+    let report = limnifs_core::verify::manifest_root(&exported).expect("manifest walk");
+    assert_eq!(report.extra_bytes_remaining, 0);
+    assert_eq!(report.root, exported_root);
+
+    let server = SlabServer::start_on(listener, served_files);
+
+    // The exported manifest sits in its own directory with the metadata
+    // sidecar (copied by `limni export-manifest`) and NO slab sidecars.
+    let remote_dir = tempfile::tempdir().expect("exported manifest dir");
+    let manifest_path = remote_dir.path().join("image.lim");
+    std::fs::write(&manifest_path, &exported).expect("write exported manifest");
+    std::fs::write(remote_dir.path().join(&meta_name), &sidecar.bytes).expect("metadata sidecar");
+    for slab in &artifact.slabs {
+        let name = local_sidecar_name(&slab.locator).expect("flat");
+        assert!(
+            !remote_dir.path().join(name).exists(),
+            "exported manifest dir must hold no slab sidecars"
+        );
+    }
+
+    let reader = ImageReader::open_manifest_only(
+        &manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open exported manifest-only image");
+    assert_files_byte_exact(&reader, &files);
+    assert!(
+        server.served_bytes() > 0,
+        "slab payloads must come from the HTTP server"
+    );
+
+    // The source image is untouched and still reads locally from its
+    // own sidecars, byte-exact.
+    assert_eq!(
+        std::fs::read(&local_manifest_path).expect("read local manifest"),
+        artifact.bytes
+    );
+    let local =
+        ImageReader::open(&local_manifest_path, ReadConfig::default()).expect("open local image");
+    assert_files_byte_exact(&local, &files);
+}
+
 // -------------------- per-frame remote fetch --------------------
 
 /// Random text over a 64-character alphabet: ~6 bits/byte, so zstd

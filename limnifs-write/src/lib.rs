@@ -244,86 +244,109 @@ impl WriteArtifact {
     /// resulting locator would exceed the reader's 4 KiB URI ceiling,
     /// or on a malformed manifest.
     pub fn with_slab_uri_prefix(mut self, prefix: &str) -> Result<Self, WriteError> {
-        let prefix = normalize_slab_uri_prefix(prefix)?;
-        let manifest_err = |e: limnifs_core::CoreError| {
-            WriteError::Io(std::io::Error::other(format!(
-                "slab URI prefix rewrite: {e}"
-            )))
-        };
-        let mut cursor = ManifestCursor::new(&self.bytes);
-        parse_manifest_header(&mut cursor).map_err(manifest_err)?;
-        parse_feature_flags_section(&mut cursor).map_err(manifest_err)?;
-        parse_metadata_reference(&mut cursor).map_err(manifest_err)?;
-        let slab_index_start = cursor.position();
-        let slab_index = parse_slab_index(&mut cursor).map_err(manifest_err)?;
-        let slab_index_end = cursor.position();
-
-        let mut section = Vec::new();
-        section.push(SLAB_INDEX_SECTION_VERSION);
-        section.extend_from_slice(
-            &u32::try_from(slab_index.entries.len())
-                .expect("slab entry count fits u32")
-                .to_le_bytes(),
-        );
-        for entry in &slab_index.entries {
-            section.extend_from_slice(&entry.slab_id.to_bytes());
-            let sidecar = entry
-                .locators
-                .iter()
-                .find_map(|locator| {
-                    limnifs_core::locator::local_sidecar_name(&locator.uri).ok()
-                })
-                .ok_or_else(|| {
-                    WriteError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "slab_index entry {} has no flat file: locator to derive a remote locator from",
-                            entry.slab_id.ordinal
-                        ),
-                    ))
-                })?;
-            let remote = format!("{prefix}/{sidecar}");
-            if remote.len() > MAX_SLAB_LOCATOR_URI_BYTES {
-                return Err(WriteError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "remote slab locator {remote:?} exceeds the {MAX_SLAB_LOCATOR_URI_BYTES}-byte reader ceiling"
-                    ),
-                )));
-            }
-            let mut locators: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
-            if !locators.iter().any(|uri| *uri == remote) {
-                locators.push(&remote);
-            }
-            section.extend_from_slice(
-                &u32::try_from(locators.len())
-                    .expect("locator count fits u32")
-                    .to_le_bytes(),
-            );
-            for uri in locators {
-                let bytes = uri.as_bytes();
-                let len = u32::try_from(bytes.len()).map_err(|_| {
-                    WriteError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("locator URI exceeds u32 length ({} bytes)", bytes.len()),
-                    ))
-                })?;
-                section.extend_from_slice(&len.to_le_bytes());
-                section.extend_from_slice(bytes);
-            }
-        }
-
-        let mut out = Vec::with_capacity(
-            self.bytes.len() - (slab_index_end - slab_index_start) + section.len(),
-        );
-        out.extend_from_slice(&self.bytes[..slab_index_start]);
-        out.extend_from_slice(&section);
-        out.extend_from_slice(&self.bytes[slab_index_end..]);
-        let report = limnifs_core::verify::manifest_root(&out).map_err(manifest_err)?;
-        self.bytes = out;
-        self.merkle_root = report.root;
+        let (bytes, merkle_root) = rewrite_with_slab_uri_prefix(&self.bytes, prefix)?;
+        self.bytes = bytes;
+        self.merkle_root = merkle_root;
         Ok(self)
     }
+}
+
+/// Append a remote slab locator `<prefix>/<slab-sidecar-name>` to
+/// every slab-index entry of an existing manifest — the standalone
+/// form of [`WriteArtifact::with_slab_uri_prefix`] for a manifest
+/// that is already on disk (e.g. `limni export-manifest`). The local
+/// `file:` locator stays first, the remote locator is appended (no-op
+/// when it is already present), and the `ManifestRoot` is recomputed
+/// from the rewritten bytes through the same `verify::manifest_root`
+/// walk the writer uses.
+///
+/// # Errors
+///
+/// [`WriteError::Io`] with [`std::io::ErrorKind::InvalidInput`]
+/// when `prefix` is not a valid `<scheme>:<location>` URI, the
+/// resulting locator would exceed the reader's 4 KiB URI ceiling, or
+/// an entry has no `file:` locator to derive the remote one from; or
+/// on a malformed manifest.
+pub fn rewrite_with_slab_uri_prefix(
+    manifest: &[u8],
+    prefix: &str,
+) -> Result<(Vec<u8>, ManifestRoot), WriteError> {
+    let prefix = normalize_slab_uri_prefix(prefix)?;
+    let manifest_err = |e: limnifs_core::CoreError| {
+        WriteError::Io(std::io::Error::other(format!(
+            "slab URI prefix rewrite: {e}"
+        )))
+    };
+    let mut cursor = ManifestCursor::new(manifest);
+    parse_manifest_header(&mut cursor).map_err(manifest_err)?;
+    parse_feature_flags_section(&mut cursor).map_err(manifest_err)?;
+    parse_metadata_reference(&mut cursor).map_err(manifest_err)?;
+    let slab_index_start = cursor.position();
+    let slab_index = parse_slab_index(&mut cursor).map_err(manifest_err)?;
+    let slab_index_end = cursor.position();
+
+    let mut section = Vec::new();
+    section.push(SLAB_INDEX_SECTION_VERSION);
+    section.extend_from_slice(
+        &u32::try_from(slab_index.entries.len())
+            .expect("slab entry count fits u32")
+            .to_le_bytes(),
+    );
+    for entry in &slab_index.entries {
+        section.extend_from_slice(&entry.slab_id.to_bytes());
+        let sidecar = entry
+            .locators
+            .iter()
+            .find_map(|locator| {
+                limnifs_core::locator::local_sidecar_name(&locator.uri).ok()
+            })
+            .ok_or_else(|| {
+                WriteError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "slab_index entry {} has no flat file: locator to derive a remote locator from",
+                        entry.slab_id.ordinal
+                    ),
+                ))
+            })?;
+        let remote = format!("{prefix}/{sidecar}");
+        if remote.len() > MAX_SLAB_LOCATOR_URI_BYTES {
+            return Err(WriteError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "remote slab locator {remote:?} exceeds the {MAX_SLAB_LOCATOR_URI_BYTES}-byte reader ceiling"
+                ),
+            )));
+        }
+        let mut locators: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
+        if !locators.iter().any(|uri| *uri == remote) {
+            locators.push(&remote);
+        }
+        section.extend_from_slice(
+            &u32::try_from(locators.len())
+                .expect("locator count fits u32")
+                .to_le_bytes(),
+        );
+        for uri in locators {
+            let bytes = uri.as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                WriteError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("locator URI exceeds u32 length ({} bytes)", bytes.len()),
+                ))
+            })?;
+            section.extend_from_slice(&len.to_le_bytes());
+            section.extend_from_slice(bytes);
+        }
+    }
+
+    let mut out =
+        Vec::with_capacity(manifest.len() - (slab_index_end - slab_index_start) + section.len());
+    out.extend_from_slice(&manifest[..slab_index_start]);
+    out.extend_from_slice(&section);
+    out.extend_from_slice(&manifest[slab_index_end..]);
+    let report = limnifs_core::verify::manifest_root(&out).map_err(manifest_err)?;
+    Ok((out, report.root))
 }
 
 /// Reader-side locator URI ceiling (`DEFAULT_LOCATOR_MAX_URI_BYTES`,
@@ -758,7 +781,59 @@ pub fn commit_vault_snapshot_with_progress(
     config: &WriteConfig,
     on_progress: &mut dyn FnMut(WriteProgress) -> bool,
 ) -> Result<VaultSnapshot, WriteError> {
-    commit_vault_snapshot_inner(vault, root, prev_manifest, config, Some(on_progress), None)
+    commit_vault_snapshot_inner(
+        vault,
+        root,
+        prev_manifest,
+        config,
+        Some(on_progress),
+        None,
+        None,
+    )
+}
+
+/// [`commit_vault_snapshot`] with remote slab locators (#523): every
+/// slab **newly registered** by this snapshot gains a remote locator
+/// `<prefix>/<slab-sidecar-name>` in its vault record's locator list
+/// ([`limnifs_core::vault::VaultSlabRecord::locators`]), after the
+/// local `file:` locator — the same locator list the vault registry
+/// already stores, no parallel field. The vault index root hashes slab
+/// locators, so the returned thin manifest's `VaultRef` and
+/// `ManifestRoot` reflect the remote locators, and the local `file:`
+/// locator stays first so local reads through
+/// [`limnifs_core::vault::VaultSlabSource`] are unchanged.
+///
+/// Registration is first-writer-wins: a slab already in the vault
+/// index keeps its existing record, and a snapshot that adds no new
+/// slabs (carry-forward, dedup) leaves the registry untouched.
+///
+/// `slab_uri_prefix` is `<scheme>:<location>` (e.g.
+/// `http://host/slabs`, `s3://bucket/slabs`, `ipfs://cid/prefix`); a
+/// trailing `/` is normalized away.
+///
+/// # Errors
+///
+/// Same as [`commit_vault_snapshot`], plus
+/// [`std::io::ErrorKind::InvalidInput`] when `slab_uri_prefix` is not
+/// a valid `<scheme>:<location>` URI or a resulting locator would
+/// exceed the reader's 4 KiB URI ceiling.
+pub fn commit_vault_snapshot_with_slab_uri_prefix(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+    slab_uri_prefix: &str,
+) -> Result<VaultSnapshot, WriteError> {
+    let prefix = normalize_slab_uri_prefix(slab_uri_prefix)?;
+    commit_vault_snapshot_inner(
+        vault,
+        root,
+        prev_manifest,
+        config,
+        None,
+        None,
+        Some(&prefix),
+    )
 }
 
 /// [`commit_vault_snapshot`] with vault-level client-side encryption
@@ -788,6 +863,7 @@ pub fn commit_vault_snapshot_with_key(
         &sealed_cfg,
         None,
         Some(VaultSeal::Master(key)),
+        None,
     )
 }
 
@@ -835,6 +911,7 @@ pub fn commit_vault_snapshot_with_drop_keys(
             vault_dir: &vault_dir,
             recipients,
         }),
+        None,
     )
 }
 
@@ -845,6 +922,7 @@ fn commit_vault_snapshot_inner(
     config: &WriteConfig,
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
     seal: Option<VaultSeal<'_>>,
+    slab_uri_prefix: Option<&str>,
 ) -> Result<VaultSnapshot, WriteError> {
     // Merge any other host's committed entries into the registry
     // before dedup consults it (cheap: two size stats when unchanged).
@@ -889,11 +967,30 @@ fn commit_vault_snapshot_inner(
         if !slab_path.exists() {
             std::fs::write(&slab_path, &slab.bytes)?;
         }
+        // Remote locator emission (#523): the vault record's existing
+        // locator list carries the remote URI after the local `file:`
+        // locator (no parallel field). Local `VaultSlabSource` reads
+        // resolve `locators.first()`.
+        let mut locators = vec![slab.locator.clone()];
+        if let Some(prefix) = slab_uri_prefix {
+            let remote = format!("{prefix}/{fname}");
+            if remote.len() > MAX_SLAB_LOCATOR_URI_BYTES {
+                return Err(WriteError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "remote slab locator {remote:?} exceeds the {MAX_SLAB_LOCATOR_URI_BYTES}-byte reader ceiling"
+                    ),
+                )));
+            }
+            if !locators.iter().any(|locator| *locator == remote) {
+                locators.push(remote);
+            }
+        }
         let storage_class = hints.as_ref().and_then(|h| h.storage_class(&slab.id));
         registrations.push(limnifs_core::vault::SnapshotSlabRegistration {
             slab_id: slab.id,
             record: limnifs_core::vault::VaultSlabRecord {
-                locators: vec![slab.locator.clone()],
+                locators,
                 storage_class,
             },
             drop_ids: slab.drop_ids.clone(),

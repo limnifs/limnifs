@@ -33,6 +33,8 @@ corrupt slabs fail at `open`, never mid-read.
 | `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
 | `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
 | `WriteArtifact::with_slab_uri_prefix(prefix)` | Append a remote slab locator `<prefix>/<sidecar-name>` to every slab-index entry (keeps the local `file:` locator) and recompute the `ManifestRoot`. |
+| `limnifs_write::rewrite_with_slab_uri_prefix(manifest, prefix)` | The same rewrite as a free function over existing manifest bytes — returns `(bytes, ManifestRoot)`; the engine behind `limni export-manifest`. |
+| `limnifs_write::commit_vault_snapshot_with_slab_uri_prefix(vault, root, prev_manifest, config, prefix)` | `commit_vault_snapshot` that records `<prefix>/<sidecar-name>` in each newly registered slab's vault record (`VaultSlabRecord::locators`) and returns the thin manifest for the updated vault root. |
 | `reader.file(path)` | Resolve `/separated/path` to a `FileReader`. Errors on missing paths and non-regular inodes. |
 | `FileReader::read_at(offset, buf)` | Positional read — decode only what the window touches. |
 | `impl Read for FileReader` | Sequential streaming; tracks a cursor. |
@@ -322,8 +324,11 @@ servers that send `Content-Length` (all common ones) are unaffected.
 `<prefix>/<slab-sidecar-name>` to every slab-index entry (the slab
 index already carries a locator list; the local `file:` locator stays
 first) and recomputes the `ManifestRoot` (the slab-index section is
-hashed into it). The CLI wires this to flags on `limni limn` (and
-`limni layer`):
+hashed into it). The standalone form —
+`limnifs_write::rewrite_with_slab_uri_prefix(manifest_bytes, prefix)` —
+does the same for a manifest that is already on disk and returns
+`(bytes, ManifestRoot)`. The CLI wires this to flags on `limni limn`
+(and `limni layer`):
 
 ```sh
 # Manifest + remote locator in the slab index, local sidecars kept:
@@ -335,6 +340,38 @@ limni limn --slab-uri-prefix http://host/slabs --manifest-only SRC image.lim
 `--manifest-only` writes just the manifest (+ the metadata sidecar when
 one is emitted). Slab-hints (spec §5.11) are placement advice and are
 not a locator mechanism — the slab-index locator list is reused.
+
+**Exporting an existing local image — `limni export-manifest`.** No
+re-pack needed: rewrite the manifest of an image you already have and
+serve its existing slab sidecars from `<prefix>`:
+
+```sh
+limni export-manifest image.lim --out m.lim --slab-uri-prefix http://host/slabs
+```
+
+The output manifest is the source manifest with `<prefix>/<sidecar-name>`
+appended to every slab-index entry and the `ManifestRoot` recomputed
+through the writer's own `rewrite_with_slab_uri_prefix` (the same root
+assembly the writer uses). An external metadata sidecar reference is
+kept valid by copying the metadata sidecar next to `--out`. The source
+image and its slab sidecars are untouched; the output directory needs
+no slab sidecars, so `m.lim` can be served alone (with the metadata
+sidecar, when the image uses one) and read through
+`ImageReader::open_manifest_only`. The command refuses an image with an
+empty slab index (inline-only, or a thin vault manifest whose locators
+live in the vault index).
+
+**Vault snapshots.** The flat-vault commit path takes a prefix through
+`limnifs_write::commit_vault_snapshot_with_slab_uri_prefix(vault,
+root, prev_manifest, config, prefix)`: each newly registered slab's
+vault record (`VaultSlabRecord::locators` — the same locator list the
+vault registry already stores) gains `<prefix>/<sidecar-name>` after
+its local `file:` locator. The vault index root hashes slab locators,
+so the returned thin manifest's `VaultRef` / `ManifestRoot` change with
+it; local `VaultSlabSource` reads keep using the first (`file:`)
+locator. Registration is first-writer-wins: slabs already in the vault
+index keep their existing record, and a snapshot that adds no new
+slabs (carry-forward, dedup) leaves the registry untouched.
 
 ### DoS guard
 
@@ -376,8 +413,14 @@ with any `PositionedReader`.
 - **Writer/CLI emission.** `limni limn` and `limni layer` accept
   `--slab-uri-prefix <uri>` (appends the remote locator beside the
   local `file:` one) and `--manifest-only` (skips writing the local
-  slab sidecars; requires a prefix). Vault snapshots still resolve
-  through the vault index and do not emit remote slab locators yet.
+  slab sidecars; requires a prefix). `limni export-manifest <image>
+  --out m.lim --slab-uri-prefix <uri>` rewrites an existing local
+  image's manifest in place of a re-pack, and
+  `limnifs_write::commit_vault_snapshot_with_slab_uri_prefix` records
+  the remote locator in the vault registry (`VaultSlabRecord::locators`)
+  for newly registered slabs. Vault snapshots still resolve locally
+  through the vault index (`VaultSlabSource` uses the first, `file:`,
+  locator); a remote-first vault reader is not part of this API.
 - **`limni verify` and `limni inspect` work on the manifest alone**;
   `limni verify --deep` needs slab bytes and reports the remote
   requirement cleanly instead of failing inside slab loading.

@@ -346,3 +346,244 @@ fn manifest_only_without_slab_uri_prefix_is_rejected() {
     );
     assert!(!img.exists(), "no manifest should be written");
 }
+
+// -------------------- limni export-manifest --------------------
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn export_manifest_rewrites_locators_for_remote_serving() {
+    let src_tree = TempDir::new("em-src-tree");
+    std::fs::write(src_tree.path().join("big.bin"), vec![b'k'; 96 * 1024]).expect("big");
+    std::fs::write(src_tree.path().join("small.txt"), b"inline").expect("small");
+    // Force an external metadata sidecar (threshold compares the
+    // compressed blob, so 1 byte externalizes it).
+    let mut cfg = limnifs_write::WriteConfig::default_v0_1();
+    cfg.defaults.metadata_externalize_threshold = 1;
+    let artifact = limnifs_write::write_directory_with_config(src_tree.path(), &cfg).expect("pack");
+    assert!(!artifact.slabs.is_empty(), "fixture must produce a slab");
+    let meta = artifact
+        .metadata_sidecar
+        .as_ref()
+        .expect("metadata externalized");
+
+    let src_dir = TempDir::new("em-src-img");
+    let image = src_dir.path().join("image.lim");
+    std::fs::write(&image, &artifact.bytes).expect("manifest");
+    for slab in &artifact.slabs {
+        let name = local_sidecar_name(&slab.locator).expect("flat slab locator");
+        std::fs::write(src_dir.path().join(name), &slab.bytes).expect("slab sidecar");
+    }
+    let meta_name = local_sidecar_name(&meta.locator)
+        .expect("flat metadata locator")
+        .to_owned();
+    std::fs::write(src_dir.path().join(&meta_name), &meta.bytes).expect("metadata sidecar");
+
+    let out_dir = TempDir::new("em-out");
+    let out = out_dir.path().join("m.lim");
+    let prefix = "http://127.0.0.1:9/slabs";
+    let output = std::process::Command::new(limni())
+        .args([
+            "export-manifest",
+            image.to_str().expect("utf8"),
+            "--out",
+            out.to_str().expect("utf8"),
+            "--slab-uri-prefix",
+            prefix,
+        ])
+        .output()
+        .expect("spawn export-manifest");
+    assert!(
+        output.status.success(),
+        "export-manifest failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The exported manifest is byte-identical to the writer's own
+    // `rewrite_with_slab_uri_prefix` — the function the core
+    // manifest-only read test (`network_first.rs`) reads byte-exact
+    // over its local HTTP fixture — and the source image is untouched.
+    let exported = std::fs::read(&out).expect("exported manifest");
+    let (expected, expected_root) =
+        limnifs_write::rewrite_with_slab_uri_prefix(&artifact.bytes, prefix)
+            .expect("library rewrite");
+    assert_eq!(
+        exported, expected,
+        "CLI export must match the library rewrite byte for byte"
+    );
+    assert_eq!(
+        std::fs::read(&image).expect("source manifest"),
+        artifact.bytes,
+        "export must not touch the source image"
+    );
+
+    let mut cursor = ManifestCursor::new(&exported);
+    parse_manifest_header(&mut cursor).expect("header");
+    parse_feature_flags_section(&mut cursor).expect("flags");
+    parse_metadata_reference(&mut cursor).expect("metadata reference");
+    let index = parse_slab_index(&mut cursor).expect("slab index");
+    assert!(!index.entries.is_empty(), "fixture must have slabs");
+    for entry in &index.entries {
+        assert_eq!(entry.locators.len(), 2, "{entry:?}");
+        let local = local_sidecar_name(&entry.locators[0].uri).expect("local locator first");
+        assert_eq!(entry.locators[1].uri, format!("{prefix}/{local}"));
+    }
+    let report = limnifs_core::verify::manifest_root(&exported).expect("manifest walk");
+    assert_eq!(report.extra_bytes_remaining, 0);
+    assert_eq!(report.root, expected_root);
+
+    // The output directory holds the manifest plus the copied metadata
+    // sidecar (the reference stays valid) — never the slab sidecars.
+    let files: Vec<String> = std::fs::read_dir(out_dir.path())
+        .expect("read out dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(files.contains(&"m.lim".to_owned()), "{files:?}");
+    assert!(
+        files.contains(&meta_name),
+        "metadata sidecar must be copied beside the export: {files:?}"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.path().join(&meta_name)).expect("copied metadata sidecar"),
+        meta.bytes
+    );
+    for slab in &artifact.slabs {
+        let name = local_sidecar_name(&slab.locator).expect("flat");
+        assert!(
+            !out_dir.path().join(name).exists(),
+            "exported dir must hold no slab sidecars"
+        );
+    }
+
+    // `limni verify` works on the exported manifest alone; `--deep`
+    // reports the remote slab requirement cleanly.
+    let verify = std::process::Command::new(limni())
+        .args(["verify", out.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("spawn verify");
+    assert!(
+        verify.status.success(),
+        "verify on exported manifest failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&verify.stdout).expect("verify --json is valid JSON");
+    assert!(
+        v["slab_index_entries"].as_u64().unwrap_or(0) >= 1,
+        "verify should report the slab index ({v})"
+    );
+
+    let deep = std::process::Command::new(limni())
+        .args(["verify", out.to_str().expect("utf8"), "--deep"])
+        .output()
+        .expect("spawn verify --deep");
+    assert!(
+        !deep.status.success(),
+        "verify --deep must not claim success without slab bytes"
+    );
+    let stderr = String::from_utf8_lossy(&deep.stderr);
+    assert!(
+        stderr.contains("verify --deep needs the slab bytes"),
+        "deep verify should explain the remote requirement: {stderr}"
+    );
+    assert!(
+        stderr.contains(prefix),
+        "deep verify should name the remote locator: {stderr}"
+    );
+    assert!(
+        stderr.contains("plain `limni verify` works on the manifest alone"),
+        "deep verify should point at the manifest-alone check: {stderr}"
+    );
+
+    // The source image still reads locally from its own sidecars.
+    let cat = std::process::Command::new(limni())
+        .args(["cat", image.to_str().expect("utf8"), "/big.bin"])
+        .output()
+        .expect("spawn cat");
+    assert!(
+        cat.status.success(),
+        "cat on the source image failed: {}",
+        String::from_utf8_lossy(&cat.stderr)
+    );
+    assert_eq!(cat.stdout, vec![b'k'; 96 * 1024]);
+}
+
+#[test]
+fn export_manifest_rejects_an_image_with_no_slab_entries() {
+    let src = TempDir::new("em-inline-src");
+    std::fs::write(src.path().join("tiny.txt"), b"inline only").expect("tiny");
+    let out_dir = TempDir::new("em-inline-out");
+    let image = out_dir.path().join("image.lim");
+    let limn = std::process::Command::new(limni())
+        .args([
+            "limn",
+            src.path().to_str().expect("utf8"),
+            image.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("spawn limn");
+    assert!(
+        limn.status.success(),
+        "limn failed: {}",
+        String::from_utf8_lossy(&limn.stderr)
+    );
+
+    let exported = out_dir.path().join("m.lim");
+    let output = std::process::Command::new(limni())
+        .args([
+            "export-manifest",
+            image.to_str().expect("utf8"),
+            "--out",
+            exported.to_str().expect("utf8"),
+            "--slab-uri-prefix",
+            "s3://bucket/slabs",
+        ])
+        .output()
+        .expect("spawn export-manifest");
+    assert!(
+        !output.status.success(),
+        "an inline-only image has no slab entries to point at a prefix"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("empty slab index"),
+        "expected the empty-slab-index reason: {stderr}"
+    );
+    assert!(!exported.exists(), "no manifest should be written");
+}
+
+#[test]
+fn export_manifest_requires_a_slab_uri_prefix() {
+    let src = TempDir::new("em-noprefix-src");
+    std::fs::write(src.path().join("a.bin"), vec![b'x'; 48 * 1024]).expect("write a");
+    let out_dir = TempDir::new("em-noprefix-out");
+    let image = out_dir.path().join("image.lim");
+    let limn = std::process::Command::new(limni())
+        .args([
+            "limn",
+            src.path().to_str().expect("utf8"),
+            image.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("spawn limn");
+    assert!(limn.status.success());
+
+    let exported = out_dir.path().join("m.lim");
+    let output = std::process::Command::new(limni())
+        .args([
+            "export-manifest",
+            image.to_str().expect("utf8"),
+            "--out",
+            exported.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("spawn export-manifest");
+    assert!(
+        !output.status.success(),
+        "--slab-uri-prefix is required for export-manifest"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--slab-uri-prefix"),
+        "clap should name the missing flag: {stderr}"
+    );
+}

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use limnifs_core::drop_registry::DropRegistry;
+use limnifs_core::locator::local_sidecar_name;
 use limnifs_core::vault::{
     vault_ref_from_manifest, VaultReverseIndex, VaultSlabSource, VaultStore,
 };
@@ -14,7 +15,9 @@ use limnifs_core::{
     parse_feature_flags_section, parse_manifest_header, parse_metadata_blob,
     parse_metadata_reference, parse_slab_index, query, verify, ManifestCursor, MetadataBlob,
 };
-use limnifs_write::{commit_vault_snapshot, WriteConfig};
+use limnifs_write::{
+    commit_vault_snapshot, commit_vault_snapshot_with_slab_uri_prefix, WriteConfig,
+};
 
 fn workdir(name: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -158,4 +161,128 @@ fn vault_commits_dedup_carries_forward_and_prunes_end_to_end() {
     let after_wal = VaultStore::open(&vault_dir).expect("reopen after prune");
     assert!(!after_wal.index.contains(&snap1_only_drop));
     assert!(after_wal.index.contains(&shared_drop));
+}
+
+/// Remote slab locators on the vault snapshot commit path (#523): the
+/// prefix lands in the vault record's existing locator list (after the
+/// local `file:` locator), the thin manifest's `VaultRef`/root reflect
+/// it, local reads are unchanged, and an invalid prefix is rejected
+/// before the vault is touched.
+#[test]
+fn vault_snapshot_with_slab_uri_prefix_records_remote_locators() {
+    let work = workdir("uri-prefix");
+    let vault_dir = work.join("vault");
+    let tree = work.join("tree");
+    std::fs::create_dir_all(&tree).expect("tree");
+
+    let cfg = WriteConfig::default_v0_1();
+    let f1 = pseudorandom(404, 150_000);
+    let f2 = pseudorandom(505, 150_000);
+    std::fs::write(tree.join("first.bin"), &f1).expect("f1");
+
+    let mut vault = VaultStore::open(&vault_dir).expect("open vault");
+    // Trailing slash is normalized away.
+    let s1 = commit_vault_snapshot_with_slab_uri_prefix(
+        &mut vault,
+        &tree,
+        None,
+        &cfg,
+        "http://host:8080/slabs/",
+    )
+    .expect("snapshot with prefix");
+
+    // The thin manifest still verifies and carries the updated vault
+    // reference (the index root hashes the slab locators).
+    let report = verify::manifest_root(&s1.thin_manifest).expect("verify s1");
+    assert_eq!(report.root, s1.merkle_root);
+    assert_eq!(report.extra_bytes_remaining, 0);
+    assert_eq!(
+        vault_ref_from_manifest(&s1.thin_manifest).expect("vref1"),
+        Some(s1.vault_ref)
+    );
+    assert_eq!(s1.vault_ref.index_root, vault.index.index_root());
+
+    // Every slab the snapshot registered carries the local `file:`
+    // locator first and the remote locator second, and the sidecar sits
+    // in the vault directory under the name the remote locator ends with.
+    let snap1_slabs = vault.index.slab_ids();
+    assert_eq!(snap1_slabs.len(), s1.new_slabs);
+    for slab_id in &snap1_slabs {
+        let record = vault.index.slab_record(slab_id).expect("record");
+        assert_eq!(record.locators.len(), 2, "{record:?}");
+        let name = local_sidecar_name(&record.locators[0]).expect("local locator first");
+        assert_eq!(record.locators[1], format!("http://host:8080/slabs/{name}"));
+        assert!(
+            vault.dir().join(name).is_file(),
+            "the local sidecar must still be written into the vault"
+        );
+    }
+
+    // Local reads through the vault are unchanged (they resolve
+    // `locators.first()`, the `file:` locator).
+    std::fs::write(tree.join("second.bin"), &f2).expect("f2");
+    let s2 = commit_vault_snapshot_with_slab_uri_prefix(
+        &mut vault,
+        &tree,
+        Some(&s1.thin_manifest),
+        &cfg,
+        "s3://bucket/slabs",
+    )
+    .expect("snapshot 2 with a different prefix");
+    let report = verify::manifest_root(&s2.thin_manifest).expect("verify s2");
+    assert_eq!(report.root, s2.merkle_root);
+    assert_eq!(s2.vault_ref.index_root, vault.index.index_root());
+
+    // First registration wins: snapshot 1's slab keeps its `http://`
+    // remote locator, only snapshot 2's new slabs carry the `s3:` one.
+    for slab_id in &snap1_slabs {
+        let record = vault.index.slab_record(slab_id).expect("record");
+        assert_eq!(record.locators.len(), 2, "{record:?}");
+        assert!(
+            record.locators[1].starts_with("http://host:8080/slabs/"),
+            "an already-registered slab keeps its first record: {record:?}"
+        );
+    }
+    let mut s3_slabs = 0usize;
+    for slab_id in vault.index.slab_ids() {
+        let record = vault.index.slab_record(&slab_id).expect("record");
+        assert_eq!(record.locators.len(), 2, "{record:?}");
+        if record.locators[1].starts_with("s3://bucket/slabs/") {
+            s3_slabs += 1;
+        }
+    }
+    assert_eq!(s3_slabs, s2.new_slabs, "only snapshot 2's new slabs");
+
+    let (blob2, root2) = parse_blob(&s2.thin_manifest);
+    let source = VaultSlabSource::new(
+        Arc::new(
+            limnifs_core::vault::VaultIndex::deserialize(&vault.index.serialize())
+                .expect("round-trip index"),
+        ),
+        &vault_dir,
+    );
+    for (file, expected) in [("first.bin", &f1), ("second.bin", &f2)] {
+        let map = query::path_map(&blob2, root2).expect("map");
+        let ino = map.get(Path::new(file)).expect("path").inode_number;
+        let inode = blob2.inode_by_number(ino).expect("inode");
+        let got = limnifs_core::live_tree::file_plaintext(inode, Some(&source)).expect("read");
+        assert_eq!(&got, expected, "content mismatch at {file}");
+    }
+
+    // A malformed prefix is rejected before anything is written: the
+    // vault keeps its slab count and generation.
+    let slabs_before = vault.index.slab_count();
+    let generation_before = vault.index.generation();
+    std::fs::write(tree.join("third.bin"), pseudorandom(606, 150_000)).expect("f3");
+    let err = commit_vault_snapshot_with_slab_uri_prefix(
+        &mut vault,
+        &tree,
+        Some(&s2.thin_manifest),
+        &cfg,
+        "no-scheme",
+    )
+    .expect_err("malformed prefix must be rejected");
+    assert!(err.to_string().contains("invalid slab URI prefix"), "{err}");
+    assert_eq!(vault.index.slab_count(), slabs_before);
+    assert_eq!(vault.index.generation(), generation_before);
 }
