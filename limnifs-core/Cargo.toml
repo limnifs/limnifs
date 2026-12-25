@@ -56,6 +56,10 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+# Brotli decompression on wasm32-unknown-unknown: the omnizip-brotli
+# decoder calls `std::time::Instant::now()`, which panics on that
+# target (no clock). Pure-Rust, no-std-capable decoder with no clock.
+brotli-decompressor = "5"
 
 [dev-dependencies]
 getrandom = { workspace = true }

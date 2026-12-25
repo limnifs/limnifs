@@ -1,0 +1,220 @@
+# limnifs-wasm — `@limnifs/limni-wasm`
+
+WebAssembly bindings for reading, verifying, and operating on
+[LimniFS](../README.md) `.lim` images in browsers, edge workers, and
+JavaScript runtimes.
+
+Pure Rust, zero C dependencies, zero filesystem calls, zero threads:
+the `wasm32-unknown-unknown` build never touches disk. The host loads
+the manifest and slab sidecars as bytes and hands them in.
+
+## Build
+
+```sh
+wasm-pack build limnifs-wasm --target bundler --release --scope limnifs
+```
+
+The npm package is published by the tag pipeline
+(`.github/workflows/wasm.yml`); the crate is `publish = false` on
+crates.io.
+
+## Image inputs
+
+Every entry point takes the same in-memory image representation:
+
+- `manifest` — the `.lim` manifest bytes (inline metadata required;
+  images whose metadata lives in an external sidecar are rejected with
+  a clear error).
+- `packedSlabs` — the slab sidecars in slab-ordinal order packed as
+  `[u32 LE count]([u32 LE len][slab bytes])*`.
+
+Layer images whose drops live in a base image are not resolvable by the
+wasm reader: pass the base image's slabs too (concatenated) or operate
+on self-contained images.
+
+## Reader — `WasmImage`
+
+```js
+import init, { WasmImage, verifyManifest } from '@limnifs/limni-wasm';
+await init();
+
+const img = WasmImage.openPacked(manifest, packedSlabs);
+img.merkleRoot;                         // "b3:..." recomputed ManifestRoot
+img.listJson();                         // full stat entries as JSON
+img.statJson('sub/big.bin');            // one entry
+img.readFile('sub/big.bin');            // Uint8Array — full plaintext
+img.readRange('sub/big.bin', 0, 4096);  // Uint8Array — bounded range
+img.free();
+```
+
+| API | Returns |
+|---|---|
+| `WasmImage.openSingle(manifest, slab)` | image with zero or one slab (empty slice = inline-only) |
+| `WasmImage.openPacked(manifest, packedSlabs)` | image from a length-prefixed slab bundle |
+| `img.merkleRoot` | recomputed `ManifestRoot` (`b3:...`) |
+| `img.listJson()` | JSON array of `{path, inode, mode, size, mtime_ns, kind}` |
+| `img.statJson(path)` | JSON `{path, inode, mode, size, mtime_ns, kind}` |
+| `img.readFile(path)` | `Uint8Array` — full file plaintext |
+| `img.readRange(path, offset, len)` | `Uint8Array` — bounded range (seekable LMSK frames decode the covering window) |
+| `verifyManifest(manifest)` | `ManifestRoot` string for a standalone manifest |
+
+## Ops — deterministic one-shot functions
+
+The ops take the image bytes directly and return plain JS values. They
+carry no shared mutable state and are deterministic: the same inputs
+produce byte-identical outputs on every platform (every list sorted,
+JSON field order fixed by the result structs).
+
+```js
+import init, { list, cat, verify, stats, diff } from '@limnifs/limni-wasm';
+await init();
+
+const entries = JSON.parse(list(manifest, packedSlabs));
+// [{"path":"hello.txt","size":20,"kind":"file"}, ...]
+
+const bytes = cat(manifest, packedSlabs, 'hello.txt');   // Uint8Array
+
+const report = JSON.parse(verify(manifest, packedSlabs));
+if (!report.ok) console.error(report.drops_failed, report.missing_drops);
+
+const summary = JSON.parse(stats(manifest, packedSlabs));
+
+const changes = JSON.parse(diff(manifestA, packedSlabsA, manifestB, packedSlabsB));
+// {"added":[...],"removed":[...],"changed":[...]}
+```
+
+### `list(manifest, packedSlabs)` → JSON string
+
+Every live path (the root directory is omitted), sorted by path:
+`{ "path": string, "size": number, "kind": "file" | "dir" | "symlink" | "other" }`.
+`size` is the logical file size.
+
+### `cat(manifest, packedSlabs, path)` → `Uint8Array`
+
+Full plaintext of a regular file. Leading/trailing `/` are optional.
+Throws a JS string error when the path is missing or non-regular.
+
+### `verify(manifest, packedSlabs)` → JSON string
+
+Recomputes the manifest Merkle root and deep-verifies every stored drop
+(`BLAKE3(plaintext) == DropId`), sequentially. Always returns the
+result object; parse failures come back as `ok: false` with an `error`
+string:
+
+```json
+{
+  "ok": true,
+  "error": null,
+  "merkle_root": "b3:...",
+  "extra_bytes": 0,
+  "slabs": 1,
+  "drops_verified": 1,
+  "drops_failed": [],
+  "missing_drops": [],
+  "plaintext_bytes": 120000
+}
+```
+
+`ok` is true iff the manifest parsed with no unattributed trailing
+bytes, every drop referenced by the metadata exists in the slabs, and
+every stored drop hashed to its id. The root is *recomputed* from the
+manifest bytes — compare `merkle_root` with a trusted `ManifestRoot` to
+detect manifest tampering.
+
+### `stats(manifest, packedSlabs)` → JSON string
+
+Drops/slabs/codecs summary plus tree byte accounting. Touches only
+parsed slab record tables — never decompresses a drop:
+
+```json
+{
+  "merkle_root": "b3:...",
+  "versions": {"drop_store": 1, "metadata": 1, "manifest": 1},
+  "feature_flags": 0,
+  "slab_index_entries": 1,
+  "history_entries": 1,
+  "slabs": 1,
+  "slab_bytes": 841,
+  "drops": 1,
+  "unique_drops": 1,
+  "unresolved_drops": 0,
+  "logical_bytes": 120033,
+  "unique_plaintext_bytes": 120033,
+  "stored_bytes": 768,
+  "inline_bytes": 33,
+  "dedup_saved_bytes": 0,
+  "regular_files": 5,
+  "directories": 2,
+  "symlinks": 0,
+  "inline_files": 4,
+  "codecs": [
+    {"id": 1, "name": "lz4", "drops": 1, "plaintext_bytes": 120000, "stored_bytes": 735}
+  ]
+}
+```
+
+- `drops` — unique drop ids indexed across all slabs; `unique_drops` —
+  drops referenced by the live tree.
+- `slab_bytes` — physical slab bytes (headers, drop records, solid
+  windows); `stored_bytes` — unique referenced drop compressed bytes +
+  inline bytes (`limnifs_core::query::stored_size_summary`).
+- `directories` includes the root directory.
+- `codecs` — ascending by codec id, over the stored drops.
+
+### `diff(manifestA, packedSlabsA, manifestB, packedSlabsB)` → JSON string
+
+```json
+{"added": ["new.txt"], "removed": ["gone.txt"], "changed": ["mod.txt"]}
+```
+
+Flat, sorted path lists. `changed` compares content and mode, not
+timestamps: a regular file is equal iff its mode and content (inline
+bytes or slice map) are identical; directories compare by mode only
+(child changes are reported on the child paths).
+
+## Limits
+
+- **Inline metadata only.** Images with an external metadata sidecar
+  cannot be opened (the wasm reader takes manifest bytes only).
+- **No layer resolution.** Drops must be present in the supplied slab
+  bundle; `verify` reports misses as `missing_drops`.
+- **No vault keys / dictionaries.** Drops that need a vault key or a
+  trained dictionary from the manifest trailer fail to decode (same as
+  `limni verify --deep` without them); `verify` reports them in
+  `drops_failed`.
+- **No threads, no filesystem** anywhere in the wasm paths.
+- **Brotli decode on wasm32** uses `brotli-decompressor`: the
+  `omnizip-brotli` decoder reads the clock (`Instant::now()`), which
+  panics on `wasm32-unknown-unknown`. Brotli *encoding* stays
+  native-only.
+
+## Bundle size
+
+Measured at v0.3.93 with `cargo build -p limnifs-wasm --release
+--target wasm32-unknown-unknown` (no `wasm-opt`): **3,465,110 bytes
+(3.3 MiB) raw, 1,164,185 bytes (1.1 MiB) gzip**. `wasm-pack --release`
+runs `wasm-opt` on top of this artifact. The dependency set is
+`limnifs-core` + `limnifs-format` + `serde_json` + `wasm-bindgen`, plus
+`brotli-decompressor` (wasm32 only) for the clock-free Brotli decode
+above; the ops add no new dependencies.
+
+## Tests
+
+```sh
+cargo test -p limnifs-wasm
+cargo check -p limnifs-wasm --target wasm32-unknown-unknown
+```
+
+JS smoke (Node ≥ 18; runs the compiled wasm against a generated fixture
+and checks list / cat / verify / stats / diff plus the reader path):
+
+```sh
+wasm-pack build limnifs-wasm --target nodejs --dev --scope limnifs \
+  --out-dir ../target/wasm-pkg-node
+cargo run -p limnifs-wasm --example make_smoke_fixture -- target/wasm-smoke-fixture
+node limnifs-wasm/js/smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
+```
+
+The same steps run on every pull request in `.github/workflows/ci.yml`
+(`wasm` job) and in the release pipeline
+(`.github/workflows/wasm.yml`).

@@ -50,21 +50,28 @@ impl Codec for BrotliCodec {
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
-            reason: format!("decompress: expected_len {expected_len} exceeds usize"),
-        })?;
-        let codec = omnizip_brotli::BrotliCodec;
-        let result = omnizip_codecs::Codec::decompress(&codec, compressed, expected_len)
-            .map_err(brotli_err)?;
-        if result.len() != expected_us {
-            return Err(CoreError::Corrupt {
-                reason: format!(
-                    "brotli decompress: result length {} does not match plaintext_len {expected_us}",
-                    result.len()
-                ),
-            });
+        #[cfg(target_arch = "wasm32")]
+        {
+            decompress_wasm(compressed, expected_len)
         }
-        Ok(result)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
+                reason: format!("decompress: expected_len {expected_len} exceeds usize"),
+            })?;
+            let codec = omnizip_brotli::BrotliCodec;
+            let result = omnizip_codecs::Codec::decompress(&codec, compressed, expected_len)
+                .map_err(brotli_err)?;
+            if result.len() != expected_us {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "brotli decompress: result length {} does not match plaintext_len {expected_us}",
+                        result.len()
+                    ),
+                });
+            }
+            Ok(result)
+        }
     }
 
     fn compress_with_tunables(
@@ -122,6 +129,90 @@ pub(crate) fn decompress_at_quality(
     compressed: &[u8],
     expected_len: u32,
 ) -> Result<Vec<u8>, CoreError> {
-    let codec = omnizip_brotli::BrotliCodec;
-    omnizip_codecs::Codec::decompress(&codec, compressed, expected_len).map_err(brotli_err)
+    #[cfg(target_arch = "wasm32")]
+    {
+        decompress_wasm(compressed, expected_len)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let codec = omnizip_brotli::BrotliCodec;
+        omnizip_codecs::Codec::decompress(&codec, compressed, expected_len).map_err(brotli_err)
+    }
+}
+
+/// Output ceiling for the `expected_len == u32::MAX` ("length
+/// unknown") sentinel on wasm32: a hostile stream must not expand
+/// without bound.
+#[cfg(target_arch = "wasm32")]
+const WASM_UNKNOWN_LEN_CEILING: usize = 128 * 1024 * 1024;
+
+/// Decode a Brotli stream on `wasm32-unknown-unknown`.
+///
+/// The `omnizip-brotli` decoder reads the clock (`Instant::now()`) in
+/// its Huffman-table path, and `std::time::Instant::now` is
+/// unimplemented on `wasm32-unknown-unknown` (it panics). The wasm
+/// build routes decompression through `brotli-decompressor` instead:
+/// pure Rust, `no_std`-capable, and clock-free.
+///
+/// `expected_len == u32::MAX` is the "length unknown" sentinel used by
+/// the FSST+Brotli wrapper; the output is still bounded by
+/// [`WASM_UNKNOWN_LEN_CEILING`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Corrupt`] if decoding fails, the output
+/// exceeds the bound, or (for a known length) it does not match
+/// `expected_len`.
+#[cfg(target_arch = "wasm32")]
+fn decompress_wasm(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    use std::io::Read;
+
+    let check_len = expected_len != u32::MAX;
+    let limit = if check_len {
+        usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
+            reason: format!("decompress: expected_len {expected_len} exceeds usize"),
+        })?
+    } else {
+        WASM_UNKNOWN_LEN_CEILING
+    };
+
+    let mut decoder = brotli_decompressor::Decompressor::new(compressed, 4096);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if out.len() >= limit {
+            // One more byte past the limit proves the stream is
+            // oversized without decoding the rest.
+            let mut probe = [0u8; 1];
+            let n = decoder.read(&mut probe).map_err(wasm_brotli_err)?;
+            if n > 0 {
+                return Err(CoreError::Corrupt {
+                    reason: format!("brotli decompress: output exceeds bound {limit}"),
+                });
+            }
+            break;
+        }
+        let want = (limit - out.len()).min(buf.len());
+        let n = decoder.read(&mut buf[..want]).map_err(wasm_brotli_err)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    if check_len && out.len() != limit {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "brotli decompress: result length {} does not match plaintext_len {limit}",
+                out.len()
+            ),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wasm_brotli_err(e: std::io::Error) -> CoreError {
+    CoreError::Corrupt {
+        reason: format!("brotli: {e}"),
+    }
 }
