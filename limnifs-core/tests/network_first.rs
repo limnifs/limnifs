@@ -864,7 +864,8 @@ fn seekable_remote_window_fetches_only_covering_frame() {
     let requests_before = server.requests();
     let bytes_before = server.served_bytes();
     let got = read_window(&file, off, 8192);
-    assert_eq!(got, &content[off as usize..off as usize + 8192]);
+    let start = usize::try_from(off).expect("offset fits usize");
+    assert_eq!(got, &content[start..start + 8192]);
     let requests_delta = server.requests() - requests_before;
     let bytes_delta = server.served_bytes() - bytes_before;
 
