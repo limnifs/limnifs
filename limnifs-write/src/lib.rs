@@ -33,6 +33,7 @@ pub mod erofs;
 pub mod file_categorizer;
 use file_categorizer::FileCategorizer;
 pub mod flatten;
+pub mod plan;
 pub mod progress;
 pub mod rw;
 pub mod slab_hints;

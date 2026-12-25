@@ -248,6 +248,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -677,11 +686,13 @@ name = "limni"
 version = "0.4.0"
 dependencies = [
  "clap",
+ "clap_complete",
  "fuser",
  "getrandom 0.2.17",
  "limnifs-core",
  "limnifs-write",
  "memmap2",
+ "omnizip-libdeflate",
  "rayon",
  "serde",
  "serde_json",

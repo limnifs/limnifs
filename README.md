@@ -69,6 +69,16 @@ cargo build --release
   (mmap'd, staged, packed across cores — nothing materialised);
   `limni tar` streams an image back out as a tar. Unix modes,
   ownership, and mtimes survive both directions.
+- **Archive conversion.** `limni convert tree.tar.gz tree.lim` packs
+  tar / tar.gz / tgz through the same streaming path (tar.gz decoded
+  by a pure-Rust RFC 1952 reader); SquashFS and DwarFS inputs are
+  detected and rejected until readers ship.
+- **Dry-run planning + shell completions.** `limni limn SRC --dry-run`
+  walks, chunks, classifies, and whole-file categorizes the tree and
+  reports predicted drops (exact BLAKE3 ids + dedup), input bytes, and
+  per-class codec decisions without writing anything (`--json` for
+  machines); `limni completions bash|zsh|fish` emits completions from
+  the live CLI definition. See [docs/configuration.md](docs/configuration.md).
 - **Layers.** `limni layer` writes an image that references a base's
   drops (only new content stored locally); `--base` resolves the
   chain in extract, cat, cat-multi, and tar.
@@ -236,7 +246,7 @@ breaking-change definition, and the one-minor deprecation window — is in
 | `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`) | network required |
 | `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store`); pulls `ring`, which builds C/assembly | network required, C toolchain |
 | `fuse` | FUSE mount | system FUSE required |
-| `tar` | `limn --from-tar` / `limni tar` streaming (CLI) | yes |
+| `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (CLI) | yes |
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |
 | `xattr` | capture/restore extended attributes | unix filesystems |
 | `key-wrap` | HPKE X25519 key wrap | yes |
