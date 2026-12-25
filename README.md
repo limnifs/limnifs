@@ -39,6 +39,9 @@ cargo build --release
 - **Merkle-rooted integrity.** The manifest root commits to the entire
   image. One signature verifies everything.
 - **Pure Rust.** No C dependencies. Air-gapped safe. `#![forbid(unsafe_code)]`.
+  (The opt-in `http-tls` feature is the one exception: TLS comes from
+  rustls's `ring` provider, which builds C/assembly — default builds
+  stay C-free.)
 - **Parallel.** The writer uses rayon for parallel chunking, hashing,
   and compression.
 - **Codec registry.** 20+ registered codecs — store, LZ4, ZSTD, XZ/LZMA2,
@@ -222,7 +225,8 @@ breaking-change definition, and the one-minor deprecation window — is in
 | Flag | Adds | Air-gapped safe? |
 |---|---|---|
 | (default) | BLAKE3, LZ4, ZSTD, Brotli, DEFLATE, Snappy, Ed25519 | yes |
-| `http` | HTTP/S3/IPFS locators | network required |
+| `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`) | network required |
+| `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store`); pulls `ring`, which builds C/assembly | network required, C toolchain |
 | `fuse` | FUSE mount | system FUSE required |
 | `tar` | `limn --from-tar` / `limni tar` streaming (CLI) | yes |
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |

@@ -27,8 +27,9 @@ corrupt slabs fail at `open`, never mid-read.
 |---|---|
 | `ImageReader::open(path, config)` | Open an image from disk. |
 | `ImageReader::from_parts(bytes, dir, config)` | Open from in-memory manifest bytes plus the sidecar directory. |
-| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://`, `s3://`, and `ipfs://` locators (`http` feature). See [Manifest-only mode](#manifest-only-mode-network-first). |
+| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://`, `s3://`, and `ipfs://` locators (`http` feature; `https://` with `http-tls`). See [Manifest-only mode](#manifest-only-mode-network-first). |
 | `ImageReader::open_manifest_only_with_endpoints(path, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints (`RemoteLocatorEndpoints`). |
+| `ImageReader::open_manifest_only_with_locator(path, config, budget, endpoints, locator)` / `from_parts_manifest_only_with_locator(bytes, dir, config, budget, endpoints, locator)` | The same with a caller-supplied locator for `http://` / `https://` slab locators — the seam for `https://` behind a private CA (`HttpLocator::with_root_store`) or a custom transport. See [TLS](#tls-https-locators-http-tls-feature). |
 | `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
 | `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
 | `WriteArtifact::with_slab_uri_prefix(prefix)` | Append a remote slab locator `<prefix>/<sidecar-name>` to every slab-index entry (keeps the local `file:` locator) and recompute the `ManifestRoot`. |
@@ -156,7 +157,8 @@ use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget};
 use std::io::Read;
 
 // manifest.lim + (when external) metadata sidecar in the same directory;
-// slab_index locators are http:// URLs. Requires the `http` feature.
+// slab_index locators are http:// URLs (https:// with the `http-tls`
+// feature — see "TLS" below). Requires the `http` feature.
 let reader = ImageReader::open_manifest_only(
     std::path::Path::new("manifest.lim"),
     ReadConfig::default(),
@@ -178,8 +180,9 @@ How it works:
    sidecar named by a flat `file:` locator wins (same precedence as
    the local path); otherwise the first supported remote locator
    becomes a `LocatorPositionedReader` over its backend: `http://`
-   (`HttpLocator`), `s3://bucket/key` (`S3Locator`), or
-   `ipfs://cid/path` (`IpfsLocator`) — HTTP/1.1 byte ranges,
+   (`HttpLocator`; `https://` too with the `http-tls` feature),
+   `s3://bucket/key` (`S3Locator`), or `ipfs://cid/path`
+   (`IpfsLocator`) — HTTP/1.1 byte ranges,
    connection-close, one request per coalesced page run. The slab is
    opened as a `PagedSlab` (`PagedSlabSet` when any slab is remote).
    Each slab's record table is parsed eagerly — header + drop records
@@ -221,9 +224,97 @@ let reader = ImageReader::open_manifest_only_with_endpoints(
 ```
 
 The defaults are the public `https://s3.us-east-1.amazonaws.com` and
-`https://ipfs.io` endpoints; since the `http` feature has no TLS, the
-defaults fail to connect — point them at plain-`http://` gateways to
+`https://ipfs.io` endpoints. They need the `http-tls` feature (the
+locators delegate to an `HttpLocator` with the webpki roots); without
+it they fail to connect — point them at plain-`http://` gateways to
 use `s3:` / `ipfs:` locators.
+
+### TLS: `https://` locators (`http-tls` feature)
+
+`https://` slab locators are an opt-in feature of `limnifs-core`
+(re-exported by `limni`), so default builds stay free of C
+dependencies:
+
+```toml
+[dependencies]
+limnifs-core = { version = "0.3", features = ["http-tls"] }
+```
+
+`http-tls` implies `http`. It adds **rustls** (TLS 1.2 + 1.3, `ring`
+crypto provider), **ring**, and **webpki-roots** (Mozilla's root
+bundle, compiled in). The same hand-rolled HTTP/1.1 client runs over
+the TLS stream: `TcpStream::connect_timeout` → `rustls::ClientConnection`
+→ `rustls::StreamOwned`, with the URI host used for SNI and certificate
+name validation (DNS name or IP literal), port defaulting to 443, and
+the socket timeouts covering the handshake. Failures — including an
+untrusted or mismatched certificate — surface as `LocatorError::Io`
+(`"TLS: invalid peer certificate: UnknownIssuer"`, …) and the open
+fails closed before any slab byte is decoded. `S3Locator` /
+`IpfsLocator` delegate to an `HttpLocator`, so their `https://`
+endpoints work under the feature too.
+
+Trust anchors:
+
+| Constructor | Trusts |
+|---|---|
+| `HttpLocator::new()` / `default()` | The webpki root bundle only (public CAs). |
+| `HttpLocator::with_root_store(certs)` | **Only** the given DER certificates — a private CA, no public roots. |
+| `HttpLocator::with_extra_trust_anchors(self, certs)` | The webpki roots **plus** the given DER certificates (images split between a public CDN and an internal host). |
+
+Manifest-only open uses `HttpLocator::new()`; to read over a private
+CA, pass your own locator:
+
+```rust
+use limnifs_core::http_locator::HttpLocator;
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocatorEndpoints};
+use std::sync::Arc;
+
+let ca_der = std::fs::read("internal-ca.cer")?;          // DER, not PEM
+let locator = HttpLocator::with_root_store(vec![ca_der])?;
+let reader = ImageReader::open_manifest_only_with_locator(
+    std::path::Path::new("manifest.lim"),                  // https:// locators
+    ReadConfig::default(),
+    RemoteFetchBudget::default(),
+    &RemoteLocatorEndpoints::default(),
+    Arc::new(locator),
+)?;
+```
+
+(The `s3:` / `ipfs:` locators built by the manifest-only open always
+use the webpki roots; a private-CA object store is reachable today only
+by composing `S3Locator::with_endpoint_and_agent` yourself.)
+
+**The ring caveat.** `ring` builds C and assembly (AES, SHA, the
+big-integer and curve code), so enabling `http-tls` requires a C
+toolchain: clang/gcc on Unix; MSVC on Windows x86_64 (ring ships its
+assembly as pregenerated objects, so no Perl or NASM is needed); clang
+on Windows ARM64 (ring compiles its C with clang there). This is the
+accepted trade-off for an opt-in feature: the default build remains
+pure Rust and C-free, and `cargo deny` keeps the license boundary (ISC
+for the ring provider chain, CDLA-Permissive-2.0 for webpki-roots).
+
+Deployment models, in order of preference:
+
+1. **`http-tls` with public roots** — the common case: slab locators on
+   an `https://` CDN or object store; no configuration beyond the
+   feature.
+2. **`http-tls` with a private CA** — `with_root_store` /
+   `with_extra_trust_anchors` with your CA's DER certificate; nothing
+   else changes.
+3. **Terminate TLS at a local reverse proxy** (no feature, no C):
+   run `nginx`/`caddy`/`socat` on the reader host forwarding to the
+   `https://` origin, and point the manifest's locators at
+   `http://127.0.0.1:<port>/…` (`limni limn --slab-uri-prefix
+   http://127.0.0.1:<port>/slabs`). `http://` locators are cleartext by
+   design — only use them on loopback or a trusted network.
+
+What the TLS path does not do (yet): no session resumption (every
+range request performs a full handshake, so HTTPS reads cost more
+latency than HTTP), no client certificates (mTLS), no ALPN, and
+no system root store (`rustls-native-certs`) — pass DER anchors
+explicitly. A server that closes a length-less response without a
+TLS `close_notify` makes that response an `UnexpectedEof` error;
+servers that send `Content-Length` (all common ones) are unaffected.
 
 ### Writing a manifest-only image
 
@@ -273,12 +364,15 @@ with any `PositionedReader`.
 
 ### Limits
 
-- **Plain transport only.** `http://`, `s3://`, and `ipfs://` slab
-  locators are wired into manifest-only open. `https://` fails closed
-  with `UnsupportedFeature` (the `http` feature has no TLS adapter yet —
-  terminate TLS in a local proxy and point at `http://`); point the
-  `s3_endpoint` / `ipfs_gateway` overrides at plain-`http://` gateways
-  for the scheme shorthands.
+- **TLS is opt-in.** `http://`, `s3://`, and `ipfs://` slab locators
+  are wired into manifest-only open; `https://` locators need the
+  `http-tls` feature (rustls over the webpki roots, private CAs via
+  `HttpLocator::with_root_store`) and otherwise fail closed with
+  `UnsupportedFeature` — see
+  [TLS](#tls-https-locators-http-tls-feature) for the reverse-proxy
+  alternative. Without the feature, point the `s3_endpoint` /
+  `ipfs_gateway` overrides at plain-`http://` gateways for the scheme
+  shorthands.
 - **Writer/CLI emission.** `limni limn` and `limni layer` accept
   `--slab-uri-prefix <uri>` (appends the remote locator beside the
   local `file:` one) and `--manifest-only` (skips writing the local

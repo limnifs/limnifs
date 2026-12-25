@@ -137,12 +137,13 @@ impl Default for RemoteFetchBudget {
 /// reader needs an endpoint to turn them into HTTP range requests.
 ///
 /// The defaults are the public upstream endpoints
-/// (`https://s3.us-east-1.amazonaws.com` and `https://ipfs.io`). Since
-/// the `http` feature carries no TLS, those defaults fail to connect:
-/// point `s3_endpoint` at a plain-`http://` S3-compatible gateway
-/// (`MinIO`, a local proxy) and `ipfs_gateway` at a plain-`http://`
-/// IPFS gateway (a local Kubo node, a proxy) to use `s3:` / `ipfs:`
-/// locators. `http://` slab locators never consult this struct.
+/// (`https://s3.us-east-1.amazonaws.com` and `https://ipfs.io`). They
+/// need the `http-tls` feature (TLS through the webpki roots); without
+/// it those `https://` defaults fail to connect, so point
+/// `s3_endpoint` at a plain-`http://` S3-compatible gateway (`MinIO`, a
+/// local proxy) and `ipfs_gateway` at a plain-`http://` IPFS gateway
+/// (a local Kubo node, a proxy) to use `s3:` / `ipfs:` locators.
+/// `http://` / `https://` slab locators never consult this struct.
 ///
 /// The struct is `#[non_exhaustive]`: build it with
 /// [`RemoteLocatorEndpoints::default`] or a `mut` default whose public
@@ -157,6 +158,17 @@ pub struct RemoteLocatorEndpoints {
     /// IPFS HTTP gateway URL (e.g. `http://localhost:8080`).
     /// `None` uses [`crate::ipfs_locator::DEFAULT_IPFS_GATEWAY`].
     pub ipfs_gateway: Option<String>,
+}
+
+/// The remote locator schemes manifest-only opens resolve, for
+/// diagnostics — `https:` only with the `http-tls` feature.
+#[cfg(feature = "http")]
+fn supported_remote_schemes() -> &'static str {
+    if cfg!(feature = "http-tls") {
+        "http://, https://, s3://, ipfs://"
+    } else {
+        "http://, s3://, ipfs://"
+    }
 }
 
 /// An open image: parsed metadata + slab store behind the bounded
@@ -284,9 +296,14 @@ impl ImageReader {
     /// ([`crate::ipfs_locator::IpfsLocator`]). The `s3:`/`ipfs:`
     /// endpoints default to the public `https://` endpoints and can be
     /// overridden with
-    /// [`ImageReader::open_manifest_only_with_endpoints`].
-    /// `https://` locators fail closed (the `http` feature implements
-    /// plain HTTP/1.1 only), as do unsupported schemes.
+    /// [`ImageReader::open_manifest_only_with_endpoints`]. `https://`
+    /// locators need the `http-tls` feature (rustls over the webpki
+    /// root store); without it they fail closed with
+    /// [`CoreError::UnsupportedFeature`], as do unsupported schemes.
+    /// To trust a private CA for `https://`, open through
+    /// [`ImageReader::open_manifest_only_with_locator`] with an
+    /// `HttpLocator` built by `with_root_store` /
+    /// `with_extra_trust_anchors`.
     ///
     /// # Errors
     ///
@@ -294,7 +311,7 @@ impl ImageReader {
     /// a slab has neither a local sidecar nor a supported remote
     /// locator or when remote fetches exceed the passed budgets, and
     /// [`CoreError::UnsupportedFeature`] for an `https://` slab
-    /// locator.
+    /// locator without the `http-tls` feature.
     #[cfg(feature = "http")]
     pub fn open_manifest_only(
         path: &Path,
@@ -323,11 +340,40 @@ impl ImageReader {
         budget: RemoteFetchBudget,
         endpoints: &RemoteLocatorEndpoints,
     ) -> Result<Self, CoreError> {
+        Self::open_manifest_only_with_locator(
+            path,
+            config,
+            budget,
+            endpoints,
+            std::sync::Arc::new(crate::http_locator::HttpLocator::new()),
+        )
+    }
+
+    /// [`ImageReader::open_manifest_only_with_endpoints`] with a
+    /// caller-supplied locator for `http://` / `https://` slab locators
+    /// — the seam for `https://` behind a private CA
+    /// (`HttpLocator::with_root_store`, `http-tls` feature) or for a
+    /// custom transport. `s3:` / `ipfs:` locators still resolve through
+    /// `endpoints`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ImageReader::open_manifest_only`].
+    #[cfg(feature = "http")]
+    pub fn open_manifest_only_with_locator(
+        path: &Path,
+        config: ReadConfig,
+        budget: RemoteFetchBudget,
+        endpoints: &RemoteLocatorEndpoints,
+        http: std::sync::Arc<dyn crate::fetch::Locator>,
+    ) -> Result<Self, CoreError> {
         let bytes = std::fs::read(path).map_err(|e| CoreError::Corrupt {
             reason: format!("read {}: {e}", path.display()),
         })?;
         let image_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        Self::from_parts_manifest_only_with_endpoints(&bytes, image_dir, config, budget, endpoints)
+        Self::from_parts_manifest_only_with_locator(
+            &bytes, image_dir, config, budget, endpoints, http,
+        )
     }
 
     /// [`ImageReader::open_manifest_only`] from in-memory manifest
@@ -360,13 +406,39 @@ impl ImageReader {
     ///
     /// Same as [`ImageReader::open_manifest_only`].
     #[cfg(feature = "http")]
-    #[allow(clippy::too_many_lines)]
     pub fn from_parts_manifest_only_with_endpoints(
         manifest: &[u8],
         image_dir: &Path,
         config: ReadConfig,
         budget: RemoteFetchBudget,
         endpoints: &RemoteLocatorEndpoints,
+    ) -> Result<Self, CoreError> {
+        Self::from_parts_manifest_only_with_locator(
+            manifest,
+            image_dir,
+            config,
+            budget,
+            endpoints,
+            std::sync::Arc::new(crate::http_locator::HttpLocator::new()),
+        )
+    }
+
+    /// [`ImageReader::from_parts_manifest_only_with_endpoints`] with a
+    /// caller-supplied locator for `http://` / `https://` slab locators
+    /// (see [`ImageReader::open_manifest_only_with_locator`]).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ImageReader::open_manifest_only`].
+    #[cfg(feature = "http")]
+    #[allow(clippy::too_many_lines)]
+    pub fn from_parts_manifest_only_with_locator(
+        manifest: &[u8],
+        image_dir: &Path,
+        config: ReadConfig,
+        budget: RemoteFetchBudget,
+        endpoints: &RemoteLocatorEndpoints,
+        http: std::sync::Arc<dyn crate::fetch::Locator>,
     ) -> Result<Self, CoreError> {
         use crate::fetch::{Locator, LocatorPositionedReader};
         use crate::paged_slab::{
@@ -407,7 +479,6 @@ impl ImageReader {
         // One locator per supported scheme, all sharing the single
         // fetch budget below. `s3:` / `ipfs:` translate the shorthand
         // into an HTTP range request against the configured endpoint.
-        let http: Arc<dyn Locator> = Arc::new(crate::http_locator::HttpLocator::new());
         let s3: Arc<dyn Locator> = Arc::new(match endpoints.s3_endpoint.as_deref() {
             Some(endpoint) => crate::s3_locator::S3Locator::with_endpoint(endpoint),
             None => crate::s3_locator::S3Locator::new(),
@@ -443,10 +514,17 @@ impl ImageReader {
             }
             // 2. Otherwise the first supported remote locator becomes a
             //    range-read positioned reader behind the fetch budget.
+            //    `https://` goes to the http(s) locator when it accepts
+            //    TLS (`http-tls` feature, or a caller-supplied TLS
+            //    locator); otherwise it fails closed by name.
             let mut selected: Option<(Arc<dyn Locator>, &str)> = None;
             for locator in &entry.locators {
                 match locator.scheme() {
                     Some("http") => {
+                        selected = Some((Arc::clone(&http), locator.uri.as_str()));
+                        break;
+                    }
+                    Some("https") if http.supports_scheme("https") => {
                         selected = Some((Arc::clone(&http), locator.uri.as_str()));
                         break;
                     }
@@ -461,7 +539,7 @@ impl ImageReader {
                     Some("https") => {
                         return Err(CoreError::UnsupportedFeature {
                             feature: format!(
-                                "slab_index entry {ordinal}: https locator {:?} — the http feature implements plain HTTP/1.1 only; use an http:// URL (e.g. a TLS-terminating proxy)",
+                                "slab_index entry {ordinal}: https locator {:?} — TLS needs the http-tls feature (rustls + webpki-roots, private CAs via HttpLocator::with_root_store); otherwise use an http:// URL (e.g. a TLS-terminating proxy)",
                                 locator.uri
                             ),
                         });
@@ -473,8 +551,9 @@ impl ImageReader {
                 let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
                 return Err(CoreError::Corrupt {
                     reason: format!(
-                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator (http://, s3://, ipfs://) among {uris:?}",
-                        image_dir.display()
+                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator ({}) among {uris:?}",
+                        image_dir.display(),
+                        supported_remote_schemes()
                     ),
                 });
             };

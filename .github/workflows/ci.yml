@@ -94,11 +94,13 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: cargo check (all features except fuse)
         # fuser cannot build on Windows; exercise everything else so
-        # cfg-gated code paths (http, key-wrap, signing, signing-mldsa,
-        # sparse-index) compile on this target.
+        # cfg-gated code paths (http, http-tls, key-wrap, signing,
+        # signing-mldsa, sparse-index) compile on this target. http-tls
+        # pulls ring (C/asm): this step is also the Windows proof that
+        # the opt-in TLS feature builds on x86_64 and ARM64.
         run: >-
           cargo check --workspace --all-targets
-          --features limnifs-core/http,limnifs-core/key-wrap,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/sparse-index,limnifs-write/xattr,limni/tar,limni/xattr,limni/signing-mldsa
+          --features limnifs-core/http,limnifs-core/http-tls,limnifs-core/key-wrap,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/sparse-index,limnifs-write/xattr,limni/tar,limni/xattr,limni/signing-mldsa,limni/http-tls
       - name: cargo test (default features)
         # Check proves compilation; tests prove behavior — path
         # separators, mmap semantics, and hard-link fallbacks can all
