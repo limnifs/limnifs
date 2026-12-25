@@ -194,3 +194,155 @@ fn verify_deep_reports_the_remote_requirement_cleanly() {
         "deep verify should point at the manifest-alone check: {stderr}"
     );
 }
+
+#[test]
+fn limn_slab_uri_prefix_and_manifest_only_emit_remote_locators() {
+    let src = TempDir::new("prefix-src");
+    std::fs::write(src.path().join("a.bin"), vec![b'z'; 48 * 1024]).expect("write a");
+    let out = TempDir::new("prefix-out");
+    let img = out.path().join("image.lim");
+
+    let output = std::process::Command::new(limni())
+        .args([
+            "limn",
+            "--slab-uri-prefix",
+            "http://127.0.0.1:9/slabs",
+            "--manifest-only",
+            src.path().to_str().expect("utf8"),
+            img.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("spawn limn");
+    assert!(
+        output.status.success(),
+        "limn failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Only the manifest sits in the output directory — no slab sidecar.
+    let files: Vec<String> = std::fs::read_dir(out.path())
+        .expect("read out dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, vec!["image.lim".to_owned()], "manifest-only output");
+
+    // Every slab-index entry carries the local `file:` locator first
+    // and the remote URL second; the manifest root still verifies.
+    let manifest = std::fs::read(&img).expect("manifest bytes");
+    let mut cursor = ManifestCursor::new(&manifest);
+    parse_manifest_header(&mut cursor).expect("header");
+    parse_feature_flags_section(&mut cursor).expect("flags");
+    parse_metadata_reference(&mut cursor).expect("metadata reference");
+    let index = parse_slab_index(&mut cursor).expect("slab index");
+    assert!(!index.entries.is_empty(), "fixture must have slabs");
+    for entry in &index.entries {
+        assert_eq!(entry.locators.len(), 2, "{entry:?}");
+        let local = local_sidecar_name(&entry.locators[0].uri).expect("local locator first");
+        assert_eq!(
+            entry.locators[1].uri,
+            format!("http://127.0.0.1:9/slabs/{local}")
+        );
+    }
+    let report = limnifs_core::verify::manifest_root(&manifest).expect("manifest walk");
+    assert_eq!(report.extra_bytes_remaining, 0);
+
+    let verify = std::process::Command::new(limni())
+        .args(["verify", img.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("spawn verify");
+    assert!(
+        verify.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // `inspect` reads the manifest alone and names the remote locator
+    // (the local `file:` locator's sidecar is absent).
+    let inspect = std::process::Command::new(limni())
+        .args(["inspect", img.to_str().expect("utf8")])
+        .output()
+        .expect("spawn inspect");
+    assert!(inspect.status.success(), "inspect failed");
+    let stdout = String::from_utf8_lossy(&inspect.stdout);
+    assert!(
+        stdout.contains("remote locator http://127.0.0.1:9/slabs/"),
+        "inspect should name the remote locator: {stdout}"
+    );
+}
+
+#[test]
+fn limn_slab_uri_prefix_keeps_local_sidecars_without_manifest_only() {
+    let src = TempDir::new("prefix-local-src");
+    std::fs::write(src.path().join("a.bin"), vec![b'q'; 48 * 1024]).expect("write a");
+    let out = TempDir::new("prefix-local-out");
+    let img = out.path().join("image.lim");
+
+    let output = std::process::Command::new(limni())
+        .args([
+            "limn",
+            "--slab-uri-prefix",
+            "s3://bucket/slabs",
+            src.path().to_str().expect("utf8"),
+            img.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("spawn limn");
+    assert!(
+        output.status.success(),
+        "limn failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The slab sidecar was written next to the manifest and the local
+    // copy still reads byte-exact through `limni cat`.
+    let files: Vec<String> = std::fs::read_dir(out.path())
+        .expect("read out dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        files.iter().any(|f| f.starts_with("slab-")),
+        "local slab sidecar must be written: {files:?}"
+    );
+    let cat = std::process::Command::new(limni())
+        .args(["cat", img.to_str().expect("utf8"), "/a.bin"])
+        .output()
+        .expect("spawn cat");
+    assert!(cat.status.success(), "cat failed");
+    assert_eq!(cat.stdout, vec![b'q'; 48 * 1024]);
+
+    let manifest = std::fs::read(&img).expect("manifest bytes");
+    let mut cursor = ManifestCursor::new(&manifest);
+    parse_manifest_header(&mut cursor).expect("header");
+    parse_feature_flags_section(&mut cursor).expect("flags");
+    parse_metadata_reference(&mut cursor).expect("metadata reference");
+    let index = parse_slab_index(&mut cursor).expect("slab index");
+    for entry in &index.entries {
+        assert_eq!(entry.locators.len(), 2, "{entry:?}");
+        assert!(entry.locators[1].uri.starts_with("s3://bucket/slabs/slab-"));
+    }
+}
+
+#[test]
+fn manifest_only_without_slab_uri_prefix_is_rejected() {
+    let src = TempDir::new("mo-noprefix-src");
+    std::fs::write(src.path().join("a.bin"), vec![b'x'; 48 * 1024]).expect("write a");
+    let out = TempDir::new("mo-noprefix-out");
+    let img = out.path().join("image.lim");
+
+    let output = std::process::Command::new(limni())
+        .args([
+            "limn",
+            "--manifest-only",
+            src.path().to_str().expect("utf8"),
+            img.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("spawn limn");
+    assert!(!output.status.success(), "--manifest-only alone must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--manifest-only requires --slab-uri-prefix"),
+        "got: {stderr}"
+    );
+    assert!(!img.exists(), "no manifest should be written");
+}

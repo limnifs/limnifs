@@ -671,6 +671,24 @@ impl PagedSlab {
     }
 }
 
+/// Where a drop's stored window lives inside a [`PagedSlabSet`]: its
+/// record, the slab holding it, and the absolute byte span of the
+/// window within that slab. Returned by
+/// [`PagedSlabSet::window_location`] so ranged consumers (the
+/// seekable-frame path) can fetch individual frame ranges through the
+/// slab's paged reader instead of materializing the whole window.
+#[derive(Clone, Copy)]
+pub struct DropWindowLocation<'a> {
+    /// The drop's record (codec, window length, flags).
+    pub record: &'a DropRecord,
+    /// The slab that holds the drop.
+    pub slab: &'a PagedSlab,
+    /// Absolute byte offset of the window's first byte within the slab.
+    pub start: u64,
+    /// Window length in bytes (`record.len_in_window`).
+    pub len: u64,
+}
+
 /// Every slab of one image over paged sources, with a
 /// `DropId` → slab-ordinal index for O(1) lookup — the
 /// positioned-reader counterpart of [`crate::slab_store::SlabStore`].
@@ -782,6 +800,64 @@ impl PagedSlabSet {
             record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
                 && record.representation.aead == 0,
         )
+    }
+
+    /// Locate `drop_id`'s stored window: its record, the slab holding
+    /// it, and the window's absolute byte span `[start, start + len)`
+    /// within that slab. `None` when no slab in the set contains the
+    /// drop.
+    ///
+    /// Unlike [`PagedSlabSet::raw_window`], nothing is fetched — the
+    /// location is enough for a ranged consumer to read just the byte
+    /// range it needs (e.g. one seekable frame) through
+    /// [`PagedSlab::read_at`], still behind the slab's page cache and
+    /// fetch budget.
+    ///
+    /// # Errors
+    ///
+    /// The inner `Result` is [`CoreError::Corrupt`] when the window's
+    /// byte span overflows or extends past the slab's declared length.
+    #[must_use]
+    pub fn window_location(
+        &self,
+        drop_id: &[u8; 32],
+    ) -> Option<Result<DropWindowLocation<'_>, CoreError>> {
+        let ordinal = *self.drop_index.get(drop_id)?;
+        let slab = self.slabs.get(ordinal)?;
+        let record = slab.find_record(drop_id)?;
+        let Some(start) = slab
+            .solid_window_offset()
+            .checked_add(u64::from(record.offset_in_window))
+        else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop window start overflows u64 for drop {:02x?}",
+                    &drop_id[..4]
+                ),
+            }));
+        };
+        let Some(end) = start.checked_add(u64::from(record.len_in_window)) else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop window end overflows u64 for drop {:02x?}",
+                    &drop_id[..4]
+                ),
+            }));
+        };
+        if end > slab.byte_len() {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop range [{start}..{end}] extends past slab length {}",
+                    slab.byte_len()
+                ),
+            }));
+        }
+        Some(Ok(DropWindowLocation {
+            record,
+            slab,
+            start,
+            len: u64::from(record.len_in_window),
+        }))
     }
 
     /// Fetch `drop_id`'s raw window bytes on demand through the paged

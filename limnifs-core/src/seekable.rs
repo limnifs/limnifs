@@ -416,6 +416,177 @@ pub fn decode_and_verify_frame(
     Ok(decoded)
 }
 
+/// The 10-byte fixed footer tail, decoded: per-frame entry width and
+/// frame count. Lets a ranged reader (manifest-only / network-first)
+/// learn the footer size from the last 10 bytes of the window without
+/// fetching the frame table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FooterTail {
+    pub frame_count: usize,
+    pub entry_len: usize,
+}
+
+/// Parse the fixed 10-byte footer tail (the last bytes of a container).
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] when the tail is not 10 bytes, the magic is
+/// not `LMSK`, or the version is unsupported.
+pub(crate) fn parse_footer_tail(tail: &[u8]) -> Result<FooterTail, CoreError> {
+    let corrupt = |reason: String| CoreError::Corrupt {
+        reason: format!("seekable container: {reason}"),
+    };
+    if tail.len() != FOOTER_TAIL_LEN {
+        return Err(corrupt(format!(
+            "footer tail length {} (expected {FOOTER_TAIL_LEN})",
+            tail.len()
+        )));
+    }
+    if tail[..4] != SEEKABLE_MAGIC {
+        return Err(corrupt("footer magic is not LMSK".into()));
+    }
+    let version = u16::from_le_bytes([tail[4], tail[5]]);
+    let entry_len = match version {
+        SEEKABLE_VERSION => FOOTER_ENTRY_LEN_V1,
+        SEEKABLE_VERSION_V2 => FOOTER_ENTRY_LEN_V2,
+        other => {
+            return Err(corrupt(format!(
+                "footer version {other} (supported: {SEEKABLE_VERSION}, {SEEKABLE_VERSION_V2})"
+            )))
+        }
+    };
+    let frame_count = u32::from_le_bytes([tail[6], tail[7], tail[8], tail[9]]) as usize;
+    Ok(FooterTail {
+        frame_count,
+        entry_len,
+    })
+}
+
+/// Total footer byte length (frame entry table + 10-byte tail) implied
+/// by `tail`, checked against the container's byte length.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] when the entry table overflows or the footer
+/// would not fit in `container_len` bytes.
+pub(crate) fn footer_len_from_tail(
+    container_len: u64,
+    tail: &FooterTail,
+) -> Result<u64, CoreError> {
+    let corrupt = |reason: String| CoreError::Corrupt {
+        reason: format!("seekable container: {reason}"),
+    };
+    let table_size = tail
+        .frame_count
+        .checked_mul(tail.entry_len)
+        .ok_or_else(|| corrupt("frame_count overflows entry table size".into()))?;
+    let footer_len = u64::try_from(table_size)
+        .ok()
+        .and_then(|table| table.checked_add(FOOTER_TAIL_LEN as u64))
+        .ok_or_else(|| corrupt("frame_count overflows entry table size".into()))?;
+    if footer_len > container_len {
+        return Err(corrupt(format!(
+            "frame_count {} overruns container length {container_len}",
+            tail.frame_count
+        )));
+    }
+    Ok(footer_len)
+}
+
+/// Parse a footer from its exact bytes (entry table followed by the
+/// 10-byte tail) plus the container's total byte length. The ranged
+/// (network) counterpart of [`parse_seek_footer`], which reads the same
+/// structure out of a resident container.
+///
+/// # Errors
+///
+/// Same as [`parse_seek_footer`].
+pub(crate) fn parse_footer_suffix(
+    container_len: u64,
+    footer: &[u8],
+) -> Result<SeekFooter, CoreError> {
+    let corrupt = |reason: String| CoreError::Corrupt {
+        reason: format!("seekable container: {reason}"),
+    };
+    if footer.len() < FOOTER_TAIL_LEN {
+        return Err(corrupt(format!(
+            "footer length {} is below the {FOOTER_TAIL_LEN}-byte tail",
+            footer.len()
+        )));
+    }
+    let tail = &footer[footer.len() - FOOTER_TAIL_LEN..];
+    let info = parse_footer_tail(tail)?;
+    let footer_len = footer_len_from_tail(container_len, &info)?;
+    if u64::try_from(footer.len()).ok() != Some(footer_len) {
+        return Err(corrupt(format!(
+            "footer length {} does not match the tail-declared size {footer_len}",
+            footer.len()
+        )));
+    }
+    let frame_count = info.frame_count;
+    let entry_len = info.entry_len;
+    let table = &footer[..footer.len() - FOOTER_TAIL_LEN];
+    let mut uncomp_lens = Vec::with_capacity(frame_count);
+    let mut comp_lens = Vec::with_capacity(frame_count);
+    let mut frame_hashes = Vec::with_capacity(if entry_len == FOOTER_ENTRY_LEN_V2 {
+        frame_count
+    } else {
+        0
+    });
+    for i in 0..frame_count {
+        let e = i * entry_len;
+        uncomp_lens.push(u32::from_le_bytes([
+            table[e],
+            table[e + 1],
+            table[e + 2],
+            table[e + 3],
+        ]));
+        comp_lens.push(u32::from_le_bytes([
+            table[e + 4],
+            table[e + 5],
+            table[e + 6],
+            table[e + 7],
+        ]));
+        if entry_len == FOOTER_ENTRY_LEN_V2 {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&table[e + 8..e + 40]);
+            frame_hashes.push(h);
+        }
+    }
+    let mut starts = Vec::with_capacity(uncomp_lens.len() + 1);
+    let mut acc = 0u64;
+    for &l in &uncomp_lens {
+        starts.push(acc);
+        acc += u64::from(l);
+    }
+    starts.push(acc);
+    let total_uncomp = acc;
+    let footer = SeekFooter {
+        uncomp_lens,
+        comp_lens,
+        frame_hashes,
+        version: if entry_len == FOOTER_ENTRY_LEN_V2 {
+            SEEKABLE_VERSION_V2
+        } else {
+            SEEKABLE_VERSION
+        },
+        starts,
+        total_uncomp,
+    };
+    let body_len = container_len - footer_len;
+    if footer.total_comp() != body_len {
+        return Err(corrupt(format!(
+            "frame lengths sum to {} compressed bytes but container has {}",
+            footer.total_comp(),
+            body_len
+        )));
+    }
+    if footer.uncomp_lens.iter().any(|&l| l == 0) && footer.uncomp_lens.len() > 1 {
+        return Err(corrupt("zero-length frame in multi-frame container".into()));
+    }
+    Ok(footer)
+}
+
 /// Parse the footer at the end of `container`.
 ///
 /// # Errors
@@ -434,86 +605,13 @@ pub(crate) fn parse_footer(container: &[u8]) -> Result<SeekFooter, CoreError> {
         )));
     }
     let tail = &container[container.len() - FOOTER_TAIL_LEN..];
-    if tail[..4] != SEEKABLE_MAGIC {
-        return Err(corrupt("footer magic is not LMSK".into()));
-    }
-    let version = u16::from_le_bytes([tail[4], tail[5]]);
-    let entry_len = match version {
-        SEEKABLE_VERSION => FOOTER_ENTRY_LEN_V1,
-        SEEKABLE_VERSION_V2 => FOOTER_ENTRY_LEN_V2,
-        other => {
-            return Err(corrupt(format!(
-                "footer version {other} (supported: {SEEKABLE_VERSION}, {SEEKABLE_VERSION_V2})"
-            )))
-        }
-    };
-    let frame_count = u32::from_le_bytes([tail[6], tail[7], tail[8], tail[9]]) as usize;
-    let Some(table_start) = (container.len() - FOOTER_TAIL_LEN).checked_sub(
-        frame_count
-            .checked_mul(entry_len)
-            .ok_or_else(|| corrupt("frame_count overflows entry table size".into()))?,
-    ) else {
-        return Err(corrupt(format!(
-            "frame_count {frame_count} overruns container length {}",
-            container.len()
-        )));
-    };
-    let mut uncomp_lens = Vec::with_capacity(frame_count);
-    let mut comp_lens = Vec::with_capacity(frame_count);
-    let mut frame_hashes = Vec::with_capacity(if version >= SEEKABLE_VERSION_V2 {
-        frame_count
-    } else {
-        0
-    });
-    for i in 0..frame_count {
-        let e = table_start + i * entry_len;
-        uncomp_lens.push(u32::from_le_bytes([
-            container[e],
-            container[e + 1],
-            container[e + 2],
-            container[e + 3],
-        ]));
-        comp_lens.push(u32::from_le_bytes([
-            container[e + 4],
-            container[e + 5],
-            container[e + 6],
-            container[e + 7],
-        ]));
-        if entry_len == FOOTER_ENTRY_LEN_V2 {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&container[e + 8..e + 40]);
-            frame_hashes.push(h);
-        }
-    }
-    let mut starts = Vec::with_capacity(uncomp_lens.len() + 1);
-    let mut acc = 0u64;
-    for &l in &uncomp_lens {
-        starts.push(acc);
-        acc += u64::from(l);
-    }
-    starts.push(acc);
-    let total_uncomp = acc;
-    let footer = SeekFooter {
-        uncomp_lens,
-        comp_lens,
-        frame_hashes,
-        version,
-        starts,
-        total_uncomp,
-    };
-    let expected_len = frame_count * entry_len + FOOTER_TAIL_LEN;
-    let body_len = table_start;
-    if footer.total_comp() != body_len as u64 {
-        return Err(corrupt(format!(
-            "frame lengths sum to {} compressed bytes but container has {}",
-            footer.total_comp(),
-            body_len
-        )));
-    }
-    if footer.uncomp_lens.iter().any(|&l| l == 0) && footer.uncomp_lens.len() > 1 {
-        return Err(corrupt("zero-length frame in multi-frame container".into()));
-    }
-    Ok(footer)
+    let info = parse_footer_tail(tail)?;
+    let container_len = u64::try_from(container.len())
+        .map_err(|_| corrupt("container length exceeds u64".into()))?;
+    let footer_len = footer_len_from_tail(container_len, &info)?;
+    let footer_len_us =
+        usize::try_from(footer_len).map_err(|_| corrupt("footer length exceeds usize".into()))?;
+    parse_footer_suffix(container_len, &container[container.len() - footer_len_us..])
 }
 
 /// Decompress the whole container.

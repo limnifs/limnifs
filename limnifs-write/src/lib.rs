@@ -56,9 +56,10 @@ use limnifs_core::dictionary_section::parse_dictionary_section;
 use limnifs_core::slab_store::SlabStore;
 use limnifs_core::{
     compute_merkle_root, hash_empty_section, hash_section, hash_section_parallel,
-    parse_manifest_header, parse_slab_index, ManifestCursor, ManifestHeader, SectionHashes,
-    FEATURE_FLAGS_SECTION_VERSION, HISTORY_SECTION_VERSION, INODE_FLAG_INLINE_DATA,
-    INODE_FLAG_SHARED_INLINE, METADATA_REFERENCE_SECTION_VERSION_2, SLAB_INDEX_SECTION_VERSION,
+    parse_feature_flags_section, parse_manifest_header, parse_metadata_reference, parse_slab_index,
+    ManifestCursor, ManifestHeader, SectionHashes, FEATURE_FLAGS_SECTION_VERSION,
+    HISTORY_SECTION_VERSION, INODE_FLAG_INLINE_DATA, INODE_FLAG_SHARED_INLINE,
+    METADATA_REFERENCE_SECTION_VERSION_2, SLAB_INDEX_SECTION_VERSION,
 };
 use limnifs_format::{ManifestRoot, SlabId};
 
@@ -220,6 +221,156 @@ impl WriteArtifact {
             None
         }
     }
+
+    /// Append a remote slab locator `<prefix>/<slab-sidecar-name>` to
+    /// every slab-index entry, keeping the local `file:` locator in
+    /// place (the slab index already carries a locator list — no new
+    /// manifest section or writer field). The remote entry lets a
+    /// manifest-only reader (`ImageReader::open_manifest_only` /
+    /// `limni --manifest-only`-style writes that skip writing the slab
+    /// sidecars) resolve the slab over HTTP/S3/IPFS while local reads
+    /// keep using the sidecar.
+    ///
+    /// `prefix` is `<scheme>:<location>` (e.g. `http://host/slabs`,
+    /// `s3://bucket/slabs`, `ipfs://cid/prefix`); a trailing `/` is
+    /// normalized away. The slab-index section is hashed into the
+    /// `ManifestRoot`, so the manifest bytes and `merkle_root` are
+    /// rewritten together. Idempotent for a repeated prefix.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::Io`] with [`std::io::ErrorKind::InvalidInput`]
+    /// when `prefix` is not a valid `<scheme>:<location>` URI or the
+    /// resulting locator would exceed the reader's 4 KiB URI ceiling,
+    /// or on a malformed manifest.
+    pub fn with_slab_uri_prefix(mut self, prefix: &str) -> Result<Self, WriteError> {
+        let prefix = normalize_slab_uri_prefix(prefix)?;
+        let manifest_err = |e: limnifs_core::CoreError| {
+            WriteError::Io(std::io::Error::other(format!(
+                "slab URI prefix rewrite: {e}"
+            )))
+        };
+        let mut cursor = ManifestCursor::new(&self.bytes);
+        parse_manifest_header(&mut cursor).map_err(manifest_err)?;
+        parse_feature_flags_section(&mut cursor).map_err(manifest_err)?;
+        parse_metadata_reference(&mut cursor).map_err(manifest_err)?;
+        let slab_index_start = cursor.position();
+        let slab_index = parse_slab_index(&mut cursor).map_err(manifest_err)?;
+        let slab_index_end = cursor.position();
+
+        let mut section = Vec::new();
+        section.push(SLAB_INDEX_SECTION_VERSION);
+        section.extend_from_slice(
+            &u32::try_from(slab_index.entries.len())
+                .expect("slab entry count fits u32")
+                .to_le_bytes(),
+        );
+        for entry in &slab_index.entries {
+            section.extend_from_slice(&entry.slab_id.to_bytes());
+            let sidecar = entry
+                .locators
+                .iter()
+                .find_map(|locator| {
+                    limnifs_core::locator::local_sidecar_name(&locator.uri).ok()
+                })
+                .ok_or_else(|| {
+                    WriteError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "slab_index entry {} has no flat file: locator to derive a remote locator from",
+                            entry.slab_id.ordinal
+                        ),
+                    ))
+                })?;
+            let remote = format!("{prefix}/{sidecar}");
+            if remote.len() > MAX_SLAB_LOCATOR_URI_BYTES {
+                return Err(WriteError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "remote slab locator {remote:?} exceeds the {MAX_SLAB_LOCATOR_URI_BYTES}-byte reader ceiling"
+                    ),
+                )));
+            }
+            let mut locators: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
+            if !locators.iter().any(|uri| *uri == remote) {
+                locators.push(&remote);
+            }
+            section.extend_from_slice(
+                &u32::try_from(locators.len())
+                    .expect("locator count fits u32")
+                    .to_le_bytes(),
+            );
+            for uri in locators {
+                let bytes = uri.as_bytes();
+                let len = u32::try_from(bytes.len()).map_err(|_| {
+                    WriteError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("locator URI exceeds u32 length ({} bytes)", bytes.len()),
+                    ))
+                })?;
+                section.extend_from_slice(&len.to_le_bytes());
+                section.extend_from_slice(bytes);
+            }
+        }
+
+        let mut out = Vec::with_capacity(
+            self.bytes.len() - (slab_index_end - slab_index_start) + section.len(),
+        );
+        out.extend_from_slice(&self.bytes[..slab_index_start]);
+        out.extend_from_slice(&section);
+        out.extend_from_slice(&self.bytes[slab_index_end..]);
+        let report = limnifs_core::verify::manifest_root(&out).map_err(manifest_err)?;
+        self.bytes = out;
+        self.merkle_root = report.root;
+        Ok(self)
+    }
+}
+
+/// Reader-side locator URI ceiling (`DEFAULT_LOCATOR_MAX_URI_BYTES`,
+/// 4 KiB); remote slab locators emitted here must fit it.
+const MAX_SLAB_LOCATOR_URI_BYTES: usize = 4096;
+
+/// Headroom reserved for `/slab-<ordinal>-<hash8>.bin` when validating
+/// a slab URI prefix against [`MAX_SLAB_LOCATOR_URI_BYTES`].
+const SLAB_SIDECAR_NAME_BUDGET: usize = 64;
+
+/// Validate and normalize a remote slab-locator prefix: must be
+/// `<scheme>:<location>` with an RFC 3986 scheme (`ALPHA *(ALPHA /
+/// DIGIT / "+" / "-" / ".")`), a non-empty location, and enough
+/// headroom left for a slab sidecar name under the 4 KiB locator
+/// ceiling. Trailing `/` is stripped.
+fn normalize_slab_uri_prefix(prefix: &str) -> Result<String, WriteError> {
+    let invalid = |reason: String| {
+        WriteError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid slab URI prefix {prefix:?}: {reason}"),
+        ))
+    };
+    let trimmed = prefix.trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
+        return Err(invalid(
+            "expected <scheme>:<location>, e.g. http://host/slabs or s3://bucket/slabs".into(),
+        ));
+    };
+    let mut chars = scheme.chars();
+    let valid_scheme = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid_scheme {
+        return Err(invalid(format!(
+            "scheme {scheme:?} does not match RFC 3986 (ALPHA *(ALPHA / DIGIT / + / - / .))"
+        )));
+    }
+    if rest.trim_matches('/').is_empty() {
+        return Err(invalid(
+            "missing location after the scheme (e.g. http://host/slabs)".into(),
+        ));
+    }
+    if trimmed.len() + 1 + SLAB_SIDECAR_NAME_BUDGET > MAX_SLAB_LOCATOR_URI_BYTES {
+        return Err(invalid(format!(
+            "prefix is too long: with a slab sidecar name it would exceed the {MAX_SLAB_LOCATOR_URI_BYTES}-byte locator ceiling"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Error during writing.
