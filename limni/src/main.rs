@@ -122,6 +122,14 @@ enum Command {
         /// extraction pass over the image.
         #[arg(long)]
         deep: bool,
+        /// With `--deep`: repair slabs whose drops fail BLAKE3
+        /// verification using their `.ec` Reed-Solomon parity
+        /// sidecars, then re-verify. Opt-in because it mutates the
+        /// slab and `.ec` sidecars in place (atomic temp + rename);
+        /// a corrupted slab without EC parity still fails. Without
+        /// this flag `verify --deep` is strictly read-only.
+        #[arg(long, requires = "deep")]
+        repair: bool,
     },
     /// Build a `.lim` image from a directory tree.
     ///
@@ -724,10 +732,15 @@ enum PorAction {
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Verify { image, json, deep } => {
+        Command::Verify {
+            image,
+            json,
+            deep,
+            repair,
+        } => {
             verify(&image, json)?;
             if deep {
-                verify_deep(&image)?;
+                verify_deep(&image, repair)?;
             }
             Ok(())
         }
@@ -1543,7 +1556,13 @@ impl limnifs_write::progress::ProgressSink for RateLimitedReporter {
 /// resolves in the slab store; (2) every drop in every slab
 /// decompresses and BLAKE3-hashes to its content-addressed id.
 /// Parallel across drops — same shape as extract.
-fn verify_deep(image: &Path) -> Result<(), CliError> {
+///
+/// With `repair` (opt-in; mutates the image directory), a pass that
+/// finds corrupt slabs re-runs the `limni repair` Reed-Solomon path
+/// on each failing slab from its `.ec` parity sidecar, atomically
+/// replaces the slab and parity sidecars, and re-verifies. Images
+/// without EC params/parity still report the corruption and fail.
+fn verify_deep(image: &Path, repair: bool) -> Result<(), CliError> {
     use rayon::prelude::*;
 
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
@@ -1588,76 +1607,161 @@ fn verify_deep(image: &Path) -> Result<(), CliError> {
         });
     }
 
-    let mut store =
-        limnifs_core::slab_store::SlabStore::load_mmap(image, &slab_index).map_err(map_err)?;
-    if let Some(d) = &dict_section {
-        install_dicts(&mut store, d);
-    }
-    // Existence checks and key enumeration on the raw store (the
-    // cache wrapper has no `contains`); the hashing pass then moves
-    // the store into the cache.
-    let ids: Vec<[u8; 32]> = store.drop_index_keys().copied().collect();
-
-    // (1) Referenced drops must exist.
-    let mut missing: Vec<String> = Vec::new();
-    for inode in &blob.inodes {
-        if let limnifs_core::ContentHandle::SliceMap(slices) = &inode.content_handle {
-            for s in slices {
-                if !store.contains(s.drop_id.as_bytes()) {
-                    missing.push(format!(
-                        "inode {} references drop {:02x?} missing from every slab",
-                        inode.number,
-                        &s.drop_id.as_bytes()[..4]
-                    ));
-                }
-            }
-        }
-    }
-    if !missing.is_empty() {
-        for m in &missing {
-            eprintln!("verify --deep: {m}");
-        }
-        return Err(CliError::FormatFailed {
-            path: image.to_path_buf(),
-            source: CoreError::Corrupt {
-                reason: format!("{} referenced drops missing from slabs", missing.len()),
-            },
-        });
-    }
-
-    let store = limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store);
-
-    // (2) Every stored drop must hash to its id.
-    let total = ids.len();
-    let failures: Vec<String> = ids
-        .par_iter()
-        .filter_map(|id| match store.plaintext_for(id) {
-            None => Some(format!(
-                "drop {:02x?}: index entry has no slab record",
-                &id[..4]
-            )),
-            Some(Err(e)) => Some(format!("drop {:02x?}: decompress: {e}", &id[..4])),
-            Some(Ok(plaintext)) => {
-                if limnifs_core::merkle::hash_section(&plaintext) != *id {
-                    Some(format!("drop {:02x?}: content hash mismatch", &id[..4]))
-                } else {
-                    None
-                }
-            }
-        })
-        .collect();
-
-    if failures.is_empty() {
-        println!("verify --deep: {total} drops — all content hashes match");
-        Ok(())
+    // `--repair` needs EC parity. Parse it up front; `None` keeps the
+    // deep pass read-only and corruption simply fails as usual.
+    let ec_params = if repair {
+        manifest_ec_params(&manifest_bytes).map_err(&map_err)?
     } else {
-        for f in failures.iter().take(8) {
+        None
+    };
+    let can_repair = ec_params.is_some();
+
+    let mut repaired = 0usize;
+    let mut retried = false;
+    loop {
+        let mut store = match limnifs_core::slab_store::SlabStore::load_mmap(image, &slab_index) {
+            Ok(store) => store,
+            Err(e) => {
+                // A slab is missing or its header/record table is
+                // corrupt. Repair every slab we can before giving up.
+                if can_repair && !retried {
+                    retried = true;
+                    let ordinals: Vec<usize> = (0..slab_index.len()).collect();
+                    let n = repair_slabs_from_parity(image, &slab_index, &ordinals)?;
+                    if n > 0 {
+                        repaired += n;
+                        continue;
+                    }
+                }
+                eprintln!("verify --deep: cannot load slab store: {e}");
+                return Err(map_err(e));
+            }
+        };
+        if let Some(d) = &dict_section {
+            install_dicts(&mut store, d);
+        }
+        // Existence checks and key enumeration on the raw store (the
+        // cache wrapper has no `contains`); the hashing pass then moves
+        // the store into the cache.
+        let ids: Vec<[u8; 32]> = store.drop_index_keys().copied().collect();
+        // Remember each drop's slab ordinal so failures can be mapped
+        // back to the `.ec` parity sidecar that repairs them.
+        let mut drop_slab: std::collections::HashMap<[u8; 32], usize> =
+            std::collections::HashMap::with_capacity(ids.len());
+        if can_repair {
+            for id in &ids {
+                if let Some((_, slab_id)) = store.drop_record(id) {
+                    if let Some(ordinal) = slab_index
+                        .entries
+                        .iter()
+                        .position(|entry| entry.slab_id == slab_id)
+                    {
+                        drop_slab.insert(*id, ordinal);
+                    }
+                }
+            }
+        }
+
+        // (1) Referenced drops must exist.
+        let mut missing: Vec<String> = Vec::new();
+        for inode in &blob.inodes {
+            if let limnifs_core::ContentHandle::SliceMap(slices) = &inode.content_handle {
+                for s in slices {
+                    if !store.contains(s.drop_id.as_bytes()) {
+                        missing.push(format!(
+                            "inode {} references drop {:02x?} missing from every slab",
+                            inode.number,
+                            &s.drop_id.as_bytes()[..4]
+                        ));
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            if can_repair && !retried {
+                retried = true;
+                let ordinals: Vec<usize> = (0..slab_index.len()).collect();
+                let n = repair_slabs_from_parity(image, &slab_index, &ordinals)?;
+                if n > 0 {
+                    repaired += n;
+                    continue;
+                }
+            }
+            for m in &missing {
+                eprintln!("verify --deep: {m}");
+            }
+            return Err(CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source: CoreError::Corrupt {
+                    reason: format!("{} referenced drops missing from slabs", missing.len()),
+                },
+            });
+        }
+
+        let store = limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store);
+
+        // (2) Every stored drop must hash to its id.
+        let total = ids.len();
+        let failures: Vec<(String, Option<usize>)> = ids
+            .par_iter()
+            .filter_map(|id| {
+                let ordinal = drop_slab.get(id).copied();
+                let failure = match store.plaintext_for(id) {
+                    None => Some(format!(
+                        "drop {:02x?}: index entry has no slab record",
+                        &id[..4]
+                    )),
+                    Some(Err(e)) => Some(format!("drop {:02x?}: decompress: {e}", &id[..4])),
+                    Some(Ok(plaintext)) => {
+                        if limnifs_core::merkle::hash_section(&plaintext) != *id {
+                            Some(format!("drop {:02x?}: content hash mismatch", &id[..4]))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                failure.map(|message| (message, ordinal))
+            })
+            .collect();
+
+        if failures.is_empty() {
+            if repaired > 0 {
+                println!("verify --deep: repaired: {repaired} slab(s)");
+            }
+            println!("verify --deep: {total} drops — all content hashes match");
+            return Ok(());
+        }
+
+        if can_repair && !retried {
+            let mut ordinals: Vec<usize> = failures
+                .iter()
+                .filter_map(|(_, ordinal)| *ordinal)
+                .collect();
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            if ordinals.is_empty() {
+                // Failure not attributable to one slab — attempt every slab.
+                ordinals = (0..slab_index.len()).collect();
+            }
+            retried = true;
+            let n = repair_slabs_from_parity(image, &slab_index, &ordinals)?;
+            if n > 0 {
+                repaired += n;
+                continue;
+            }
+        } else if repair && !can_repair {
+            eprintln!(
+                "verify --deep: --repair: image has no erasure coding (no ec_params/.ec sidecars) — corruption is not repairable"
+            );
+        }
+
+        for (f, _) in failures.iter().take(8) {
             eprintln!("verify --deep: {f}");
         }
         if failures.len() > 8 {
             eprintln!("verify --deep: … and {} more", failures.len() - 8);
         }
-        Err(CliError::FormatFailed {
+        return Err(CliError::FormatFailed {
             path: image.to_path_buf(),
             source: CoreError::Corrupt {
                 reason: format!(
@@ -1666,8 +1770,107 @@ fn verify_deep(image: &Path) -> Result<(), CliError> {
                     total
                 ),
             },
-        })
+        });
     }
+}
+
+/// Parse a manifest up to the EC params section and return them when
+/// the image declares erasure coding. `None` means the EC feature
+/// flag is absent (the image has no `.ec` parity sidecars).
+fn manifest_ec_params(manifest_bytes: &[u8]) -> Result<Option<limnifs_core::EcParams>, CoreError> {
+    let mut cursor = ManifestCursor::new(manifest_bytes);
+    let _ = parse_manifest_header(&mut cursor)?;
+    let flags = parse_feature_flags_section(&mut cursor)?;
+    let _ = parse_metadata_reference(&mut cursor)?;
+    let _ = parse_slab_index(&mut cursor)?;
+    let has_ec = flags.is_required(limnifs_core::FEATURE_FLAG_EC)
+        || flags.get(limnifs_core::FEATURE_FLAG_EC).is_some();
+    if !has_ec {
+        return Ok(None);
+    }
+    Ok(Some(parse_ec_params(&mut cursor)?))
+}
+
+/// Atomically replace a sidecar: write a sibling temp file, then
+/// rename, so an interrupted repair never leaves a half-written file.
+fn write_sidecar_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let tmp = path.with_file_name(format!(
+        "{}.repair.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sidecar")
+    ));
+    std::fs::write(&tmp, bytes).map_err(|source| CliError::ReadFailed {
+        path: tmp.clone(),
+        source,
+    })?;
+    std::fs::rename(&tmp, path).map_err(|source| CliError::ReadFailed {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Try to repair the given slab ordinals from their `.ec` parity
+/// sidecars (the `limni repair` Reed-Solomon path). Returns how many
+/// slabs were rebuilt. A missing/unreadable sidecar, an already
+/// shard-healthy slab, or damage beyond `m` shards leaves the slab
+/// untouched for the caller to report as corruption.
+fn repair_slabs_from_parity(
+    image: &Path,
+    slab_index: &limnifs_core::SlabIndex,
+    ordinals: &[usize],
+) -> Result<usize, CliError> {
+    let parent = image.parent().unwrap_or_else(|| Path::new("."));
+    let mut repaired = 0usize;
+    for &ordinal in ordinals {
+        let Some(entry) = slab_index.entries.get(ordinal) else {
+            continue;
+        };
+        let Some(locator) = entry.locators.first() else {
+            continue;
+        };
+        let slab_name = sidecar_name(&locator.uri)?;
+        let slab_path = parent.join(slab_name);
+        let ec_path = parent.join(format!("{slab_name}.ec"));
+        let Ok(ec_bytes) = std::fs::read(&ec_path) else {
+            continue;
+        };
+        let parity = match limnifs_core::ec_repair::SlabParitySet::deserialize(&ec_bytes) {
+            Ok(parity) => parity,
+            Err(e) => {
+                eprintln!(
+                    "verify --deep: slab {}: unreadable parity sidecar: {e}",
+                    entry.slab_id.ordinal
+                );
+                continue;
+            }
+        };
+        let raw_slab = std::fs::read(&slab_path).ok();
+        let outcome = match limnifs_core::ec_repair::repair_slab_bytes(raw_slab.as_deref(), &parity)
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                eprintln!(
+                    "verify --deep: slab {}: repair failed: {e}",
+                    entry.slab_id.ordinal
+                );
+                continue;
+            }
+        };
+        if outcome.reconstructed.is_empty() {
+            continue;
+        }
+        write_sidecar_atomic(&slab_path, &outcome.slab_bytes)?;
+        write_sidecar_atomic(&ec_path, &outcome.parity.serialize())?;
+        repaired += 1;
+        println!(
+            "verify --deep: repaired slab {} (reconstructed {} shard(s): {:?})",
+            entry.slab_id.ordinal,
+            outcome.reconstructed.len(),
+            outcome.reconstructed,
+        );
+    }
+    Ok(repaired)
 }
 
 fn limsig_path(image: &Path) -> PathBuf {
@@ -6235,28 +6438,8 @@ fn repair_cmd(image: &Path) -> Result<(), CliError> {
             healthy += 1;
         } else {
             // Atomic temp + rename so an interrupted repair never leaves a half-written slab.
-            let tmp_slab = parent.join(format!("{slab_name}.repair.tmp"));
-            std::fs::write(&tmp_slab, &outcome.slab_bytes).map_err(|source| {
-                CliError::ReadFailed {
-                    path: tmp_slab.clone(),
-                    source,
-                }
-            })?;
-            std::fs::rename(&tmp_slab, &slab_path).map_err(|source| CliError::ReadFailed {
-                path: slab_path.clone(),
-                source,
-            })?;
-            let tmp_ec = parent.join(format!("{slab_name}.ec.repair.tmp"));
-            std::fs::write(&tmp_ec, outcome.parity.serialize()).map_err(|source| {
-                CliError::ReadFailed {
-                    path: tmp_ec.clone(),
-                    source,
-                }
-            })?;
-            std::fs::rename(&tmp_ec, &ec_path).map_err(|source| CliError::ReadFailed {
-                path: ec_path.clone(),
-                source,
-            })?;
+            write_sidecar_atomic(&slab_path, &outcome.slab_bytes)?;
+            write_sidecar_atomic(&ec_path, &outcome.parity.serialize())?;
             repaired += 1;
             println!(
                 "  repaired slab {} (reconstructed {} shard(s): {:?})",
