@@ -307,6 +307,32 @@ enum Command {
         /// Output `.erofs` file (created or overwritten).
         out: PathBuf,
     },
+    /// Export a network-first (manifest-only) `.lim` for an existing
+    /// local image: every slab-index entry gains a remote locator
+    /// `<PREFIX>/<sidecar-name>` beside its local `file:` locator, the
+    /// `ManifestRoot` is recomputed exactly as the writer does, and an
+    /// external metadata sidecar is copied next to the output so its
+    /// reference stays valid.
+    ///
+    /// The source image and its slab sidecars are untouched — serve
+    /// them at `<PREFIX>` (a static file server, an object store, an
+    /// IPFS gateway) and the exported manifest reads through
+    /// `ImageReader::open_manifest_only`.
+    ExportManifest {
+        /// Path to the source `.lim` image.
+        image: PathBuf,
+        /// Output manifest path (created or overwritten). The slab
+        /// sidecars are NOT copied: the output is meant to be served
+        /// from `<PREFIX>`.
+        #[arg(long)]
+        out: PathBuf,
+        /// Remote slab locator prefix (`<scheme>:<location>`, e.g.
+        /// `http://host/slabs`, `s3://bucket/slabs`,
+        /// `ipfs://cid/prefix`): each slab-index entry gains
+        /// `<PREFIX>/<sidecar-name>` next to its local `file:` locator.
+        #[arg(long, value_name = "URI")]
+        slab_uri_prefix: String,
+    },
     /// Extract an image's contents to a filesystem directory.
     Extract {
         image: PathBuf,
@@ -860,6 +886,11 @@ fn run() -> Result<(), CliError> {
         Command::Tree { image, path } => tree(&image, &path),
         Command::ExportOci { image, dest } => export_oci(&image, &dest),
         Command::ExportErofs { image, out } => export_erofs(&image, &out),
+        Command::ExportManifest {
+            image,
+            out,
+            slab_uri_prefix,
+        } => export_manifest(&image, &out, &slab_uri_prefix),
         Command::Extract {
             image,
             dest,
@@ -3106,6 +3137,100 @@ fn export_erofs(image: &Path, out: &Path) -> Result<(), CliError> {
         stats.inodes,
         stats.blocks,
         stats.bytes
+    );
+    Ok(())
+}
+
+/// `limni export-manifest <image> --out m.lim --slab-uri-prefix <uri>`:
+/// rewrite an existing local image's manifest for remote
+/// (network-first) serving. The slab index is rewritten through the
+/// writer's own `rewrite_with_slab_uri_prefix` (remote locator
+/// appended per entry, `ManifestRoot` recomputed by the same root
+/// assembly the writer uses — no hand-rolled section hashing here),
+/// and an external metadata sidecar is copied next to the output
+/// manifest so its reference keeps resolving.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when the source manifest does not parse, has
+/// no slab entries to point at a remote prefix, the prefix is invalid,
+/// or the output (manifest / metadata sidecar) cannot be written.
+fn export_manifest(image: &Path, out: &Path, slab_uri_prefix: &str) -> Result<(), CliError> {
+    let view = read_manifest(image)?;
+    if view.slab_index_len == 0 {
+        return Err(CliError::Unsupported {
+            reason: format!(
+                "export-manifest: {} has an empty slab index (inline-only image or thin \
+                 vault manifest) — no slab entries to point at {slab_uri_prefix:?}; vault \
+                 snapshots record their slab locators in the vault index",
+                image.display()
+            ),
+        });
+    }
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let (rewritten, merkle_root) =
+        limnifs_write::rewrite_with_slab_uri_prefix(&manifest_bytes, slab_uri_prefix)
+            .map_err(|source| CliError::WriteFailed { source })?;
+    std::fs::write(out, &rewritten).map_err(|source| CliError::ReadFailed {
+        path: out.to_path_buf(),
+        source,
+    })?;
+
+    // The metadata reference section is preserved verbatim, so an
+    // external metadata sidecar must also resolve from the OUTPUT
+    // manifest's directory: copy it there when the output lives
+    // elsewhere (it is small and content-addressed).
+    if !view.metadata_reference.is_inlined() {
+        let uri = view
+            .metadata_reference
+            .locators
+            .first()
+            .map(|locator| locator.uri.as_str())
+            .ok_or_else(|| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source: CoreError::Corrupt {
+                    reason: "metadata_reference has neither inline data nor locators".into(),
+                },
+            })?;
+        let name = sidecar_name(uri)?;
+        let src_dir = image.parent().unwrap_or_else(|| Path::new("."));
+        let src_sidecar = src_dir.join(name);
+        let dst_dir = out.parent().unwrap_or_else(|| Path::new("."));
+        let dst_sidecar = dst_dir.join(name);
+        if src_sidecar != dst_sidecar {
+            let sidecar_bytes =
+                std::fs::read(&src_sidecar).map_err(|source| CliError::ReadFailed {
+                    path: src_sidecar.clone(),
+                    source,
+                })?;
+            std::fs::write(&dst_sidecar, &sidecar_bytes).map_err(|source| {
+                CliError::ReadFailed {
+                    path: dst_sidecar.clone(),
+                    source,
+                }
+            })?;
+            println!(
+                "{}: wrote {} bytes (metadata sidecar)",
+                dst_sidecar.display(),
+                sidecar_bytes.len()
+            );
+        }
+    }
+
+    println!(
+        "{out}: wrote {len} bytes, {merkle_root}",
+        out = out.display(),
+        len = rewritten.len(),
+    );
+    println!(
+        "  remote slab locators at {prefix}/ recorded for {slab_count} slab entr{suffix} — \
+         serve the source sidecars there",
+        slab_count = view.slab_index_len,
+        suffix = if view.slab_index_len == 1 { "y" } else { "ies" },
+        prefix = slab_uri_prefix.trim_end_matches('/'),
     );
     Ok(())
 }
