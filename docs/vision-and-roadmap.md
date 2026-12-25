@@ -119,6 +119,32 @@ registered at runtime without forking LimniFS.
 
 ## Roadmap
 
+> **Status — 2026-12-25 (v0.4.0).** The 2027 roadmap (tracked in
+> [#499](https://github.com/limnifs/limnifs/issues/499)) shipped ahead of
+> schedule as **v0.4.0**:
+>
+> - **v0.4 (container & distribution)**: network-first manifest-only images
+>   over `http://`/`https://` (`http-tls`, rustls) + `s3:`/`ipfs:` locators,
+>   fetch budgets, writer-emitted remote locators and per-frame remote fetch;
+>   `web` / `archive` / `embedded` profiles; OCI, EROFS and composefs export;
+>   solid-window compression — **shipped**. Dedup server / tiered storage are
+>   limnium scope.
+> - **v1.0 (stability & trust)**: wire-format freeze declaration + pin test,
+>   API-stability policy + `Semver checks` CI, 230 conformance vectors,
+>   Silesia (tie vs tar+xz-6) and enwik9 (22.69% vs 23.34%) measured —
+>   **shipped**. Remaining gate for 1.0: the **third-party security audit**
+>   ([#491](https://github.com/limnifs/limnifs/issues/491)) and one quiet 0.4
+>   cycle.
+> - **v2.0 (advanced)**: self-healing `verify --deep --repair`, ML-DSA
+>   post-quantum signatures, WASM ops, timestamp anchoring, proof-of-
+>   replication, selective disclosure and cryptographic erasure — **shipped
+>   early in 0.3.94/0.4.0**.
+> - Still open from the v0.2 wish-list: shell completions, `--dry-run`,
+>   `limni convert`. Known pre-1.0 format gaps: the dictionary section Merkle
+>   slot (spec gap) and the EC/DMS reader/writer section-hash asymmetry.
+>
+> The tables below are the original 2026-08 plan, kept for reference.
+
 ### v0.2.0 — Performance & Usability (Q3 2026)
 
 | Feature | Impact |
