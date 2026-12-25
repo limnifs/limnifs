@@ -238,6 +238,16 @@ with any `PositionedReader`.
   *requested* range; the HTTP/1.1 client still trusts the server's
   `Content-Length` for the response body, so point manifest-only reads
   at servers you trust or bound at the transport/proxy layer.
+## Frame-level proof-of-replication
+
+LMSK v2 containers (opt-in via `WriteConfig::defaults.seekable_v2`)
+carry a per-frame BLAKE3 commitment in the footer. `limnifs_core::por`
+exposes a deterministic spot-check protocol over those commitments:
+`challenge` draws frame indices from a fresh seed, `respond` decodes
+only those frames, and `verify_response` checks the returned plaintext
+against the footer with no frame decode. The CLI is
+`limni por challenge|respond|verify`. Protocol, sampling policy, and
+limits are in [por.md](por.md).
 
 ## FUSE mount
 

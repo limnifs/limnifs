@@ -76,6 +76,12 @@ cargo build --release
   Bitcoin block header) for the manifest root; `limni verify` reports
   anchor status when a proof sidecar is present. See
   [docs/anchoring.md](docs/anchoring.md).
+- **Proof-of-replication spot checks.** LMSK v2 containers (opt-in:
+  `defaults.seekable_v2`, vault snapshots) carry a per-frame BLAKE3
+  commitment. `limni por challenge|respond|verify` samples frames
+  deterministically from a fresh seed, decodes only those frames, and
+  checks the returned plaintext against the footer without decoding the
+  drop — a spot check, not a full PoR. See [docs/por.md](docs/por.md).
 
 ## Codec portfolio
 
