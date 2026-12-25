@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-26
+
+Follow-ups and fixes after 0.4.0: network-first leftovers (vault remote locators, `limni export-manifest`), CLI conveniences (`completions`, `limn --dry-run`, `convert`), EC/DMS reader/writer Merkle parity across the layer/flatten/compact/stream writer paths, and the rustls provider evaluation.
+
 ### Added
 
 - **Network-first leftovers: vault snapshot remote locators + `limni export-manifest`** (#523) — the two follow-ups deferred from #514:
