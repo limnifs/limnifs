@@ -21,8 +21,22 @@
 //! envelopes in `<vault>/vault.key`. Rotation rewraps only that tiny
 //! envelope file — no slab bytes are touched. Envelope functions
 //! require the `key-wrap` feature.
+//!
+//! ## Per-drop key envelopes and cryptographic erasure (#498)
+//!
+//! Vault-level encryption derives every drop key from one master, so
+//! destroying a single file's key would require rotating the master and
+//! re-encrypting everything else. Per-drop key envelopes give each drop
+//! its own random 32-byte secret — sealed with the same
+//! `seal_drop`/`open_drop` derivation, using that secret in place of the
+//! master — wrapped to recipients with the same HPKE construction and
+//! stored at `<vault>/drop-keys/<hex[..2]>/<hex>.lkey` (magic `LDKE`).
+//! Deleting one `.lkey` file destroys the only copy of that drop's
+//! secret, leaving its ciphertext in the slabs permanently unreadable
+//! while every other drop still opens. [`crate::erasure`] owns the
+//! erase workflow and its hash-chained audit log.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::aead::AEAD_XCHACHA20_POLY1305;
 use crate::error::CoreError;
@@ -30,12 +44,19 @@ use crate::error::CoreError;
 /// Vault key-envelope file name inside a vault directory.
 pub const VAULT_KEY_FILE: &str = "vault.key";
 
+/// Directory inside a vault holding per-drop key envelope files (#498).
+pub const DROP_KEYS_DIR: &str = "drop-keys";
+
 const DROP_KEY_CONTEXT: &str = "limnifs vault drop key v1";
 const DROP_NONCE_CONTEXT: &str = "limnifs vault drop nonce v1";
 const DROP_AAD_DOMAIN: &[u8] = b"limnifs/vault-drop/v1";
 
 const ENVELOPE_MAGIC: &[u8; 4] = b"LVKE";
 const ENVELOPE_VERSION: u8 = 1;
+
+/// Magic for one drop's key-envelope file (`LDKE`).
+const DROP_ENVELOPE_MAGIC: &[u8; 4] = b"LDKE";
+const DROP_ENVELOPE_VERSION: u8 = 1;
 
 /// A vault master key plus the AEAD id its drops are sealed with.
 ///
@@ -93,6 +114,116 @@ impl VaultKey {
     #[must_use]
     pub const fn aead_id(&self) -> u8 {
         self.aead_id
+    }
+}
+
+/// Lower-case hex encoding for drop-id file names.
+fn drop_id_hex(drop_id: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in drop_id {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Path of the per-drop key envelope file for `drop_id`:
+/// `<vault_dir>/drop-keys/<hex[..2]>/<hex>.lkey` (sharded by the first
+/// byte's hex so large vaults keep directory entries bounded).
+#[must_use]
+pub fn drop_key_path(vault_dir: &Path, drop_id: &[u8; 32]) -> PathBuf {
+    let hex = drop_id_hex(drop_id);
+    vault_dir
+        .join(DROP_KEYS_DIR)
+        .join(&hex[..2])
+        .join(format!("{hex}.lkey"))
+}
+
+/// An unwrapped set of per-drop keys, keyed by drop id (#498).
+///
+/// Each drop sealed with per-drop key envelopes has its own 32-byte
+/// secret; [`DropKeyring::key_for`] returns it as a [`VaultKey`] so the
+/// existing [`open_drop`] derivation applies unchanged. A drop whose
+/// key envelope has been destroyed is simply absent — that is exactly
+/// what makes cryptographic erasure work. `Debug` redacts all keys.
+#[derive(Clone, Default)]
+pub struct DropKeyring {
+    keys: std::collections::HashMap<[u8; 32], VaultKey>,
+}
+
+impl std::fmt::Debug for DropKeyring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropKeyring")
+            .field("drops", &self.keys.len())
+            .field("keys", &"<redacted>")
+            .finish()
+    }
+}
+
+impl DropKeyring {
+    /// Empty keyring.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register the key for `drop_id`.
+    pub fn insert(&mut self, drop_id: [u8; 32], key: VaultKey) {
+        self.keys.insert(drop_id, key);
+    }
+
+    /// The key for `drop_id`, if its envelope is present.
+    #[must_use]
+    pub fn key_for(&self, drop_id: &[u8; 32]) -> Option<&VaultKey> {
+        self.keys.get(drop_id)
+    }
+
+    /// Whether `drop_id` has a key in this ring.
+    #[must_use]
+    pub fn contains(&self, drop_id: &[u8; 32]) -> bool {
+        self.keys.contains_key(drop_id)
+    }
+
+    /// Number of drop keys held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// True when no drop keys are held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Every drop id present in the ring (arbitrary order).
+    pub fn drop_ids(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.keys.keys()
+    }
+}
+
+/// Remove the per-drop key envelope for `drop_id`, returning its raw
+/// bytes if it existed (`None` means it was already absent).
+///
+/// This is the destruction primitive behind [`crate::erasure`]: the
+/// envelope holds the only copy of that drop's secret, so removing the
+/// file makes the drop's ciphertext permanently unreadable. Idempotent.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] on I/O failure other than `NotFound`.
+pub fn remove_drop_key_envelope(
+    vault_dir: &Path,
+    drop_id: &[u8; 32],
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let path = drop_key_path(vault_dir, drop_id);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            std::fs::remove_file(&path).map_err(key_io)?;
+            Ok(Some(bytes))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(key_io(e)),
     }
 }
 
@@ -369,9 +500,267 @@ pub fn rewrap_vault_key_envelopes(
     write_vault_key_envelopes(dir, &key, new_recipients)
 }
 
+/// Serialized size of one per-drop key envelope file for `recipients`
+/// recipients: `magic(4) + version(1) + aead_id(1) + drop_id(32) +
+/// count(4) + checksum(32) + recipients * (pubkey 32 + ephemeral 32 +
+/// len 4 + wrapped 48)`.
+#[must_use]
+pub const fn drop_envelope_file_size(recipients: usize) -> usize {
+    74 + recipients * (32 + 32 + 4 + 48)
+}
+
+/// Serialize one drop's key envelope file: the drop id, sealing AEAD
+/// id, and the per-drop secret wrapped to each recipient. Requires the
+/// `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] on empty recipients or key-wrap failure.
+#[cfg(feature = "key-wrap")]
+fn encode_drop_key_envelopes(
+    drop_id: &[u8; 32],
+    key: &VaultKey,
+    recipients: &[[u8; 32]],
+) -> Result<Vec<u8>, CoreError> {
+    if recipients.is_empty() {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: at least one recipient is required".into(),
+        });
+    }
+    let mut out = Vec::with_capacity(drop_envelope_file_size(recipients.len()));
+    out.extend_from_slice(DROP_ENVELOPE_MAGIC);
+    out.push(DROP_ENVELOPE_VERSION);
+    out.push(key.aead_id);
+    out.extend_from_slice(drop_id);
+    out.extend_from_slice(
+        &u32::try_from(recipients.len())
+            .expect("recipient count fits u32")
+            .to_le_bytes(),
+    );
+    for recipient in recipients {
+        let public = x25519_dalek::PublicKey::from(*recipient);
+        let wrapped =
+            crate::key_wrap::wrap_key(&public, &key.master).map_err(|e| CoreError::Corrupt {
+                reason: format!("drop key envelope: key wrap failed: {e}"),
+            })?;
+        out.extend_from_slice(recipient);
+        out.extend_from_slice(&wrapped.ephemeral_public);
+        out.extend_from_slice(
+            &u32::try_from(wrapped.ciphertext.len())
+                .expect("wrapped key length fits u32")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&wrapped.ciphertext);
+    }
+    let checksum = blake3::hash(&out);
+    out.extend_from_slice(checksum.as_bytes());
+    Ok(out)
+}
+
+/// Parse a per-drop key envelope file, returning `(drop_id, aead_id,
+/// wrapped envelopes)`. Requires the `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] for bad magic/version/checksum or
+/// truncation; [`CoreError::UnsupportedFeature`] for unknown versions.
+#[cfg(feature = "key-wrap")]
+fn decode_drop_key_envelopes(
+    bytes: &[u8],
+) -> Result<([u8; 32], u8, Vec<crate::key_wrap::WrappedKey>), CoreError> {
+    const HEADER: usize = 4 + 1 + 1 + 32 + 4;
+    if bytes.len() < HEADER + 32 || &bytes[..4] != DROP_ENVELOPE_MAGIC {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: bad magic or truncated header".into(),
+        });
+    }
+    if bytes[4] != DROP_ENVELOPE_VERSION {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!("drop key envelope version {}", bytes[4]),
+        });
+    }
+    let body_len = bytes.len() - 32;
+    let expected = &bytes[body_len..];
+    let actual = blake3::hash(&bytes[..body_len]);
+    if actual.as_bytes() != expected {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: checksum mismatch".into(),
+        });
+    }
+    let aead_id = bytes[5];
+    let mut drop_id = [0u8; 32];
+    drop_id.copy_from_slice(&bytes[6..38]);
+    let count = usize::try_from(u32::from_le_bytes(
+        bytes[38..42].try_into().expect("4 bytes"),
+    ))
+    .map_err(|_| CoreError::Corrupt {
+        reason: "drop key envelope: recipient count exceeds usize".into(),
+    })?;
+    let mut pos = HEADER;
+    let mut wrapped = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 32 + 32 + 4 > body_len {
+            return Err(CoreError::Corrupt {
+                reason: "drop key envelope: truncated envelope".into(),
+            });
+        }
+        pos += 32; // recipient public key (informational)
+        let mut ephemeral_public = [0u8; 32];
+        ephemeral_public.copy_from_slice(&bytes[pos..pos + 32]);
+        pos += 32;
+        let len = usize::try_from(u32::from_le_bytes(
+            bytes[pos..pos + 4].try_into().expect("4 bytes"),
+        ))
+        .map_err(|_| CoreError::Corrupt {
+            reason: "drop key envelope: wrapped key length exceeds usize".into(),
+        })?;
+        pos += 4;
+        if pos + len > body_len {
+            return Err(CoreError::Corrupt {
+                reason: "drop key envelope: truncated wrapped key".into(),
+            });
+        }
+        let ciphertext = bytes[pos..pos + len].to_vec();
+        pos += len;
+        wrapped.push(crate::key_wrap::WrappedKey {
+            ephemeral_public,
+            ciphertext,
+        });
+    }
+    if pos != body_len {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: trailing bytes after envelopes".into(),
+        });
+    }
+    Ok((drop_id, aead_id, wrapped))
+}
+
+/// Unwrap the first envelope that authenticates with `identity`.
+#[cfg(feature = "key-wrap")]
+fn unwrap_first_envelope(
+    identity: &crate::key_wrap::KeyPair,
+    aead_id: u8,
+    wrapped: &[crate::key_wrap::WrappedKey],
+) -> Result<VaultKey, CoreError> {
+    let secret = identity.secret_bytes();
+    for envelope in wrapped {
+        if let Ok(master) = crate::key_wrap::unwrap_key(&secret, envelope) {
+            if master.len() == 32 {
+                let mut master_bytes = [0u8; 32];
+                master_bytes.copy_from_slice(&master);
+                return VaultKey::from_master(master_bytes, aead_id);
+            }
+        }
+    }
+    Err(CoreError::Corrupt {
+        reason: "drop key envelope: no envelope matches this identity".into(),
+    })
+}
+
+/// Write the per-drop key envelope for `drop_id` into
+/// `<vault_dir>/drop-keys/...`, wrapping the drop's secret to
+/// `recipients`. Atomic (temp file → rename). Requires the `key-wrap`
+/// feature.
+///
+/// # Errors
+///
+/// [`CoreError`] on empty recipients, key-wrap failure, or I/O.
+#[cfg(feature = "key-wrap")]
+pub fn write_drop_key_envelope(
+    vault_dir: &Path,
+    drop_id: &[u8; 32],
+    key: &VaultKey,
+    recipients: &[[u8; 32]],
+) -> Result<usize, CoreError> {
+    let bytes = encode_drop_key_envelopes(drop_id, key, recipients)?;
+    let path = drop_key_path(vault_dir, drop_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(key_io)?;
+    }
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, &bytes).map_err(key_io)?;
+    std::fs::rename(&tmp, &path).map_err(key_io)?;
+    Ok(bytes.len())
+}
+
+/// Load one drop's key envelope and unwrap the drop secret with
+/// `identity`. Requires the `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError`] for a missing/corrupt file, a file whose embedded drop
+/// id differs from `drop_id`, or an identity that matches no envelope.
+#[cfg(feature = "key-wrap")]
+pub fn load_drop_key_with_identity(
+    vault_dir: &Path,
+    drop_id: &[u8; 32],
+    identity: &crate::key_wrap::KeyPair,
+) -> Result<VaultKey, CoreError> {
+    let bytes = std::fs::read(drop_key_path(vault_dir, drop_id)).map_err(key_io)?;
+    let (embedded_drop, aead_id, wrapped) = decode_drop_key_envelopes(&bytes)?;
+    if &embedded_drop != drop_id {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: embedded drop id does not match requested drop".into(),
+        });
+    }
+    unwrap_first_envelope(identity, aead_id, &wrapped)
+}
+
+/// Load every per-drop key envelope under `<vault_dir>/drop-keys/` and
+/// unwrap each with `identity`. A missing `drop-keys/` directory yields
+/// an empty ring (unsealed / master-key vault). Requires the `key-wrap`
+/// feature.
+///
+/// # Errors
+///
+/// [`CoreError`] for any corrupt envelope file, a filename that does
+/// not match the embedded drop id, or an identity that cannot unwrap
+/// one of the envelopes.
+#[cfg(feature = "key-wrap")]
+pub fn load_drop_keyring_with_identity(
+    vault_dir: &Path,
+    identity: &crate::key_wrap::KeyPair,
+) -> Result<DropKeyring, CoreError> {
+    let root = vault_dir.join(DROP_KEYS_DIR);
+    let mut ring = DropKeyring::new();
+    if !root.is_dir() {
+        return Ok(ring);
+    }
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(key_io)? {
+            let entry = entry.map_err(key_io)?;
+            let path = entry.path();
+            if entry.file_type().map_err(key_io)?.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("lkey") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(key_io)?;
+            let (drop_id, aead_id, wrapped) = decode_drop_key_envelopes(&bytes)?;
+            let expected_stem = drop_id_hex(&drop_id);
+            if path.file_stem().and_then(|s| s.to_str()) != Some(expected_stem.as_str()) {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "drop key envelope {}: file name does not match embedded drop id",
+                        path.display()
+                    ),
+                });
+            }
+            let key = unwrap_first_envelope(identity, aead_id, &wrapped)?;
+            ring.insert(drop_id, key);
+        }
+    }
+    Ok(ring)
+}
+
 fn key_io(e: std::io::Error) -> CoreError {
     CoreError::Corrupt {
-        reason: format!("vault.key I/O: {e}"),
+        reason: format!("vault key I/O: {e}"),
     }
 }
 

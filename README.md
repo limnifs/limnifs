@@ -82,6 +82,12 @@ cargo build --release
   deterministically from a fresh seed, decodes only those frames, and
   checks the returned plaintext against the footer without decoding the
   drop — a spot check, not a full PoR. See [docs/por.md](docs/por.md).
+- **Cryptographic erasure.** Per-drop key envelopes wrapped to
+  recipients with HPKE X25519; `limni erase <image> --path <p>`
+  destroys one file's key material (leaving its ciphertext
+  unrecoverable) and appends a hash-chained audit record to
+  `erasure.log`, while the rest of the vault stays readable. See
+  [docs/cryptographic-erasure.md](docs/cryptographic-erasure.md).
 
 ## Codec portfolio
 

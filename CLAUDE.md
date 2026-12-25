@@ -95,6 +95,7 @@ Full CLI surface is defined in `limni/src/main.rs` (`verify`, `limn`, `layer`, `
 `cat-multi`, `stat`, `tree`, `tar`, `extract`, `add`, `delete`, `turnover`, `diff`,
 `inspect`, `slab`, `gc`, `history`, `dedup`, `compact`, `check`, `sign-keygen`, `verify-sig`,
 `anchor`, `anchor-verify`, `seal`, `open`, `shamir-split`, `shamir-combine`, `mount`).
+`seal`, `open`, `erase`, `verify-erasure`, `shamir-split`, `shamir-combine`, `mount`).
 
 ## Architecture
 

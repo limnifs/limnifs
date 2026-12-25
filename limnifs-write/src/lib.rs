@@ -496,6 +496,21 @@ pub struct WriteProgress {
     pub bytes_total: u64,
 }
 
+/// How a vault snapshot seals its drops.
+enum VaultSeal<'a> {
+    /// Vault-level master key (#369): every drop derives its key,
+    /// nonce, and AAD from `(master, drop_id)`.
+    Master(&'a limnifs_core::vault_crypto::VaultKey),
+    /// Per-drop key envelopes (#498): every new drop gets a fresh
+    /// random secret, sealed with that secret and wrapped into
+    /// `<vault>/drop-keys/...` for `recipients`.
+    #[cfg(feature = "key-wrap")]
+    PerDrop {
+        vault_dir: &'a Path,
+        recipients: &'a [[u8; 32]],
+    },
+}
+
 /// Write a directory against a [`limnifs_core::drop_registry::DropRegistry`]:
 /// drops already resident in `registry` are skipped (never compressed
 /// or packed into new slabs). When `config.carry_forward` is true and
@@ -525,7 +540,7 @@ fn write_against_registry_impl(
     prev_manifest: Option<(&[u8], &Path)>,
     config: &WriteConfig,
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
-    vault_key: Option<&limnifs_core::vault_crypto::VaultKey>,
+    seal: Option<VaultSeal<'_>>,
 ) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
@@ -550,7 +565,7 @@ fn write_against_registry_impl(
 
     let root_inode_number = ctx.walk(root)?;
     ctx.root_inode_number = root_inode_number;
-    write_directory_body(&mut ctx, config, on_progress, vault_key)?;
+    write_directory_body(&mut ctx, config, on_progress, seal.as_ref())?;
     Ok(ctx.assemble())
 }
 
@@ -615,7 +630,61 @@ pub fn commit_vault_snapshot_with_key(
 ) -> Result<VaultSnapshot, WriteError> {
     let mut sealed_cfg = config.clone();
     sealed_cfg.defaults.seekable_drops = false;
-    commit_vault_snapshot_inner(vault, root, prev_manifest, &sealed_cfg, None, Some(key))
+    commit_vault_snapshot_inner(
+        vault,
+        root,
+        prev_manifest,
+        &sealed_cfg,
+        None,
+        Some(VaultSeal::Master(key)),
+    )
+}
+
+/// [`commit_vault_snapshot`] with **per-drop key envelopes** (#498):
+/// every brand-new local drop gets its own fresh random 32-byte secret,
+/// sealed with the existing per-drop derivation and wrapped to
+/// `recipients` (raw X25519 public keys) at
+/// `<vault>/drop-keys/<hex[..2]>/<hex>.lkey`. Requires the `key-wrap`
+/// feature.
+///
+/// Destroying one `.lkey` file ([`limnifs_core::erasure::erase_path`])
+/// therefore makes that drop permanently undecryptable while every
+/// other drop stays readable through its own envelope
+/// ([`limnifs_core::vault_crypto::load_drop_keyring_with_identity`] +
+/// `VaultSlabSource::with_drop_keyring`). Drops already present in the
+/// vault registry are deduplicated and keep their existing envelopes.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on empty recipients, CSPRNG/key-wrap
+/// failures, or filesystem/WAL/format errors.
+#[cfg(feature = "key-wrap")]
+pub fn commit_vault_snapshot_with_drop_keys(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+    recipients: &[[u8; 32]],
+) -> Result<VaultSnapshot, WriteError> {
+    if recipients.is_empty() {
+        return Err(WriteError::Io(std::io::Error::other(
+            "commit_vault_snapshot_with_drop_keys: at least one recipient is required",
+        )));
+    }
+    let mut sealed_cfg = config.clone();
+    sealed_cfg.defaults.seekable_drops = false;
+    let vault_dir = vault.dir().to_path_buf();
+    commit_vault_snapshot_inner(
+        vault,
+        root,
+        prev_manifest,
+        &sealed_cfg,
+        None,
+        Some(VaultSeal::PerDrop {
+            vault_dir: &vault_dir,
+            recipients,
+        }),
+    )
 }
 
 fn commit_vault_snapshot_inner(
@@ -624,7 +693,7 @@ fn commit_vault_snapshot_inner(
     prev_manifest: Option<&[u8]>,
     config: &WriteConfig,
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
-    vault_key: Option<&limnifs_core::vault_crypto::VaultKey>,
+    seal: Option<VaultSeal<'_>>,
 ) -> Result<VaultSnapshot, WriteError> {
     // Merge any other host's committed entries into the registry
     // before dedup consults it (cheap: two size stats when unchanged).
@@ -647,7 +716,7 @@ fn commit_vault_snapshot_inner(
         prev_manifest.map(|b| (b, anchor.as_path())),
         &vault_cfg,
         on_progress,
-        vault_key,
+        seal,
     );
     // Restore VaultIndex before propagating any error so the caller's
     // VaultStore is never left empty.
@@ -950,7 +1019,7 @@ fn write_directory_body(
     ctx: &mut WriteContext,
     config: &WriteConfig,
     mut on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
-    vault_key: Option<&limnifs_core::vault_crypto::VaultKey>,
+    seal: Option<&VaultSeal<'_>>,
 ) -> Result<(), WriteError> {
     use rayon::prelude::*;
 
@@ -1073,8 +1142,8 @@ fn write_directory_body(
         ctx.merge_chunked_file(pf, result);
     }
     ctx.train_and_apply_dictionary(&config.dictionaries);
-    if let Some(key) = vault_key {
-        ctx.seal_drops(key)?;
+    if let Some(seal) = seal {
+        ctx.seal_drops(seal)?;
     }
     Ok(())
 }
@@ -4439,16 +4508,36 @@ impl WriteContext {
         Self::release_dictionary_samples(self);
     }
 
-    /// Seal every local drop's stored payload with the vault key
-    /// (#369). Runs after compression/dictionaries and before slab
-    /// packing; the drop id (over plaintext) stays the AEAD derivation
-    /// input, so sealing is deterministic and stable across snapshots.
-    fn seal_drops(&mut self, key: &limnifs_core::vault_crypto::VaultKey) -> Result<(), WriteError> {
+    /// Seal every local drop's stored payload: with the vault master
+    /// key (#369), or with a fresh per-drop secret written as a
+    /// recipient-wrapped envelope (#498). Runs after
+    /// compression/dictionaries and before slab packing.
+    fn seal_drops(&mut self, seal: &VaultSeal<'_>) -> Result<(), WriteError> {
         for drop in &mut self.drops {
             if drop.codec == limnifs_core::codec::CODEC_REFERENCED || drop.aead != 0 {
                 continue;
             }
-            let sealed = limnifs_core::vault_crypto::seal_drop(key, &drop.id, &drop.compressed)
+            let key = match seal {
+                VaultSeal::Master(key) => (*key).clone(),
+                #[cfg(feature = "key-wrap")]
+                VaultSeal::PerDrop {
+                    vault_dir,
+                    recipients,
+                } => {
+                    let key = limnifs_core::vault_crypto::VaultKey::generate(|out: &mut [u8]| {
+                        getrandom::getrandom(out).map_err(|e| limnifs_core::CoreError::Corrupt {
+                            reason: format!("per-drop key CSPRNG: {e}"),
+                        })
+                    })
+                    .map_err(io_core)?;
+                    limnifs_core::vault_crypto::write_drop_key_envelope(
+                        vault_dir, &drop.id, &key, recipients,
+                    )
+                    .map_err(io_core)?;
+                    key
+                }
+            };
+            let sealed = limnifs_core::vault_crypto::seal_drop(&key, &drop.id, &drop.compressed)
                 .map_err(io_core)?;
             drop.compressed = sealed.into();
             drop.aead = key.aead_id();

@@ -1308,6 +1308,9 @@ pub struct VaultSlabSource {
     slabs: Mutex<HashMap<SlabId, Arc<OnceLock<Option<Arc<SlabStore>>>>>>,
     /// Vault key for sealed drops (#369); `None` = plaintext-only.
     vault_key: Option<crate::vault_crypto::VaultKey>,
+    /// Per-drop keys for drops sealed with per-drop key envelopes (#498);
+    /// `None` = no per-drop keyring attached.
+    drop_keyring: Option<crate::vault_crypto::DropKeyring>,
 }
 
 impl VaultSlabSource {
@@ -1320,6 +1323,7 @@ impl VaultSlabSource {
             dir: dir.to_path_buf(),
             slabs: Mutex::new(HashMap::new()),
             vault_key: None,
+            drop_keyring: None,
         }
     }
 
@@ -1328,6 +1332,16 @@ impl VaultSlabSource {
     #[must_use]
     pub fn with_master_key(mut self, key: crate::vault_crypto::VaultKey) -> Self {
         self.vault_key = Some(key);
+        self
+    }
+
+    /// Attach a per-drop keyring so drops sealed with per-drop key
+    /// envelopes decrypt on read (#498). Must be called before the first
+    /// read (slab stores are cached). Drops whose envelope was destroyed
+    /// are absent from the ring and fail closed.
+    #[must_use]
+    pub fn with_drop_keyring(mut self, keyring: crate::vault_crypto::DropKeyring) -> Self {
+        self.drop_keyring = Some(keyring);
         self
     }
 
@@ -1360,6 +1374,9 @@ impl VaultSlabSource {
             let mut store = SlabStore::load_mmap(&anchor, &single).ok()?;
             if let Some(key) = &self.vault_key {
                 store.set_vault_key(key.clone());
+            }
+            if let Some(ring) = &self.drop_keyring {
+                store.set_drop_keyring(ring.clone());
             }
             Some(Arc::new(store))
         })

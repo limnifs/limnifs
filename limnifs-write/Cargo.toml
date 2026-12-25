@@ -10,6 +10,7 @@ description = "LimniFS writer pipeline — directory tree to .lim image"
 [dependencies]
 limnifs-format.workspace = true
 limnifs-core.workspace = true
+getrandom.workspace = true
 memmap2.workspace = true
 omnizip-flac = "0.21.117"
 rayon.workspace = true

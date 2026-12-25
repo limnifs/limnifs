@@ -83,6 +83,9 @@ pub struct SlabStore {
     /// Vault key for decrypting sealed drops (#369). `None` means
     /// plaintext-only; sealed drops then fail closed.
     vault_key: Option<crate::vault_crypto::VaultKey>,
+    /// Per-drop keys for drops sealed with per-drop key envelopes
+    /// (#498). Looked up by drop id when `vault_key` is absent.
+    drop_keyring: Option<crate::vault_crypto::DropKeyring>,
 }
 
 /// Parse one slab and derive its owned index entries: the record
@@ -114,20 +117,39 @@ fn decode_drop(
     raw: &[u8],
     dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
     vault_key: Option<&crate::vault_crypto::VaultKey>,
+    drop_keyring: Option<&crate::vault_crypto::DropKeyring>,
     slab_id: &limnifs_format::SlabId,
 ) -> Result<Vec<u8>, CoreError> {
     // Sealed drop (#369): open the AEAD layer first, then decode the
     // compressed payload inside it. Errors name the offending slab so
-    // verify reports the tampered slab id.
+    // verify reports the tampered slab id. #498: a per-drop keyring
+    // supplies each drop's own key; an erased drop simply has no entry
+    // and fails closed here.
     let opened_storage: Vec<u8>;
     let raw: &[u8] = if record.representation.aead != 0x00 {
-        let Some(key) = vault_key else {
-            return Err(CoreError::UnsupportedFeature {
-                feature: format!(
-                    "slab {slab_id:?}: sealed drop {} (AEAD 0x{:02X}) requires a vault key",
+        let key = vault_key
+            .or_else(|| drop_keyring.and_then(|ring| ring.key_for(record.drop_id.as_bytes())));
+        let Some(key) = key else {
+            let detail = if drop_keyring.is_some() {
+                format!(
+                    "sealed drop {} has no per-drop key envelope (erased, or this identity holds none)",
+                    record.drop_id.to_text()
+                )
+            } else {
+                format!(
+                    "sealed drop {} (AEAD 0x{:02X}) requires a vault key",
                     record.drop_id.to_text(),
                     record.representation.aead
-                ),
+                )
+            };
+            return Err(if drop_keyring.is_some() {
+                CoreError::Corrupt {
+                    reason: format!("slab {slab_id:?}: {detail}"),
+                }
+            } else {
+                CoreError::UnsupportedFeature {
+                    feature: format!("slab {slab_id:?}: {detail}"),
+                }
             });
         };
         match crate::vault_crypto::open_drop(
@@ -247,6 +269,8 @@ impl SlabStore {
             dictionaries: HashMap::new(),
             hints: None,
             vault_key: None,
+
+            drop_keyring: None,
         })
     }
 
@@ -367,6 +391,8 @@ impl SlabStore {
             dictionaries: HashMap::new(),
             hints: None,
             vault_key: None,
+
+            drop_keyring: None,
         })
     }
 
@@ -389,6 +415,8 @@ impl SlabStore {
             dictionaries: HashMap::new(),
             hints: None,
             vault_key: None,
+
+            drop_keyring: None,
         })
     }
 
@@ -413,6 +441,8 @@ impl SlabStore {
             dictionaries: HashMap::new(),
             hints: None,
             vault_key: None,
+
+            drop_keyring: None,
         })
     }
 
@@ -482,6 +512,7 @@ impl SlabStore {
             raw,
             &|id| self.dictionaries.get(&id).cloned(),
             self.vault_key.as_ref(),
+            self.drop_keyring.as_ref(),
             slab_id,
         ))
     }
@@ -570,6 +601,7 @@ impl SlabStore {
             raw,
             &|id| self.dictionaries.get(&id).cloned(),
             self.vault_key.as_ref(),
+            self.drop_keyring.as_ref(),
             slab_id,
         );
         Some(match plaintext {
@@ -692,6 +724,7 @@ impl SlabStore {
             raw,
             &|id| self.dictionaries.get(&id).cloned(),
             self.vault_key.as_ref(),
+            self.drop_keyring.as_ref(),
             slab_id,
         );
         Some(match plaintext {
@@ -760,6 +793,14 @@ impl SlabStore {
         self.vault_key = Some(key);
     }
 
+    /// Attach a per-drop keyring so drops sealed with per-drop key
+    /// envelopes decrypt on read (#498). A drop whose envelope was
+    /// destroyed (cryptographic erasure) is absent from the ring and
+    /// fails closed without affecting the other drops.
+    pub fn set_drop_keyring(&mut self, keyring: crate::vault_crypto::DropKeyring) {
+        self.drop_keyring = Some(keyring);
+    }
+
     /// Number of registered dictionaries.
     #[must_use]
     pub fn dictionary_count(&self) -> usize {
@@ -794,6 +835,7 @@ impl SlabStore {
             raw,
             &|id| self.dictionaries.get(&id).cloned(),
             self.vault_key.as_ref(),
+            self.drop_keyring.as_ref(),
             slab_id,
         )?;
         let len = plaintext.len() as u64;
