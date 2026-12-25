@@ -49,10 +49,10 @@ use limnifs_core::dictionary_section::{parse_dictionary_section, DictionarySecti
 use limnifs_core::drop_record::NO_DICT;
 use limnifs_core::verify::WRITER_DELTA_LINKAGE_LEN;
 use limnifs_core::{
-    encode_history, encode_slab_hints, hash_section, parse_dms_policy, parse_feature_flags_section,
-    parse_history, parse_manifest_header, parse_metadata_reference, parse_slab, parse_slab_index,
-    CoreError, FeatureFlags, HistoryEntry, HistoryOp, ManifestCursor, SlabHints, SlabIndex,
-    FEATURE_FLAGS_SECTION_VERSION, FEATURE_FLAG_DMS, FEATURE_FLAG_EC, SLAB_INDEX_SECTION_VERSION,
+    encode_feature_flags, encode_history, encode_slab_hints, hash_section, parse_dms_policy,
+    parse_feature_flags_section, parse_history, parse_manifest_header, parse_metadata_reference,
+    parse_slab, parse_slab_index, CoreError, FeatureFlags, HistoryEntry, HistoryOp, ManifestCursor,
+    SlabHints, SlabIndex, FEATURE_FLAG_DMS, FEATURE_FLAG_EC, SLAB_INDEX_SECTION_VERSION,
 };
 use limnifs_format::{ManifestRoot, SlabId};
 
@@ -302,19 +302,6 @@ fn push_hints(parts: &mut TrailerParts, hints: SlabHints) {
     match &mut parts.hints {
         Some(existing) => existing.entries.extend(hints.entries),
         None => parts.hints = Some(hints),
-    }
-}
-
-fn encode_feature_flags(flags: &FeatureFlags, out: &mut Vec<u8>) {
-    out.push(FEATURE_FLAGS_SECTION_VERSION);
-    out.extend_from_slice(
-        &u32::try_from(flags.entries.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    for entry in &flags.entries {
-        out.extend_from_slice(&entry.flag_id.to_le_bytes());
-        out.push(u8::from(entry.required));
     }
 }
 

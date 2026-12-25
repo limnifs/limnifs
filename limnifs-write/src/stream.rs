@@ -201,6 +201,14 @@ impl<'a> StreamWriter<'a> {
         ctx.inline_threshold = config.defaults.inline_threshold as usize;
         ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
         ctx.emit_shared_inline = config.defaults.shared_inline;
+        // Same opt-in sections every other writer path honors from the
+        // config (`WriteConfig::{ec, dms}`): the assembled manifest
+        // carries the flag-gated `ec_params`/`dms_policy` sections and
+        // `assemble` hashes them into the root exactly as the reader
+        // does. Without this the stream path silently produced a
+        // non-EC image for a config that asked for one (#521).
+        ctx.ec = config.ec;
+        ctx.dms = config.dms.clone();
         let classifier = ctx.classifier;
         let chunker = ctx.chunker.clone();
         Ok(Self {

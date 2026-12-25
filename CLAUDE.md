@@ -200,10 +200,16 @@ signing, FIPS 204; opt-in, pulls `fips204`). Defaults must stay air-gapped: no n
   `phase1_determinism.rs`).
 - **Reader/writer Merkle parity**: `read_manifest` parses the trailing optional trailer
   (profile descriptor, dictionary, delta linkage) and hashes the delta-linkage section
-  exactly as the writer does, so layered images report the writer's root (#261). Known
-  remaining asymmetries: the reader hashes EC/DMS sections when their flag-gated bytes
-  are present while the writer always hashes those slots empty (harmless until something
-  writes EC/DMS), and the dictionary section still has no Merkle slot (spec gap).
+  exactly as the writer does, so layered images report the writer's root (#261). EC/DMS
+  parity is closed (#521): every writer path that emits `ec_params`/`dms_policy` hashes
+  them exactly as the reader does, and the paths that re-derive a root from an existing
+  manifest (`write_layer`'s `delta_linkage.base_root`, flatten's composite root) go
+  through the reader's `verify::manifest_root` instead of a local `SectionHashes`
+  literal. Paths that never emit the sections keep the slots empty on both sides:
+  flatten declares no feature flags (and refuses EC/DMS layers by name), compaction /
+  turnover strips the EC flag because the rebuilt slab has no parity and carries
+  `dms_policy` verbatim. Remaining gap: the dictionary section has no Merkle slot — see
+  `docs/dictionary-merkle-slot.md` (owner decision pending).
 - **Inline metadata ceiling**: inline metadata is capped at 1 MiB; external metadata
   sidecars are loaded with no ceiling (issue #191). A config knob above the reader ceiling
   creates images a stock reader rejects.

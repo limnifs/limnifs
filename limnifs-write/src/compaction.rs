@@ -16,9 +16,10 @@
 use std::collections::HashSet;
 
 use limnifs_core::{
-    compute_merkle_root, hash_empty_section, hash_section, parse_feature_flags_section,
-    parse_manifest_header, parse_metadata_blob, parse_metadata_reference, parse_slab_index,
-    ContentHandle, CoreError, ManifestCursor, SectionHashes, HISTORY_SECTION_VERSION,
+    compute_merkle_root, encode_feature_flags, hash_empty_section, hash_section, parse_dms_policy,
+    parse_ec_params, parse_feature_flags_section, parse_history, parse_manifest_header,
+    parse_metadata_blob, parse_metadata_reference, parse_slab_index, ContentHandle, CoreError,
+    ManifestCursor, SectionHashes, FEATURE_FLAG_DMS, FEATURE_FLAG_EC, HISTORY_SECTION_VERSION,
     SLAB_INDEX_SECTION_VERSION,
 };
 use limnifs_format::{ManifestRoot, SlabId};
@@ -76,8 +77,11 @@ struct ExtractedDrop {
 }
 
 /// Compact an image by removing unreferenced drops from its slab.
-/// The manifest's metadata, header, and flags are preserved; only the
-/// slab and the slab index / history sections are updated.
+/// The manifest's metadata and header are preserved verbatim, and so
+/// is every feature flag except EC (`0x0001`): the compacted slab is
+/// re-encoded without parity, so the output declares no `ec_params`
+/// section. The `dms_policy` section (if any) is carried verbatim.
+/// Only the slab and the slab index / history sections are rebuilt.
 ///
 /// # Errors
 ///
@@ -225,6 +229,20 @@ struct ReassembledManifest {
 }
 
 /// Re-assemble the manifest with updated slab index.
+///
+/// The compacted slab is re-encoded from drop bytes with
+/// `ec_descriptor = 0x00` and no `.ec` parity sidecar accompanies it,
+/// so the output manifest:
+///
+/// - drops the EC feature flag and never emits an `ec_params`
+///   section — the `ec_params` Merkle slot is `hash_empty_section()`
+///   on both sides, because the reader only hashes that section when
+///   flag `0x0001` is declared;
+/// - carries the `dms_policy` section (image-level key-escrow
+///   metadata, independent of slabs) verbatim and hashes it into the
+///   `dms_policy` slot exactly as the reader does;
+/// - is standalone (no delta-linkage/trailer), so `delta_linkage`
+///   stays the empty slot.
 fn reassemble_manifest(
     source: &[u8],
     _slab_bytes: &[u8],
@@ -237,23 +255,55 @@ fn reassemble_manifest(
     let _ = parse_manifest_header(&mut cursor)?;
     let header_end = cursor.position();
 
-    let flags_start = cursor.position();
-    let _ = parse_feature_flags_section(&mut cursor)?;
-    let flags_end = cursor.position();
+    let flags = parse_feature_flags_section(&mut cursor)?;
 
     let meta_ref_start = cursor.position();
     let meta_ref = parse_metadata_reference(&mut cursor)?;
     let meta_ref_end = cursor.position();
 
-    // Skip old slab index and history.
+    // Skip old slab index.
     let _ = parse_slab_index(&mut cursor)?;
-    let _ = limnifs_core::parse_history(&mut cursor)?;
+
+    // Flag-gated optional sections in the reader's spec order (§5.6
+    // EC, §5.7 DMS): walk them so `parse_history` starts at the right
+    // offset. (A source that declares them cannot be parsed otherwise:
+    // the reader-order walk is what makes EC/DMS-bearing images
+    // compactable at all.)
+    if flags.is_required(FEATURE_FLAG_EC) || flags.get(FEATURE_FLAG_EC).is_some() {
+        let _ = parse_ec_params(&mut cursor)?;
+    }
+    let dms_start = cursor.position();
+    let has_dms = flags.is_required(FEATURE_FLAG_DMS) || flags.get(FEATURE_FLAG_DMS).is_some();
+    if has_dms {
+        let _ = parse_dms_policy(&mut cursor)?;
+    }
+    let dms_end = cursor.position();
+
+    // Skip old history.
+    let _ = parse_history(&mut cursor)?;
 
     // Build new manifest.
     let mut manifest = Vec::new();
 
-    // Copy header + flags + metadata reference verbatim.
-    manifest.extend_from_slice(&source[header_start..meta_ref_end]);
+    // Copy header verbatim.
+    manifest.extend_from_slice(&source[header_start..header_end]);
+
+    // Feature flags: keep every entry except EC. The compacted slab is
+    // re-encoded without parity (`ec_descriptor = 0x00`) and no `.ec`
+    // sidecar is produced, so the output must not declare erasure
+    // coding — a reader would try to parse an `ec_params` section the
+    // output never emits (and reject the manifest). The `dms_policy`
+    // section is carried verbatim below, so the DMS flag stays.
+    let mut out_flags = flags.clone();
+    out_flags
+        .entries
+        .retain(|flag| flag.flag_id != FEATURE_FLAG_EC);
+    let flags_start_new = manifest.len();
+    encode_feature_flags(&out_flags, &mut manifest);
+    let flags_end_new = manifest.len();
+
+    // Metadata reference verbatim.
+    manifest.extend_from_slice(&source[meta_ref_start..meta_ref_end]);
 
     // New slab index.
     let slab_index_start_new = manifest.len();
@@ -265,6 +315,17 @@ fn reassemble_manifest(
     manifest.extend_from_slice(&u32::try_from(locator.len()).unwrap_or(0).to_le_bytes());
     manifest.extend_from_slice(locator.as_bytes());
     let slab_index_end_new = manifest.len();
+
+    // DMS policy verbatim (image-level key-escrow record; slabs carry
+    // no per-slab DMS data). Hashed exactly like the reader:
+    // `hash_section` of the emitted bytes when the section is present.
+    let dms_policy_hash = if has_dms {
+        let dms_start_new = manifest.len();
+        manifest.extend_from_slice(&source[dms_start..dms_end]);
+        hash_section(&manifest[dms_start_new..])
+    } else {
+        hash_empty_section()
+    };
 
     // History.
     let history_start_new = manifest.len();
@@ -279,12 +340,12 @@ fn reassemble_manifest(
     let hashes = SectionHashes {
         metadata: meta_ref.metadata_hash,
         format_header: hash_section(&source[header_start..header_end]),
-        feature_flags: hash_section(&source[flags_start..flags_end]),
+        feature_flags: hash_section(&manifest[flags_start_new..flags_end_new]),
         metadata_reference: hash_section(&source[meta_ref_start..meta_ref_end]),
         slab_index: hash_section(&manifest[slab_index_start_new..slab_index_end_new]),
         crypto_params: hash_empty_section(),
         ec_params: hash_empty_section(),
-        dms_policy: hash_empty_section(),
+        dms_policy: dms_policy_hash,
         delta_linkage: hash_empty_section(),
         history: hash_section(&manifest[history_start_new..history_end_new]),
     };

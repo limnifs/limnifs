@@ -1185,63 +1185,17 @@ fn load_base_drop_index(
     let slab_index = parse_slab_index(&mut cursor).map_err(io_core)?;
     let store = SlabStore::load_mmap(base_image, &slab_index).map_err(io_core)?;
     let drop_set: std::collections::HashSet<[u8; 32]> = store.drop_index_keys().copied().collect();
-    // Re-derive the Merkle root from the base manifest's section
-    // bytes. The base's `ManifestRoot` is the canonical anchor for
-    // the layer's `delta_linkage.base_root` field — round-tripping
-    // through section hashes guarantees it matches what the base
-    // reported on its own assemble path.
-    let root = *compute_merkle_root_from_sections(&manifest_bytes).as_bytes();
-    Ok((drop_set, root))
-}
-
-/// Re-derive a manifest's `ManifestRoot` from its on-disk section
-/// bytes. Mirrors `flatten::compute_merkle_root_from_sections` but
-/// tolerates absent optional sections (returns hash_empty_section()
-/// for them). Used by `load_base_drop_index` to anchor a layer's
-/// `base_root` without re-instantiating a full manifest parser.
-fn compute_merkle_root_from_sections(manifest: &[u8]) -> ManifestRoot {
-    use limnifs_core::SectionHashes;
-    let mut cursor = ManifestCursor::new(manifest);
-    let header_start = 0;
-    if parse_manifest_header(&mut cursor).is_err() {
-        // Not a valid manifest; fall back to all-zero root.
-        return ManifestRoot::from_bytes([0u8; 32]);
-    }
-    let header_end = cursor.position();
-    // Optional sections — best-effort parse; failures hash as empty.
-    let flags_start = header_end;
-    let flags_end = match limnifs_core::parse_feature_flags_section(&mut cursor) {
-        Ok(_) => cursor.position(),
-        Err(_) => flags_start,
-    };
-    let meta_ref_start = flags_end;
-    let metadata_reference = match limnifs_core::parse_metadata_reference(&mut cursor) {
-        Ok(m) => Some(m),
-        Err(_) => None,
-    };
-    let meta_ref_end = cursor.position();
-    let slab_index_start = meta_ref_end;
-    let _ = parse_slab_index(&mut cursor);
-    let slab_index_end = cursor.position();
-    let history_start = slab_index_end;
-    let _ = limnifs_core::parse_history(&mut cursor);
-    let history_end = cursor.position();
-
-    let hashes = SectionHashes {
-        metadata: metadata_reference
-            .map(|m| m.metadata_hash)
-            .unwrap_or_else(hash_empty_section),
-        format_header: hash_section(&manifest[header_start..header_end]),
-        feature_flags: hash_section(&manifest[flags_start..flags_end]),
-        metadata_reference: hash_section(&manifest[meta_ref_start..meta_ref_end]),
-        slab_index: hash_section(&manifest[slab_index_start..slab_index_end]),
-        crypto_params: hash_empty_section(),
-        ec_params: hash_empty_section(),
-        dms_policy: hash_empty_section(),
-        delta_linkage: hash_empty_section(),
-        history: hash_section(&manifest[history_start..history_end]),
-    };
-    compute_merkle_root(&hashes)
+    // The base's `ManifestRoot` is the canonical anchor for the layer's
+    // `delta_linkage.base_root` field, so derive it with the reader's
+    // `verify::manifest_root` — the single implementation every verifier
+    // runs. It hashes the flag-gated `ec_params`/`dms_policy` sections
+    // and the delta-linkage trailer exactly as `read_manifest` does, so
+    // an EC/DMS base (or a base that is itself a layer) anchors the
+    // root readers report. A local `SectionHashes` literal used to live
+    // here and hashed those slots empty, recording a `base_root` no
+    // reader could reproduce for such bases (#521).
+    let report = limnifs_core::verify::manifest_root(&manifest_bytes).map_err(io_core)?;
+    Ok((drop_set, *report.root.as_bytes()))
 }
 
 /// Survey-form xattrs -> wire form. Namespace 0 (user-visible).
