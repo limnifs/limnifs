@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.94] — 2026-12-25
+
+The SOTA 2027 roadmap wave (limnifs#499): v0.4 profiles + network-first reader, the v1.0 freeze + API stability + 230 conformance vectors + Silesia parity, and the v2.0 primitives — self-healing, post-quantum signatures, WASM ops, timestamp anchoring, proof-of-replication, selective disclosure, cryptographic erasure.
+
 ### Added
 
 - **v1.0 wire-format freeze declaration** (#487) — `docs/format-stability.md` states the 1.x compatibility promise: the manifest header versions (1, 1, 1) and existing section layouts are closed, and new format behaviour must be opt-in behind a registered feature flag (spec §14) or wait for a major bump. `limnifs-write/tests/v1_freeze_pin.rs` machine-checks it: a canonical fixture tree written with `WriteConfig::default_v0_1()` under a pinned `SOURCE_DATE_EPOCH` with normalized metadata fails the test if the BLAKE3 digest of the manifest, slabs, or metadata sidecar changes.
