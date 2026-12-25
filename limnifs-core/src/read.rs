@@ -131,6 +131,34 @@ impl Default for RemoteFetchBudget {
     }
 }
 
+/// Endpoint overrides for the scheme-shorthand remote slab locators
+/// (`s3://bucket/key`, `ipfs://cid/path`) resolved by manifest-only
+/// opens. Those URIs name a bucket/key or a CID — not a host — so the
+/// reader needs an endpoint to turn them into HTTP range requests.
+///
+/// The defaults are the public upstream endpoints
+/// (`https://s3.us-east-1.amazonaws.com` and `https://ipfs.io`). Since
+/// the `http` feature carries no TLS, those defaults fail to connect:
+/// point `s3_endpoint` at a plain-`http://` S3-compatible gateway
+/// (`MinIO`, a local proxy) and `ipfs_gateway` at a plain-`http://`
+/// IPFS gateway (a local Kubo node, a proxy) to use `s3:` / `ipfs:`
+/// locators. `http://` slab locators never consult this struct.
+///
+/// The struct is `#[non_exhaustive]`: build it with
+/// [`RemoteLocatorEndpoints::default`] or a `mut` default whose public
+/// fields are set after construction.
+#[cfg(feature = "http")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemoteLocatorEndpoints {
+    /// S3-compatible endpoint URL (e.g. `http://localhost:9000`).
+    /// `None` uses [`crate::s3_locator::DEFAULT_S3_ENDPOINT`].
+    pub s3_endpoint: Option<String>,
+    /// IPFS HTTP gateway URL (e.g. `http://localhost:8080`).
+    /// `None` uses [`crate::ipfs_locator::DEFAULT_IPFS_GATEWAY`].
+    pub ipfs_gateway: Option<String>,
+}
+
 /// An open image: parsed metadata + slab store behind the bounded
 /// decoded-drop cache. Cheap to clone handles out of; the cache is
 /// shared for the lifetime of the reader.
@@ -232,25 +260,33 @@ impl ImageReader {
     }
 
     /// Open a manifest-only (network-first) image: the manifest's slab
-    /// index locators are resolved through an `http://` range transport
-    /// when no local slab sidecar is present next to the manifest.
+    /// index locators are resolved through a range transport when no
+    /// local slab sidecar is present next to the manifest.
     ///
     /// Requires the `http` feature. The manifest is parsed exactly as
     /// in [`ImageReader::open`]; external metadata sidecars are still
     /// read locally from the image directory. Each slab's record table
-    /// is parsed eagerly over HTTP (header + drop records — at most one
-    /// 256 KiB page fetch per slab when the table fits in page 0);
-    /// drop payloads are fetched on demand in 256 KiB pages and go
-    /// through the identical drop/frame decode and cache path.
+    /// is parsed eagerly over the network (header + drop records — at
+    /// most one 256 KiB page fetch per slab when the table fits in
+    /// page 0); drop payloads are fetched on demand in 256 KiB pages
+    /// and go through the identical drop/frame decode and cache path.
+    /// Seekable (`LMSK`) drops fetch only the covering frame's byte
+    /// range (footer + frame), never the whole raw window.
     ///
     /// Remote fetches are bounded by the passed [`RemoteFetchBudget`]
     /// (`max_fetch_bytes` per request, `max_total_bytes` lifetime),
     /// both enforced before any network I/O.
     ///
     /// For each slab, an existing local sidecar named by a `file:`
-    /// locator wins; otherwise the first `http://` locator is used.
+    /// locator wins; otherwise the first supported remote locator is
+    /// used: `http://` ([`crate::http_locator::HttpLocator`]),
+    /// `s3://` ([`crate::s3_locator::S3Locator`]), or `ipfs://`
+    /// ([`crate::ipfs_locator::IpfsLocator`]). The `s3:`/`ipfs:`
+    /// endpoints default to the public `https://` endpoints and can be
+    /// overridden with
+    /// [`ImageReader::open_manifest_only_with_endpoints`].
     /// `https://` locators fail closed (the `http` feature implements
-    /// plain HTTP/1.1 only), as do other schemes (`s3:`, `ipfs:`).
+    /// plain HTTP/1.1 only), as do unsupported schemes.
     ///
     /// # Errors
     ///
@@ -265,11 +301,33 @@ impl ImageReader {
         config: ReadConfig,
         budget: RemoteFetchBudget,
     ) -> Result<Self, CoreError> {
+        Self::open_manifest_only_with_endpoints(
+            path,
+            config,
+            budget,
+            &RemoteLocatorEndpoints::default(),
+        )
+    }
+
+    /// [`ImageReader::open_manifest_only`] with explicit endpoints for
+    /// the `s3://` and `ipfs://` locator shorthands (see
+    /// [`RemoteLocatorEndpoints`]).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ImageReader::open_manifest_only`].
+    #[cfg(feature = "http")]
+    pub fn open_manifest_only_with_endpoints(
+        path: &Path,
+        config: ReadConfig,
+        budget: RemoteFetchBudget,
+        endpoints: &RemoteLocatorEndpoints,
+    ) -> Result<Self, CoreError> {
         let bytes = std::fs::read(path).map_err(|e| CoreError::Corrupt {
             reason: format!("read {}: {e}", path.display()),
         })?;
         let image_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        Self::from_parts_manifest_only(&bytes, image_dir, config, budget)
+        Self::from_parts_manifest_only_with_endpoints(&bytes, image_dir, config, budget, endpoints)
     }
 
     /// [`ImageReader::open_manifest_only`] from in-memory manifest
@@ -280,14 +338,37 @@ impl ImageReader {
     ///
     /// Same as [`ImageReader::open_manifest_only`].
     #[cfg(feature = "http")]
-    #[allow(clippy::too_many_lines)]
     pub fn from_parts_manifest_only(
         manifest: &[u8],
         image_dir: &Path,
         config: ReadConfig,
         budget: RemoteFetchBudget,
     ) -> Result<Self, CoreError> {
-        use crate::fetch::LocatorPositionedReader;
+        Self::from_parts_manifest_only_with_endpoints(
+            manifest,
+            image_dir,
+            config,
+            budget,
+            &RemoteLocatorEndpoints::default(),
+        )
+    }
+
+    /// [`ImageReader::from_parts_manifest_only`] with explicit
+    /// endpoints for the `s3://` and `ipfs://` locator shorthands.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ImageReader::open_manifest_only`].
+    #[cfg(feature = "http")]
+    #[allow(clippy::too_many_lines)]
+    pub fn from_parts_manifest_only_with_endpoints(
+        manifest: &[u8],
+        image_dir: &Path,
+        config: ReadConfig,
+        budget: RemoteFetchBudget,
+        endpoints: &RemoteLocatorEndpoints,
+    ) -> Result<Self, CoreError> {
+        use crate::fetch::{Locator, LocatorPositionedReader};
         use crate::paged_slab::{
             BoundedPositionedReader, FetchBudget, PagedSlabSet, PositionedReader,
         };
@@ -323,8 +404,18 @@ impl ImageReader {
             }
         }
 
-        let http: Arc<dyn crate::fetch::Locator> =
-            Arc::new(crate::http_locator::HttpLocator::new());
+        // One locator per supported scheme, all sharing the single
+        // fetch budget below. `s3:` / `ipfs:` translate the shorthand
+        // into an HTTP range request against the configured endpoint.
+        let http: Arc<dyn Locator> = Arc::new(crate::http_locator::HttpLocator::new());
+        let s3: Arc<dyn Locator> = Arc::new(match endpoints.s3_endpoint.as_deref() {
+            Some(endpoint) => crate::s3_locator::S3Locator::with_endpoint(endpoint),
+            None => crate::s3_locator::S3Locator::new(),
+        });
+        let ipfs: Arc<dyn Locator> = Arc::new(match endpoints.ipfs_gateway.as_deref() {
+            Some(gateway) => crate::ipfs_locator::IpfsLocator::with_gateway(gateway),
+            None => crate::ipfs_locator::IpfsLocator::new(),
+        });
         let budget = Arc::new(FetchBudget::new(
             budget.max_fetch_bytes,
             budget.max_total_bytes,
@@ -350,13 +441,21 @@ impl ImageReader {
             if loaded_local {
                 continue;
             }
-            // 2. Otherwise the first `http://` locator becomes a
+            // 2. Otherwise the first supported remote locator becomes a
             //    range-read positioned reader behind the fetch budget.
-            let mut selected: Option<&str> = None;
+            let mut selected: Option<(Arc<dyn Locator>, &str)> = None;
             for locator in &entry.locators {
                 match locator.scheme() {
                     Some("http") => {
-                        selected = Some(locator.uri.as_str());
+                        selected = Some((Arc::clone(&http), locator.uri.as_str()));
+                        break;
+                    }
+                    Some("s3") => {
+                        selected = Some((Arc::clone(&s3), locator.uri.as_str()));
+                        break;
+                    }
+                    Some("ipfs") => {
+                        selected = Some((Arc::clone(&ipfs), locator.uri.as_str()));
                         break;
                     }
                     Some("https") => {
@@ -370,17 +469,17 @@ impl ImageReader {
                     _ => {}
                 }
             }
-            let Some(uri) = selected else {
+            let Some((locator, uri)) = selected else {
                 let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
                 return Err(CoreError::Corrupt {
                     reason: format!(
-                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator (http://) among {uris:?}",
+                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator (http://, s3://, ipfs://) among {uris:?}",
                         image_dir.display()
                     ),
                 });
             };
             let positioned: Arc<dyn PositionedReader> =
-                Arc::new(LocatorPositionedReader::new(Arc::clone(&http), uri));
+                Arc::new(LocatorPositionedReader::new(locator, uri));
             remote_readers.push(Arc::new(BoundedPositionedReader::new(
                 positioned,
                 Arc::clone(&budget),
@@ -838,6 +937,8 @@ mod tests {
 
         assert_send_sync_unpin::<ReadConfig>();
         assert_send_sync_unpin::<RemoteFetchBudget>();
+        #[cfg(feature = "http")]
+        assert_send_sync_unpin::<RemoteLocatorEndpoints>();
         assert_send_sync_unpin::<ImageReader>();
         assert_send_sync_unpin::<FileReader<'static>>();
         assert_send_sync_unpin::<crate::slab_cache::CachedSlabStore>();

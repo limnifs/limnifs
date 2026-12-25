@@ -177,6 +177,18 @@ enum Command {
         /// Requires `--ec-k`. Tolerates up to `m` corrupt shards per slab.
         #[arg(long)]
         ec_m: Option<u8>,
+        /// Emit a remote slab locator `<PREFIX>/<sidecar-name>` next to
+        /// the local `file:` locator in each slab-index entry (e.g.
+        /// `http://host/slabs`, `s3://bucket/slabs`, `ipfs://cid/prefix`).
+        /// The local sidecars are still written unless `--manifest-only`.
+        #[arg(long, value_name = "URI")]
+        slab_uri_prefix: Option<String>,
+        /// Manifest-only image: write the manifest (plus the metadata
+        /// sidecar when one is emitted) and skip the local slab
+        /// sidecars. Requires `--slab-uri-prefix` so the slab index
+        /// resolves the slabs remotely.
+        #[arg(long)]
+        manifest_only: bool,
     },
     /// List the contents of a directory inside a `.lim` image.
     ///
@@ -260,6 +272,14 @@ enum Command {
         /// stderr, rate-limited to ~4 Hz.
         #[arg(long)]
         verbose: bool,
+        /// Emit a remote slab locator `<PREFIX>/<sidecar-name>` next to
+        /// the local `file:` locator in each slab-index entry.
+        #[arg(long, value_name = "URI")]
+        slab_uri_prefix: Option<String>,
+        /// Manifest-only layer: skip writing the local slab sidecars
+        /// (requires `--slab-uri-prefix`).
+        #[arg(long)]
+        manifest_only: bool,
     },
     /// Stream an image's contents to stdout as a tar archive
     /// (requires a build with the `tar` feature).
@@ -754,6 +774,8 @@ fn run() -> Result<(), CliError> {
             sign_key,
             ec_k,
             ec_m,
+            slab_uri_prefix,
+            manifest_only,
         } => {
             let ec = match (ec_k, ec_m) {
                 (Some(k), Some(m)) => Some(limnifs_write::EcConfig { k, m }),
@@ -778,6 +800,8 @@ fn run() -> Result<(), CliError> {
                 chunk_size,
                 sign_key.as_deref(),
                 ec,
+                slab_uri_prefix,
+                manifest_only,
             );
             if verbose {
                 limnifs_write::progress::clear_sink();
@@ -793,6 +817,8 @@ fn run() -> Result<(), CliError> {
             output,
             profile,
             verbose,
+            slab_uri_prefix,
+            manifest_only,
         } => {
             let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if verbose {
@@ -800,7 +826,14 @@ fn run() -> Result<(), CliError> {
                     reported.clone(),
                 )));
             }
-            let result = layer(&base, &source, &output, profile);
+            let result = layer(
+                &base,
+                &source,
+                &output,
+                profile,
+                slab_uri_prefix,
+                manifest_only,
+            );
             if verbose {
                 limnifs_write::progress::clear_sink();
                 if reported.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2248,7 +2281,10 @@ fn limn_with_profile(
     chunk_size: Option<u32>,
     sign_key: Option<&Path>,
     ec: Option<limnifs_write::EcConfig>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
 ) -> Result<(), CliError> {
+    let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
     // Resolve config from profile or use default.
     let mut config = match &profile {
         Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
@@ -2281,8 +2317,9 @@ fn limn_with_profile(
 
     let artifact = limnifs_write::write_directory_with_config(source, &config)
         .map_err(|source| CliError::WriteFailed { source })?;
+    let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
 
-    write_artifact_files(&artifact, output)?;
+    write_artifact_files(&artifact, output, manifest_only)?;
 
     println!(
         "{output}: wrote {len} bytes, {manifest_root}",
@@ -2304,6 +2341,37 @@ fn limn_with_profile(
     Ok(())
 }
 
+/// Validate the CLI's `--slab-uri-prefix` / `--manifest-only` pair:
+/// `--manifest-only` skips the local slab sidecars, so it needs a
+/// remote prefix for the slab index to resolve the slabs.
+fn remote_locator_args(
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
+) -> Result<(Option<String>, bool), CliError> {
+    if manifest_only && slab_uri_prefix.is_none() {
+        return Err(CliError::Unsupported {
+            reason: "--manifest-only requires --slab-uri-prefix <URI> \
+                     (the slab index otherwise points only at local sidecars)"
+                .to_owned(),
+        });
+    }
+    Ok((slab_uri_prefix, manifest_only))
+}
+
+/// Append the remote slab locators to a freshly written artifact when
+/// `--slab-uri-prefix` was given.
+fn with_remote_locators(
+    artifact: limnifs_write::WriteArtifact,
+    slab_uri_prefix: Option<&str>,
+) -> Result<limnifs_write::WriteArtifact, CliError> {
+    match slab_uri_prefix {
+        Some(prefix) => artifact
+            .with_slab_uri_prefix(prefix)
+            .map_err(|source| CliError::WriteFailed { source }),
+        None => Ok(artifact),
+    }
+}
+
 /// Route a `limn` build to a directory source or a tar source.
 /// Exactly one positional plus `--from-tar`, or two positionals.
 #[allow(clippy::too_many_arguments)]
@@ -2315,6 +2383,8 @@ fn limn_dispatch_source(
     chunk_size: Option<u32>,
     sign_key: Option<&Path>,
     ec: Option<limnifs_write::EcConfig>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
 ) -> Result<(), CliError> {
     let usage = "usage: limni limn <SOURCE> <OUTPUT> | limni limn --from-tar <TAR> <OUTPUT>";
     match paths.as_slice() {
@@ -2325,7 +2395,15 @@ fn limn_dispatch_source(
                 });
             }
             limn_with_profile(
-                source, output, profile, text_codec, chunk_size, sign_key, ec,
+                source,
+                output,
+                profile,
+                text_codec,
+                chunk_size,
+                sign_key,
+                ec,
+                slab_uri_prefix,
+                manifest_only,
             )
         }
         [output] => {
@@ -2334,7 +2412,16 @@ fn limn_dispatch_source(
                     reason: usage.to_owned(),
                 });
             };
-            limn_from_tar(tar_path, output, profile, text_codec, chunk_size, sign_key)
+            limn_from_tar(
+                tar_path,
+                output,
+                profile,
+                text_codec,
+                chunk_size,
+                sign_key,
+                slab_uri_prefix,
+                manifest_only,
+            )
         }
         _ => Err(CliError::Unsupported {
             reason: usage.to_owned(),
@@ -2434,10 +2521,13 @@ fn load_slab_chain_with_cache(
 }
 
 /// Write an artifact's manifest, slabs, and metadata sidecar next to
-/// `output`, mirroring the directory build's on-disk layout.
+/// `output`, mirroring the directory build's on-disk layout. When
+/// `manifest_only` is set the local slab sidecars are skipped (the
+/// slab index resolves them through the remote locators instead).
 fn write_artifact_files(
     artifact: &limnifs_write::WriteArtifact,
     output: &Path,
+    manifest_only: bool,
 ) -> Result<(), CliError> {
     std::fs::write(output, &artifact.bytes).map_err(|source| CliError::ReadFailed {
         path: output.to_path_buf(),
@@ -2445,20 +2535,22 @@ fn write_artifact_files(
     })?;
 
     let parent = output.parent().unwrap_or_else(|| std::path::Path::new("."));
-    for slab in &artifact.slabs {
-        let slab_name = sidecar_name(&slab.locator)?;
-        let slab_path = parent.join(slab_name);
-        std::fs::write(&slab_path, &slab.bytes).map_err(|source| CliError::ReadFailed {
-            path: slab_path.clone(),
-            source,
-        })?;
-        println!(
-            "{}: wrote {} bytes (slab {}, {} drops)",
-            slab_path.display(),
-            slab.bytes.len(),
-            slab.id.ordinal,
-            slab.drop_ids.len(),
-        );
+    if !manifest_only {
+        for slab in &artifact.slabs {
+            let slab_name = sidecar_name(&slab.locator)?;
+            let slab_path = parent.join(slab_name);
+            std::fs::write(&slab_path, &slab.bytes).map_err(|source| CliError::ReadFailed {
+                path: slab_path.clone(),
+                source,
+            })?;
+            println!(
+                "{}: wrote {} bytes (slab {}, {} drops)",
+                slab_path.display(),
+                slab.bytes.len(),
+                slab.id.ordinal,
+                slab.drop_ids.len(),
+            );
+        }
     }
 
     if let Some(sidecar) = &artifact.metadata_sidecar {
@@ -2493,7 +2585,10 @@ fn layer(
     source: &Path,
     output: &Path,
     profile: Option<String>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
 ) -> Result<(), CliError> {
+    let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
     let config = match &profile {
         Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
             eprintln!("warning: unknown profile '{name}', using balanced");
@@ -2513,7 +2608,8 @@ fn layer(
 
     let artifact = limnifs_write::write_layer(base, source, &config)
         .map_err(|source| CliError::WriteFailed { source })?;
-    write_artifact_files(&artifact, output)?;
+    let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
+    write_artifact_files(&artifact, output, manifest_only)?;
     // The Bloom sidecar lets the NEXT layer skip opening this
     // image's slabs for membership checks (sparse-index feature).
     #[cfg(feature = "sparse-index")]
@@ -2563,6 +2659,7 @@ fn parse_pax_mtime_ns(value: &str) -> Option<u64> {
 }
 
 #[cfg(feature = "tar")]
+#[allow(clippy::too_many_arguments)]
 fn limn_from_tar(
     tar_path: &Path,
     output: &Path,
@@ -2570,7 +2667,10 @@ fn limn_from_tar(
     text_codec: Option<String>,
     chunk_size: Option<u32>,
     sign_key: Option<&Path>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
 ) -> Result<(), CliError> {
+    let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
     let mut config = match &profile {
         Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
             eprintln!("warning: unknown profile '{name}', using balanced");
@@ -2744,7 +2844,8 @@ fn limn_from_tar(
     let artifact = writer
         .finish()
         .map_err(|source| CliError::WriteFailed { source })?;
-    write_artifact_files(&artifact, output)?;
+    let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
+    write_artifact_files(&artifact, output, manifest_only)?;
     println!(
         "{output}: wrote {len} bytes, {manifest_root}",
         output = output.display(),
@@ -2774,6 +2875,8 @@ fn limn_from_tar(
     _text_codec: Option<String>,
     _chunk_size: Option<u32>,
     _sign_key: Option<&Path>,
+    _slab_uri_prefix: Option<String>,
+    _manifest_only: bool,
 ) -> Result<(), CliError> {
     Err(CliError::Unsupported {
         reason: format!(
@@ -4123,8 +4226,24 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
                     }
                 },
                 Err(_) => {
+                    // A `file:` locator naming a missing sidecar is a
+                    // remote slab in a manifest-only image (the writer
+                    // keeps the local locator first): name the remote
+                    // locator, nothing is fetched.
+                    let remote = entry
+                        .locators
+                        .iter()
+                        .find(|loc| limnifs_core::locator::local_sidecar_name(&loc.uri).is_err());
                     if !json {
-                        println!("    slab[{i}]: file not found: {}", slab_path.display());
+                        if let Some(remote) = remote {
+                            println!(
+                            "    slab[{i}]: remote locator {} (local sidecar {} absent; not fetched — inspect reads the manifest alone)",
+                            remote.uri,
+                            slab_path.display()
+                        );
+                        } else {
+                            println!("    slab[{i}]: file not found: {}", slab_path.display());
+                        }
                     }
 
                     slab_infos.push(SlabInfo {
@@ -7281,6 +7400,8 @@ mod tests {
             None,
             Some(&dir.join("signing.pem")),
             None,
+            None,
+            false,
         )
         .expect("limn with sign-key");
         assert!(image.with_file_name("app.lim.limsig").exists());
@@ -7341,6 +7462,8 @@ mod tests {
             None,
             Some(&priv_key),
             None,
+            None,
+            false,
         )
         .expect("limn with mldsa sign-key");
         let limsig = image.with_file_name("app.lim.limsig");
@@ -7410,7 +7533,7 @@ mod tests {
             &limnifs_write::WriteConfig::default_v0_1(),
         )
         .expect("write base");
-        write_artifact_files(&base_artifact, &base_path).expect("write base files");
+        write_artifact_files(&base_artifact, &base_path, false).expect("write base files");
         let base_view = read_manifest(&base_path).expect("base view");
         assert_eq!(base_view.merkle_root, base_artifact.merkle_root);
         assert_eq!(base_view.extra_bytes_remaining, 0);
@@ -7422,7 +7545,7 @@ mod tests {
             &limnifs_write::WriteConfig::default_v0_1(),
         )
         .expect("write layer");
-        write_artifact_files(&layer_artifact, &layer_path).expect("write layer files");
+        write_artifact_files(&layer_artifact, &layer_path, false).expect("write layer files");
 
         // The delta_linkage section must feed the Merkle root exactly
         // as the writer hashed it; hashing the slot as empty (the old
@@ -8300,6 +8423,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            false,
         )
         .expect("pack");
 
@@ -8381,6 +8506,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            false,
         )
         .expect("pack");
 

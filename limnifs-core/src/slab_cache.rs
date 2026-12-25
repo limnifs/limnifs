@@ -45,7 +45,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use crate::drop_record::DropRecord;
-use crate::paged_slab::PagedSlabSet;
+use crate::paged_slab::{PagedSlab, PagedSlabSet};
 use crate::slab_store::SlabStore;
 use crate::CoreError;
 
@@ -89,6 +89,118 @@ enum InnerStore {
     },
 }
 
+/// A drop's stored window bytes, borrowed for local slabs and ranged
+/// for remote ones. The seekable-frame path reads only the footer and
+/// the covering frame's byte range through this abstraction, so a
+/// remote drop never materializes its whole compressed window.
+enum WindowReader<'a> {
+    /// Local slab bytes (mmap/memory) — zero-copy slices.
+    Slice(&'a [u8]),
+    /// Remote slab window: byte `off` of the drop window lives at
+    /// `base + off` in `slab`, fetched through the paged reader.
+    Remote {
+        slab: &'a PagedSlab,
+        base: u64,
+        len: u64,
+    },
+}
+
+impl WindowReader<'_> {
+    /// Window length in bytes (`record.len_in_window`).
+    fn len(&self) -> u64 {
+        match self {
+            Self::Slice(raw) => raw.len() as u64,
+            Self::Remote { len, .. } => *len,
+        }
+    }
+
+    /// Read `[off, off + len)` of the drop window. Local slabs borrow;
+    /// remote slabs fetch the covering pages (coalesced) through the
+    /// slab's paged reader.
+    fn read_at<'s>(&'s self, off: u64, len: usize) -> Result<Cow<'s, [u8]>, CoreError> {
+        match self {
+            Self::Slice(raw) => {
+                let start = usize::try_from(off).map_err(|_| CoreError::Corrupt {
+                    reason: format!("window offset {off} exceeds usize"),
+                })?;
+                let end = start.checked_add(len).ok_or_else(|| CoreError::Corrupt {
+                    reason: format!("window read offset {off} + length {len} overflows usize"),
+                })?;
+                raw.get(start..end)
+                    .map(Cow::Borrowed)
+                    .ok_or_else(|| CoreError::Corrupt {
+                        reason: format!(
+                            "window read [{off}, {end}) outside window length {}",
+                            raw.len()
+                        ),
+                    })
+            }
+            Self::Remote {
+                slab,
+                base,
+                len: total,
+            } => {
+                let end = off
+                    .checked_add(len as u64)
+                    .ok_or_else(|| CoreError::Corrupt {
+                        reason: format!("window read offset {off} + length {len} overflows u64"),
+                    })?;
+                if end > *total {
+                    return Err(CoreError::Corrupt {
+                        reason: format!("window read [{off}, {end}) outside window length {total}"),
+                    });
+                }
+                let abs = base.checked_add(off).ok_or_else(|| CoreError::Corrupt {
+                    reason: format!("window read offset {base} + {off} overflows u64"),
+                })?;
+                slab.read_at(abs, len).map(Cow::Owned)
+            }
+        }
+    }
+}
+
+/// Parse the seekable footer of a ranged (remote) window: read the
+/// 10-byte tail, derive the entry-table size from it, then fetch
+/// exactly the footer bytes and parse the suffix. Two small ranged
+/// reads through the paged reader; no frame payload is touched.
+fn parse_remote_window_footer(
+    window: &WindowReader<'_>,
+) -> Result<crate::seekable::SeekFooter, CoreError> {
+    const TAIL_LEN: usize = 10;
+    let total = window.len();
+    if total < 18 {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: length {total} too small for one frame entry + footer"
+            ),
+        });
+    }
+    let tail_bytes = window.read_at(total - 10, TAIL_LEN)?;
+    if tail_bytes.len() != TAIL_LEN {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: footer tail truncated ({} of {TAIL_LEN} bytes)",
+                tail_bytes.len()
+            ),
+        });
+    }
+    let tail = crate::seekable::parse_footer_tail(tail_bytes.as_ref())?;
+    let footer_len = crate::seekable::footer_len_from_tail(total, &tail)?;
+    let footer_len_us = usize::try_from(footer_len).map_err(|_| CoreError::Corrupt {
+        reason: format!("seekable container: footer length {footer_len} exceeds usize"),
+    })?;
+    let footer_bytes = window.read_at(total - footer_len, footer_len_us)?;
+    if footer_bytes.len() != footer_len_us {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: footer truncated ({} of {footer_len_us} bytes)",
+                footer_bytes.len()
+            ),
+        });
+    }
+    crate::seekable::parse_footer_suffix(total, footer_bytes.as_ref())
+}
+
 impl InnerStore {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         match self {
@@ -110,26 +222,45 @@ impl InnerStore {
         }
     }
 
-    /// Raw window bytes + record, borrowed for local slabs and owned
-    /// (fetched on demand) for remote ones.
-    fn raw_window(
-        &self,
+    /// Window bytes + record for `drop_id`: borrowed for local slabs,
+    /// a ranged reader for remote ones (nothing fetched yet). `None`
+    /// when neither backing holds the drop.
+    fn window_reader<'a>(
+        &'a self,
         drop_id: &[u8; 32],
-    ) -> Option<Result<(Cow<'_, [u8]>, &DropRecord), CoreError>> {
+    ) -> Option<Result<(WindowReader<'a>, &'a DropRecord), CoreError>> {
         match self {
             Self::Local(store) => store
                 .raw_window(drop_id)
-                .map(|(raw, record)| Ok((Cow::Borrowed(raw), record))),
-            Self::Remote(set) => set
-                .raw_window(drop_id)
-                .map(|res| res.map(|(raw, record)| (Cow::Owned(raw), record))),
+                .map(|(raw, record)| Ok((WindowReader::Slice(raw), record))),
+            Self::Remote(set) => set.window_location(drop_id).map(|res| {
+                res.map(|loc| {
+                    (
+                        WindowReader::Remote {
+                            slab: loc.slab,
+                            base: loc.start,
+                            len: loc.len,
+                        },
+                        loc.record,
+                    )
+                })
+            }),
             Self::Mixed { local, remote } => {
                 if let Some((raw, record)) = local.raw_window(drop_id) {
-                    Some(Ok((Cow::Borrowed(raw), record)))
+                    Some(Ok((WindowReader::Slice(raw), record)))
                 } else {
-                    remote
-                        .raw_window(drop_id)
-                        .map(|res| res.map(|(raw, record)| (Cow::Owned(raw), record)))
+                    remote.window_location(drop_id).map(|res| {
+                        res.map(|loc| {
+                            (
+                                WindowReader::Remote {
+                                    slab: loc.slab,
+                                    base: loc.start,
+                                    len: loc.len,
+                                },
+                                loc.record,
+                            )
+                        })
+                    })
                 }
             }
         }
@@ -611,6 +742,33 @@ impl CachedSlabStore {
         }
     }
 
+    /// Parsed seekable footer for `drop_id`'s window, memoized in the
+    /// footer cache. On a miss the footer is parsed from the window:
+    /// zero-copy for local slabs; a ranged read of the 10-byte tail
+    /// plus the entry table for remote slabs (no frame payload bytes).
+    fn window_footer(
+        &self,
+        drop_id: &[u8; 32],
+        window: &WindowReader<'_>,
+    ) -> Result<std::sync::Arc<crate::seekable::SeekFooter>, CoreError> {
+        {
+            let mut footers = self.footers.lock().expect("footer cache poisoned");
+            if let Some(hit) = footers.get(drop_id) {
+                return Ok(std::sync::Arc::clone(hit));
+            }
+        }
+        let parsed = std::sync::Arc::new(match window {
+            WindowReader::Slice(raw) => crate::seekable::parse_footer(raw)?,
+            WindowReader::Remote { .. } => parse_remote_window_footer(window)?,
+        });
+        let mut footers = self.footers.lock().expect("footer cache poisoned");
+        if footers.len() >= 4096 {
+            footers.clear();
+        }
+        footers.insert(*drop_id, std::sync::Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
     /// Zero-copy ranged decode for SEEKABLE drops through the frame
     /// cache. Edge frames are sliced; interior frames are decoded
     /// once and copied into `buf` (frame cache retains them for
@@ -621,26 +779,13 @@ impl CachedSlabStore {
         off: u64,
         buf: &mut [u8],
     ) -> Option<Result<usize, CoreError>> {
-        let (raw, record) = match self.inner.raw_window(drop_id)? {
+        let (window, record) = match self.inner.window_reader(drop_id)? {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let raw: &[u8] = raw.as_ref();
-        let footer = {
-            let mut footers = self.footers.lock().expect("footer cache poisoned");
-            if let Some(hit) = footers.get(drop_id) {
-                std::sync::Arc::clone(hit)
-            } else {
-                let parsed = match crate::seekable::parse_footer(raw) {
-                    Ok(f) => std::sync::Arc::new(f),
-                    Err(e) => return Some(Err(e)),
-                };
-                if footers.len() >= 4096 {
-                    footers.clear();
-                }
-                footers.insert(*drop_id, std::sync::Arc::clone(&parsed));
-                parsed
-            }
+        let footer = match self.window_footer(drop_id, &window) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
         };
         let total = footer.total_uncomp();
         if off > total {
@@ -655,12 +800,11 @@ impl CachedSlabStore {
         let avail_total = usize::try_from(total - off).unwrap_or(0).min(want);
         let first = footer.frame_containing(off);
         let mut written = 0usize;
-        let mut comp_pos = footer.compressed_offset_of(first);
+        let mut comp_pos = u64::try_from(footer.compressed_offset_of(first)).unwrap_or(u64::MAX);
         let mut cum = footer.uncomp_offset(first);
         for i in first..footer.uncomp_lens.len() {
             let uncomp_len = footer.uncomp_lens[i];
             let comp_len = footer.comp_lens[i] as usize;
-            let frame_bytes = &raw[comp_pos..comp_pos + comp_len];
 
             let key = crate::seekable::frame_key(drop_id, i as u32);
             let decoded = {
@@ -669,10 +813,14 @@ impl CachedSlabStore {
                     hit
                 } else {
                     drop(frames);
+                    let frame_bytes = match window.read_at(comp_pos, comp_len) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return Some(Err(e)),
+                    };
                     crate::seekable::count_frame_decode();
                     let decoded_vec = match crate::codec::decompress(
                         record.representation.codec,
-                        frame_bytes,
+                        frame_bytes.as_ref(),
                         uncomp_len,
                     ) {
                         Ok(v) => v,
@@ -705,7 +853,7 @@ impl CachedSlabStore {
             if written >= avail_total {
                 break;
             }
-            comp_pos += comp_len;
+            comp_pos += comp_len as u64;
             cum += u64::from(uncomp_len);
         }
         Some(Ok(written))
@@ -722,26 +870,13 @@ impl CachedSlabStore {
         off: u64,
         len: usize,
     ) -> Option<Result<Vec<u8>, CoreError>> {
-        let (raw, record) = match self.inner.raw_window(drop_id)? {
+        let (window, record) = match self.inner.window_reader(drop_id)? {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let raw: &[u8] = raw.as_ref();
-        let footer = {
-            let mut footers = self.footers.lock().expect("footer cache poisoned");
-            if let Some(hit) = footers.get(drop_id) {
-                std::sync::Arc::clone(hit)
-            } else {
-                let parsed = match crate::seekable::parse_footer(raw) {
-                    Ok(f) => std::sync::Arc::new(f),
-                    Err(e) => return Some(Err(e)),
-                };
-                if footers.len() >= 4096 {
-                    footers.clear();
-                }
-                footers.insert(*drop_id, std::sync::Arc::clone(&parsed));
-                parsed
-            }
+        let footer = match self.window_footer(drop_id, &window) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
         };
         let total = footer.total_uncomp();
         if off > total || off + len as u64 > total {
@@ -754,12 +889,11 @@ impl CachedSlabStore {
         }
         let first = footer.frame_containing(off);
         let mut out = Vec::with_capacity(len);
-        let mut comp_pos = footer.compressed_offset_of(first);
+        let mut comp_pos = u64::try_from(footer.compressed_offset_of(first)).unwrap_or(u64::MAX);
         let mut cum = footer.uncomp_offset(first);
         for i in first..footer.uncomp_lens.len() {
             let uncomp_len = footer.uncomp_lens[i];
             let comp_len = footer.comp_lens[i] as usize;
-            let frame_bytes = &raw[comp_pos..comp_pos + comp_len];
 
             let key = crate::seekable::frame_key(drop_id, i as u32);
             let decoded = {
@@ -770,10 +904,14 @@ impl CachedSlabStore {
                     // Decode outside the lock so concurrent readers of
                     // other frames proceed.
                     drop(frames);
+                    let frame_bytes = match window.read_at(comp_pos, comp_len) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return Some(Err(e)),
+                    };
                     crate::seekable::count_frame_decode();
                     let decoded_vec = match crate::codec::decompress(
                         record.representation.codec,
-                        frame_bytes,
+                        frame_bytes.as_ref(),
                         uncomp_len,
                     ) {
                         Ok(v) => v,
@@ -795,7 +933,7 @@ impl CachedSlabStore {
             if cum + u64::from(uncomp_len) >= off + len as u64 {
                 break;
             }
-            comp_pos += comp_len;
+            comp_pos += comp_len as u64;
             cum += u64::from(uncomp_len);
         }
         Some(Ok(out))

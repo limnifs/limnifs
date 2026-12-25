@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limnifs_core::locator::local_sidecar_name;
-use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget};
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocatorEndpoints};
 use limnifs_core::{
     parse_feature_flags_section, parse_manifest_header, parse_metadata_reference, parse_slab_index,
     ManifestCursor, SLAB_INDEX_SECTION_VERSION,
@@ -35,6 +35,12 @@ struct SlabServer {
 impl SlabServer {
     fn start(files: HashMap<String, Vec<u8>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        Self::start_on(listener, files)
+    }
+
+    /// Serve on an already-bound listener (lets a test learn the port
+    /// before the writer embeds it in slab locators).
+    fn start_on(listener: TcpListener, files: HashMap<String, Vec<u8>>) -> Self {
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("local addr");
         let stop = Arc::new(AtomicBool::new(false));
@@ -312,6 +318,17 @@ fn write_config() -> limnifs_write::WriteConfig {
 }
 
 fn build_fixture() -> Fixture {
+    build_fixture_with("", SlabServer::url)
+}
+
+/// Build the network-first fixture with custom remote locators: every
+/// slab file is served under the `key_prefix` path and the manifest's
+/// slab-index locators are rewritten via `remote_locator` (e.g. `s3://`
+/// or `ipfs://` shorthands for the scheme-wiring tests).
+fn build_fixture_with(
+    key_prefix: &str,
+    remote_locator: impl Fn(&SlabServer, &str) -> String,
+) -> Fixture {
     let files = source_files();
     let src = tempfile::tempdir().expect("src tempdir");
     for file in &files {
@@ -337,13 +354,13 @@ fn build_fixture() -> Fixture {
             has_seekable_drop = true;
         }
         slab_total_bytes += slab.bytes.len() as u64;
-        slab_files.insert(name, slab.bytes.clone());
+        slab_files.insert(format!("{key_prefix}{name}"), slab.bytes.clone());
     }
     let server = SlabServer::start(slab_files);
 
     let remote_manifest = rewrite_slab_locators(&artifact.bytes, |uri| {
         let name = local_sidecar_name(uri).expect("writer emits flat file: locators");
-        server.url(name)
+        remote_locator(&server, name)
     });
 
     let dir = tempfile::tempdir().expect("manifest-only tempdir");
@@ -564,4 +581,317 @@ fn manifest_only_open_rejects_unsupported_locator_schemes() {
         Err(other) => panic!("expected UnsupportedFeature, got {other:?}"),
         Ok(_) => panic!("https locator must fail closed"),
     }
+}
+
+// -------------------- s3: / ipfs: locator wiring --------------------
+
+/// Full byte-exactness check over every fixture file: sequential
+/// `read_to_end` plus one mid-file window.
+fn assert_files_byte_exact(reader: &ImageReader, files: &[SourceFile]) {
+    for file in files {
+        let path = format!("/{}", file.name);
+        let mut f = reader.file(&path).expect("file resolves");
+        let mut via_read = Vec::new();
+        f.read_to_end(&mut via_read).expect("read_to_end");
+        assert_eq!(via_read, file.bytes, "{path} read_to_end");
+
+        let mid = file.bytes.len() / 2;
+        let f = reader.file(&path).expect("file resolves");
+        let mut buf = vec![0u8; 4096];
+        let n = f.read_at(mid as u64, &mut buf).expect("read_at");
+        assert_eq!(&buf[..n], &file.bytes[mid..mid + n], "{path} mid window");
+    }
+}
+
+#[test]
+fn manifest_only_image_reads_byte_exact_over_s3_locators() {
+    // Locators are `s3://bucket/<name>`; the S3Locator translates them
+    // to `{endpoint}/bucket/<name>` against the local fixture server.
+    let fx = build_fixture_with("bucket/", |_server, name| format!("s3://bucket/{name}"));
+    let mut endpoints = RemoteLocatorEndpoints::default();
+    endpoints.s3_endpoint = Some(format!("http://{}", fx.server.addr));
+    let reader = ImageReader::open_manifest_only_with_endpoints(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+        &endpoints,
+    )
+    .expect("open through s3: locator");
+    assert!(
+        fx.server.requests() > 0,
+        "opening must fetch the slab record tables through the S3 locator"
+    );
+    assert_files_byte_exact(&reader, &fx.files);
+    assert!(fx.server.served_bytes() > 0);
+}
+
+#[test]
+fn s3_locator_path_enforces_the_fetch_budget_before_network() {
+    let fx = build_fixture_with("bucket/", |_server, name| format!("s3://bucket/{name}"));
+    let mut endpoints = RemoteLocatorEndpoints::default();
+    endpoints.s3_endpoint = Some(format!("http://{}", fx.server.addr));
+    let budget = RemoteFetchBudget::new(
+        usize::try_from(limnifs_core::paged_slab::PAGED_PAGE_SIZE).expect("page fits usize"),
+        limnifs_core::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
+    );
+    let reader = ImageReader::open_manifest_only_with_endpoints(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        budget,
+        &endpoints,
+    )
+    .expect("open");
+    let requests_after_open = fx.server.requests();
+    let noise = reader.file("/noise.bin").expect("file");
+    let mut buf = vec![0u8; 4096];
+    let err = noise
+        .read_at(0, &mut buf)
+        .expect_err("over-budget fetch must fail closed");
+    match &err {
+        limnifs_core::CoreError::Corrupt { reason } => {
+            assert!(
+                reason.contains("per-fetch budget"),
+                "expected per-fetch budget message, got: {reason}"
+            );
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(
+        fx.server.requests(),
+        requests_after_open,
+        "an over-budget fetch must never reach the S3 endpoint"
+    );
+}
+
+#[test]
+fn manifest_only_image_reads_byte_exact_over_ipfs_locators() {
+    // Locators are `ipfs://<cid>/<name>`; the IpfsLocator fetches
+    // `{gateway}/ipfs/<cid>/<name>` from the local fixture server.
+    let fx = build_fixture_with("ipfs/bafyfakecid/", |_server, name| {
+        format!("ipfs://bafyfakecid/{name}")
+    });
+    let mut endpoints = RemoteLocatorEndpoints::default();
+    endpoints.ipfs_gateway = Some(format!("http://{}", fx.server.addr));
+    let reader = ImageReader::open_manifest_only_with_endpoints(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+        &endpoints,
+    )
+    .expect("open through ipfs: locator");
+    assert!(
+        fx.server.requests() > 0,
+        "opening must fetch the slab record tables through the IPFS gateway"
+    );
+    assert_files_byte_exact(&reader, &fx.files);
+    assert!(fx.server.served_bytes() > 0);
+}
+
+#[test]
+fn ipfs_locator_path_enforces_the_fetch_budget_before_network() {
+    let fx = build_fixture_with("ipfs/bafyfakecid/", |_server, name| {
+        format!("ipfs://bafyfakecid/{name}")
+    });
+    let mut endpoints = RemoteLocatorEndpoints::default();
+    endpoints.ipfs_gateway = Some(format!("http://{}", fx.server.addr));
+    let budget = RemoteFetchBudget::new(
+        usize::try_from(limnifs_core::paged_slab::PAGED_PAGE_SIZE).expect("page fits usize"),
+        limnifs_core::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
+    );
+    let reader = ImageReader::open_manifest_only_with_endpoints(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        budget,
+        &endpoints,
+    )
+    .expect("open");
+    let requests_after_open = fx.server.requests();
+    let noise = reader.file("/noise.bin").expect("file");
+    let mut buf = vec![0u8; 4096];
+    let err = noise
+        .read_at(0, &mut buf)
+        .expect_err("over-budget fetch must fail closed");
+    match &err {
+        limnifs_core::CoreError::Corrupt { reason } => {
+            assert!(
+                reason.contains("per-fetch budget"),
+                "expected per-fetch budget message, got: {reason}"
+            );
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(
+        fx.server.requests(),
+        requests_after_open,
+        "an over-budget fetch must never reach the IPFS gateway"
+    );
+}
+
+// -------------------- writer-emitted remote locators --------------------
+
+#[test]
+fn writer_emitted_remote_locators_read_manifest_only() {
+    let files = source_files();
+    let src = tempfile::tempdir().expect("src tempdir");
+    for file in &files {
+        std::fs::write(src.path().join(file.name), &file.bytes).expect("write source");
+    }
+    // Bind first so the writer can embed the real local server URL.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let prefix = format!("http://{addr}/slabs");
+    let artifact = limnifs_write::write_directory_with_config(src.path(), &write_config())
+        .expect("write image");
+    assert!(!artifact.slabs.is_empty(), "fixture must produce slabs");
+    let artifact = artifact.with_slab_uri_prefix(&prefix).expect("prefix");
+
+    // The manifest alone still verifies (the slab-index rewrite
+    // recomputed the root).
+    let report = limnifs_core::verify::manifest_root(&artifact.bytes).expect("manifest walk");
+    assert_eq!(report.root, artifact.merkle_root);
+
+    let mut served_files: HashMap<String, Vec<u8>> = HashMap::new();
+    for slab in &artifact.slabs {
+        let name = local_sidecar_name(&slab.locator).expect("flat");
+        served_files.insert(format!("slabs/{name}"), slab.bytes.clone());
+    }
+    let server = SlabServer::start_on(listener, served_files);
+
+    let dir = tempfile::tempdir().expect("manifest-only dir");
+    let manifest_path = dir.path().join("image.lim");
+    std::fs::write(&manifest_path, &artifact.bytes).expect("write manifest");
+    if let Some(sidecar) = &artifact.metadata_sidecar {
+        let name = local_sidecar_name(&sidecar.locator).expect("flat metadata");
+        std::fs::write(dir.path().join(name), &sidecar.bytes).expect("metadata sidecar");
+    }
+    for slab in &artifact.slabs {
+        let name = local_sidecar_name(&slab.locator).expect("flat");
+        assert!(
+            !dir.path().join(name).exists(),
+            "manifest-only dir must hold no slab sidecars"
+        );
+    }
+
+    let reader = ImageReader::open_manifest_only(
+        &manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open writer-emitted manifest-only image");
+    assert_files_byte_exact(&reader, &files);
+    assert!(
+        server.served_bytes() > 0,
+        "slab payloads must come from the HTTP server"
+    );
+}
+
+// -------------------- per-frame remote fetch --------------------
+
+/// Random text over a 64-character alphabet: ~6 bits/byte, so zstd
+/// encodes a 2 MiB file to roughly 75% — a seekable drop whose
+/// compressed container spans many 256 KiB pages (unlike highly
+/// repetitive text, which packs into one page).
+fn alphabet_text(len: usize, mut state: u64) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(ALPHABET[(state & 63) as usize]);
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn seekable_remote_window_fetches_only_covering_frame() {
+    let content = alphabet_text(2 * 1024 * 1024, 0x5151_CAFE_D00D_F00D);
+    let src = tempfile::tempdir().expect("src tempdir");
+    std::fs::write(src.path().join("big.bin"), &content).expect("write big");
+
+    // Single FastCDC chunk (min == file length), so the whole 2 MiB
+    // file is one seekable drop: 8 frames at the 256 KiB default.
+    // zstd alone keeps the test fast and still ~75% of plaintext.
+    let mut cfg = limnifs_write::WriteConfig::default_v0_1();
+    cfg.chunking.min_chunk_size = 2 * 1024 * 1024;
+    cfg.chunking.avg_chunk_size = 3 * 1024 * 1024;
+    cfg.chunking.max_chunk_size = 6 * 1024 * 1024;
+    cfg.tournament.codecs = vec!["zstd".into()];
+    let artifact = limnifs_write::write_directory_with_config(src.path(), &cfg).expect("write");
+    assert_eq!(artifact.slabs.len(), 1, "single slab expected");
+    let slab = &artifact.slabs[0];
+    let view = limnifs_core::parse_slab(&slab.bytes).expect("slab parses");
+    let record = view
+        .drop_records()
+        .iter()
+        .find(|r| r.flags & limnifs_core::seekable::DROP_FLAG_SEEKABLE != 0)
+        .expect("seekable drop");
+    let window_len = u64::from(record.len_in_window);
+    assert!(
+        window_len > 3 * limnifs_core::paged_slab::PAGED_PAGE_SIZE,
+        "compressed seekable window must span several pages (got {window_len})"
+    );
+
+    let name = local_sidecar_name(&slab.locator).expect("flat").to_owned();
+    let mut files = HashMap::new();
+    files.insert(name.clone(), slab.bytes.clone());
+    let server = SlabServer::start(files);
+    let remote_manifest = rewrite_slab_locators(&artifact.bytes, |uri| {
+        let name = local_sidecar_name(uri).expect("flat");
+        server.url(name)
+    });
+    let dir = tempfile::tempdir().expect("manifest-only dir");
+    let manifest_path = dir.path().join("image.lim");
+    std::fs::write(&manifest_path, &remote_manifest).expect("write manifest");
+    if let Some(sidecar) = &artifact.metadata_sidecar {
+        let name = local_sidecar_name(&sidecar.locator).expect("flat metadata");
+        std::fs::write(dir.path().join(name), &sidecar.bytes).expect("metadata sidecar");
+    }
+
+    let reader = ImageReader::open_manifest_only(
+        &manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open");
+    let file = reader.file("/big.bin").expect("file");
+
+    // Cold window in frame 4 (uncompressed [1 MiB, 1.25 MiB)): only
+    // the footer (tail + entry table) and this frame's page(s) may be
+    // fetched — never the whole compressed window.
+    let off = 1_048_576u64; // 4 * 256 KiB
+    let requests_before = server.requests();
+    let bytes_before = server.served_bytes();
+    let got = read_window(&file, off, 8192);
+    let start = usize::try_from(off).expect("offset fits usize");
+    assert_eq!(got, &content[start..start + 8192]);
+    let requests_delta = server.requests() - requests_before;
+    let bytes_delta = server.served_bytes() - bytes_before;
+
+    assert!(
+        bytes_delta < window_len,
+        "per-frame fetch must serve less than the full window: {bytes_delta} vs {window_len}"
+    );
+    assert!(
+        bytes_delta <= 3 * limnifs_core::paged_slab::PAGED_PAGE_SIZE,
+        "footer page + covering frame should fit a few pages, served {bytes_delta} bytes"
+    );
+    assert!(
+        requests_delta <= 3,
+        "footer + covering frame should be at most 3 requests, got {requests_delta}"
+    );
+
+    // A repeat window is served from the frame cache: zero fetches.
+    let requests_before = server.requests();
+    let bytes_before = server.served_bytes();
+    assert_eq!(read_window(&file, off, 8192), got);
+    assert_eq!(server.requests(), requests_before);
+    assert_eq!(server.served_bytes(), bytes_before);
+
+    // Another frame decodes byte-exact too.
+    assert_eq!(
+        read_window(&file, 200_000, 4096),
+        &content[200_000..204_096]
+    );
 }

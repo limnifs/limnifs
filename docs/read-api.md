@@ -27,8 +27,11 @@ corrupt slabs fail at `open`, never mid-read.
 |---|---|
 | `ImageReader::open(path, config)` | Open an image from disk. |
 | `ImageReader::from_parts(bytes, dir, config)` | Open from in-memory manifest bytes plus the sidecar directory. |
-| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://` locators (`http` feature). See [Manifest-only mode](#manifest-only-mode-network-first). |
+| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://`, `s3://`, and `ipfs://` locators (`http` feature). See [Manifest-only mode](#manifest-only-mode-network-first). |
+| `ImageReader::open_manifest_only_with_endpoints(path, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints (`RemoteLocatorEndpoints`). |
 | `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
+| `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
+| `WriteArtifact::with_slab_uri_prefix(prefix)` | Append a remote slab locator `<prefix>/<sidecar-name>` to every slab-index entry (keeps the local `file:` locator) and recompute the `ManifestRoot`. |
 | `reader.file(path)` | Resolve `/separated/path` to a `FileReader`. Errors on missing paths and non-regular inodes. |
 | `FileReader::read_at(offset, buf)` | Positional read — decode only what the window touches. |
 | `impl Read for FileReader` | Sequential streaming; tracks a cursor. |
@@ -173,21 +176,74 @@ How it works:
    directory.
 2. **Slab resolution:** for each slab index entry, an existing local
    sidecar named by a flat `file:` locator wins (same precedence as
-   the local path); otherwise the first `http://` locator becomes a
-   `LocatorPositionedReader` over `HttpLocator` (HTTP/1.1 byte
-   ranges, connection-close, one request per coalesced page run), and
-   the slab is opened as a `PagedSlab` (`PagedSlabSet` when any slab
-   is remote). Each slab's record table is parsed eagerly — header +
-   drop records fit in the first 256 KiB page for normal slabs, so
-   that is one request per slab at `open`.
+   the local path); otherwise the first supported remote locator
+   becomes a `LocatorPositionedReader` over its backend: `http://`
+   (`HttpLocator`), `s3://bucket/key` (`S3Locator`), or
+   `ipfs://cid/path` (`IpfsLocator`) — HTTP/1.1 byte ranges,
+   connection-close, one request per coalesced page run. The slab is
+   opened as a `PagedSlab` (`PagedSlabSet` when any slab is remote).
+   Each slab's record table is parsed eagerly — header + drop records
+   fit in the first 256 KiB page for normal slabs, so that is one
+   request per slab at `open`.
 3. **On-demand payload fetch:** drop payloads are fetched in 256 KiB
    pages through a per-slab 16-page LRU (`PagedBytes`; 4 MiB per
    slab). Consecutive missing pages coalesce into one range request.
+   For **seekable (`LMSK`) drops**, the covering frame's byte range is
+   computed from the footer (`parse_seek_footer` + `comp_lens` offsets)
+   and only that range is fetched: the 10-byte tail + footer entry
+   table (one page, then memoized), then just the covering frame's
+   page(s) — never the whole compressed window.
 4. **Identical decode path:** the decoded-drop SIEVE cache, the
    seekable frame cache, and the drop/frame decode code are the same
    `CachedSlabStore` paths used for local images. The remote store
-   supplies `plaintext_for`, `drop_is_seekable`, and `raw_window`
+   supplies `plaintext_for`, `drop_is_seekable`, and `window_location`
    through the paged reader; nothing above the store changes.
+
+### s3: / ipfs: endpoints
+
+`s3://bucket/key` and `ipfs://cid/path` are scheme shorthands — they
+name a bucket/key or CID, not a host. `RemoteLocatorEndpoints`
+(`#[non_exhaustive]`, default upstream endpoints) supplies the
+endpoint the locator turns them into over HTTP range requests:
+
+```rust
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocatorEndpoints};
+
+let mut endpoints = RemoteLocatorEndpoints::default();
+endpoints.s3_endpoint = Some("http://localhost:9000".into());   // MinIO / proxy
+endpoints.ipfs_gateway = Some("http://localhost:8080".into());  // Kubo gateway
+let reader = ImageReader::open_manifest_only_with_endpoints(
+    std::path::Path::new("manifest.lim"),
+    ReadConfig::default(),
+    RemoteFetchBudget::default(),
+    &endpoints,
+)?;
+```
+
+The defaults are the public `https://s3.us-east-1.amazonaws.com` and
+`https://ipfs.io` endpoints; since the `http` feature has no TLS, the
+defaults fail to connect — point them at plain-`http://` gateways to
+use `s3:` / `ipfs:` locators.
+
+### Writing a manifest-only image
+
+`WriteArtifact::with_slab_uri_prefix(prefix)` appends
+`<prefix>/<slab-sidecar-name>` to every slab-index entry (the slab
+index already carries a locator list; the local `file:` locator stays
+first) and recomputes the `ManifestRoot` (the slab-index section is
+hashed into it). The CLI wires this to flags on `limni limn` (and
+`limni layer`):
+
+```sh
+# Manifest + remote locator in the slab index, local sidecars kept:
+limni limn --slab-uri-prefix http://host/slabs SRC image.lim
+# Manifest-only: skip the local slab sidecars (requires a prefix):
+limni limn --slab-uri-prefix http://host/slabs --manifest-only SRC image.lim
+```
+
+`--manifest-only` writes just the manifest (+ the metadata sidecar when
+one is emitted). Slab-hints (spec §5.11) are placement advice and are
+not a locator mechanism — the slab-index locator list is reused.
 
 ### DoS guard
 
@@ -215,22 +271,19 @@ at runtime it becomes a shared `FetchBudget` enforced by
 `BoundedPositionedReader` in `limnifs_core::paged_slab` — reusable
 with any `PositionedReader`.
 
-### Limits of this first slice
+### Limits
 
-- **HTTP only, plain transport.** Only `http://` slab locators are
-  wired into manifest-only open. `https://` fails closed with
-  `UnsupportedFeature` (the `http` feature has no TLS adapter yet —
-  terminate TLS in a local proxy and point at `http://`) and `s3:` /
-  `ipfs:` locators are not resolved by this path yet.
-- **Writer/CLI do not emit remote locators yet.** The writer still
-  emits `file:` slab locators; a manifest-only manifest is produced by
-  rewriting the slab-index locator URIs. There is no CLI `--manifest-only`
-  / `cat`-over-HTTP flag yet — the library API is the seam.
-- **Seekable drops fetch their raw window.** For an LMSK container the
-  frame cache's `raw_window` fetches the drop's full compressed window
-  (in 256 KiB pages, bounded by the slab ceiling) and then decodes only
-  the covering frame; per-frame remote fetch (footer + one frame)
-  remains future work. The decode/cache work is still frame-bounded.
+- **Plain transport only.** `http://`, `s3://`, and `ipfs://` slab
+  locators are wired into manifest-only open. `https://` fails closed
+  with `UnsupportedFeature` (the `http` feature has no TLS adapter yet —
+  terminate TLS in a local proxy and point at `http://`); point the
+  `s3_endpoint` / `ipfs_gateway` overrides at plain-`http://` gateways
+  for the scheme shorthands.
+- **Writer/CLI emission.** `limni limn` and `limni layer` accept
+  `--slab-uri-prefix <uri>` (appends the remote locator beside the
+  local `file:` one) and `--manifest-only` (skips writing the local
+  slab sidecars; requires a prefix). Vault snapshots still resolve
+  through the vault index and do not emit remote slab locators yet.
 - **`limni verify` and `limni inspect` work on the manifest alone**;
   `limni verify --deep` needs slab bytes and reports the remote
   requirement cleanly instead of failing inside slab loading.
