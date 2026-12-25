@@ -3243,7 +3243,7 @@ The classic compression benchmark corpus joins the catalog (#490):
 tree) and `enwik9` (`https://mattmahoney.net/dc/enwik9.zip`, one
 1,000,000,000 B XML file) are registered in `limnifs-bench` with pinned
 SHA-256 archive hashes. Silesia is measured below; the full enwik9 run
-is pending.
+is recorded in the next section (`## enwik9 — 2026-12-25`).
 
 | | |
 |---|---|
@@ -3265,9 +3265,8 @@ is pending.
 - `enwik9.zip` — 322,592,222 B, sha256
   `99cdb5ac84392252d3f0912ccedd195bc95bd80cbef3b0cdf2eee4ad9a3b7a51`
   (two independent fetches, `cmp` identical). The archive holds a single
-  `enwik9` file of exactly 1,000,000,000 B. **Full enwik9 measurement is
-  pending** — the registry entry, pinned hash, download and extraction
-  path are in place; no limnifs or competitor figure is claimed here.
+  `enwik9` file of exactly 1,000,000,000 B. The full enwik9 measurement
+  is recorded in the next section.
 
 ### Compression ratio (%, lower is better)
 
@@ -3316,5 +3315,83 @@ is pending.
   corpora. enwik9 differs: one 1 GB file, no directory tree, one
   chunk/drop stream — its run needs the single-file read path (already
   covered by gpt2/resnet50/whisper-tiny) and has no metadata
-  amortisation. It is registered, pinned and downloadable, pending
-  measurement.
+  amortisation. It is measured in the next section.
+
+## enwik9 — 2026-12-25
+
+The full enwik9 run (#513): the second classic compression corpus, one
+1,000,000,000 B XML file — no directory tree, no cross-file dedup, a
+single chunk/drop stream.
+
+| | |
+|---|---|
+| Engine | `main` @ `a4b045d` (v0.3.94), `limni` (`tar,sparse-index,xattr`) + `limnifs-bench` release builds |
+| Machine | macOS 14.1.1, arm64 (Apple M1 Max, 10 cores), shared dev machine, load ~39–230 during the runs |
+| Command | `limnifs-bench framewrite <one-file tree> --out img.lim --profile P` (the file hardlinked into a one-file directory tree); baselines `tar -cf - enwik9 \| xz -6 -c \| wc -c` and `tar -cf - enwik9 \| zstd -19 -c \| wc -c`, wall + CPU via `/usr/bin/time -l` |
+| Denominator | **1,000,000,000 B** (`enwik9`; the archive matched the pinned registry sha256) |
+| Accounting | LimniFS: manifest + slab sidecars + metadata sidecar — metadata is inlined, so manifest + slabs, and the sum equals the `framewrite` total exactly; baselines: compressed tar-stream bytes |
+| Verify | `limni verify --deep` clean on all three images (max-ratio 30 drops, max-ratio-seekable 30 drops, balanced 13,277 drops); `limni extract` + `diff -r` byte-exact on `max-ratio` (`cmp` identical) |
+
+### Compression ratio (%, lower is better)
+
+| Format | Exact bytes | Ratio |
+|---|---:|---:|
+| **LimniFS `max-ratio`** | **226,898,983** | **22.6899%** |
+| tar+xz-6 | 233,402,428 | 23.3402% |
+| tar+zstd-19 | 235,333,165 | 23.5333% |
+| LimniFS `max-ratio-seekable` | 246,577,075 | 24.6577% |
+| LimniFS `balanced` | 380,467,918 | 38.0468% |
+
+### Create, verify and extract (single-shot, shared host)
+
+| | image bytes | create wall | create CPU | `verify --deep` wall / CPU | create peak RSS |
+|---|---:|---:|---:|---:|---:|
+| LimniFS `balanced` | 380,467,918 | 9.5 s | 13.7 s | 2.4 s / 4.1 s | 2.60 GB |
+| LimniFS `max-ratio-seekable` | 246,577,075 | 287.2 s | 548.0 s | 8.4 s / 18.7 s | 5.81 GB |
+| LimniFS `max-ratio` | 226,898,983 | 386.6 s | 763.0 s | 13.5 s / 26.3 s | 5.55 GB |
+| tar+xz-6 | 233,402,428 | 448.4 s | 684.0 s | — | 1.36 GB |
+| tar+zstd-19 | 235,333,165 | 2558.5 s | 833.5 s | — | 0.36 GB |
+
+Create CPU is the writer's own rusage (user + system, from
+`framewrite`; `/usr/bin/time -l` agrees within 0.1 s). `limni extract`
+of the `max-ratio` image: 246.8 s wall / 272.8 s CPU for the
+1,000,000,000 B write; `diff -r` against the source tree clean (1.07 s
+wall).
+
+### Verdict
+
+- **`max-ratio` beats both classic baselines**: 22.6899% vs tar+xz-6
+  23.3402% (−0.6503 pp, −6,503,445 B) and tar+zstd-19 23.5333%
+  (−0.8434 pp, −8,434,182 B). On Silesia the archive tier tied xz-6;
+  on a single highly redundant XML stream the 32 MiB solid groups win.
+- **`max-ratio-seekable`** costs +1.9678 pp over `max-ratio`
+  (24.6577% vs 22.6899%, +19,678,092 B) and lands +1.3175 pp behind
+  tar+xz-6 — the price of bounding the decode unit at one 4 MiB LMSK
+  frame instead of a 32 MiB solid group.
+- **`balanced`** is a fast-tier loss, as on every other corpus:
+  38.0468% (+14.71 pp vs tar+xz-6) for a 9.5 s create.
+- **Timings are informational only.** Single-shot on a host whose load
+  climbed from ~39 to ~230 while the runs were in flight; the baselines
+  overlapped the LimniFS creates, and the zstd-19 baseline (42.6 min
+  wall, 833.5 s CPU) was starved hardest. Ratios are exact and
+  reproducible.
+
+### Single-file method notes
+
+- **Chunking.** One file is one FastCDC chunk/drop stream with no
+  cross-file dedup. `balanced` keeps 13,277 per-chunk drops (64 KiB
+  class, tournament per chunk). `max-ratio` consolidates the stream
+  into 30 solid groups — 32 MiB each, the last short — one xz stream
+  per group, so the decode unit is a 32 MiB group. `max-ratio-seekable`
+  emits the same 30 solid groups as 4 MiB LMSK frames, so a random
+  read decodes one 4 MiB frame (the group codec is probed per frame,
+  #482).
+- **No tree, no metadata amortisation.** The manifest is 51,503 B
+  (`max-ratio`) / 51,575 B (`max-ratio-seekable`) / 519,599 B
+  (`balanced`, 13,277 slice records) with the metadata blob inlined —
+  no `metadata-*.bin` sidecar. Slab sidecars: 4 (`max-ratio`), 5
+  (`max-ratio-seekable`), 7 (`balanced`).
+- **Baselines** are one `tar -cf - enwik9` stream (relative member name
+  `enwik9`, ~10 KiB of tar headers/padding included) piped to `xz -6`
+  and `zstd -19`; bytes are `wc -c` of the compressed stream, wall and
+  CPU are `/usr/bin/time -l` around the whole pipeline.
