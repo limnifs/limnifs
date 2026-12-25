@@ -53,6 +53,19 @@ digest of any emitted byte stream (manifest, slabs, metadata sidecar)
 changes. Updating those digests is a major-version event, not a routine
 test refresh.
 
+### Open pre-1.0 item: the dictionary section is not committed by the root
+
+The ten-slot root (§5.10) has no slot for the trailing dictionary
+section, so two manifests that differ only in dictionary bytes share a
+`ManifestRoot`. Drop content stays anchored (`DropId = BLAKE3(plaintext)`
+fails on read under a substituted dictionary, and `verify --deep` catches
+it), but plain `verify`, `.limsig`, anchors and proofs never cover the
+dictionary. The section is default output for trees with ≥ 1 MiB of
+sampled text/binary chunks, so this is not an opt-in concern. Options,
+compatibility impact and a recommendation are in
+[dictionary-merkle-slot.md](dictionary-merkle-slot.md); the decision is
+pending, so 1.x must not be read as having accepted the gap.
+
 The library API compatibility contract for the published crates is
 separate: [docs/api-stability.md](api-stability.md).
 
@@ -143,6 +156,10 @@ in #457) and **0.3.87** (release before the gate landed).
 - **Scope**: default writer output only. Opt-in formats
   (`defaults.seekable_v2`, vault snapshots, EC/DMS, non-default
   profiles) have their own tests.
+- **What the gate does not check**: it compares extracted bytes, not
+  the `ManifestRoot` an old reader reports for the image — a change to
+  the root derivation (see the dictionary-slot item above) leaves the
+  gate green while old and new readers disagree on the root.
 
 ## Changelog / compatibility note requirement
 

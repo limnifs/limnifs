@@ -210,6 +210,27 @@ pub fn parse_feature_flags_section(
     Ok(flags)
 }
 
+/// Encode a [`FeatureFlags`] section (spec §5.2): version byte, `u32`
+/// LE entry count, then one `(flag_id LE, required byte)` row per
+/// entry, in the struct's order.
+///
+/// # Panics
+///
+/// Panics if the entry count exceeds `u32::MAX` (impossible in
+/// practice: a parsed section's count comes from a `u32`).
+pub fn encode_feature_flags(flags: &FeatureFlags, out: &mut Vec<u8>) {
+    out.push(FEATURE_FLAGS_SECTION_VERSION);
+    out.extend_from_slice(
+        &u32::try_from(flags.entries.len())
+            .expect("feature flag count fits u32")
+            .to_le_bytes(),
+    );
+    for entry in &flags.entries {
+        out.extend_from_slice(&entry.flag_id.to_le_bytes());
+        out.push(u8::from(entry.required));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +255,31 @@ mod tests {
         assert!(flags.is_empty());
         assert_eq!(flags.len(), 0);
         assert_eq!(cursor.position(), PREFIX_LEN);
+    }
+
+    #[test]
+    fn encode_feature_flags_round_trips_through_the_parser() {
+        // A filtered re-encode (the writer's compaction/deepen shape)
+        // must parse back to exactly the entries it was given, in
+        // order, with the `required` bits intact.
+        let flags = FeatureFlags {
+            entries: vec![
+                FeatureFlag {
+                    flag_id: 0x0002,
+                    required: false,
+                },
+                FeatureFlag {
+                    flag_id: 0x0003,
+                    required: true,
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        encode_feature_flags(&flags, &mut out);
+        assert_eq!(out.len(), PREFIX_LEN + 2 * ENTRY_LEN);
+        let mut cursor = ManifestCursor::new(&out);
+        let parsed = parse_feature_flags_section(&mut cursor).expect("re-encoded flags parse");
+        assert_eq!(parsed, flags);
     }
 
     #[test]

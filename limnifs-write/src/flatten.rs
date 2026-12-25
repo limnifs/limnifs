@@ -34,11 +34,11 @@
 use std::collections::HashMap;
 
 use limnifs_core::{
-    compute_merkle_root, dir_node_hash, hash_empty_section, hash_section,
-    parse_feature_flags_section, parse_history, parse_manifest_header, parse_metadata_blob,
-    parse_metadata_reference, parse_slab_index, ContentHandle, CoreError, DirectoryNode, Inode,
-    ManifestCursor, SectionHashes, FEATURE_FLAGS_SECTION_VERSION, HISTORY_SECTION_VERSION,
-    METADATA_REFERENCE_SECTION_VERSION, SLAB_INDEX_SECTION_VERSION,
+    dir_node_hash, hash_section, parse_feature_flags_section, parse_history, parse_manifest_header,
+    parse_metadata_blob, parse_metadata_reference, parse_slab_index, ContentHandle, CoreError,
+    DirectoryNode, Inode, ManifestCursor, FEATURE_FLAGS_SECTION_VERSION, FEATURE_FLAG_DMS,
+    FEATURE_FLAG_EC, HISTORY_SECTION_VERSION, METADATA_REFERENCE_SECTION_VERSION,
+    SLAB_INDEX_SECTION_VERSION,
 };
 use limnifs_format::{ManifestRoot, SlabId};
 
@@ -180,7 +180,14 @@ pub fn flatten(layers: &[&[u8]]) -> Result<FlattenArtifact, FlattenError> {
         u64::try_from(layer_count).expect("layer_count fits u64"),
     );
 
-    let merkle_root = compute_merkle_root_from_sections(&bytes);
+    // The composite manifest declares zero feature flags and emits no
+    // EC/DMS sections, so those Merkle slots are `hash_empty_section()`
+    // on both sides — hashing empty is correct for this path, not an
+    // asymmetry. Derive the root through the reader's canonical
+    // `verify::manifest_root` (single source of truth) so every slot,
+    // including the empty `delta_linkage`, matches what any reader
+    // computes (#521).
+    let merkle_root = limnifs_core::verify::manifest_root(&bytes)?.root;
 
     Ok(FlattenArtifact {
         bytes,
@@ -201,7 +208,20 @@ struct ParsedLayer {
 fn parse_layer(bytes: &[u8]) -> Result<ParsedLayer, CoreError> {
     let mut cursor = ManifestCursor::new(bytes);
     let _ = parse_manifest_header(&mut cursor)?;
-    let _ = parse_feature_flags_section(&mut cursor)?;
+    let flags = parse_feature_flags_section(&mut cursor)?;
+    // Flatten emits a composite manifest with no feature flags (see
+    // `encode_manifest`), so its `ec_params`/`dms_policy` Merkle slots
+    // stay empty. A layer that declares either section cannot be
+    // merged — per-slab EC overrides and the k-of-n escrow policy have
+    // no defined union across layers — so refuse it by name rather
+    // than mis-parsing the section bytes as `history`.
+    if flags.get(FEATURE_FLAG_EC).is_some() || flags.get(FEATURE_FLAG_DMS).is_some() {
+        return Err(CoreError::UnsupportedFeature {
+            feature: "flatten: layer declares ec_params/dms_policy (flags 0x0001/0x0002); \
+                      flatten emits neither section"
+                .into(),
+        });
+    }
     let metadata_reference = parse_metadata_reference(&mut cursor)?;
     let slab_index_v = parse_slab_index(&mut cursor)?;
     // History is present but not needed for flatten.
@@ -223,25 +243,21 @@ fn encode_manifest(
 
     let mut manifest = Vec::new();
 
-    let header_start = manifest.len();
     manifest.extend_from_slice(&limnifs_core::ManifestHeader::current().to_bytes());
-    let header_end = manifest.len();
 
-    let flags_start = manifest.len();
+    // Zero feature flags: the composite declares no optional section
+    // (no EC/DMS, no hints), so the EC/DMS Merkle slots are empty on
+    // both the writer and reader side.
     manifest.push(FEATURE_FLAGS_SECTION_VERSION);
     manifest.extend_from_slice(&0u32.to_le_bytes());
-    let flags_end = manifest.len();
 
-    let meta_ref_start = manifest.len();
     manifest.push(METADATA_REFERENCE_SECTION_VERSION);
     manifest.extend_from_slice(&metadata_hash);
     manifest.extend_from_slice(&0u32.to_le_bytes());
     let inline_len = u32::try_from(metadata_blob.len()).expect("metadata fits u32");
     manifest.extend_from_slice(&inline_len.to_le_bytes());
     manifest.extend_from_slice(&metadata_blob);
-    let meta_ref_end = manifest.len();
 
-    let slab_index_start = manifest.len();
     manifest.push(SLAB_INDEX_SECTION_VERSION);
     manifest.extend_from_slice(&u32::try_from(slab_entries.len()).unwrap().to_le_bytes());
     for (slab_id, locators) in slab_entries {
@@ -254,9 +270,7 @@ fn encode_manifest(
             manifest.extend_from_slice(loc_bytes);
         }
     }
-    let slab_index_end = manifest.len();
 
-    let history_start = manifest.len();
     manifest.push(HISTORY_SECTION_VERSION);
     manifest.extend_from_slice(&1u32.to_le_bytes());
     // HistoryOp::Flatten = 0x03.
@@ -271,59 +285,8 @@ fn encode_manifest(
             .to_le_bytes(),
     );
     manifest.extend_from_slice(&layer_count_bytes);
-    let history_end = manifest.len();
-
-    let hashes = SectionHashes {
-        metadata: metadata_hash,
-        format_header: hash_section(&manifest[header_start..header_end]),
-        feature_flags: hash_section(&manifest[flags_start..flags_end]),
-        metadata_reference: hash_section(&manifest[meta_ref_start..meta_ref_end]),
-        slab_index: hash_section(&manifest[slab_index_start..slab_index_end]),
-        crypto_params: hash_empty_section(),
-        ec_params: hash_empty_section(),
-        dms_policy: hash_empty_section(),
-        delta_linkage: hash_empty_section(),
-        history: hash_section(&manifest[history_start..history_end]),
-    };
-    let _ = hashes;
 
     manifest
-}
-
-fn compute_merkle_root_from_sections(manifest: &[u8]) -> ManifestRoot {
-    // Re-parse to compute section hashes for the Merkle root. We
-    // already encoded them inline; re-deriving from the bytes is the
-    // authoritative path (single source of truth).
-    let mut cursor = ManifestCursor::new(manifest);
-    let header_start = 0;
-    parse_manifest_header(&mut cursor).expect("we just encoded this");
-    let header_end = cursor.position();
-    let flags_start = header_end;
-    parse_feature_flags_section(&mut cursor).expect("we just encoded this");
-    let flags_end = cursor.position();
-    let meta_ref_start = flags_end;
-    let metadata_reference = parse_metadata_reference(&mut cursor).expect("we just encoded this");
-    let meta_ref_end = cursor.position();
-    let slab_index_start = meta_ref_end;
-    parse_slab_index(&mut cursor).expect("we just encoded this");
-    let slab_index_end = cursor.position();
-    parse_history(&mut cursor).expect("we just encoded this");
-    let history_end = cursor.position();
-    let _ = history_end;
-
-    let hashes = SectionHashes {
-        metadata: metadata_reference.metadata_hash,
-        format_header: hash_section(&manifest[header_start..header_end]),
-        feature_flags: hash_section(&manifest[flags_start..flags_end]),
-        metadata_reference: hash_section(&manifest[meta_ref_start..meta_ref_end]),
-        slab_index: hash_section(&manifest[slab_index_start..slab_index_end]),
-        crypto_params: hash_empty_section(),
-        ec_params: hash_empty_section(),
-        dms_policy: hash_empty_section(),
-        delta_linkage: hash_empty_section(),
-        history: hash_section(&manifest[slab_index_end..cursor.position()]),
-    };
-    compute_merkle_root(&hashes)
 }
 
 /// Encode inodes + `dir_nodes` into the metadata blob format.
@@ -627,5 +590,52 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn flatten_root_matches_reader_and_declares_no_optional_sections() {
+        // #521: the composite declares zero feature flags and emits no
+        // `ec_params`/`dms_policy` sections, so those Merkle slots are
+        // `hash_empty_section()` on both sides. The returned root is
+        // the reader's `verify::manifest_root`, so every slot agrees.
+        let temp1 =
+            std::env::temp_dir().join(format!("limnifs-flatten-parity-1-{}", std::process::id()));
+        let temp2 =
+            std::env::temp_dir().join(format!("limnifs-flatten-parity-2-{}", std::process::id()));
+        make_tree(&temp1, &[("a.txt", b"aaa")]);
+        make_tree(&temp2, &[("b.txt", b"bbb")]);
+        let a1 = write_directory(&temp1).expect("w1");
+        let a2 = write_directory(&temp2).expect("w2");
+        std::fs::remove_dir_all(&temp1).ok();
+        std::fs::remove_dir_all(&temp2).ok();
+
+        let flat = flatten(&[&a1.bytes, &a2.bytes]).expect("flatten");
+        let report = limnifs_core::verify::manifest_root(&flat.bytes).expect("reader root");
+        assert_eq!(report.extra_bytes_remaining, 0);
+        assert_eq!(report.root, flat.merkle_root);
+    }
+
+    #[test]
+    fn flatten_rejects_layers_that_declare_ec_or_dms_by_name() {
+        // A layer carrying `ec_params`/`dms_policy` cannot be merged
+        // (no defined union across layers), so flatten refuses it with
+        // a named `UnsupportedFeature` instead of mis-parsing the
+        // section bytes as `history`.
+        let temp = std::env::temp_dir().join(format!("limnifs-flatten-ec-{}", std::process::id()));
+        make_tree(&temp, &[("a.txt", b"aaa")]);
+        let mut cfg = crate::WriteConfig::default_v0_1();
+        cfg.ec = Some(crate::EcConfig { k: 4, m: 2 });
+        let ec_layer = crate::write_directory_with_config(&temp, &cfg).expect("ec write");
+        std::fs::remove_dir_all(&temp).ok();
+
+        let err = flatten(&[&ec_layer.bytes]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FlattenError::Core(CoreError::UnsupportedFeature { .. })
+            ),
+            "expected UnsupportedFeature, got {err:?}"
+        );
+        assert!(err.to_string().contains("ec_params"), "got: {err}");
     }
 }
