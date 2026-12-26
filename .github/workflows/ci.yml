@@ -145,6 +145,10 @@ jobs:
         run: cargo check -p limnifs-wasm --target wasm32-unknown-unknown
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: the action's "latest" resolves through an unauthenticated
+          # GitHub API call and falls back to wasm-pack v0.9.1 when rate-limited.
+          version: v0.15.2
       - name: Build nodejs WASM package
         run: >-
           wasm-pack build limnifs-wasm --target nodejs --dev --scope limnifs

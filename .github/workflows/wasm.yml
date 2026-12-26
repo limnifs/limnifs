@@ -50,6 +50,10 @@ jobs:
       - name: Install wasm-pack
         if: steps.wasm_crate.outputs.present == 'true'
         uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pinned: the action's "latest" resolves through an unauthenticated
+          # GitHub API call and falls back to wasm-pack v0.9.1 when rate-limited.
+          version: v0.15.2
 
       - name: Build WASM package
         if: steps.wasm_crate.outputs.present == 'true'
