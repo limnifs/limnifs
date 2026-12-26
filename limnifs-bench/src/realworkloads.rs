@@ -505,7 +505,15 @@ fn run_category(
             std::fs::create_dir_all(&dest).map_err(|e| format!("mkdir dest: {e}"))?;
             let start = Instant::now();
             let parsed = parse_manifest(&thin_manifests[i], &anchor)?;
-            let source = VaultSlabSource::new(Arc::clone(&index_arc), &vault_dir);
+            // Dictionary-aware vault read (#536): resolve the snapshot's
+            // dictionary section (v2 entries name dictionary drops in the
+            // vault slabs) before reading any dict-aided drop.
+            let source = VaultSlabSource::for_manifest(
+                Arc::clone(&index_arc),
+                &vault_dir,
+                &thin_manifests[i],
+            )
+            .map_err(|e| format!("vault dictionaries: {e}"))?;
             extract_blob(
                 &parsed.blob,
                 parsed.root,
@@ -651,7 +659,7 @@ struct ParsedManifest {
     blob: MetadataBlob,
     root: u64,
     slab_index: SlabIndex,
-    dict_section: Option<limnifs_core::dictionary_section::DictionarySection>,
+    dict_section: Option<limnifs_core::dictionary_section::ParsedDictionarySection>,
 }
 
 fn parse_manifest(manifest_bytes: &[u8], anchor: &Path) -> Result<ParsedManifest, String> {
@@ -675,11 +683,11 @@ fn parse_manifest(manifest_bytes: &[u8], anchor: &Path) -> Result<ParsedManifest
         let _ = parse_dms_policy(&mut cursor);
     }
     let _ = parse_history(&mut cursor);
-    let dict_section = if cursor.remaining_len() > 0 {
-        limnifs_core::dictionary_section::parse_dictionary_section(&mut cursor).ok()
-    } else {
-        None
-    };
+    // Dictionary section (v1 inline or v2 content-addressed drop ids):
+    // found through the shared trailer walk so both layouts and both
+    // versions are picked up (#536).
+    let dict_section =
+        limnifs_core::verify::dictionary_section_from_manifest(manifest_bytes).unwrap_or(None);
     let root = blob
         .root_inode_number()
         .ok_or_else(|| "metadata blob: no root inode".to_string())?;
@@ -695,11 +703,10 @@ fn load_slab_store(image: &Path, parsed: &ParsedManifest) -> Result<SlabStore, S
     let mut store = SlabStore::load_mmap(image, &parsed.slab_index)
         .map_err(|e| format!("load slabs for {}: {e}", image.display()))?;
     if let Some(section) = &parsed.dict_section {
-        let mut map: std::collections::HashMap<u8, Vec<u8>> = std::collections::HashMap::new();
-        for d in &section.dicts {
-            map.insert(d.class_id, d.data.clone());
-        }
-        store.set_dictionaries(map);
+        // v1 installs inline bytes; v2 resolves its dictionary drops
+        // through the loaded store, verifying their DropIds (#536).
+        limnifs_core::dictionary_section::install_dictionaries(&mut store, section)
+            .map_err(|e| format!("install dictionaries for {}: {e}", image.display()))?;
     }
     Ok(store)
 }
@@ -1237,7 +1244,8 @@ mod tests {
             ),
         ] {
             let parsed = parse_manifest(thin, &anchor).unwrap();
-            let source = VaultSlabSource::new(Arc::clone(&index), &vault_dir);
+            let source =
+                VaultSlabSource::for_manifest(Arc::clone(&index), &vault_dir, thin).unwrap();
             let dest = work.join(format!("extract-{}", parsed.root));
             extract_blob(
                 &parsed.blob,

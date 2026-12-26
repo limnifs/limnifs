@@ -428,6 +428,65 @@ with any `PositionedReader`.
   *requested* range; the HTTP/1.1 client still trusts the server's
   `Content-Length` for the response body, so point manifest-only reads
   at servers you trust or bound at the transport/proxy layer.
+
+## Vault snapshots and dictionaries
+
+A flat-vault snapshot (spec §5.12) has an empty `slab_index`: its drops
+resolve through the vault index, not through a per-image slab list.
+Reads therefore go through `limnifs_core::vault::VaultSlabSource`, a
+`SlabSource` that maps `drop_id → SlabId` in O(1) and lazily mmaps only
+the slab a read touches:
+
+```rust
+use std::sync::Arc;
+use limnifs_core::vault::{VaultIndex, VaultSlabSource, VaultStore};
+
+let vault = VaultStore::open(vault_dir)?;
+// `VaultIndex` is not `Clone` (it owns a lock); hand the source its own
+// copy of the table, or share one `Arc` across readers.
+let index = Arc::new(VaultIndex::deserialize(&vault.index.serialize())?);
+let source = VaultSlabSource::new(index, vault_dir);   // dictionary-free
+```
+
+A snapshot written with dictionaries enabled (the default) carries a
+**dictionary section v2** whose entries are drop ids, and the dictionary
+bytes live in the vault's own slabs as ordinary content-addressed drops
+— registered, deduped, and erasure-coded like any other drop. Such a
+snapshot needs the section resolved *before* the first read, which is
+what the dictionary-aware constructor does:
+
+```rust
+let source = VaultSlabSource::for_manifest(index, vault_dir, &thin_manifest)?;
+```
+
+`for_manifest` parses the snapshot's section (either version), reads each
+version-2 dictionary drop out of the vault (the dictionary drop itself
+carries `dict_id = NO_DICT`, so it decodes standalone), verifies
+`BLAKE3(bytes) == drop_id` — failing closed on a missing drop, a decode
+failure, or a mismatch — and installs the resulting `dict_id → bytes`
+table into every slab store the source opens. `install_dictionaries`
+(&mut) and `with_dictionaries` (a pre-resolved table) are the lower-level
+seams. A dictionary-free source reading a dictionary-aided drop fails
+closed with `Corrupt` ("no dictionary_section provided"), never with
+plausible garbage.
+
+**Dictionaries are per snapshot.** `dict_id` is an image-scoped name (the
+training class id), so two snapshots of one vault can map the same
+`dict_id` to different bytes: build one source per snapshot
+(`for_manifest`) unless the tables are known to agree. Vault keys
+(`with_master_key`) and per-drop keyrings (`with_drop_keyring`) compose
+with this — the dictionary drop is sealed like any other drop and is
+resolved through the same keys.
+
+Refcount pruning follows the same rule: a snapshot's dictionary drops are
+referenced content even though no inode slice points at them, so
+`VaultReverseIndex::add_snapshot_with_dictionaries` records them and a
+`prune_plan` that keeps the snapshot keeps them (a section-unaware
+`add_snapshot` walk would plan them dead). Compaction and turnover keep
+the pair together on standalone images: `compact_image` carries each
+record's `dict_id` into the rebuilt slab, counts a version-2 section's
+dictionary drops as referenced, and copies the section verbatim.
+
 ## Frame-level proof-of-replication
 
 LMSK v2 containers (opt-in via `WriteConfig::defaults.seekable_v2`)

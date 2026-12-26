@@ -211,7 +211,16 @@ signing, FIPS 204; opt-in, pulls `fips204`). Defaults must stay air-gapped: no n
   `dms_policy` verbatim. The dictionary section has no Merkle slot by
   design: since #533 it is content-addressed (v2 entries name a normal
   drop by `DropId`, committed transitively through the slab index) —
-  see `docs/dictionary-merkle-slot.md` and spec §5.13.
+  see `docs/dictionary-merkle-slot.md` and spec §5.13. Any path that
+  rewrites a manifest must therefore carry the dictionary section AND
+  its drop references together (#536): compaction keeps every record's
+  `dict_id`, counts a v2 section's dictionary drops as referenced, and
+  copies the section verbatim; vault reads resolve the section through
+  `VaultSlabSource::for_manifest` (per snapshot — `dict_id` is
+  image-scoped) and a vault prune counts a kept snapshot's dictionary
+  drops as live (`add_snapshot_with_dictionaries`). `flatten` still
+  carries no dictionary section: flattening a dictionary-bearing chain
+  is an open gap.
 - **Inline metadata ceiling**: inline metadata is capped at 1 MiB; external metadata
   sidecars are loaded with no ceiling (issue #191). A config knob above the reader ceiling
   creates images a stock reader rejects.

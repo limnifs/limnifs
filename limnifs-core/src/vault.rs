@@ -20,11 +20,15 @@
 //! - **`VaultSlabSource`** — a [`crate::slab_source::SlabSource`]
 //!   resolving drops through the registry in O(1) with a lazy
 //!   per-slab mmap cache, so opening a 10,000-snapshot vault touches
-//!   zero slabs until a drop is read.
+//!   zero slabs until a drop is read. Dictionary-aware (#536): a
+//!   snapshot's dictionary section resolves into the source's
+//!   `dict_id → bytes` table (`VaultSlabSource::for_manifest`), with
+//!   version-2 dictionary drops read out of the vault's own slabs.
 //! - **`VaultReverseIndex` / `PrunePlan`** — refcount walks over
 //!   snapshot manifests ONLY (no slab bytes touched), emitting dead
 //!   drops/slabs; committing a prune deletes dead drops from BOTH
-//!   the exact map and the cuckoo filter.
+//!   the exact map and the cuckoo filter. A kept snapshot's
+//!   dictionary drops are referenced content, never pruned.
 //! - **Adoption** — `adopt_manifest` / `adopt_chain` register an
 //!   existing standalone image or layer chain into the vault and
 //!   rewrite its manifest into a thin manifest; NO slab bytes move.
@@ -1302,6 +1306,14 @@ fn wal_io(e: std::io::Error) -> CoreError {
 /// An O(1) [`SlabSource`] backed by a [`VaultIndex`] with a lazy
 /// per-slab mmap cache. Opening a 10,000-snapshot vault touches zero
 /// slabs; reading a drop loads ONLY the single slab that holds it.
+///
+/// Dictionary-aware (#536): a snapshot's dictionary section (either
+/// wire version) is resolved into a `dict_id → bytes` table with
+/// [`Self::install_dictionaries`] / [`Self::for_manifest`], and every
+/// slab store this source opens carries it — so dictionary-aided drops
+/// in vault snapshots decode. A version-2 section names dictionary
+/// *drops*, which live in the vault's own slabs like any other drop and
+/// are read back through this same source.
 pub struct VaultSlabSource {
     index: Arc<VaultIndex>,
     dir: PathBuf,
@@ -1311,6 +1323,9 @@ pub struct VaultSlabSource {
     /// Per-drop keys for drops sealed with per-drop key envelopes (#498);
     /// `None` = no per-drop keyring attached.
     drop_keyring: Option<crate::vault_crypto::DropKeyring>,
+    /// Dictionary table (`dict_id` → dictionary bytes) resolved from a
+    /// snapshot's dictionary section (#536); empty = dictionary-free.
+    dictionaries: HashMap<u8, Vec<u8>>,
 }
 
 impl VaultSlabSource {
@@ -1324,7 +1339,95 @@ impl VaultSlabSource {
             slabs: Mutex::new(HashMap::new()),
             vault_key: None,
             drop_keyring: None,
+            dictionaries: HashMap::new(),
         }
+    }
+
+    /// Build a source for ONE snapshot: parse `manifest`'s dictionary
+    /// section (either wire version) and resolve it through the vault's
+    /// own slab set before the first read (#536).
+    ///
+    /// A version-2 section names dictionary drops, which are ordinary
+    /// content-addressed drops registered in the vault index like any
+    /// other; they are read back through this source and verified
+    /// (`BLAKE3(plaintext) == drop_id`) before the table is installed.
+    /// A snapshot without a dictionary section yields a plain
+    /// [`Self::new`] source.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] for a malformed manifest, plus every
+    /// [`Self::install_dictionaries`] failure (a dictionary drop that is
+    /// missing from the vault, undecodable, or fails its `DropId`).
+    pub fn for_manifest(
+        index: Arc<VaultIndex>,
+        dir: &Path,
+        manifest: &[u8],
+    ) -> Result<Self, CoreError> {
+        let mut source = Self::new(index, dir);
+        if let Some(section) = crate::verify::dictionary_section_from_manifest(manifest)? {
+            source.install_dictionaries(&section)?;
+        }
+        Ok(source)
+    }
+
+    /// Attach a pre-resolved dictionary table (`dict_id` → dictionary
+    /// bytes), e.g. from a version-1 (inline) dictionary section or from
+    /// a caller that already resolved one. Drops whose `dict_id` is in
+    /// the map decode via the dict-aware path. Prefer
+    /// [`Self::for_manifest`]: a version-2 section carries drop ids, not
+    /// bytes, and must be resolved out of the vault first.
+    #[must_use]
+    pub fn with_dictionaries(mut self, dictionaries: HashMap<u8, Vec<u8>>) -> Self {
+        self.dictionaries = dictionaries;
+        self
+    }
+
+    /// Resolve a snapshot's dictionary section against the vault's own
+    /// slab set and install the resulting table (#536).
+    ///
+    /// Version-2 entries name ordinary content-addressed drops living in
+    /// the vault slabs, so they are read through this very source — the
+    /// dictionary drop carries `dict_id = NO_DICT` and decodes
+    /// standalone — and verified before install:
+    /// `BLAKE3(plaintext) == drop_id`, failing closed. Version-1 (inline)
+    /// entries install unchanged.
+    ///
+    /// Dictionaries are **per snapshot**: `dict_id` is an image-scoped
+    /// name (the training class id), so two snapshots of one vault can
+    /// map the same `dict_id` to different dictionary bytes. Read each
+    /// snapshot through its own source unless their tables are known to
+    /// agree; a mismatch fails closed at the dict-aided drop's own
+    /// `DropId` check instead of decoding to plausible garbage.
+    ///
+    /// Slab stores cached before this call predate the table, so the
+    /// cache is dropped (`&mut self` excludes concurrent readers).
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Corrupt`] when a version-2 dictionary drop is absent
+    /// from the vault, cannot be decoded (e.g. sealed with a key this
+    /// source lacks), or fails its `DropId` verification.
+    pub fn install_dictionaries(
+        &mut self,
+        section: &crate::dictionary_section::ParsedDictionarySection,
+    ) -> Result<(), CoreError> {
+        let resolved =
+            crate::dictionary_section::resolve_dictionary_entries(section, &|drop_id| {
+                self.plaintext_uncached(drop_id)
+            })?;
+        self.dictionaries = resolved
+            .into_iter()
+            .map(|dict| (dict.class_id, dict.data))
+            .collect();
+        self.slabs.lock().expect("slab map lock").clear();
+        Ok(())
+    }
+
+    /// Number of dictionaries installed in this source.
+    #[must_use]
+    pub fn dictionary_count(&self) -> usize {
+        self.dictionaries.len()
     }
 
     /// Attach the vault key so sealed drops decrypt on read (#369).
@@ -1352,6 +1455,44 @@ impl VaultSlabSource {
         self.slabs.lock().expect("slab map lock").len()
     }
 
+    /// Read one drop WITHOUT populating the per-slab cache. Used while
+    /// resolving a dictionary section: those stores must not be cached
+    /// ahead of the table they are about to produce, or a dict-aided drop
+    /// sharing the dictionary drop's slab would decode against no
+    /// dictionary.
+    fn plaintext_uncached(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
+        let slab_id = self.index.slab_of(drop_id)?;
+        let store = self.open_slab_store(&slab_id)?;
+        store.plaintext_for(drop_id)
+    }
+
+    /// Open ONE slab's store (lazy mmap) with this source's keys and
+    /// dictionary table applied.
+    fn open_slab_store(&self, slab_id: &SlabId) -> Option<SlabStore> {
+        let record = self.index.slab_record(slab_id)?;
+        let locator = record.locators.first()?;
+        let anchor = self.dir.join(VAULT_INDEX_FILE);
+        let single = crate::slab_index::SlabIndex {
+            entries: vec![crate::slab_index::SlabIndexEntry {
+                slab_id: *slab_id,
+                locators: vec![LocatorEntry {
+                    uri: locator.clone(),
+                }],
+            }],
+        };
+        let mut store = SlabStore::load_mmap(&anchor, &single).ok()?;
+        if let Some(key) = &self.vault_key {
+            store.set_vault_key(key.clone());
+        }
+        if let Some(ring) = &self.drop_keyring {
+            store.set_drop_keyring(ring.clone());
+        }
+        if !self.dictionaries.is_empty() {
+            store.set_dictionaries(self.dictionaries.clone());
+        }
+        Some(store)
+    }
+
     fn slab_store(&self, slab_id: &SlabId) -> Option<Arc<SlabStore>> {
         let cell = {
             let mut map = self.slabs.lock().expect("slab map lock");
@@ -1359,28 +1500,8 @@ impl VaultSlabSource {
                 .or_insert_with(|| Arc::new(OnceLock::new()))
                 .clone()
         };
-        cell.get_or_init(|| {
-            let record = self.index.slab_record(slab_id)?;
-            let locator = record.locators.first()?;
-            let anchor = self.dir.join(VAULT_INDEX_FILE);
-            let single = crate::slab_index::SlabIndex {
-                entries: vec![crate::slab_index::SlabIndexEntry {
-                    slab_id: *slab_id,
-                    locators: vec![LocatorEntry {
-                        uri: locator.clone(),
-                    }],
-                }],
-            };
-            let mut store = SlabStore::load_mmap(&anchor, &single).ok()?;
-            if let Some(key) = &self.vault_key {
-                store.set_vault_key(key.clone());
-            }
-            if let Some(ring) = &self.drop_keyring {
-                store.set_drop_keyring(ring.clone());
-            }
-            Some(Arc::new(store))
-        })
-        .clone()
+        cell.get_or_init(|| self.open_slab_store(slab_id).map(Arc::new))
+            .clone()
     }
 }
 
@@ -1431,6 +1552,10 @@ pub struct VaultReverseIndex {
     by_drop: HashMap<[u8; 32], Vec<SnapshotDropRef>>,
     per_snapshot: Vec<BTreeMap<PathBuf, Vec<DropId>>>,
     snapshot_ids: Vec<[u8; 32]>,
+    /// Per-snapshot dictionary drop ids (dictionary section v2), in
+    /// `snapshot_ids` order: live content for that snapshot that no
+    /// inode slice references (#536).
+    per_snapshot_dictionaries: Vec<Vec<[u8; 32]>>,
 }
 
 impl VaultReverseIndex {
@@ -1445,6 +1570,26 @@ impl VaultReverseIndex {
         snapshot_id: [u8; 32],
         blob: &crate::metadata::MetadataBlob,
         root_inode: u64,
+    ) -> Result<(), CoreError> {
+        self.add_snapshot_with_dictionaries(snapshot_id, blob, root_inode, None)
+    }
+
+    /// [`Self::add_snapshot`], plus the snapshot's dictionary section:
+    /// the dictionary drops a **version-2** section names are live
+    /// content for that snapshot even though no inode slice points at
+    /// them, so a prune that keeps the snapshot keeps them (#536).
+    /// `None` — or a version-1 (inline) section — registers no extra
+    /// references.
+    ///
+    /// # Errors
+    ///
+    /// Propagates live-tree corruption errors.
+    pub fn add_snapshot_with_dictionaries(
+        &mut self,
+        snapshot_id: [u8; 32],
+        blob: &crate::metadata::MetadataBlob,
+        root_inode: u64,
+        dictionary_section: Option<&crate::dictionary_section::ParsedDictionarySection>,
     ) -> Result<(), CoreError> {
         let paths = crate::query::path_map(blob, root_inode)?;
         let mut file_map = BTreeMap::new();
@@ -1470,6 +1615,19 @@ impl VaultReverseIndex {
         }
         self.snapshot_ids.push(snapshot_id);
         self.per_snapshot.push(file_map);
+        let dictionaries = dictionary_section.map_or_else(Vec::new, |section| {
+            section
+                .entries()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    crate::dictionary_section::DictionaryEntry::ByDropId { drop_id, .. } => {
+                        Some(*drop_id)
+                    }
+                    crate::dictionary_section::DictionaryEntry::Inline { .. } => None,
+                })
+                .collect()
+        });
+        self.per_snapshot_dictionaries.push(dictionaries);
         Ok(())
     }
 
@@ -1505,6 +1663,16 @@ impl VaultReverseIndex {
             .map(Vec::as_slice)
     }
 
+    /// Dictionary drop ids registered for one snapshot (dictionary
+    /// section v2), in registration order; empty when the snapshot
+    /// carries none.
+    #[must_use]
+    pub fn snapshot_dictionaries(&self, snapshot_index: usize) -> &[[u8; 32]] {
+        self.per_snapshot_dictionaries
+            .get(snapshot_index)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Number of indexed snapshots.
     #[must_use]
     pub fn snapshot_count(&self) -> usize {
@@ -1513,7 +1681,9 @@ impl VaultReverseIndex {
 
     /// Refcount prune plan over the `keep` snapshot set: drops and
     /// slabs unreferenced by any kept snapshot. Touches zero slab
-    /// bytes.
+    /// bytes. A kept snapshot's dictionary drops count as referenced
+    /// (#536): no inode slice points at them, but the snapshot cannot
+    /// decode its dict-aided drops without them.
     #[must_use]
     pub fn prune_plan(&self, vault: &VaultIndex, keep: &[[u8; 32]]) -> PrunePlan {
         let keep_set: HashSet<[u8; 32]> = keep.iter().copied().collect();
@@ -1525,6 +1695,11 @@ impl VaultReverseIndex {
             for drops in self.per_snapshot[snapshot_index].values() {
                 live_drops.extend(drops.iter().map(|d| *d.as_bytes()));
             }
+            live_drops.extend(
+                self.per_snapshot_dictionaries[snapshot_index]
+                    .iter()
+                    .copied(),
+            );
         }
         let mut live_slabs: HashSet<SlabId> = HashSet::new();
         let mut dead_drops = Vec::new();

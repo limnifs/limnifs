@@ -6,12 +6,25 @@
 //!
 //! 1. Parse the source manifest's prefix (header, flags, metadata
 //!    reference — these are copied verbatim).
-//! 2. Walk the metadata blob to find all referenced `DropId`s.
+//! 2. Walk the metadata blob to find all referenced `DropId`s, plus the
+//!    dictionary drops a version-2 dictionary section names.
 //! 3. Load the source slab, extract referenced drops with their
-//!    compressed bytes and codec (no decompression needed).
+//!    compressed bytes, codec and `dict_id` (no decompression needed).
 //! 4. Build a new slab containing only the referenced drops.
-//! 5. Re-encode the slab index + history.
+//! 5. Re-encode the slab index + history; carry the `dms_policy` and
+//!    dictionary sections verbatim.
 //! 6. Recompute the Merkle root.
+//!
+//! ## Dictionaries (#536)
+//!
+//! A dictionary-aided drop is undecodable without its dictionary, so
+//! compaction keeps both halves of the pair: every record's `dict_id`
+//! is carried into the rebuilt slab, the dictionary section (either
+//! wire version) is copied verbatim into the output trailer, and the
+//! dictionary drops a version-2 section names count as referenced
+//! exactly like the inode-referenced drops. Compacting a
+//! dictionary-bearing image therefore yields another
+//! dictionary-bearing image that verifies and extracts identically.
 
 use std::collections::HashSet;
 
@@ -74,14 +87,22 @@ struct ExtractedDrop {
     /// Record flags carried through from the source slab (bit0 =
     /// SEEKABLE container).
     flags: u8,
+    /// `dict_id` carried through from the source record (#536): a
+    /// dictionary-aided drop stays bound to the dictionary the carried
+    /// dictionary section names. Re-labelling it `NO_DICT` would make
+    /// the drop decode against no dictionary and fail its own `DropId`.
+    dict_id: u8,
 }
 
 /// Compact an image by removing unreferenced drops from its slab.
 /// The manifest's metadata and header are preserved verbatim, and so
 /// is every feature flag except EC (`0x0001`): the compacted slab is
 /// re-encoded without parity, so the output declares no `ec_params`
-/// section. The `dms_policy` section (if any) is carried verbatim.
-/// Only the slab and the slab index / history sections are rebuilt.
+/// section. The `dms_policy` section (if any) is carried verbatim, and
+/// so is the dictionary section (either version) together with every
+/// record's `dict_id` and the dictionary drops a version-2 section
+/// names (#536). Only the slab and the slab index / history sections
+/// are rebuilt.
 ///
 /// # Errors
 ///
@@ -96,7 +117,7 @@ pub fn compact_image(
 
     // Capture the raw prefix bytes (header + flags + metadata ref)
     // for verbatim re-encoding.
-    let prefix_end = {
+    let referenced = {
         let flags_start = cursor.position();
         let _ = parse_feature_flags_section(&mut cursor)?;
         let flags_end = cursor.position();
@@ -105,8 +126,9 @@ pub fn compact_image(
         let _meta_ref_end = cursor.position();
         let _ = (flags_start, flags_end, meta_ref_start);
 
-        // Walk inodes to find referenced drops.
-        let referenced = find_referenced_drops(&meta_ref)?;
+        // Walk inodes (plus the dictionary section) for referenced
+        // drops.
+        let referenced = find_referenced_drops(&meta_ref, manifest_bytes)?;
 
         // Parse slab index to capture its section bytes.
         let slab_index_start = cursor.position();
@@ -125,7 +147,7 @@ pub fn compact_image(
     let mut kept_drops: Vec<ExtractedDrop> = Vec::new();
 
     for record in view.drop_records() {
-        if prefix_end.contains(record.drop_id.as_bytes()) {
+        if referenced.contains(record.drop_id.as_bytes()) {
             let offset = usize::try_from(record.offset_in_window).unwrap_or(0);
             let len = usize::try_from(record.len_in_window).unwrap_or(0);
             let start = win_start + offset;
@@ -139,6 +161,7 @@ pub fn compact_image(
                 codec: record.representation.codec,
                 plaintext_len: record.plaintext_len,
                 flags: record.flags,
+                dict_id: record.dict_id,
             });
         }
     }
@@ -169,8 +192,16 @@ pub fn compact_image(
 /// the per-path Sink structure would be pure overhead. We iterate
 /// inodes directly and pull `DropId`s from each `SliceMap` content
 /// handle. Doc-noted per IMPL-5 (TODO.remaining).
+///
+/// The dictionary drops a **version-2** dictionary section names are
+/// referenced too (#536): no inode slice points at them, but the
+/// carried section does, and every `dict_id`-bearing drop depends on
+/// them. Probed through the shared reader walk
+/// (`verify::dictionary_section_from_manifest`) so compaction and the
+/// reader agree on what the trailer says.
 fn find_referenced_drops(
     meta_ref: &limnifs_core::MetadataReference,
+    manifest_bytes: &[u8],
 ) -> Result<HashSet<[u8; 32]>, CompactionError> {
     let mut referenced = HashSet::new();
     if let Some(blob_bytes) = &meta_ref.inline_metadata {
@@ -181,6 +212,15 @@ fn find_referenced_drops(
                 for slice in slices {
                     referenced.insert(*slice.drop_id.as_bytes());
                 }
+            }
+        }
+    }
+    if let Some(section) = limnifs_core::verify::dictionary_section_from_manifest(manifest_bytes)? {
+        for entry in section.entries() {
+            if let limnifs_core::dictionary_section::DictionaryEntry::ByDropId { drop_id, .. } =
+                entry
+            {
+                referenced.insert(*drop_id);
             }
         }
     }
@@ -201,7 +241,7 @@ fn encode_compacted_slab(drops: &[ExtractedDrop]) -> (Vec<u8>, SlabId) {
         drop_records.push(0x00); // solid_window_index
         drop_records.extend_from_slice(&offset.to_le_bytes());
         drop_records.extend_from_slice(&win_len.to_le_bytes());
-        drop_records.push(limnifs_core::drop_record::NO_DICT); // dict_id: no dictionary
+        drop_records.push(drop.dict_id); // dict_id: carried from the source record (#536)
         drop_records.push(drop.flags); // flags: bit0 = SEEKABLE container
         solid_window.extend_from_slice(&drop.compressed);
     }
@@ -228,6 +268,45 @@ struct ReassembledManifest {
     merkle_root: ManifestRoot,
 }
 
+/// Byte range of the source manifest's dictionary section (either wire
+/// version) in the optional trailer that starts at `history_end`, or
+/// `None` when the image carries none.
+///
+/// Mirrors the reader's probe (`verify::dictionary_section_from_manifest`):
+/// the section sits either directly after history (layout A) or behind an
+/// optional profile descriptor (layout B), and when both offsets parse the
+/// interpretation consuming more bytes wins — trailer sections are not
+/// self-describing, so parity with the reader is what makes the carried
+/// bytes the ones a reader would have found.
+fn dictionary_section_range(source: &[u8], history_end: usize) -> Option<(usize, usize)> {
+    fn probe(source: &[u8], offset: usize) -> Option<usize> {
+        if offset >= source.len() {
+            return None;
+        }
+        let mut cursor = ManifestCursor::new(&source[offset..]);
+        limnifs_core::dictionary_section::parse_dictionary_section_any(&mut cursor)
+            .ok()
+            .map(|_| cursor.position())
+    }
+
+    let direct = probe(source, history_end).map(|len| (history_end, history_end + len));
+    let via_profile = {
+        let mut cursor = ManifestCursor::new(&source[history_end..]);
+        limnifs_core::profile_descriptor::parse_profile_descriptor(&mut cursor)
+            .ok()
+            .and_then(|_| {
+                let offset = history_end + cursor.position();
+                probe(source, offset).map(|len| (offset, offset + len))
+            })
+    };
+    match (direct, via_profile) {
+        (Some(a), Some(b)) => Some(if b.1 > a.1 { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Re-assemble the manifest with updated slab index.
 ///
 /// The compacted slab is re-encoded from drop bytes with
@@ -241,6 +320,10 @@ struct ReassembledManifest {
 /// - carries the `dms_policy` section (image-level key-escrow
 ///   metadata, independent of slabs) verbatim and hashes it into the
 ///   `dms_policy` slot exactly as the reader does;
+/// - carries the dictionary section (either version) verbatim after
+///   history (#536) — it has no Merkle slot (#533), so the root is
+///   unaffected; the slab it indexes keeps every `dict_id`, so the
+///   section stays load-bearing;
 /// - is standalone (no delta-linkage/trailer), so `delta_linkage`
 ///   stays the empty slot.
 fn reassemble_manifest(
@@ -281,6 +364,12 @@ fn reassemble_manifest(
 
     // Skip old history.
     let _ = parse_history(&mut cursor)?;
+    let history_end = cursor.position();
+
+    // Dictionary section (optional trailer member): keep its raw bytes.
+    // Probed with the reader's own two-layout rule so compaction and
+    // `verify::dictionary_section_from_manifest` agree on where it is.
+    let dictionary = dictionary_section_range(source, history_end);
 
     // Build new manifest.
     let mut manifest = Vec::new();
@@ -336,6 +425,14 @@ fn reassemble_manifest(
     manifest.extend_from_slice(&0u32.to_le_bytes());
     manifest.extend_from_slice(&0u32.to_le_bytes());
     let history_end_new = manifest.len();
+
+    // Dictionary section verbatim, emitted directly after history (the
+    // reader's layout A). No Merkle slot exists for it (#533): the
+    // commitment is transitive through the slab index, and the section
+    // is copied byte-for-byte, so the root is unaffected.
+    if let Some((start, end)) = dictionary {
+        manifest.extend_from_slice(&source[start..end]);
+    }
 
     let hashes = SectionHashes {
         metadata: meta_ref.metadata_hash,
