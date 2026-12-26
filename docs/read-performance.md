@@ -109,12 +109,24 @@ corpus (99,829,285 B), max-ratio, 16 windows on the 4.3 MB
 
 Every profile keeps the default knobs, so default output is unchanged
 (the new writer reproduces the v0.3.91 max-ratio python image
-byte-for-byte). Seekable groups trade +0.5 to +1.2 pp of ratio for
+byte-for-byte; since omnizip 0.21.139, #525, the image total is the
+same but the xz block header declares the real dictionary property, so
+the slabs are a different — same-length — representation). Seekable
+groups trade +0.5 to +1.2 pp of ratio for
 4–11× cheaper random reads; create is no penalty at 2–4 MiB frames — the
 group codec is picked on a frame-sized probe and only the frames are
 encoded (#482), and the smaller per-frame dictionary more than offsets the
 frame headers. `max-ratio-seekable` is the built-in profile with 4 MiB
 frames (#481).
+
+Create CPU after #525 (omnizip 0.21.139): the table's create-CPU column
+was measured on the 0.21.135 pin; re-measured on a 10-core arm64 host at
+load 53–69, two interleaved runs each, python max-ratio 50.1 s → 47.5 s
+CPU and instructions 202.55e9 → 203.42e9 (+0.4%), max-ratio-seekable
+38.8 s → 38.2 s and 210.64e9 → 212.57e9 (+0.9%) — the upstream
+instruction/cycle win did not reproduce on this target (details and the
+single-thread probe are in the
+[scorecard](benchmark-scorecard.md#omnizip-lzma-021139-adoption--2026-12-26)).
 
 ## Picking a profile
 
