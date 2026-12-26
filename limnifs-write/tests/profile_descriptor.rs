@@ -71,7 +71,13 @@ fn profile_write_emits_the_descriptor_and_keeps_the_root() {
     let temp = workdir("emit");
     let src = temp.join("src");
     stage(&src);
-    let cfg = WriteConfig::from_profile("web").expect("web profile");
+    // Pinned host metadata: Windows (NTFS) updates a directory's
+    // last-write time lazily, so an unpinned second write records a
+    // different mtime for the `docs` directory.
+    let cfg = WriteConfig::from_profile("web")
+        .expect("web profile")
+        .with_source_date_epoch(1_700_000_000)
+        .with_normalized_metadata();
 
     let artifact =
         write_directory_with_config_and_profile(&src, &cfg, Some("web")).expect("profile write");
