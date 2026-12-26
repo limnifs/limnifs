@@ -160,13 +160,17 @@ are measured and published (method: [docs/read-performance.md](docs/read-perform
 [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md),
 layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 
-- **Disk.** At `max-ratio`, 12 of 14 benchmark catalogs beat the best
-  competitor — php 8.54% vs tar+xz-6 8.80, linux 9.97% vs 10.35, python
-  20.59% vs 20.67, tiny-files 13.73% vs squashfs-zstd15 34.59%; zeros ties,
-  random is within 0.003 pp (100.0026%). The Silesia corpus (added
-  2026-12-24) ties tar+xz-6 at 23.3570% vs 23.3550% and beats dwarfs -l6
-  (25.10%) and squashfs-zstd15 (29.74%). enwik9 (added 2026-12-25) beats
-  tar+xz-6 23.3402% and tar+zstd-19 23.5333% at 22.6899%.
+- **Disk.** At `max-ratio` (64 MiB solid groups since v0.4.3), every
+  classic corpus beats its best competitor — php 8.48% vs tar+xz-6 8.80,
+  linux 9.81% vs 10.35, python 20.33% vs 20.67, gpt2 83.34% vs 83.69,
+  whisper-tiny 45.16% vs 45.27, resnet50 92.31% vs 92.51, taxi-csv 11.72%
+  vs 11.98, Silesia 23.2517% vs 23.3550% (a tie before 64 MiB groups;
+  dwarfs -l6 25.10%, squashfs-zstd15 29.74%), enwik9 22.0971% vs 23.3402%
+  (tar+zstd-19 23.5333%). On the synthetic catalogs (32 MiB baseline),
+  tiny-files is 13.73% vs squashfs-zstd15 34.59%, csv-synthetic 0.02% vs
+  2.43%, fits-synthetic 25.34% vs 29.47%, wav-synthetic 0.02% vs 0.03%,
+  repetitive 0.00% vs 0.01%; zeros ties, random is within 0.003 pp
+  (100.0026%).
 - **Write.** `balanced` create instructions −25–29% (v0.3.88); 1.93 s for a
   100k-file / 105 MB tree (v0.3.78); `max-ratio` is the archive tier
   (132 s for 548 MB gpt2 weights on the loaded bench host).
