@@ -33,8 +33,8 @@ vs seekable fixture) and `limnifs-bench readperf` (canaries).
 - **Decode unit** — what one 8 KiB window has to decompress. The profile sets
   it: `max-speed` 4 KiB average chunks (LZ4/STORE), `balanced` 64 KiB average
   chunks (≤ 256 KiB), `max-ratio-fast` 8 MiB zstd-19 solid group, `max-ratio`
-  32 MiB xz solid group. A small decode unit is fast to read randomly; a large
-  one buys ratio.
+  64 MiB xz solid group (32 MiB until 2026-12-26). A small decode unit is fast
+  to read randomly; a large one buys ratio.
 
 ## The profile trade-off — gpt2 `model.safetensors` (548,105,171 B / 522.7 MiB)
 
@@ -49,11 +49,14 @@ Shared host, load ~80–100; disk bytes are exact.
 | max-ratio-fast | 462,019,589 | 84.29% | 12.5 s | 186 MB/s (2.81 s CPU) | 34 ms | 8 MiB zstd-19 group | 2.48 GB |
 | max-ratio | 456,858,457 | 83.35% | 212.3 s | ~2 MB/s | 0.64 s (python sample; gpt2 wall 5.76 s) | 32 MiB xz group | 3.46 GB |
 
-The `max-ratio` row is the weights worst case: near-incompressible 32 MiB xz
-groups decode at ~2 MB/s on one thread, so a single random 8 KiB read costs
-0.6–1 s of CPU (a 16-window gpt2 run measured 5.76 s wall per window at load
-~100; the python source sample measured 0.64 s CPU per window). Create wall
-on the same loaded host was 4.1 / 1.2 / 7.7 / 132.6 s.
+The `max-ratio` row is the weights worst case, measured at the 32 MiB xz
+groups that were the default until 2026-12-26: near-incompressible groups
+decode at ~2 MB/s on one thread, so a single random 8 KiB read cost 0.6–1 s
+of CPU (a 16-window gpt2 run measured 5.76 s wall per window at load ~100;
+the python source sample measured 0.64 s CPU per window). Create wall on the
+same loaded host was 4.1 / 1.2 / 7.7 / 132.6 s. Since the 64 MiB default the
+same reads cost 1.14 s CPU on the python sample and 3.3 s CPU on gpt2
+(16 windows), and the image is 456,812,225 B (83.34%).
 
 ## Source tree — python corpus (99,829,285 B; file `Python-3.12.0/Misc/svnmap.txt`, 4.3 MB)
 
@@ -89,8 +92,8 @@ Synthetic LZ4 fixture (4 × 8 MiB): sequential extract **2543 MB/s** (gate
 
 ## Frame size on the archive tier — seekable solid groups
 
-`max-ratio` packs text into 32 MiB xz solid groups and emits no seekable
-containers, so the decode unit — and the cost of a random read — is the
+`max-ratio` packs text into 64 MiB xz solid groups (32 MiB when the table
+below was measured) and emits no seekable containers, so the decode unit — and the cost of a random read — is the
 whole group. `defaults.seekable_solid_groups = true` with
 `defaults.seekable_frame_bytes = N` emits each group as an LMSK container
 of N-byte frames (#477; `limnifs-bench framewrite <tree> --out img.lim
@@ -102,7 +105,8 @@ corpus (99,829,285 B), max-ratio, 16 windows on the 4.3 MB
 
 | group framing | image bytes | ratio | create CPU | random 8 KiB (CPU) | seq read of the 4.3 MB file (CPU) |
 |---|---:|---:|---:|---:|---:|
-| 32 MiB solid (default) | 20,558,033 | 20.59% | 52.8 s | 0.79 s | 0.72 s |
+| 32 MiB solid (default until 2026-12-26) | 20,558,033 | 20.59% | 52.8 s | 0.79 s | 0.72 s |
+| 64 MiB solid (default now) | 20,296,959 | 20.33% | 41–45 s | 1.14 s | 1.06 s |
 | 8 MiB frames | 21,055,091 | 21.09% | 54.1 s | 0.19 s | 0.34 s |
 | 4 MiB frames | 21,326,747 | 21.36% | 42.8 s | 0.14 s | 0.21 s |
 | 2 MiB frames | 21,717,867 | 21.76% | 39.6 s | 0.071 s | 0.18 s |
@@ -133,9 +137,10 @@ single-thread probe are in the
 - **balanced** (default) — 64 KiB decode unit: 30–630 µs random 8 KiB reads,
   ratio within a few pp of `max-ratio` on text. Use for images that are
   mounted / read interactively.
-- **max-ratio** — smallest disk, but a random read decodes a 32 MiB xz solid
-  group (0.6 s CPU class). Archive / cold tier: write fast with `balanced` and
-  `limni deepen` later.
+- **max-ratio** — smallest disk, but a random read decodes a 64 MiB xz solid
+  group (1.1 s CPU class; 0.6 s at the 32 MiB groups this table was measured
+  at). Archive / cold tier: write fast with `balanced` and `limni deepen`
+  later, or use `archive` / `max-ratio-seekable` for bounded reads.
 - **max-ratio-seekable** — `max-ratio` with solid groups as 4 MiB LMSK frames
   (#481): python 21.36% / 0.14 s random 8 KiB, between max-ratio-fast and
   max-ratio (table above).

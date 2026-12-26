@@ -3470,3 +3470,96 @@ and does not reproduce here: the issue's create-CPU acceptance (#525)
 is not met in instructions or cycles on this host. The #884 decoder
 fix and the fallback removal stand on their own; the representation
 change above is the cost side.
+
+## max-ratio 64 MiB solid groups — 2026-12-26
+
+`max-ratio` solid groups grow from 32 MiB to **64 MiB** and the
+text-class xz dictionary follows (32 → 64 MiB). The last classic-corpus
+tie becomes a win: silesia 23.2517% vs tar+xz-6 23.3550% (−0.1033 pp,
+−218,855 B) — every registered corpus now beats its best competitor.
+
+| | |
+|---|---|
+| Engine | this change on `main` @ `16243dc` (v0.4.2), `limnifs-bench` release build; `framewrite <tree> --profile max-ratio`, the 32 MiB column is the same binary with `--solid-group-bytes 33554432 --xz-dict-mb 32` on the pre-change writer (overshoot semantics) |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine, load 39–73 |
+| Accounting | manifest + slab sidecars + metadata sidecar; denominators = the bench `dir_size` of each corpus (linux counts directory inodes) |
+| Verify | `limnifs-write/tests/solid_group_ceiling.rs`: a ceiling-sized group reads back byte-exact through `ImageReader`; the 64 MiB images were also opened with `readbench` (below) |
+
+### Two writer rules ship with it
+
+- **A group never exceeds `solid_group_bytes`.** A member that would
+  overflow the group opens the next one; the old writer overshot by up
+  to one member. This is what keeps a 64 MiB group inside the reader's
+  default drop ceiling (`DEFAULT_DROP_MAX_PLAINTEXT_BYTES`, spec
+  `bit-level/31` rule 2) — a 64 MiB group plus one `FastCDC` chunk is
+  rejected on read (`drop plaintext_len … exceeds ceiling 67108864`),
+  found when `readbench` opened the first 64 MiB image. The rule also
+  closes a latent case at the old size: a ≤ 64 MiB tournament-codec
+  whole-file drop regrouped into a 32 MiB group could exceed the
+  ceiling the same way. `solid_group_bytes` above the ceiling is now a
+  config error instead of an unreadable image.
+- Weight-class groups keep the LZMA default 16 MiB dictionary and pb 2
+  (#442/#454); the 64 MiB dictionary applies to text-class groups.
+
+### Compression ratio (%, lower is better)
+
+| corpus | dir_size | `max-ratio` 32 MiB | `max-ratio` 64 MiB | Δ | ratio 32 → 64 MiB | vs tar+xz-6 |
+|---|---:|---:|---:|---:|---|---|
+| php | 146,847,088 | 12,536,279 | **12,451,271** | −85,008 | 8.5370 → **8.4791** | 8.80 (−0.32 pp) |
+| python | 99,829,285 | 20,558,005 | **20,296,959** | −261,046 | 20.5932 → **20.3317** | 20.67 (−0.34 pp) |
+| linux | 1,393,179,806 | 138,903,111 | **136,720,881** | −2,182,230 | 9.9702 → **9.8136** | 10.35 (−0.54 pp) |
+| silesia | 211,938,580 | 49,502,383 | **49,279,409** | −222,974 | 23.3569 → **23.2517** | 49,498,264 = 23.3550 (−0.10 pp; was a tie) |
+| enwik9 | 1,000,000,000 | 226,898,987 | **220,971,265** | −5,927,722 | 22.6899 → **22.0971** | 233,402,428 = 23.3402 (−1.24 pp) |
+| gpt2 | 548,105,171 | 456,858,457 | **456,812,225** | −46,232 | 83.3523 → **83.3439** | 83.69 (−0.35 pp) |
+| whisper-tiny | 151,061,672 | 68,223,605 | **68,214,361** | −9,244 | 45.1627 → **45.1566** | 45.27 (−0.11 pp) |
+| resnet50 | 102,157,946 | 94,298,035 | 94,306,395 | +8,360 | 92.3061 → 92.3143 | 92.51 (−0.20 pp; weights, see below) |
+| taxi-csv | 376,777,385 | 44,169,714 | 44,169,714 | 0 | 11.7230 → 11.7230 | 11.98 (−0.26 pp; csv-xform segments, unchanged) |
+
+For scale: `xz -9` on the same silesia tar (64 MiB dictionary over the
+whole 211 MB stream) is 48,783,032 B = 23.02%, still 0.23 pp ahead of
+the 64 MiB groups; the scorecard baseline is the shipped `xz -6`
+default, which `max-ratio` now beats on every corpus.
+
+### Create cost, memory, read cost (single-shot, shared host)
+
+| corpus | create CPU 32 → 64 MiB | peak RSS 32 → 64 MiB |
+|---|---|---|
+| php | 30.0 → 31.3–34.0 s | 2.06 → 2.17–2.20 GB |
+| python | 39.6 → 41.0–44.6 s | 1.71 → 2.10–2.11 GB |
+| linux | 504 → 519 s | 6.65 → 9.75–9.92 GB |
+| silesia | 94.9 → 98.2 s | 2.70 → 2.83–2.85 GB |
+| enwik9 | 706.8 → 817.6–820.3 s (**+16%**) | 5.76 → 8.64–9.01 GB |
+| gpt2 | 205.6 → 207.8–209.6 s | 4.21 → 5.34–5.38 GB |
+
+Create CPU is flat within the host's ±8% run spread except enwik9
+(+16%: one 64 MiB-dictionary optimal parse per 64 MiB instead of two
+32 MiB ones — the wider window costs more search per byte). Peak RSS
+grows with the dictionary, ~0.4 GB per 10 cores on a 100 MB tree and
++3.1–3.3 GB on linux/enwik9; `RAYON_NUM_THREADS` bounds it linearly.
+
+Read cost (`readbench`, python `Misc/svnmap.txt`, 4.3 MB): cold random
+8 KiB 0.629 s CPU at 32 MiB → **1.143 s CPU** at 64 MiB; sequential read
+of the file 0.61 → 1.06 s CPU — the decode unit doubled. `max-ratio`
+remains the archive tier; `max-ratio-seekable` / `archive` keep 4 MiB
+frames (python 21,326,719 → 21,316,159 B, −0.011 pp) for bounded reads.
+
+### Collateral of the never-exceed rule (same binary, 32 MiB / 8 MiB)
+
+| profile · corpus | overshoot (v0.4.2) | never-exceed | Δ |
+|---|---:|---:|---:|
+| max-ratio · python (32 MiB) | 20,558,005 | 20,558,561 | +556 B |
+| max-ratio · silesia (32 MiB) | 49,502,383 | 49,579,551 | +77,168 B (+0.036 pp) |
+| max-ratio-fast · python (8 MiB zstd-19) | 23,954,046 | 23,996,111 | +42,065 B (+0.042 pp) |
+
+A group that closes one member early loses that member's cross-member
+context; at 64 MiB the wider window more than pays for it (silesia
+−0.105 pp net). The default profile has no solid groups — `v1_freeze_pin`
+is untouched.
+
+### 128 MiB probe (not shipped)
+
+`--solid-group-bytes 134217728 --xz-dict-mb 128` (overshoot semantics,
+pre-change writer): silesia 49,248,113 (23.2373%), python 20,139,757
+(20.1742%) — but 3.6 GB peak RSS for a single 100 MB group encoder, and
+above the reader's default drop ceiling, so it needs a memory-bounded
+group pass and a ceiling decision first (tracked separately).

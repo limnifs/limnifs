@@ -94,13 +94,15 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 ///   per-segment header and payload-compressor starts better (taxi-csv
 ///   12.00% → 11.72%, beating tar+xz-6 11.98%); the cap-tight profiles
 ///   keep 4 MiB
-/// - Solid windows (#352): eligible chunk drops regroup into 32 MiB
+/// - Solid windows (#352): eligible chunk drops regroup into 64 MiB
 ///   shared-window drops — long-range matching for source trees
 ///   (+5.2 pp on linux, +2.5 pp on php at 16 MiB; #380 raised the
 ///   group to 32 MiB: php 8.71→8.61%, linux 10.26→10.04%, python
-///   20.83→20.62% — all three beat tar+xz-6); the decode unit becomes
-///   one group drop (archive tier: create ~2× slower, random file
-///   reads decode the covering group)
+///   20.83→20.62%; 64 MiB: silesia 23.357→23.252%, python
+///   20.593→20.332%, linux 9.970→9.814% — every corpus beats
+///   tar+xz-6, silesia included); the decode unit becomes one group
+///   drop (archive tier: create ~2× slower, random file reads decode
+///   the covering group)
 #[must_use]
 pub fn max_ratio() -> WriteConfig {
     WriteConfig {
@@ -219,9 +221,10 @@ pub fn max_ratio() -> WriteConfig {
             // stride-2 cost remains (+0.026 pp → 20.6428%, a win).
             // Never set `greedy_match_len` above `nice_match`: 72/80
             // collapse python to 23.71% on the 0.21.135 optimal parser.
-            // #454: 32 MiB dictionary for text-class solid groups = the
-            // full 32 MiB group window (the 16 MiB LZMA default capped
-            // match distance at half the group). Probe on real 33.6 MB
+            // #454: the xz dictionary spans the full solid-group window
+            // for text-class groups (the 16 MiB LZMA default capped
+            // match distance at half a 32 MiB group); it follows the
+            // group size to 64 MiB (2026-12-26). Probe on real 33.6 MB
             // groups (dict 16 → 32): php 7.6541% → 7.6466% (−0.0075
             // pp), python 20.5790% → 20.5455% (−0.0335), linux 19.5300%
             // → 19.3829% (−0.1471), gpt2 91.9081% → 91.8215% (−0.0866),
@@ -240,7 +243,7 @@ pub fn max_ratio() -> WriteConfig {
                 pb: Some(0),
                 greedy_match_len: 64,
                 skip_insert_stride: 2,
-                dict_size_mb: 32,
+                dict_size_mb: 64,
             },
         },
         encryption: EncryptionConfig {
@@ -257,17 +260,29 @@ pub fn max_ratio() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
-        // #380: 32 MiB solid-window groups (was 16 MiB; #352: 4 MiB
-        // 11.83% / 16 MiB 11.42% on linux). Each group boundary pays a
-        // fresh LZMA model (~0.34 pp of corpus over python's 6 groups
-        // at 16 MiB) — doubling the group: php 8.71→8.61%, linux
-        // 10.26→10.04%, python 20.83→20.62% (beats tar+xz-6 20.67%).
-        solid_group_bytes: 32 * 1024 * 1024,
+        // #380: solid-window groups (was 16 MiB; #352: 4 MiB 11.83% /
+        // 16 MiB 11.42% on linux). Each group boundary pays a fresh
+        // LZMA model (~0.34 pp of corpus over python's 6 groups at
+        // 16 MiB) — 32 MiB: php 8.71→8.61%, linux 10.26→10.04%, python
+        // 20.83→20.62% (beats tar+xz-6 20.67%). 64 MiB (2026-12-26):
+        // silesia 23.3569% → 23.2517% (49,502,383 → 49,279,409 B, ahead
+        // of tar+xz-6 23.3550% — the last classic corpus where
+        // max-ratio only tied), python 20.5932% → 20.3317%, linux
+        // 9.9702% → 9.8136%, create CPU flat within the host's ±8%
+        // spread (enwik9 +16%). Cost: the decode unit is one group (a
+        // cold random 8 KiB read on python 0.63 → 1.14 s CPU) and peak
+        // RSS grows with the dictionary (python 1.71 → 2.1 GB; linux
+        // 6.7 → 9.8 GB) — bound it with RAYON_NUM_THREADS on small
+        // machines. 128 MiB groups probe further (silesia 23.2373%,
+        // python 20.1742%) at 3.6 GB peak RSS for a single 100 MB
+        // group encoder and above the reader's default drop ceiling,
+        // so the default stays at 64.
+        solid_group_bytes: 64 * 1024 * 1024,
         // #441: the CSV class gets its own segment target. CXF2's compact
         // columnar payload amortises per-segment headers and payload
         // compressor starts better at 16 MiB than 4 MiB — taxi-csv
         // 12.00% → 11.72% (beats tar+xz-6 11.98%) with ~25% less create
-        // cpu, and the 16 MiB segment stays inside max-ratio's 32 MiB
+        // cpu, and the 16 MiB segment stays inside max-ratio's 64 MiB
         // solid-group decode unit. The cap-tight profiles keep the
         // 4 MiB default (their max_drop_size bound).
         csv_segment_bytes: 16 * 1024 * 1024,
@@ -296,7 +311,7 @@ pub fn max_ratio() -> WriteConfig {
 /// plain `max-ratio`, random 8 KiB 0.14 s CPU vs 0.79 s, sequential
 /// read of a 4.3 MB file inside a group 0.21 s vs 0.72 s. Sits between
 /// `max-ratio-fast` (24.00% / 20.9 ms) and `max-ratio` (20.59% / 0.79 s);
-/// reads decode one 4 MiB frame instead of a 32 MiB group.
+/// reads decode one 4 MiB frame instead of a 64 MiB group.
 #[must_use]
 pub fn max_ratio_seekable() -> WriteConfig {
     let mut cfg = max_ratio();
@@ -307,9 +322,9 @@ pub fn max_ratio_seekable() -> WriteConfig {
 
 /// Archive tier preset (#485): [`max_ratio_seekable`] under its role
 /// name — `max-ratio`'s smallest-output policy (xz preset 5 + zstd-19
-/// tournament, 32 MiB solid groups, metadata-xform) with each solid
+/// tournament, 64 MiB solid groups, metadata-xform) with each solid
 /// group emitted as 4 MiB LMSK frames (#481). The decode unit is a frame
-/// instead of a 32 MiB group; for cold storage / publication where
+/// instead of a 64 MiB group; for cold storage / publication where
 /// output size leads and random reads stay bounded.
 #[must_use]
 pub fn archive() -> WriteConfig {
@@ -1243,7 +1258,7 @@ mod tests {
     #[test]
     fn max_ratio_groups_solid_windows() {
         let mr = select(MAX_RATIO).expect("max-ratio exists");
-        assert_eq!(mr.solid_group_bytes, 32 * 1024 * 1024);
+        assert_eq!(mr.solid_group_bytes, 64 * 1024 * 1024);
         let mrf = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
         assert_eq!(mrf.solid_group_bytes, 8 * 1024 * 1024);
         for name in [MAX_SPEED, BALANCED, COMPETITIVE, MAX_READ, MAX_WRITE] {
@@ -1284,13 +1299,13 @@ mod tests {
     }
 
     #[test]
-    fn max_ratio_uses_32mib_xz_dictionary() {
-        // #454: max-ratio solid groups are 32 MiB; the 32 MiB dictionary
-        // lets the match finder reach the full group window. Every
-        // other profile keeps the LZMA default (0 = 16 MiB).
+    fn max_ratio_uses_64mib_xz_dictionary() {
+        // #454: the dictionary spans the full solid-group window
+        // (64 MiB since 2026-12-26, was 32). Every other profile keeps
+        // the LZMA default (0 = 16 MiB).
         let mr = select(MAX_RATIO).expect("max-ratio exists");
-        assert_eq!(mr.codec_tunables.xz.dict_size_mb, 32);
-        assert_eq!(mr.to_core_tunables().xz_dict_mb, 32);
+        assert_eq!(mr.codec_tunables.xz.dict_size_mb, 64);
+        assert_eq!(mr.to_core_tunables().xz_dict_mb, 64);
         for name in [
             MAX_RATIO_FAST,
             MAX_SPEED,
@@ -1311,7 +1326,7 @@ mod tests {
     #[test]
     fn max_ratio_raises_csv_segment_target() {
         // #441: the CSV class segments at 16 MiB in max-ratio (its
-        // decode unit is already 32 MiB solid groups); the cap-tight
+        // decode unit is already 64 MiB solid groups); the cap-tight
         // profiles keep the 4 MiB built-in default (0 = default).
         let mr = select(MAX_RATIO).expect("max-ratio exists");
         assert_eq!(mr.csv_segment_bytes, 16 * 1024 * 1024);

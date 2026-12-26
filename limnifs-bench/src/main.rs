@@ -93,6 +93,12 @@ enum Command {
         /// Emit solid-group drops as seekable containers.
         #[arg(long)]
         solid_groups: bool,
+        /// Override `solid_group_bytes` (e.g. 67108864 for 64 MiB groups).
+        #[arg(long)]
+        solid_group_bytes: Option<u32>,
+        /// Override the xz dictionary size in MiB.
+        #[arg(long)]
+        xz_dict_mb: Option<u32>,
     },
     /// BCJ vs plain-LZ4 over real ELF64 x86-64 binaries
     /// (informational; `--dir` defaults to /usr/bin).
@@ -234,6 +240,8 @@ fn main() {
             profile,
             frame_bytes,
             solid_groups,
+            solid_group_bytes,
+            xz_dict_mb,
         } => {
             let opts = framewrite::Options {
                 source,
@@ -241,6 +249,8 @@ fn main() {
                 profile,
                 frame_bytes,
                 solid_groups,
+                solid_group_bytes,
+                xz_dict_mb,
             };
             if let Err(e) = framewrite::run(&opts) {
                 eprintln!("framewrite: FAILED: {e}");
