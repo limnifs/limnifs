@@ -45,7 +45,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use limnifs_core::dictionary_section::{parse_dictionary_section, DictionarySection};
+use limnifs_core::dictionary_section::{parse_dictionary_section_any, ParsedDictionarySection};
 use limnifs_core::drop_record::NO_DICT;
 use limnifs_core::verify::WRITER_DELTA_LINKAGE_LEN;
 use limnifs_core::{
@@ -176,7 +176,7 @@ struct ReencodedDrop {
 #[derive(Default)]
 struct TrailerParts {
     profile: Option<Vec<u8>>,
-    dictionary: Option<DictionarySection>,
+    dictionary: Option<ParsedDictionarySection>,
     dictionary_raw: Option<Vec<u8>>,
     hints: Option<SlabHints>,
     vault: Option<Vec<u8>>,
@@ -244,7 +244,7 @@ fn parse_trailer(trailer: &[u8], flags: &FeatureFlags, slab_index: &SlabIndex) -
     }
     if offset < trailer.len() {
         let mut probe = ManifestCursor::new(&trailer[offset..]);
-        if let Ok(dict) = parse_dictionary_section(&mut probe) {
+        if let Ok(dict) = parse_dictionary_section_any(&mut probe) {
             let end = offset + probe.position();
             parts.dictionary_raw = Some(trailer[offset..end].to_vec());
             parts.dictionary = Some(dict);
@@ -439,17 +439,36 @@ pub fn deepen_image(
         .map_err(|e| DeepenError::Config(e.to_string()))?;
     let seekable = config.defaults.seekable_policy();
 
-    let dict_map: HashMap<u8, Vec<u8>> = parts
-        .dictionary
-        .as_ref()
-        .map(|section| {
-            section
-                .dicts
-                .iter()
-                .map(|d| (d.class_id, d.data.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Dictionary map for decoding dict-aided drops in the source
+    // slabs. Version 1 carries inline bytes; version 2 references
+    // dictionary drops, resolved through the source slabs with the
+    // same DropId verification the reader runs.
+    let dict_map: HashMap<u8, Vec<u8>> = match &parts.dictionary {
+        None => HashMap::new(),
+        Some(section) => {
+            let entries = match section {
+                ParsedDictionarySection::Inline(inline) => inline.dicts.clone(),
+                ParsedDictionarySection::ByDropId(_) => {
+                    let views: Vec<_> = slab_bytes
+                        .iter()
+                        .map(|bytes| parse_slab(bytes))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    limnifs_core::dictionary_section::resolve_dictionary_entries(
+                        section,
+                        &|drop_id| {
+                            for view in &views {
+                                if let Some(decoded) = view.plaintext_for(drop_id) {
+                                    return Some(decoded);
+                                }
+                            }
+                            None
+                        },
+                    )?
+                }
+            };
+            entries.into_iter().map(|d| (d.class_id, d.data)).collect()
+        }
+    };
 
     // 3. Decode + recompress every drop of every slab.
     let mut new_slabs: Vec<SlabArtifact> = Vec::with_capacity(slab_index.len());

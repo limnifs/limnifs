@@ -6,11 +6,17 @@
 //! new files. The layer's manifest must carry a `dictionary_section`
 //! whose dictionaries are the BASE's (adopted), and dict-id'd drops
 //! in the layer must round-trip through the dict-aware slab path.
+//!
+//! Also pins version-1 back-compat on the writer adoption path: the
+//! crafted base carries a hand-built v1 (inline) section, the layer
+//! adopts it, and emits v2 (content-addressed) entries whose drop ids
+//! resolve back to the same dictionary bytes.
 
 #![allow(clippy::cast_possible_truncation)]
 use std::path::PathBuf;
 
-use limnifs_core::dictionary_section::parse_dictionary_section;
+use limnifs_core::dictionary_section::ParsedDictionarySection;
+use limnifs_core::slab_store::SlabStore;
 use limnifs_core::{
     parse_feature_flags_section, parse_manifest_header, parse_metadata_reference, parse_slab_index,
     ManifestCursor,
@@ -47,27 +53,25 @@ fn write_artifact_to(
     dir
 }
 
-fn dictionary_section_of(
-    manifest: &[u8],
-) -> Option<limnifs_core::dictionary_section::DictionarySection> {
-    let mut cursor = ManifestCursor::new(manifest);
-    let _ = parse_manifest_header(&mut cursor).expect("header");
-    let _ = parse_feature_flags_section(&mut cursor).expect("flags");
-    let _ = parse_metadata_reference(&mut cursor).expect("metadata reference");
-    let _ = parse_slab_index(&mut cursor).expect("slab index");
-    let _ = limnifs_core::parse_history(&mut cursor);
-    if cursor.remaining_len() == 0 {
-        return None;
-    }
+fn dictionary_section_of(manifest: &[u8]) -> Option<ParsedDictionarySection> {
     // "Ships dictionaries" means a NON-EMPTY section. Layer
     // manifests end with the delta-linkage section; when its
     // base-root bytes happen to parse as version 1 + count 0
     // (1-in-256 per image), the best-effort trailing parse yields
     // an EMPTY section — true on paper, meaningless in intent, and
     // flaky. Filter empties.
-    parse_dictionary_section(&mut cursor)
+    limnifs_core::verify::dictionary_section_from_manifest(manifest)
         .ok()
-        .filter(|s| !s.dicts.is_empty())
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
+fn slab_index_of(manifest: &[u8]) -> limnifs_core::SlabIndex {
+    let mut cursor = ManifestCursor::new(manifest);
+    parse_manifest_header(&mut cursor).expect("header");
+    parse_feature_flags_section(&mut cursor).expect("flags");
+    parse_metadata_reference(&mut cursor).expect("meta_ref");
+    parse_slab_index(&mut cursor).expect("slab_index")
 }
 
 fn file_contents(i: usize) -> Vec<u8> {
@@ -143,6 +147,12 @@ fn layer_adopts_base_dictionaries_and_round_trips() {
     );
     std::fs::write(&base_manifest_path, &crafted).expect("write crafted base manifest");
     let crafted_section = dictionary_section_of(&crafted).expect("crafted section parses");
+    assert_eq!(
+        crafted_section.version(),
+        1,
+        "the hand-built base section is a version-1 inline section"
+    );
+    assert!(!crafted_section.is_empty(), "crafted section has one entry");
 
     // Layer: half the base corpus (referenced drops) + new files.
     let layer_dir = temp.join("layer");
@@ -160,19 +170,41 @@ fn layer_adopts_base_dictionaries_and_round_trips() {
         .expect("layer over dict-carrying base");
 
     // The adoption gate is honest: if the dictionary paid for itself
-    // in the layer, the section ships byte-identical to the base's
-    // (adoption, never retraining); if it didn't, no section ships
-    // and the image is never larger because of the pass. Either way
-    // the layer must be well-formed.
+    // in the layer, the section ships with the BASE's dictionary
+    // bytes (adoption, never retraining); if it didn't, no section
+    // ships and the image is never larger because of the pass.
+    // Either way the layer must be well-formed. The layer's section
+    // is version 2 (content-addressed): its entries name dictionary
+    // drops that resolve back to the base's inline dictionary bytes.
     if let Some(section) = dictionary_section_of(&layer_artifact.bytes) {
-        assert_ne!(section.dicts.len(), 0);
-        for d in &section.dicts {
-            let base_match = crafted_section
-                .dicts
+        assert_eq!(section.version(), 2, "layer emits dictionary section v2");
+        let layer_store = SlabStore::from_bytes(
+            layer_artifact
+                .slabs
                 .iter()
-                .any(|b| b.class_id == d.class_id && b.data == d.data);
+                .map(|s| s.bytes.clone())
+                .collect(),
+        )
+        .expect("layer slabs parse");
+        // The dictionary drop may live in the layer's own slabs, or —
+        // when the dictionary bytes coincide with a carried base file —
+        // in the base's slabs; resolve through the overlay chain like
+        // any other layer-referenced drop.
+        let base_bytes = std::fs::read(&base_manifest_path).expect("base manifest");
+        let base_slab_index = slab_index_of(&base_bytes);
+        let base_store =
+            SlabStore::load_mmap(&base_manifest_path, &base_slab_index).expect("base slab store");
+        let entries =
+            limnifs_core::dictionary_section::resolve_dictionary_entries(&section, &|id| {
+                layer_store
+                    .plaintext_for(id)
+                    .or_else(|| base_store.plaintext_for(id))
+            })
+            .expect("layer dictionary drops resolve and verify");
+        assert!(!entries.is_empty());
+        for d in &entries {
             assert!(
-                base_match,
+                d.class_id == 0 && d.data == dict_content,
                 "layer dictionary must be adopted from the base, not retrained"
             );
         }

@@ -165,7 +165,7 @@ fn parse_and_recompute_root(
     }
     if offset < bytes.len() {
         let mut probe = ManifestCursor::new(&bytes[offset..]);
-        if limnifs_core::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
+        if limnifs_core::dictionary_section::parse_dictionary_section_any(&mut probe).is_ok() {
             offset += probe.position();
         }
     }
@@ -332,6 +332,44 @@ mod tests {
             .parsed_flags
             .iter()
             .any(|f| f.flag_id == 0x0020 && !f.required));
+    }
+
+    #[test]
+    fn dictionary_v2_vectors_parse_as_version_2() {
+        let mut checked = 0usize;
+        for vector in all_vectors() {
+            let Some(spec) = &vector.spec.dictionary_section else {
+                continue;
+            };
+            if spec.drops.is_empty() {
+                continue;
+            }
+            let artifact = crate::builder::ManifestBuilder::new(vector.spec.clone()).build();
+            let parsed = limnifs_core::verify::dictionary_section_from_manifest(&artifact.bytes)
+                .expect("manifest walk")
+                .expect("dictionary section present");
+            assert_eq!(parsed.version(), 2, "vector {}", vector.name);
+            assert_eq!(parsed.len(), spec.drops.len(), "vector {}", vector.name);
+            for (i, drop) in spec.drops.iter().enumerate() {
+                assert_eq!(
+                    parsed.entry(i),
+                    Some(
+                        limnifs_core::dictionary_section::DictionaryEntry::ByDropId {
+                            codec_id: drop.codec_id,
+                            class_id: drop.class_id,
+                            drop_id: &drop.drop_id,
+                        }
+                    ),
+                    "vector {} entry {i}",
+                    vector.name
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 2,
+            "expected at least two version-2 dictionary vectors, found {checked}"
+        );
     }
 
     #[test]

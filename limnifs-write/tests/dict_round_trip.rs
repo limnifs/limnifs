@@ -8,9 +8,10 @@
 //! - `write_directory_with_config` with `dictionaries.enabled`.
 //! - `WriteContext::train_and_apply_dictionary` (sample collection,
 //!   training, re-compression).
-//! - Manifest assembly with `dictionary_section`.
-//! - Manifest parsing (`parse_dictionary_section`).
-//! - `SlabStore::set_dictionaries`.
+//! - Manifest assembly with `dictionary_section` (v2, content-addressed).
+//! - Manifest trailer parsing (`verify::dictionary_section_from_manifest`).
+//! - `dictionary_section::install_dictionaries` (resolves v2 dictionary
+//!   drops through the loaded store, verifying `BLAKE3 == DropId`).
 //! - `SlabStore::plaintext_for` routing dict-id'd drops through
 //!   `codec::zstd_dict::decompress_with_dict`.
 
@@ -18,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use limnifs_core::dictionary_section::parse_dictionary_section;
+use limnifs_core::dictionary_section;
 use limnifs_core::slab_store::SlabStore;
 use limnifs_core::{
     hash_section, parse_feature_flags_section, parse_manifest_header, parse_metadata_blob,
@@ -83,7 +84,7 @@ fn dict_compressed_image_round_trips() {
         std::fs::write(workdir.join(name), &sidecar.bytes).expect("write sidecar");
     }
 
-    // Parse manifest prefix + dictionary_section.
+    // Parse the manifest prefix + trailer dictionary section.
     let manifest_bytes = &artifact.bytes;
     let mut cursor = ManifestCursor::new(manifest_bytes);
     parse_manifest_header(&mut cursor).expect("header");
@@ -93,23 +94,31 @@ fn dict_compressed_image_round_trips() {
     let mut blob_cursor = ManifestCursor::new(&blob_bytes);
     let blob = parse_metadata_blob(&mut blob_cursor).expect("blob");
     let slab_index = parse_slab_index(&mut cursor).expect("slab_index");
-    // Skip history (best-effort) then parse dict section if present.
-    let _ = limnifs_core::parse_history(&mut cursor);
-    let dict_section = if cursor.remaining_len() > 0 {
-        parse_dictionary_section(&mut cursor).ok()
-    } else {
-        None
-    };
+    // The dictionary pass is gated (it ships only when it pays for
+    // itself on this corpus); when a section is present it must be the
+    // version-2 content-addressed form.
+    let dict_section = limnifs_core::verify::dictionary_section_from_manifest(manifest_bytes)
+        .expect("manifest walk");
+    if let Some(section) = &dict_section {
+        assert_eq!(
+            section.version(),
+            2,
+            "writer must emit the content-addressed dictionary section"
+        );
+        assert!(!section.is_empty());
+    }
 
-    // Build SlabStore + install dicts.
+    // Build SlabStore + install dicts (v2 entries resolve their
+    // dictionary drops from the loaded store, DropId-verified).
     let mut slab_store = SlabStore::load_mmap(&manifest_path, &slab_index).expect("load_mmap");
     if let Some(section) = &dict_section {
-        let mut dicts: HashMap<u8, Vec<u8>> = HashMap::new();
-        for d in &section.dicts {
-            dicts.insert(d.class_id, d.data.clone());
-        }
-        slab_store.set_dictionaries(dicts);
+        dictionary_section::install_dictionaries(&mut slab_store, section).expect("install dicts");
+        assert!(slab_store.dictionary_count() > 0, "dictionaries installed");
     }
+    assert!(
+        !slab_store.contains(&hash_section(b"no-such-drop")),
+        "absent drop must not resolve"
+    );
 
     // For each file in the original tree, fetch plaintext via the
     // slab store and verify it matches.

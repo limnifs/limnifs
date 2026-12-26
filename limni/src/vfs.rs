@@ -141,8 +141,18 @@ impl Vfs {
         // mmap the slabs: a mount must not be peak-RSS-bound by
         // total slab bytes. Missing sidecars fail the mount here —
         // every read through them would fail anyway.
-        let slab_store = limnifs_core::slab_store::SlabStore::load_mmap_in(image_dir, &slab_index)
-            .map_err(VfsError::Core)?;
+        let mut slab_store =
+            limnifs_core::slab_store::SlabStore::load_mmap_in(image_dir, &slab_index)
+                .map_err(VfsError::Core)?;
+        // Install the dictionary section (v1 inline or v2 drop ids,
+        // resolved through the loaded store and DropId-verified) so a
+        // mount can decode dict-aided drops.
+        if let Some(section) =
+            limnifs_core::verify::dictionary_section_from_manifest(bytes).map_err(VfsError::Core)?
+        {
+            limnifs_core::dictionary_section::install_dictionaries(&mut slab_store, &section)
+                .map_err(VfsError::Core)?;
+        }
 
         Ok(Self {
             metadata_blob,

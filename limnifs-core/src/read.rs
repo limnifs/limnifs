@@ -247,7 +247,14 @@ impl ImageReader {
             .into_iter()
             .map(|s| s.unwrap_or_else(|| crate::slab_store::SlabSource::Memory(Vec::new())))
             .collect();
-        let store = SlabStore::from_sources(sources)?;
+        let mut store = SlabStore::from_sources(sources)?;
+        // Dictionary section (v1 inline or v2 content-addressed): the
+        // store is loaded, so v2 entries resolve their dictionary drops
+        // through it (DropId verified) before the cache wrapper takes
+        // ownership.
+        if let Some(section) = crate::verify::dictionary_section_from_manifest(manifest)? {
+            crate::dictionary_section::install_dictionaries(&mut store, &section)?;
+        }
         let store = CachedSlabStore::with_frame_budget(
             store,
             config.cache_entries,
@@ -567,27 +574,58 @@ impl ImageReader {
 
         let has_local = !local_sources.is_empty();
         let has_remote = !remote_readers.is_empty();
-        let store = match (has_local, has_remote) {
-            (true, false) => CachedSlabStore::with_frame_budget(
-                SlabStore::from_sources(local_sources)?,
+        let mut local_store = if has_local {
+            Some(SlabStore::from_sources(local_sources)?)
+        } else {
+            None
+        };
+        let mut remote_set = if has_remote {
+            Some(PagedSlabSet::open(remote_readers)?)
+        } else {
+            None
+        };
+        // Dictionary section: resolve v2 entries through the loaded
+        // local store first, then the remote paged slab set (a
+        // manifest-only open fetches the dictionary drop over the
+        // network once, bounded by the fetch budget), and install the
+        // resolved table into both halves of the store.
+        if let Some(section) = crate::verify::dictionary_section_from_manifest(manifest)? {
+            let dicts = crate::dictionary_section::resolve_dictionary_entries(&section, &|id| {
+                local_store
+                    .as_ref()
+                    .and_then(|store| store.plaintext_for(id))
+                    .or_else(|| remote_set.as_ref().and_then(|set| set.plaintext_for(id)))
+            })?;
+            let map: std::collections::HashMap<u8, Vec<u8>> =
+                dicts.into_iter().map(|d| (d.class_id, d.data)).collect();
+            if let Some(store) = &mut local_store {
+                store.set_dictionaries(map.clone());
+            }
+            if let Some(set) = &mut remote_set {
+                set.set_dictionaries(map);
+            }
+        }
+        let store = match (local_store, remote_set) {
+            (Some(local), None) => CachedSlabStore::with_frame_budget(
+                local,
                 config.cache_entries,
                 config.cache_bytes,
                 config.frame_cache_bytes,
             ),
-            (false, true) => CachedSlabStore::with_remote_frame_budget(
-                PagedSlabSet::open(remote_readers)?,
+            (None, Some(remote)) => CachedSlabStore::with_remote_frame_budget(
+                remote,
                 config.cache_entries,
                 config.cache_bytes,
                 config.frame_cache_bytes,
             ),
-            (true, true) => CachedSlabStore::with_local_and_remote_frame_budget(
-                SlabStore::from_sources(local_sources)?,
-                PagedSlabSet::open(remote_readers)?,
+            (Some(local), Some(remote)) => CachedSlabStore::with_local_and_remote_frame_budget(
+                local,
+                remote,
                 config.cache_entries,
                 config.cache_bytes,
                 config.frame_cache_bytes,
             ),
-            (false, false) => CachedSlabStore::with_frame_budget(
+            (None, None) => CachedSlabStore::with_frame_budget(
                 SlabStore::default(),
                 config.cache_entries,
                 config.cache_bytes,
@@ -636,7 +674,10 @@ impl ImageReader {
             })?;
         let blob = parse_metadata_blob(&mut ManifestCursor::new(blob_wire))?;
         let _ = parse_slab_index(&mut cursor)?;
-        let store = SlabStore::from_bytes(slabs)?;
+        let mut store = SlabStore::from_bytes(slabs)?;
+        if let Some(section) = crate::verify::dictionary_section_from_manifest(manifest)? {
+            crate::dictionary_section::install_dictionaries(&mut store, &section)?;
+        }
         let store = CachedSlabStore::with_frame_budget(
             store,
             config.cache_entries,
