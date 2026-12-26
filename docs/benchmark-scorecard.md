@@ -3405,8 +3405,10 @@ the per-module `omnizip-lzma` crate stops at 0.21.136 — so the release
 carrying the fixes is `omnizip` 0.21.139 (`omnizip::lzma`). LimniFS
 takes only the `lzma` module from the merged crate
 (`default-features = false, features = ["lzma"]`); every other codec
-keeps its per-module pin (`omnizip-codecs`/`-lz4`/…, 0.21.117–0.21.133)
-and its output.
+keeps its per-module pin (`omnizip-codecs`/`-lz4`/…, raised to 0.21.136
+in the same wave) and its output. The shipped pin is `omnizip` 0.21.144
+(0.21.139 plus the 0.21.140–0.21.144 releases); the measurements in
+this section are from 0.21.139.
 
 ### What changed in the bytes
 

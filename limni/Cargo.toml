@@ -17,13 +17,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 limnifs-write.workspace = true
 clap.workspace = true
-clap_complete = "4.6"
+clap_complete = "4.6.12"
 getrandom.workspace = true
 rayon.workspace = true
-tar = { version = "0.4", optional = true, default-features = false }
+tar = { version = "0.4.47", optional = true, default-features = false }
 sha2 = { workspace = true, optional = true }
 memmap2 = { workspace = true, optional = true }
-omnizip-libdeflate = { version = "0.21.117", optional = true }
+omnizip-libdeflate = { version = "0.21.136", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # FUSE is Unix-only: fuser's build script pkg-config-probes libfuse
