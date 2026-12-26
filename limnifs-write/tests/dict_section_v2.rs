@@ -353,6 +353,9 @@ fn tampered_dictionary_drop_fails_closed() {
     let (record, slab_id) = store.drop_record(&drop_id).expect("dictionary drop record");
     let offset_in_window = record.offset_in_window;
     let len_in_window = record.len_in_window;
+    // Windows refuses writes to a file with an open mapping (error
+    // 1224), so the slab must be unmapped before it is rewritten.
+    drop(store);
 
     // Flip one stored byte of the dictionary drop (a STORE drop, so
     // the stored window is the dictionary plaintext).
@@ -385,6 +388,7 @@ fn tampered_dictionary_drop_fails_closed() {
         reason.contains("commitment mismatch"),
         "expected a DropId commitment mismatch, got: {reason}"
     );
+    drop(store);
 
     let _ = std::fs::remove_dir_all(&temp);
 }
