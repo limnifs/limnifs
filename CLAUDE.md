@@ -220,7 +220,13 @@ signing, FIPS 204; opt-in, pulls `fips204`). Defaults must stay air-gapped: no n
   image-scoped) and a vault prune counts a kept snapshot's dictionary
   drops as live (`add_snapshot_with_dictionaries`). `flatten` still
   carries no dictionary section: flattening a dictionary-bearing chain
-  is an open gap.
+  is an open gap. The profile descriptor (trailer head, no Merkle
+  slot) is emitted only by the `*_with_profile` writer entry points
+  (`write_directory_with_config_and_profile`, `write_layer_with_profile`,
+  `StreamWriter::new_with_profile`), which `limni --profile` calls when
+  the name resolves to a built-in profile (`WriteConfig` carries no
+  name — a new pub field would break exhaustive literals); `name_len >
+  64` is `Corrupt` (spec `bit-level/56`).
 - **Inline metadata ceiling**: inline metadata is capped at 1 MiB; external metadata
   sidecars are loaded with no ceiling (issue #191). A config knob above the reader ceiling
   creates images a stock reader rejects.

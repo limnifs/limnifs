@@ -142,13 +142,25 @@ normalize_metadata = true
   exec bit, 0o777 for symlinks, 0o644 for other regular files.
   File-type bits are preserved; setuid/setgid/sticky are dropped.
   No-op off unix, where identity is already fixed.
-
 The knobs govern filesystem-surveyed metadata (`write_directory*` and
 `write_layer`, including the RW commit's staging walk). Stream entries
 keep their caller-supplied `EntryMeta` verbatim — stream callers own
 their metadata and can already pass fixed values.
 
 ## Built-in profiles
+
+A profile selected through `limni limn --profile <name>` (and the
+other `--profile` commands) records its name in the image's optional
+profile-descriptor trailer section (spec §5.11) together with the
+overhead layers active at write time; `limni inspect` reports it
+(`profile: web (blake3, dedup, classify, verify)`). Library callers
+get the same recording through the `*_with_profile` writer entry
+points — `write_directory_with_config_and_profile`,
+`write_layer_with_profile`, `StreamWriter::new_with_profile` — passing
+the name (`Some("web")`); the name is clamped to the 64-byte wire cap
+and the section carries no Merkle slot. `WriteConfig` carries no name
+(adding a field would break exhaustive literals), so
+`WriteConfig::from_profile` alone emits no descriptor.
 
 | Profile | Optimizes | Notes |
 |---|---|---|

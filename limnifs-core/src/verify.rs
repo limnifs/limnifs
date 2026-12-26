@@ -136,58 +136,37 @@ fn probe_hints_strict(
     Some((hints, end))
 }
 
-/// Recompute a manifest's `ManifestRoot` from its raw bytes, exactly
-/// as the writer computed it: every required section's bytes are
-/// re-hashed, EC/DMS sections when their flags are present, and the
-/// delta-linkage trailer when the whole optional trailer is explained.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] for any malformed required section.
-pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
-    let (section_hashes, extra_bytes_remaining) = section_hashes_and_extra(buffer)?;
-    Ok(ManifestReport {
-        root: compute_merkle_root(&section_hashes),
-        extra_bytes_remaining,
-    })
+/// What the optional manifest trailer walk attributed to known
+/// sections (writer order: profile descriptor → dictionary section →
+/// slab hints → vault reference → delta linkage).
+struct TrailerWalk {
+    /// The profile descriptor, when the trailer's first member parsed.
+    profile_descriptor: Option<crate::profile_descriptor::ProfileDescriptor>,
+    /// Offset of the delta-linkage section when it accounts for the
+    /// manifest's tail (the slot [`manifest_root`] hashes).
+    delta_linkage_start: Option<usize>,
+    /// Offset just past every optional trailer member the walk could
+    /// attribute to a known section.
+    end_offset: usize,
 }
 
-/// The ten section hashes a manifest's `ManifestRoot` commits to,
-/// computed exactly as [`manifest_root`] does (including the
-/// optional-trailer probe chain for the delta-linkage slot).
+/// Walk the optional manifest trailer in writer order: profile
+/// descriptor → dictionary section → slab hints → vault reference →
+/// delta linkage. Only delta linkage has a Merkle slot; slab hints
+/// are placement advice and are skipped (spec §5.11 — two manifests
+/// differing only in hints share the same root). Each optional
+/// section is probed on a fresh cursor (a failed parse may leave a
+/// cursor advanced); when the chain dead-ends, delta is retried
+/// anchored at the tail — the writer emits it last and at a fixed 37
+/// bytes.
 ///
-/// Selective-disclosure proofs (`crate::prove`) carry these hashes so
-/// an independent verifier can recompute the root from a proof alone.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] for any malformed required section.
-pub fn section_hashes(buffer: &[u8]) -> Result<SectionHashes, CoreError> {
-    Ok(section_hashes_and_extra(buffer)?.0)
-}
-
-/// Shared body of [`manifest_root`] and [`section_hashes`]: returns
-/// the ten section hashes plus the count of trailing bytes the parser
-/// could not attribute to any known section.
-fn section_hashes_and_extra(buffer: &[u8]) -> Result<(SectionHashes, usize), CoreError> {
-    let walk = walk_required_sections(buffer)?;
-    let history_end = walk.history_range.1;
-
-    // Optional trailer in writer order: profile descriptor →
-    // dictionary section → slab hints → delta linkage. Only delta
-    // linkage has a Merkle slot; slab hints are placement advice and
-    // are skipped here (spec §5.11 — two manifests differing only in
-    // hints share the same root). Each optional section is probed on
-    // a fresh cursor (a failed parse may leave a cursor advanced);
-    // when the chain dead-ends, retry delta anchored at the tail —
-    // the writer emits it last and at a fixed 37 bytes.
-    //
-    // The hints probe runs FIRST and is strict (every slab_id must
-    // exist in the slab index): the laxer profile/dictionary probes
-    // can misparse hints bytes and advance past them, while a strict
-    // probe can never advance over delta linkage — fabricated slab
-    // ids that exist in the index are cryptographically excluded.
-    let mut offset = history_end;
+/// The hints probe runs FIRST and is strict (every slab_id must exist
+/// in the slab index): the laxer profile/dictionary probes can
+/// misparse hints bytes and advance past them, while a strict probe
+/// can never advance over delta linkage — fabricated slab ids that
+/// exist in the index are cryptographically excluded.
+fn walk_trailer(buffer: &[u8], walk: &ManifestWalk) -> TrailerWalk {
+    let mut offset = walk.history_range.1;
     let has_vault_ref = walk
         .flags
         .get(crate::vault::FEATURE_FLAG_VAULT_REF)
@@ -204,9 +183,11 @@ fn section_hashes_and_extra(buffer: &[u8]) -> Result<(SectionHashes, usize), Cor
     if let Some((_, end)) = probe_hints_strict(buffer, offset, &walk.slab_index) {
         offset = end;
     }
+    let mut profile_descriptor = None;
     if offset < buffer.len() {
         let mut probe = ManifestCursor::new(&buffer[offset..]);
-        if crate::profile_descriptor::parse_profile_descriptor(&mut probe).is_ok() {
+        if let Ok(desc) = crate::profile_descriptor::parse_profile_descriptor(&mut probe) {
+            profile_descriptor = Some(desc);
             offset += probe.position();
         }
     }
@@ -245,15 +226,74 @@ fn section_hashes_and_extra(buffer: &[u8]) -> Result<(SectionHashes, usize), Cor
             delta_start = Some(tail);
         }
     }
-    let delta_linkage_hash = match delta_start {
+    TrailerWalk {
+        profile_descriptor,
+        delta_linkage_start: delta_start,
+        end_offset: offset,
+    }
+}
+
+/// Extract the optional profile-descriptor trailer section from a
+/// manifest, if present, using the same writer-order trailer walk as
+/// [`manifest_root`]. Returns `Ok(None)` when the section is absent.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] for any malformed required section.
+pub fn profile_descriptor_from_manifest(
+    buffer: &[u8],
+) -> Result<Option<crate::profile_descriptor::ProfileDescriptor>, CoreError> {
+    let walk = walk_required_sections(buffer)?;
+    Ok(walk_trailer(buffer, &walk).profile_descriptor)
+}
+
+/// Recompute a manifest's `ManifestRoot` from its raw bytes, exactly
+/// as the writer computed it: every required section's bytes are
+/// re-hashed, EC/DMS sections when their flags are present, and the
+/// delta-linkage trailer when the whole optional trailer is explained.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] for any malformed required section.
+pub fn manifest_root(buffer: &[u8]) -> Result<ManifestReport, CoreError> {
+    let (section_hashes, extra_bytes_remaining) = section_hashes_and_extra(buffer)?;
+    Ok(ManifestReport {
+        root: compute_merkle_root(&section_hashes),
+        extra_bytes_remaining,
+    })
+}
+
+/// The ten section hashes a manifest's `ManifestRoot` commits to,
+/// computed exactly as [`manifest_root`] does (including the
+/// optional-trailer probe chain for the delta-linkage slot).
+///
+/// Selective-disclosure proofs (`crate::prove`) carry these hashes so
+/// an independent verifier can recompute the root from a proof alone.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] for any malformed required section.
+pub fn section_hashes(buffer: &[u8]) -> Result<SectionHashes, CoreError> {
+    Ok(section_hashes_and_extra(buffer)?.0)
+}
+
+/// Shared body of [`manifest_root`] and [`section_hashes`]: returns
+/// the ten section hashes plus the count of trailing bytes the parser
+/// could not attribute to any known section.
+fn section_hashes_and_extra(buffer: &[u8]) -> Result<(SectionHashes, usize), CoreError> {
+    let walk = walk_required_sections(buffer)?;
+    let trailer = walk_trailer(buffer, &walk);
+
+    let delta_linkage_hash = match trailer.delta_linkage_start {
         Some(start) => hash_section(&buffer[start..]),
         None => hash_empty_section(),
     };
-    let extra_bytes_remaining = if delta_start.is_some() || offset == buffer.len() {
-        0
-    } else {
-        buffer.len() - history_end
-    };
+    let extra_bytes_remaining =
+        if trailer.delta_linkage_start.is_some() || trailer.end_offset == buffer.len() {
+            0
+        } else {
+            buffer.len() - walk.history_range.1
+        };
 
     let hashes = SectionHashes {
         metadata: walk.metadata_reference.metadata_hash,

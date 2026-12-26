@@ -70,6 +70,21 @@ pub fn write_directory_with_pipeline(
     root: &Path,
     config: &WriteConfig,
 ) -> Result<WriteArtifact, WriteError> {
+    write_directory_with_pipeline_and_profile(root, config, None)
+}
+
+/// Like [`write_directory_with_pipeline`], recording `profile_name`
+/// (when `Some`) in the assembled manifest's profile-descriptor
+/// trailer section (spec §5.11 / `bit-level/56-profile-descriptor.md`);
+/// the name is clamped to the 64-byte wire cap. No Merkle slot.
+///
+/// # Errors
+/// Returns [`WriteError`] on I/O failure.
+pub fn write_directory_with_pipeline_and_profile(
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.categorizers_disabled = config.categorizers.is_empty();
     ctx.rw_mode = matches!(config.mode, crate::config::ImageMode::ReadWrite(_));
@@ -77,6 +92,7 @@ pub fn write_directory_with_pipeline(
     ctx.collect_dict_samples = config.dictionaries.enabled;
     ctx.inline_threshold = config.defaults.inline_threshold as usize;
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
+    ctx.profile_name = profile_name.map(str::to_owned);
     ctx.emit_shared_inline = config.defaults.shared_inline;
 
     let root_inode_number = ctx.walk(root)?;
