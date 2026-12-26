@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **XZ/LZMA2: adopt omnizip 0.21.139's `lzma` module (omnizip-rs#884, #890); remove the #454 dictionary fallback (#525)** — upstream merged its per-module crates into one `omnizip` crate with flat modules at 0.21.137 (`omnizip-lzma` stops at 0.21.136), so the fixes ship only as `omnizip::lzma` 0.21.139: the decoder honours each xz block header's LZMA2 dictionary property (#884) and the optimal parser's hot price/state helpers are inlined (#890). LimniFS takes only the `lzma` module from the merged crate (`default-features = false, features = ["lzma"]`) and drops `omnizip-lzma`/`omnizip-checksum`/`omnizip-crypto`; every other codec keeps its per-module pin and output. The limnifs-side `xz_decode_with_declared_dict` fallback decoder (#454) is removed — the upstream decoder handles 32 MiB-dictionary streams and the legacy code-40 headers of older images itself. The LZMA parse is identical, but the xz block header now declares the real dictionary property (32 MiB → code 26, 4 MiB frame → code 20) instead of the constant code 40, so `max-ratio` images are the same size with different (same-length) slab bytes and sidecar hash names; drop identity (`BLAKE3(plaintext)`) is unchanged and the default profile (no xz) is byte-identical (`v1_freeze_pin` passes). Measured on the python corpus (99,829,285 B), two interleaved runs on arm64 macOS: create CPU max-ratio 50.1 s → 47.5 s, instructions 202.55e9 → 203.42e9 (+0.4%); max-ratio-seekable 38.8 s → 38.2 s, instructions 210.64e9 → 212.57e9 (+0.9%) — the upstream x86_64 instruction/cycle win did not reproduce on this target (16 MiB single-thread probe: +1.0% instructions, +3.1% cycles). Details in the benchmark scorecard.
+
 ## [0.4.1] — 2026-12-26
 
 Follow-ups and fixes after 0.4.0: network-first leftovers (vault remote locators, `limni export-manifest`), CLI conveniences (`completions`, `limn --dry-run`, `convert`), EC/DMS reader/writer Merkle parity across the layer/flatten/compact/stream writer paths, and the rustls provider evaluation.

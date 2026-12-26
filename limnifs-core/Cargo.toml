@@ -28,7 +28,17 @@ omnizip-fsst = "0.21.117"
 omnizip-glza = "0.21.117"
 omnizip-libdeflate = "0.21.117"
 omnizip-lz4 = "0.21.117"
-omnizip-lzma = "0.21.135"
+# XZ/LZMA2 (#525). Upstream merged the per-module crates into one
+# `omnizip` crate with flat modules at 0.21.137 (`omnizip-lzma` stops at
+# 0.21.136), so the omnizip-rs#884/#890 fixes — the decoder honouring
+# the xz block-header dictionary property and the inlined optimal-parser
+# hot paths — ship only as `omnizip::lzma` 0.21.139+. Only the `lzma`
+# module is taken from the merged crate (`default-features = false`):
+# every other codec keeps its per-module pin, so their output is
+# untouched. Full single-crate migration is tracked separately.
+omnizip = { version = "0.21.139", default-features = false, features = [
+    "lzma",
+] }
 omnizip-ppmd = "0.21.117"
 omnizip-ricepp = "0.21.117"
 omnizip-snappy = "0.21.117"

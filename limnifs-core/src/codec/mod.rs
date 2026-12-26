@@ -954,8 +954,8 @@ mod tests {
                                Lorem ipsum dolor sit amet. \
                                SVG is a vector image format."
             .repeat(500);
-        let xz = omnizip_lzma::xz_compress(&input).expect("xz encode");
-        let recovered = omnizip_lzma::xz_container::xz_decompress(&xz).expect("xz decode");
+        let xz = omnizip::lzma::xz_compress(&input).expect("xz encode");
+        let recovered = omnizip::lzma::xz_container::xz_decompress(&xz).expect("xz decode");
         assert_eq!(recovered, input);
         assert!(
             xz.len() < input.len(),
