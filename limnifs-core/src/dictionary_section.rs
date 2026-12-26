@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(encoded, vec![DICTIONARY_SECTION_VERSION_V2, 0]);
         let mut cursor = ManifestCursor::new(&encoded);
         let parsed = parse_dictionary_section_any(&mut cursor).expect("parse");
-        assert!(parsed.is_empty());
+        assert!(parsed.is_empty(), "empty section parses with no dicts");
         assert_eq!(parsed.version(), 2);
     }
 
