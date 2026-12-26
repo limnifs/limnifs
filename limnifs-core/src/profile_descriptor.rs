@@ -22,8 +22,6 @@
 //! - bit 4: RW mode (vs RO)
 //! - bit 5: auto-turnover enabled
 
-#![allow(warnings)]
-
 use crate::cursor::ManifestCursor;
 use crate::error::CoreError;
 
@@ -34,7 +32,8 @@ const FLAG_CLASSIFY: u8 = 0x04;
 const FLAG_VERIFY: u8 = 0x08;
 const FLAG_RW: u8 = 0x10;
 const FLAG_AUTO_TURNOVER: u8 = 0x20;
-const MAX_NAME_LEN: usize = 64;
+/// Longest profile name the wire carries (spec `bit-level/56-profile-descriptor.md`).
+pub const MAX_NAME_LEN: u8 = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileDescriptor {
@@ -75,12 +74,17 @@ pub fn parse_profile_descriptor(
         });
     }
 
-    let name_len = usize::from(cursor.read_u8()?);
-    let profile_name = if name_len == 0 || name_len > MAX_NAME_LEN {
+    let name_len = cursor.read_u8()?;
+    if name_len > MAX_NAME_LEN {
+        return Err(CoreError::Corrupt {
+            reason: format!("profile_descriptor: name_len {name_len} exceeds {MAX_NAME_LEN}"),
+        });
+    }
+    let profile_name = if name_len == 0 {
         None
     } else {
         Some(
-            String::from_utf8(cursor.read_n(name_len)?.to_vec()).map_err(|_| {
+            String::from_utf8(cursor.read_n(usize::from(name_len))?.to_vec()).map_err(|_| {
                 CoreError::Corrupt {
                     reason: "profile_descriptor: name is not valid UTF-8".into(),
                 }
@@ -106,11 +110,9 @@ pub fn encode_profile_descriptor(desc: &ProfileDescriptor, out: &mut Vec<u8>) {
     out.push(PROFILE_DESCRIPTOR_SECTION_VERSION);
 
     let name_bytes = desc.profile_name.as_deref().unwrap_or("").as_bytes();
-    let name_len = u8::try_from(name_bytes.len()).unwrap_or(0);
-    out.push(name_len);
-    if name_len > 0 {
-        out.extend_from_slice(&name_bytes[..name_len as usize]);
-    }
+    let name_len = name_bytes.len().min(usize::from(MAX_NAME_LEN));
+    out.push(u8::try_from(name_len).unwrap_or(0));
+    out.extend_from_slice(&name_bytes[..name_len]);
 
     let mut flags = 0u8;
     if desc.blake3_hashing {
@@ -191,5 +193,55 @@ mod tests {
         let mut cursor = ManifestCursor::new(&encoded);
         let parsed = parse_profile_descriptor(&mut cursor).expect("parse");
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn rejects_oversized_name_len() {
+        let encoded = [
+            PROFILE_DESCRIPTOR_SECTION_VERSION,
+            MAX_NAME_LEN + 1,
+            b'x',
+            0x00,
+        ];
+        let mut cursor = ManifestCursor::new(&encoded);
+        let err = parse_profile_descriptor(&mut cursor).expect_err("name_len above the cap");
+        assert!(matches!(err, CoreError::Corrupt { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn rejects_unknown_version() {
+        let encoded = [PROFILE_DESCRIPTOR_SECTION_VERSION + 1, 0x00, 0x00];
+        let mut cursor = ManifestCursor::new(&encoded);
+        let err = parse_profile_descriptor(&mut cursor).expect_err("unknown version");
+        assert!(
+            matches!(err, CoreError::UnsupportedFeature { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn encoder_clamps_to_the_wire_cap() {
+        let original = ProfileDescriptor {
+            profile_name: Some("x".repeat(100)),
+            ..ProfileDescriptor::default()
+        };
+        let mut encoded = Vec::new();
+        encode_profile_descriptor(&original, &mut encoded);
+        assert_eq!(encoded[1], MAX_NAME_LEN, "name_len is clamped");
+
+        let mut cursor = ManifestCursor::new(&encoded);
+        let parsed = parse_profile_descriptor(&mut cursor).expect("parse clamped");
+        assert_eq!(
+            parsed.profile_name.as_deref().map(str::len),
+            Some(usize::from(MAX_NAME_LEN))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_name() {
+        let encoded = [PROFILE_DESCRIPTOR_SECTION_VERSION, 0x02, 0xFF, 0xFE, 0x00];
+        let mut cursor = ManifestCursor::new(&encoded);
+        let err = parse_profile_descriptor(&mut cursor).expect_err("invalid UTF-8");
+        assert!(matches!(err, CoreError::Corrupt { .. }), "got {err:?}");
     }
 }

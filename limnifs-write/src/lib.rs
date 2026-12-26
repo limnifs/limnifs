@@ -545,6 +545,23 @@ pub fn write_layer(
     root: &Path,
     config: &WriteConfig,
 ) -> Result<WriteArtifact, WriteError> {
+    write_layer_with_profile(base_image, root, config, None)
+}
+
+/// Like [`write_layer`], recording `profile_name` (when `Some`) in the
+/// layer manifest's optional profile-descriptor trailer section (spec
+/// §5.11 / `bit-level/56-profile-descriptor.md`); the name is clamped
+/// to the 64-byte wire cap. No Merkle slot.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on the same conditions as [`write_layer`].
+pub fn write_layer_with_profile(
+    base_image: &Path,
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+) -> Result<WriteArtifact, WriteError> {
     // Load the base image's drop set + manifest root.
     let base_root = load_base_drop_index(base_image)?.1;
     let base_drop_index: std::sync::Arc<dyn BaseDropSet> = {
@@ -585,6 +602,7 @@ pub fn write_layer(
     ctx.slab_hints = config.slab_hints.clone();
     ctx.ec = config.ec;
     ctx.dms = config.dms.clone();
+    ctx.profile_name = profile_name.map(str::to_owned);
     let base_bytes = std::fs::read(base_image)?;
     ctx.base_slab_hints = limnifs_core::verify::slab_hints_from_manifest(&base_bytes)
         .map_err(io_core)?
@@ -705,7 +723,7 @@ pub fn write_against_registry(
     prev_manifest: Option<(&[u8], &Path)>,
     config: &WriteConfig,
 ) -> Result<WriteArtifact, WriteError> {
-    write_against_registry_impl(root, registry, prev_manifest, config, None, None)
+    write_against_registry_impl(root, registry, prev_manifest, config, None, None, None)
 }
 
 fn write_against_registry_impl(
@@ -715,6 +733,7 @@ fn write_against_registry_impl(
     config: &WriteConfig,
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
     seal: Option<VaultSeal<'_>>,
+    profile_name: Option<&str>,
 ) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
@@ -729,6 +748,7 @@ fn write_against_registry_impl(
     ctx.slab_hints = config.slab_hints.clone();
     ctx.ec = config.ec;
     ctx.dms = config.dms.clone();
+    ctx.profile_name = profile_name.map(str::to_owned);
     ctx.base_drop_index = Some(std::sync::Arc::new(RegistryDropSet(registry)));
     if config.carry_forward {
         if let Some((prev_bytes, base_anchor)) = prev_manifest {
@@ -946,6 +966,7 @@ fn commit_vault_snapshot_inner(
         &vault_cfg,
         on_progress,
         seal,
+        None,
     );
     // Restore VaultIndex before propagating any error so the caller's
     // VaultStore is never left empty.
@@ -1370,6 +1391,24 @@ pub fn write_directory_with_config(
     root: &Path,
     config: &WriteConfig,
 ) -> Result<WriteArtifact, WriteError> {
+    write_directory_with_config_and_profile(root, config, None)
+}
+
+/// Like [`write_directory_with_config`], recording `profile_name` in
+/// the image's optional profile-descriptor trailer section (spec
+/// §5.11 / `bit-level/56-profile-descriptor.md`): the name (clamped to
+/// the 64-byte wire cap) and the overhead layers active for this
+/// config. `None` emits no section. The section carries no Merkle
+/// slot, so the root is unchanged.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem, config, or manifest failures.
+pub fn write_directory_with_config_and_profile(
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
     ctx.categorizers_disabled = config.categorizers.is_empty();
@@ -1379,6 +1418,7 @@ pub fn write_directory_with_config(
     ctx.slab_hints = config.slab_hints.clone();
     ctx.ec = config.ec;
     ctx.dms = config.dms.clone();
+    ctx.profile_name = profile_name.map(str::to_owned);
 
     write_directory_streaming(&mut ctx, root, config)?;
     Ok(ctx.assemble())

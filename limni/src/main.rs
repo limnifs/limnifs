@@ -2454,6 +2454,19 @@ fn limn(source: &Path, output: &Path) -> Result<(), CliError> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The write-profile name to record in the profile descriptor: a name
+/// that resolves to a built-in profile. An unknown name falls back to
+/// a default profile at config resolution and is not recorded.
+fn recorded_profile(profile: &Option<String>) -> Option<&str> {
+    builtin_profile(profile.as_deref()?)
+}
+
+fn builtin_profile(name: &str) -> Option<&str> {
+    limnifs_write::WriteConfig::from_profile(name)
+        .is_some()
+        .then_some(name)
+}
+
 fn limn_with_profile(
     source: &Path,
     output: &Path,
@@ -2496,8 +2509,12 @@ fn limn_with_profile(
         config.codec_tunables.brotli.quality
     );
 
-    let artifact = limnifs_write::write_directory_with_config(source, &config)
-        .map_err(|source| CliError::WriteFailed { source })?;
+    let artifact = limnifs_write::write_directory_with_config_and_profile(
+        source,
+        &config,
+        recorded_profile(&profile),
+    )
+    .map_err(|source| CliError::WriteFailed { source })?;
     let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
 
     write_artifact_files(&artifact, output, manifest_only)?;
@@ -3003,8 +3020,9 @@ fn layer(
         config.codec_tunables.brotli.quality
     );
 
-    let artifact = limnifs_write::write_layer(base, source, &config)
-        .map_err(|source| CliError::WriteFailed { source })?;
+    let artifact =
+        limnifs_write::write_layer_with_profile(base, source, &config, recorded_profile(&profile))
+            .map_err(|source| CliError::WriteFailed { source })?;
     let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
     write_artifact_files(&artifact, output, manifest_only)?;
     // The Bloom sidecar lets the NEXT layer skip opening this
@@ -3251,8 +3269,9 @@ fn limn_from_tar_bytes(
     }
 
     let mut archive = tar::Archive::new(archive_bytes);
-    let mut writer = limnifs_write::stream::StreamWriter::new(&config)
-        .map_err(|source| CliError::WriteFailed { source })?;
+    let mut writer =
+        limnifs_write::stream::StreamWriter::new_with_profile(&config, recorded_profile(&profile))
+            .map_err(|source| CliError::WriteFailed { source })?;
 
     for entry in archive.entries().map_err(|source| CliError::ReadFailed {
         path: tar_path.to_path_buf(),
@@ -4164,8 +4183,12 @@ fn rw_add(
         }
     }
     eprintln!("added: {dest_path} ({})", src.display());
-    let artifact = limnifs_write::write_directory_with_config(&staging, &config)
-        .map_err(|source| CliError::WriteFailed { source })?;
+    let artifact = limnifs_write::write_directory_with_config_and_profile(
+        &staging,
+        &config,
+        recorded_profile(&profile),
+    )
+    .map_err(|source| CliError::WriteFailed { source })?;
     std::fs::write(image, &artifact.bytes).map_err(|e| CliError::ReadFailed {
         path: image.to_path_buf(),
         source: e,
@@ -4210,8 +4233,12 @@ fn rw_delete(image: &Path, path: &str, profile: Option<String>) -> Result<(), Cl
         source: e,
     })?;
     eprintln!("deleted: {path}");
-    let artifact = limnifs_write::write_directory_with_config(&staging, &config)
-        .map_err(|source| CliError::WriteFailed { source })?;
+    let artifact = limnifs_write::write_directory_with_config_and_profile(
+        &staging,
+        &config,
+        recorded_profile(&profile),
+    )
+    .map_err(|source| CliError::WriteFailed { source })?;
     std::fs::write(image, &artifact.bytes).map_err(|e| CliError::ReadFailed {
         path: image.to_path_buf(),
         source: e,
@@ -4397,8 +4424,12 @@ fn turnover_cmd(image: &Path, profile_name: &str) -> Result<(), CliError> {
     });
     eprintln!("turnover: re-compressing with {profile_name} ...");
 
-    let artifact = limnifs_write::write_directory_with_config(&staging, &config)
-        .map_err(|source| CliError::WriteFailed { source })?;
+    let artifact = limnifs_write::write_directory_with_config_and_profile(
+        &staging,
+        &config,
+        builtin_profile(profile_name),
+    )
+    .map_err(|source| CliError::WriteFailed { source })?;
 
     let old_size = std::fs::metadata(image).map(|m| m.len()).unwrap_or(0);
     let mut new_size = artifact.bytes.len() as u64;
@@ -4701,6 +4732,32 @@ fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
 /// Print a comprehensive overview of an image: manifest header, feature
 /// flags, metadata blob stats, slab stats, and per-class drop counts.
 #[allow(clippy::too_many_lines)]
+/// One-line rendering of a profile descriptor: the profile name and
+/// the overhead layers active at write time.
+fn describe_profile(desc: &limnifs_core::profile_descriptor::ProfileDescriptor) -> String {
+    let mut layers: Vec<&str> = Vec::new();
+    if desc.blake3_hashing {
+        layers.push("blake3");
+    }
+    if desc.cross_file_dedup {
+        layers.push("dedup");
+    }
+    if desc.content_classification {
+        layers.push("classify");
+    }
+    if desc.integrity_verify {
+        layers.push("verify");
+    }
+    if desc.read_write {
+        layers.push("rw");
+    }
+    if desc.auto_turnover {
+        layers.push("auto-turnover");
+    }
+    let name = desc.profile_name.as_deref().unwrap_or("<unnamed>");
+    format!("{name} ({})", layers.join(", "))
+}
+
 fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
         path: image.to_path_buf(),
@@ -4725,6 +4782,12 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
     let history = parse_history(&mut cursor)
         .map_err(map_err)
         .unwrap_or_default();
+    // Optional trailer: the profile descriptor (spec §5.11 /
+    // bit-level/56), present when the image was written from a named
+    // write profile.
+    let profile = limnifs_core::verify::profile_descriptor_from_manifest(&manifest_bytes)
+        .ok()
+        .flatten();
 
     #[derive(serde::Serialize)]
     struct SlabInfo {
@@ -4757,6 +4820,12 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
                 "external"
             }
         );
+    }
+
+    if let Some(desc) = &profile {
+        if !json {
+            println!("  profile: {}", describe_profile(desc));
+        }
     }
 
     if meta_ref.is_inlined() {
@@ -4933,6 +5002,7 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
             image: std::path::PathBuf,
             versions: Versions,
             metadata: MetaInfo,
+            profile: Option<ProfileJson>,
             metadata_blob: Option<MetaBlob>,
             slab_index_len: usize,
             slabs: Vec<SlabInfo>,
@@ -4940,6 +5010,16 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
             chain_depth: usize,
             base_root: Option<String>,
             limni_version: &'static str,
+        }
+        #[derive(serde::Serialize)]
+        struct ProfileJson {
+            name: Option<String>,
+            blake3_hashing: bool,
+            cross_file_dedup: bool,
+            content_classification: bool,
+            integrity_verify: bool,
+            read_write: bool,
+            auto_turnover: bool,
         }
         #[derive(serde::Serialize)]
         struct Versions {
@@ -5009,6 +5089,15 @@ fn inspect(image: &Path, json: bool) -> Result<(), CliError> {
             metadata: MetaInfo {
                 inline: meta_ref.is_inlined(),
             },
+            profile: profile.as_ref().map(|desc| ProfileJson {
+                name: desc.profile_name.clone(),
+                blake3_hashing: desc.blake3_hashing,
+                cross_file_dedup: desc.cross_file_dedup,
+                content_classification: desc.content_classification,
+                integrity_verify: desc.integrity_verify,
+                read_write: desc.read_write,
+                auto_turnover: desc.auto_turnover,
+            }),
             metadata_blob: blob_info,
             slab_index_len: slab_index.entries.len(),
             slabs: slab_infos,
