@@ -21,7 +21,7 @@ limnifs-core.workspace = true
 limnifs-format.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-wasm-bindgen = "0.2"
+wasm-bindgen = "0.2.131"
 
 [dev-dependencies]
 limnifs-write = { path = "../limnifs-write" }

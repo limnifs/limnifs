@@ -3395,3 +3395,78 @@ wall).
   `enwik9`, ~10 KiB of tar headers/padding included) piped to `xz -6`
   and `zstd -19`; bytes are `wc -c` of the compressed stream, wall and
   CPU are `/usr/bin/time -l` around the whole pipeline.
+
+## omnizip-lzma 0.21.139 adoption — 2026-12-26
+
+Adopts the upstream xz encoder/decoder fixes (omnizip/omnizip-rs#884,
+#890) and measures archive-tier create. Upstream merged its per-module
+crates into a single `omnizip` crate with flat modules at 0.21.137 —
+the per-module `omnizip-lzma` crate stops at 0.21.136 — so the release
+carrying the fixes is `omnizip` 0.21.139 (`omnizip::lzma`). LimniFS
+takes only the `lzma` module from the merged crate
+(`default-features = false, features = ["lzma"]`); every other codec
+keeps its per-module pin (`omnizip-codecs`/`-lz4`/…, raised to 0.21.136
+in the same wave) and its output. The shipped pin is `omnizip` 0.21.144
+(0.21.139 plus the 0.21.140–0.21.144 releases); the measurements in
+this section are from 0.21.139.
+
+### What changed in the bytes
+
+| piece | change | bytes |
+|---|---|---|
+| optimal parser | `#[inline]` price/state helpers, BT4 `skip_walk` to the `bt_skip_func` shape (#890) | parse identical |
+| xz block header | declares the real LZMA2 dictionary property (32 MiB → code 26, 4 MiB frame → code 20) instead of the constant code 40 (4 GiB − 1) | 1 property byte + header CRC32 per block |
+| decoder | passes the declared dictionary to the LZMA2 decoder (#884); the limnifs-side #454 fallback decoder is removed | — |
+
+Whole-image diff, python corpus `max-ratio` (0.21.135 → 0.21.139):
+totals identical (20,558,033 B), 91 bytes differ — the manifest slab
+index entry (hash + `slab-0-<hash8>.bin` name), the slab header hash,
+and the three solid-group xz block headers (property `0x28` → `0x1a` +
+CRC32). `max-ratio-seekable`: totals identical (21,326,747 B), 202
+bytes differ (the 25 per-frame block headers, `0x28` → `0x14`, plus the
+slab hash/name). No decoded byte changes: drop identity is
+`BLAKE3(plaintext)` and is unchanged. The default profile
+(store/lz4/zstd/brotli — no xz drops) is byte-identical, so
+`v1_freeze_pin` passes. Cross-version: the after reader `verify --deep`
+on the base image and the base reader `verify --deep` on the after
+image both report 49/49 drops matching (the pre-0.21.139 reader
+reaches the code-26 header through the #454 fallback); `limni extract`
++ `diff -r` on 4,434 files is clean.
+
+### Create CPU — python corpus (99,829,285 B)
+
+`limnifs-bench framewrite <tree> --out img.lim --profile P`; two
+interleaved runs each on a 10-core arm64 macOS host at load 53–69
+(shared; wall 48–269 s). CPU is `/usr/bin/time -l` user+sys (agrees
+with the bench's printed cpu); instructions/cycles are rusage.
+
+| profile | image B | create CPU before → after | Δ | instructions before → after | Δ | cycles before → after | Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| max-ratio | 20,558,033 | 50.09 → 47.52 s | −5.1% | 202.55 → 203.42e9 | +0.4% | 144.95 → 138.15e9 | −4.7% |
+| max-ratio-seekable | 21,326,747 | 38.79 → 38.21 s | −1.5% | 210.64 → 212.57e9 | +0.9% | 112.76 → 111.31e9 | −1.3% |
+
+Run-to-run spread on the shared host was 8% (CPU) and 6% (cycles) for
+`max-ratio`, so the CPU/cycles deltas are inside the noise band; the
+instruction counts are stable (±0.4%) and slightly *higher* after the
+bump.
+
+### Single-thread probe — 16 MiB python slice, max-ratio options
+
+`xz_compress_with_options` on a 16 MiB slice of the corpus at the
+max-ratio options (optimal parser, nice 64, lc 4, pb 0, greedy 64,
+stride 2, dict 32 MiB), single thread, 3 interleaved reps:
+
+| encoder | instructions | cycles | user s |
+|---|---:|---:|---:|
+| omnizip-lzma 0.21.135 (shipped) | 28.93e9 | 17.34e9 | 5.62 |
+| omnizip 0.21.138 (merged, pre-fix) | 28.55e9 | 17.91e9 | — |
+| omnizip 0.21.139 (adopted) | 29.21e9 | 17.88e9 | 5.81 |
+
+0.21.135 → 0.21.139: instructions +1.0%, cycles +3.1%. Upstream
+PR #892 reports −3.8% instructions / −7.1% cycles for the same A/B
+(0.21.138 → 0.21.139) on x86_64; on this arm64 host that A/B runs
++2.3% instructions / −0.2% cycles. The speed-up is target-dependent
+and does not reproduce here: the issue's create-CPU acceptance (#525)
+is not met in instructions or cycles on this host. The #884 decoder
+fix and the fallback removal stand on their own; the representation
+change above is the cost side.

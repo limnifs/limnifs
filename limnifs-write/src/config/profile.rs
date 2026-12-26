@@ -231,8 +231,8 @@ pub fn max_ratio() -> WriteConfig {
             // groups keep the LZMA default (`apply_solid_groups` zeroes
             // `xz_dict_mb`): dict 32 is content-dependent on model
             // weights (full-corpus resnet50 +0.0002 pp). The decoder
-            // honours the declared block dictionary
-            // (`xz_decode_with_declared_dict` in limnifs-core).
+            // honours the declared block dictionary (omnizip 0.21.139,
+            // #525).
             xz: crate::config::XzTunables {
                 preset: 5,
                 nice_match: 64,

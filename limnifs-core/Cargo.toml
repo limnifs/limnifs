@@ -16,29 +16,44 @@ chacha20poly1305.workspace = true
 ed25519-dalek = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 hkdf = { workspace = true, optional = true }
-omnizip-blosc = "0.21.117"
+omnizip-blosc = "0.21.136"
+# Held at 0.21.117: 0.21.136 changes the encoder output (the v1 default-output
+# freeze pin fails) and makes q5 10-30x slower (though the ratio is better).
+# omnizip/omnizip-rs#919.
 omnizip-brotli = "0.21.117"
-omnizip-bzip2 = "0.21.117"
-omnizip-codecs = "0.21.133"
-omnizip-deflate = "0.21.117"
-omnizip-deflate64 = "0.21.117"
-omnizip-filters = "0.21.133"
-omnizip-flac = "0.21.117"
-omnizip-fsst = "0.21.117"
-omnizip-glza = "0.21.117"
-omnizip-libdeflate = "0.21.117"
-omnizip-lz4 = "0.21.117"
-omnizip-lzma = "0.21.135"
-omnizip-ppmd = "0.21.117"
-omnizip-ricepp = "0.21.117"
-omnizip-snappy = "0.21.117"
-omnizip-zpaq = "0.21.117"
-omnizip-zstd = "0.21.117"
+omnizip-bzip2 = "0.21.136"
+omnizip-codecs = "0.21.136"
+omnizip-deflate = "0.21.136"
+omnizip-deflate64 = "0.21.136"
+omnizip-filters = "0.21.136"
+omnizip-flac = "0.21.136"
+omnizip-fsst = "0.21.136"
+omnizip-glza = "0.21.136"
+omnizip-libdeflate = "0.21.136"
+omnizip-lz4 = "0.21.136"
+# XZ/LZMA2 (#525). Upstream merged the per-module crates into one
+# `omnizip` crate with flat modules at 0.21.137 (`omnizip-lzma` stops at
+# 0.21.136), so the omnizip-rs#884/#890 fixes — the decoder honouring
+# the xz block-header dictionary property and the inlined optimal-parser
+# hot paths — ship only as `omnizip::lzma` (0.21.139+). Only the `lzma`
+# module is taken from the merged crate (`default-features = false`):
+# every other codec stays on its per-module crate — raised to 0.21.136,
+# the final per-module release — so their output is untouched. The
+# merged crate's unconditional `flate2`/container-crypto deps are
+# omnizip-rs#917; full single-crate migration is tracked separately.
+omnizip = { version = "0.21.144", default-features = false, features = [
+    "lzma",
+] }
+omnizip-ppmd = "0.21.136"
+omnizip-ricepp = "0.21.136"
+omnizip-snappy = "0.21.136"
+omnizip-zpaq = "0.21.136"
+omnizip-zstd = "0.21.136"
 rayon.workspace = true
 # SHA-256 backs the anchoring proof ops (OTS `sha256` op + Bitcoin
 # merkle-root path); serde/serde_json back the `limnifs-anchor-v1`
 # JSON proof model. All three are workspace deps (pure Rust).
-ring = { version = "0.17", optional = true }
+ring = { version = "0.17.14", optional = true }
 # `http-tls` (#515): TLS for network-first reads. rustls is the
 # protocol; `ring` is its crypto provider (the explicit provider is
 # passed to `ClientConfig::builder_with_provider`, so no process-global
@@ -48,12 +63,12 @@ ring = { version = "0.17", optional = true }
 # is the default trust store (Mozilla's root bundle, compiled in).
 # NOTE: ring builds C and assembly (a C toolchain is required); the
 # feature is opt-in so default builds stay C-free.
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "0.23.49", default-features = false, features = [
     "ring",
     "std",
     "tls12",
 ], optional = true }
-webpki-roots = { version = "1.0", optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -61,7 +76,7 @@ x25519-dalek = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2.workspace = true
-libc = "0.2"
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -71,7 +86,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.2.17", features = ["js"] }
 # Brotli decompression on wasm32-unknown-unknown: the omnizip-brotli
 # decoder calls `std::time::Instant::now()`, which panics on that
 # target (no clock). Pure-Rust, no-std-capable decoder with no clock.
