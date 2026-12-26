@@ -1,10 +1,54 @@
 # Dictionary section and the Merkle root — design note (issue #521, PART B)
 
-**Status:** design note for the owner. Nothing here is implemented; the
-wire format is unchanged by #521. The decision (which option, and
-when) is the owner's.
+**Status: decided — option D (content-addressed dictionary), implemented
+in #533.** The owner's decision (2026-12-26): the dictionary becomes a
+normal content-addressed drop and the dictionary section becomes an
+index of drop ids. No new Merkle slot, no root-scheme change,
+dictionary-free images byte-identical. The options analysis below is
+kept as the historical record of the decision.
 
-## The gap
+## Decision: D — content-addressed dictionary (#533)
+
+### Wire — dictionary section v2
+
+```
+version (1) = 2 | dict_count (1)
+per dict: codec_id (1) | class_id (1) | drop_id (32)      // no inline bytes
+```
+
+- Dictionary bytes are stored as a normal drop in a slab: plaintext =
+  dictionary bytes, `DropId = BLAKE3(bytes)`, representation STORE
+  (`dict_id = NO_DICT`) so it decodes standalone; it dedups by `DropId`
+  like any content and sorts into the slab stream like any drop.
+- **Commitment is transitive**:
+  `ManifestRoot → slab_index → SlabId → slab bytes → dictionary drop
+  record → DropId → BLAKE3(dict bytes)` on decode. A reader resolving
+  a v2 entry verifies `BLAKE3(plaintext) == drop_id` and fails closed
+  on a mismatch. Tampering the dictionary bytes fails that check;
+  swapping two entries' drop ids makes dict-aided drops decode to the
+  wrong dictionary, and their own `DropId = BLAKE3(plaintext)` check
+  then fails. The section itself is an index (not root-committed) and
+  needs no slot.
+- **v1 (inline bytes) stays readable** for every existing image;
+  readers switch on the version byte. Old readers on a v2 section fail
+  closed (`UnsupportedFeature`).
+- Dictionary-free images are byte-identical: section absent, drop
+  records unchanged (`v1_freeze_pin` untouched).
+- Spec: §5.13 + `bit-level/55-dictionary-section.md`
+  (limnifs/spec#44).
+
+### Why not the options below
+
+D closes the identity gap without touching the ten-slot root, the
+domain separator, `SectionHashProof`, or any released reader on
+dictionary-free images. A′ (presence-keyed eleventh slot) would change
+the root for every dictionary-bearing image (the default output for
+≥ 1 MiB sampled corpora) and force a proof-format bump; B pays for the
+same root churn with an implicit preimage boundary; C leaves unsigned
+images uncovered. D turns the dictionary into content the existing
+`DropId` commitment already covers.
+
+## The gap (as analysed in #521)
 
 The `ManifestRoot` is a flat `BLAKE3` over a 10-byte domain separator
 and **ten** fixed 32-byte section slots (spec §5.10,
@@ -154,7 +198,7 @@ commitment status the way it reports anchor status.
 | Cross-version gate | green but must gain a root check | same | same | unchanged |
 | Closes the identity gap | fully | fully | fully, with implicit framing | signed images only |
 
-## Recommendation (owner decision; not implemented)
+## Recommendation (owner decision; superseded by option D, #533)
 
 1. **Preferred: A′ (presence-keyed eleventh slot) landed deliberately
    before 1.0**, so the freeze starts from the fixed layout as #521's

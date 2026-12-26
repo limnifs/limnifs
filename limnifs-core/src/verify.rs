@@ -212,7 +212,7 @@ fn section_hashes_and_extra(buffer: &[u8]) -> Result<(SectionHashes, usize), Cor
     }
     if offset < buffer.len() {
         let mut probe = ManifestCursor::new(&buffer[offset..]);
-        if crate::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
+        if crate::dictionary_section::parse_dictionary_section_any(&mut probe).is_ok() {
             offset += probe.position();
         }
     }
@@ -315,7 +315,7 @@ pub fn slab_hints_from_manifest(
     }
     if offset < buffer.len() {
         let mut probe = ManifestCursor::new(&buffer[offset..]);
-        if crate::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
+        if crate::dictionary_section::parse_dictionary_section_any(&mut probe).is_ok() {
             offset += probe.position();
         }
     }
@@ -323,6 +323,75 @@ pub fn slab_hints_from_manifest(
         return Ok(Some(hints));
     }
     Ok(None)
+}
+
+/// Extract the dictionary section (either wire version) from a
+/// manifest, if present.
+///
+/// The dictionary section is an optional trailer member emitted after
+/// the profile descriptor and before slab hints / vault reference /
+/// delta linkage (spec §5.11 trailer order). Two layouts exist in the
+/// wild: current writers emit it after an optional profile descriptor,
+/// while pre-v2 dictionary-bearing images (no profile descriptor ever
+/// emitted on the default path) carry it directly after history.
+/// Trailer sections are not self-describing — a version-1 inline
+/// dictionary section can look like a profile descriptor (both open
+/// with a version byte of 1, then a small count/length) — so this
+/// probes both offsets and keeps the interpretation that consumes the
+/// most bytes. A probe that does not parse as a dictionary section
+/// simply yields `None` (best-effort, exactly like the trailer probes
+/// in `manifest_root`); a dictionary section whose version byte is
+/// unknown is therefore skipped here and the image fails closed later
+/// when a `dict_id`-bearing drop cannot be decoded.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] for any malformed required section (header,
+/// flags, metadata reference, slab index, EC/DMS, history).
+pub fn dictionary_section_from_manifest(
+    buffer: &[u8],
+) -> Result<Option<crate::dictionary_section::ParsedDictionarySection>, CoreError> {
+    let walk = walk_required_sections(buffer)?;
+    let history_end = walk.history_range.1;
+    if history_end >= buffer.len() {
+        return Ok(None);
+    }
+
+    // Layout A: dictionary section directly after history.
+    let direct = dictionary_section_at(buffer, history_end);
+    // Layout B (writer order): profile descriptor, then dictionary.
+    let via_profile = {
+        let mut probe = ManifestCursor::new(&buffer[history_end..]);
+        if crate::profile_descriptor::parse_profile_descriptor(&mut probe).is_ok() {
+            dictionary_section_at(buffer, history_end + probe.position())
+        } else {
+            None
+        }
+    };
+
+    let chosen = match (direct, via_profile) {
+        (Some(a), Some(b)) => Some(if b.1 > a.1 { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    Ok(chosen.map(|(section, _consumed)| section))
+}
+
+/// Parse a dictionary section at `offset` in `buffer`, returning the
+/// parsed section and its encoded length. `None` when nothing parses.
+fn dictionary_section_at(
+    buffer: &[u8],
+    offset: usize,
+) -> Option<(crate::dictionary_section::ParsedDictionarySection, usize)> {
+    if offset >= buffer.len() {
+        return None;
+    }
+    let mut probe = ManifestCursor::new(&buffer[offset..]);
+    match crate::dictionary_section::parse_dictionary_section_any(&mut probe) {
+        Ok(section) => Some((section, probe.position())),
+        Err(_) => None,
+    }
 }
 
 /// Outcome of a content verification pass.

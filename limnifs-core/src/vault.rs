@@ -149,7 +149,7 @@ pub fn vault_ref_from_manifest(buffer: &[u8]) -> Result<Option<VaultRef>, CoreEr
     }
     if offset < buffer.len() {
         let mut probe = ManifestCursor::new(&buffer[offset..]);
-        if crate::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
+        if crate::dictionary_section::parse_dictionary_section_any(&mut probe).is_ok() {
             offset += probe.position();
         }
     }
@@ -1682,7 +1682,7 @@ pub fn rewrite_as_thin(
     }
     if trailer_keep_end < manifest_bytes.len() {
         let mut probe = ManifestCursor::new(&manifest_bytes[trailer_keep_end..]);
-        if crate::dictionary_section::parse_dictionary_section(&mut probe).is_ok() {
+        if crate::dictionary_section::parse_dictionary_section_any(&mut probe).is_ok() {
             trailer_keep_end += probe.position();
         }
     }

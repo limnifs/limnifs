@@ -208,8 +208,10 @@ signing, FIPS 204; opt-in, pulls `fips204`). Defaults must stay air-gapped: no n
   literal. Paths that never emit the sections keep the slots empty on both sides:
   flatten declares no feature flags (and refuses EC/DMS layers by name), compaction /
   turnover strips the EC flag because the rebuilt slab has no parity and carries
-  `dms_policy` verbatim. Remaining gap: the dictionary section has no Merkle slot — see
-  `docs/dictionary-merkle-slot.md` (owner decision pending).
+  `dms_policy` verbatim. The dictionary section has no Merkle slot by
+  design: since #533 it is content-addressed (v2 entries name a normal
+  drop by `DropId`, committed transitively through the slab index) —
+  see `docs/dictionary-merkle-slot.md` and spec §5.13.
 - **Inline metadata ceiling**: inline metadata is capped at 1 MiB; external metadata
   sidecars are loaded with no ceiling (issue #191). A config knob above the reader ceiling
   creates images a stock reader rejects.

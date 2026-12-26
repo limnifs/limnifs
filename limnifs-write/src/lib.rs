@@ -53,7 +53,6 @@ use std::path::{Path, PathBuf};
 
 use crate::chunker::{Chunker, ParallelFastCDC};
 use limnifs_core::codec::CODEC_REFERENCED;
-use limnifs_core::dictionary_section::parse_dictionary_section;
 use limnifs_core::slab_store::SlabStore;
 use limnifs_core::{
     compute_merkle_root, hash_empty_section, hash_section, hash_section_parallel,
@@ -568,7 +567,7 @@ pub fn write_layer(
     // Adopt the base's trained dictionaries for this layer (the
     // dictionary pass still gates on whether re-emitting them pays).
     ctx.base_dictionaries = if config.dictionaries.enabled {
-        load_base_dictionary_section(base_image)?.map(crate::dictionary::adopt_from_section)
+        load_base_dictionaries(base_image)?
     } else {
         None
     };
@@ -1113,25 +1112,40 @@ pub fn emit_sparse_sidecar(artifact: &WriteArtifact, image_path: &Path) -> Resul
     writer.write_to_file(&sidecar).map_err(WriteError::Io)
 }
 
-/// Load the base image's `dictionary_section`, if any. A layer can
-/// adopt these dictionaries instead of retraining from its own
-/// samples (tebako-style layered builds re-derive nearly the same
-/// dictionary). Walks the manifest in spec order with best-effort
-/// parses, mirroring the reader.
-fn load_base_dictionary_section(
+/// Load the base image's `dictionary_section`, if any, resolved to
+/// concrete dictionary bytes. A layer can adopt these dictionaries
+/// instead of retraining from its own samples (tebako-style layered
+/// builds re-derive nearly the same dictionary). Version-1 sections
+/// carry inline bytes; version-2 sections reference dictionary drops,
+/// which are resolved through the base image's own slab store with
+/// the same `DropId` verification the reader runs.
+fn load_base_dictionaries(
     base_image: &Path,
-) -> Result<Option<limnifs_core::dictionary_section::DictionarySection>, WriteError> {
+) -> Result<Option<Vec<crate::dictionary::TrainedDictionary>>, WriteError> {
     let manifest_bytes = std::fs::read(base_image)?;
-    let mut cursor = ManifestCursor::new(&manifest_bytes);
-    let _ = parse_manifest_header(&mut cursor).map_err(io_core)?;
-    let _ = limnifs_core::parse_feature_flags_section(&mut cursor);
-    let _ = limnifs_core::parse_metadata_reference(&mut cursor);
-    let _ = parse_slab_index(&mut cursor);
-    let _ = limnifs_core::parse_history(&mut cursor);
-    if cursor.remaining_len() == 0 {
+    let Some(section) =
+        limnifs_core::verify::dictionary_section_from_manifest(&manifest_bytes).map_err(io_core)?
+    else {
         return Ok(None);
-    }
-    Ok(parse_dictionary_section(&mut cursor).ok())
+    };
+    let entries = match &section {
+        limnifs_core::dictionary_section::ParsedDictionarySection::Inline(inline) => {
+            inline.dicts.clone()
+        }
+        limnifs_core::dictionary_section::ParsedDictionarySection::ByDropId(_) => {
+            let mut cursor = ManifestCursor::new(&manifest_bytes);
+            let _ = parse_manifest_header(&mut cursor).map_err(io_core)?;
+            let _ = limnifs_core::parse_feature_flags_section(&mut cursor);
+            let _ = limnifs_core::parse_metadata_reference(&mut cursor);
+            let slab_index = parse_slab_index(&mut cursor).map_err(io_core)?;
+            let store = SlabStore::load_mmap(base_image, &slab_index).map_err(io_core)?;
+            limnifs_core::dictionary_section::resolve_dictionary_entries(&section, &|id| {
+                store.plaintext_for(id)
+            })
+            .map_err(io_core)?
+        }
+    };
+    Ok(Some(crate::dictionary::adopt_dictionaries(entries)))
 }
 
 /// Load the base snapshot's carry-forward index: `{path → previous
@@ -4699,6 +4713,10 @@ impl WriteContext {
                     d.dict_id = dict_id;
                 }
             }
+            // The dictionaries paid for themselves: publish their bytes
+            // as ordinary content-addressed drops so the version-2
+            // dictionary section can reference them by DropId.
+            self.emit_dictionary_drops();
         } else {
             // The dictionaries don't pay for themselves on this
             // corpus: discard them so assemble emits no dictionary
@@ -4709,6 +4727,35 @@ impl WriteContext {
         }
 
         Self::release_dictionary_samples(self);
+    }
+
+    /// Emit every trained dictionary as a normal content-addressed
+    /// drop: plaintext = dictionary bytes, `DropId = BLAKE3(bytes)`,
+    /// STORE representation, `dict_id = NO_DICT` (so it decodes
+    /// standalone). The dictionary section v2 lists these by `DropId`.
+    /// Deduped by `DropId` like any other drop; appended in
+    /// deterministic `(id, codec)` order so the slab stream stays
+    /// reproducible.
+    fn emit_dictionary_drops(&mut self) {
+        let mut dicts: Vec<&crate::dictionary::TrainedDictionary> =
+            self.trained_dicts_by_class.values().collect();
+        dicts.sort_by_key(|d| (d.id, d.codec));
+        for dict in dicts {
+            let id = hash_section(&dict.content);
+            if !self.drop_index.insert(id) {
+                continue;
+            }
+            self.drops.push(PendingDrop {
+                id,
+                plaintext_len: u32::try_from(dict.content.len()).unwrap_or(u32::MAX),
+                compressed: dict.content.clone().into(),
+                codec: limnifs_core::codec::CODEC_STORE,
+                dict_id: limnifs_core::drop_record::NO_DICT,
+                plaintext: None,
+                flags: 0,
+                aead: 0,
+            });
+        }
     }
 
     /// Seal every local drop's stored payload: with the vault master
@@ -5044,32 +5091,31 @@ impl WriteContext {
         }
         let profile_desc_end = manifest.len();
 
-        // DictionarySection (optional — emitted when dictionaries
-        // were trained during the post-parallel pass). Contains the
-        // `(codec_id, class_id, data)` triples referenced by drop
-        // records' `dict_id` field. One entry per class with enough
-        // samples to train: text (id 0), binary (id 1).
+        // DictionarySection v2 (optional — emitted when dictionaries
+        // were trained during the post-parallel pass and paid for
+        // themselves). The dictionary bytes live as normal
+        // content-addressed drops (emitted by `emit_dictionary_drops`:
+        // DropId = BLAKE3(dict bytes), STORE, NO_DICT); this section
+        // is the index of `(codec_id, class_id, drop_id)` triples the
+        // drop records' `dict_id` field resolves through. One entry
+        // per class: text (id 0), binary (id 1).
         if !self.trained_dicts_by_class.is_empty() {
             // Deterministic emission order: `trained_dicts_by_class`
             // is a HashMap whose iteration order is per-instance
             // random, so identical writes could assemble different
             // manifests whenever two classes (text + binary) both
             // trained. Sort by class id — the section's semantic key.
-            let mut dicts: Vec<_> = self
+            let mut dicts: Vec<limnifs_core::dictionary_section::DictionaryRef> = self
                 .trained_dicts_by_class
                 .values()
-                .map(|d| limnifs_core::dictionary_section::Dictionary {
+                .map(|d| limnifs_core::dictionary_section::DictionaryRef {
                     codec_id: d.codec,
                     class_id: d.id,
-                    data: d.content.clone(),
+                    drop_id: hash_section(&d.content),
                 })
                 .collect();
             dicts.sort_by_key(|d| (d.class_id, d.codec_id));
-            let section = limnifs_core::dictionary_section::DictionarySection {
-                version: limnifs_core::dictionary_section::DICTIONARY_SECTION_VERSION,
-                dicts,
-            };
-            limnifs_core::dictionary_section::encode_dictionary_section(&section, &mut manifest);
+            limnifs_core::dictionary_section::encode_dictionary_section_v2(&dicts, &mut manifest);
         }
 
         let dictionary_end = manifest.len();
@@ -6214,6 +6260,7 @@ mod tests {
                 content: b"text-dict".to_vec(),
             },
         );
+        ctx.emit_dictionary_drops();
         let artifact = ctx.assemble();
 
         let mut cursor = ManifestCursor::new(&artifact.bytes);
@@ -6222,13 +6269,40 @@ mod tests {
         limnifs_core::parse_metadata_reference(&mut cursor).expect("metadata reference");
         limnifs_core::parse_slab_index(&mut cursor).expect("slab index");
         limnifs_core::parse_history(&mut cursor).expect("history");
-        let section = parse_dictionary_section(&mut cursor).expect("dictionary section");
-        let order: Vec<u8> = section.dicts.iter().map(|d| d.class_id).collect();
+        let section = limnifs_core::dictionary_section::parse_dictionary_section_any(&mut cursor)
+            .expect("dictionary section");
+        assert_eq!(section.version(), 2, "writer emits dictionary section v2");
+        let entries = section.entries();
+        let order: Vec<u8> = entries
+            .iter()
+            .map(|e| match e {
+                limnifs_core::dictionary_section::DictionaryEntry::ByDropId {
+                    class_id, ..
+                } => *class_id,
+                other => panic!("expected v2 entry, got {other:?}"),
+            })
+            .collect();
         assert_eq!(
             order,
             vec![0, 1],
             "dictionary section must be class-id ordered regardless of map iteration order"
         );
+        // Every entry references a dictionary drop that is present in
+        // the packed slab with DropId == BLAKE3(dictionary bytes).
+        let packed: std::collections::HashSet<[u8; 32]> = artifact
+            .slabs
+            .iter()
+            .flat_map(|s| s.drop_ids.iter().copied())
+            .collect();
+        let expected_bytes: [&[u8]; 2] = [b"text-dict", b"binary-dict"];
+        for (entry, expected) in entries.iter().zip(expected_bytes) {
+            let limnifs_core::dictionary_section::DictionaryEntry::ByDropId { drop_id, .. } = entry
+            else {
+                panic!("expected v2 entry");
+            };
+            assert_eq!(**drop_id, hash_section(expected));
+            assert!(packed.contains(*drop_id), "dictionary drop must be packed");
+        }
     }
 
     #[test]

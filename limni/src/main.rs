@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use limnifs_core::dictionary_section::parse_dictionary_section;
 use limnifs_core::{
     hash_section, parse_dms_policy, parse_ec_params, parse_feature_flags_section, parse_history,
     parse_manifest_header, parse_metadata_blob, parse_metadata_reference, parse_slab_index,
@@ -38,20 +37,19 @@ use limnifs_core::{
 };
 
 /// Install dictionaries parsed from the manifest's `dictionary_section`
-/// into a `SlabStore`. Drops with `dict_id != NO_DICT` will use the
-/// dict-aware ZSTD decompress path.
+/// into a loaded `SlabStore`. Drops with `dict_id != NO_DICT` will use
+/// the dict-aware ZSTD decompress path.
+///
+/// Version-1 sections carry inline bytes. Version-2 sections reference
+/// dictionary drops; those resolve through `store` (which must already
+/// be loaded) and are verified against their `DropId`
+/// (`BLAKE3(plaintext) == drop_id`) before installation, failing closed
+/// on a mismatch.
 fn install_dicts(
     store: &mut limnifs_core::slab_store::SlabStore,
-    section: &limnifs_core::dictionary_section::DictionarySection,
-) {
-    use std::collections::HashMap;
-    let mut map: HashMap<u8, Vec<u8>> = HashMap::new();
-    for d in &section.dicts {
-        // Use `class_id` as the dict id (matches the writer's
-        // convention — see WriteContext::assemble).
-        map.insert(d.class_id, d.data.clone());
-    }
-    store.set_dictionaries(map);
+    section: &limnifs_core::dictionary_section::ParsedDictionarySection,
+) -> Result<(), CoreError> {
+    limnifs_core::dictionary_section::install_dictionaries(store, section)
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1854,7 +1852,7 @@ fn verify_deep(image: &Path, repair: bool) -> Result<(), CliError> {
             }
         };
         if let Some(d) = &dict_section {
-            install_dicts(&mut store, d);
+            install_dicts(&mut store, d).map_err(map_err)?;
         }
         // Existence checks and key enumeration on the raw store (the
         // cache wrapper has no `contains`); the hashing pass then moves
@@ -2803,7 +2801,7 @@ fn print_dry_run_json(
 fn load_slab_chain(
     image: &Path,
     slab_index: &limnifs_core::SlabIndex,
-    dict_section: Option<&limnifs_core::dictionary_section::DictionarySection>,
+    dict_section: Option<&limnifs_core::dictionary_section::ParsedDictionarySection>,
     bases: &[PathBuf],
 ) -> Result<Option<limnifs_core::slab_source::OwnedSlabChain>, CliError> {
     load_slab_chain_with_cache(image, slab_index, dict_section, bases, true)
@@ -2831,22 +2829,30 @@ fn push_slab_source(
 fn load_slab_chain_with_cache(
     image: &Path,
     slab_index: &limnifs_core::SlabIndex,
-    dict_section: Option<&limnifs_core::dictionary_section::DictionarySection>,
+    dict_section: Option<&limnifs_core::dictionary_section::ParsedDictionarySection>,
     bases: &[PathBuf],
     cached: bool,
 ) -> Result<Option<limnifs_core::slab_source::OwnedSlabChain>, CliError> {
+    // Load every source first (image, then bases innermost first),
+    // recording the dictionary section each manifest carries. Dictionaries
+    // install afterwards, because a v2 section's entries are drop ids and
+    // a layer's dictionary drop may legitimately live in a base image
+    // (resolved through the overlay chain, like any other drop).
+    let mut stores: Vec<limnifs_core::slab_store::SlabStore> = Vec::new();
+    let mut sections: Vec<Option<limnifs_core::dictionary_section::ParsedDictionarySection>> =
+        Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+
     let image_err = |source: CoreError| CliError::FormatFailed {
         path: image.to_path_buf(),
         source,
     };
-    let mut sources: Vec<Box<dyn limnifs_core::slab_source::SlabSource>> = Vec::new();
     if !slab_index.is_empty() {
-        let mut store =
+        let store =
             limnifs_core::slab_store::SlabStore::load_mmap(image, slab_index).map_err(image_err)?;
-        if let Some(d) = dict_section {
-            install_dicts(&mut store, d);
-        }
-        push_slab_source(&mut sources, store, cached);
+        stores.push(store);
+        sections.push(dict_section.cloned());
+        paths.push(image.to_path_buf());
     }
     for base in bases {
         let base_err = |source: CoreError| CliError::FormatFailed {
@@ -2862,14 +2868,40 @@ fn load_slab_chain_with_cache(
         let _ = parse_feature_flags_section(&mut cursor).map_err(&base_err)?;
         let _ = parse_metadata_reference(&mut cursor).map_err(&base_err)?;
         let base_slab_index = parse_slab_index(&mut cursor).map_err(&base_err)?;
-        let mut store = limnifs_core::slab_store::SlabStore::load_mmap(base, &base_slab_index)
+        let store = limnifs_core::slab_store::SlabStore::load_mmap(base, &base_slab_index)
             .map_err(base_err)?;
-        let _ = limnifs_core::parse_history(&mut cursor);
-        if cursor.remaining_len() > 0 {
-            if let Ok(d) = parse_dictionary_section(&mut cursor) {
-                install_dicts(&mut store, &d);
-            }
-        }
+        let base_dicts = limnifs_core::verify::dictionary_section_from_manifest(&base_bytes)
+            .map_err(&base_err)?;
+        stores.push(store);
+        sections.push(base_dicts);
+        paths.push(base.clone());
+    }
+
+    // Resolve each source's dictionary section through its overlay
+    // chain: its own store first, then the bases after it. The resolved
+    // table installs into that source's store only (the store that
+    // decodes its drops).
+    for i in 0..stores.len() {
+        let Some(section) = &sections[i] else {
+            continue;
+        };
+        let entries =
+            limnifs_core::dictionary_section::resolve_dictionary_entries(section, &|drop_id| {
+                stores[i..]
+                    .iter()
+                    .find_map(|store| store.plaintext_for(drop_id))
+            })
+            .map_err(|source| CliError::FormatFailed {
+                path: paths[i].clone(),
+                source,
+            })?;
+        let map: std::collections::HashMap<u8, Vec<u8>> =
+            entries.into_iter().map(|d| (d.class_id, d.data)).collect();
+        stores[i].set_dictionaries(map);
+    }
+
+    let mut sources: Vec<Box<dyn limnifs_core::slab_source::SlabSource>> = Vec::new();
+    for store in stores {
         // Bases get the decoded-drop cache too: through a raw store,
         // every windowed read re-decompressed the covering drop with
         // no ranged/seekable path at all. Bounded by the same
@@ -6414,6 +6446,17 @@ fn gc_cmd(image: &Path) -> Result<(), CliError> {
             }
         }
     }
+    // Dictionary-section drop references (v2) are live content even
+    // though no inode slice points at them.
+    if let Some(section) = &_dict_section {
+        for entry in section.entries() {
+            if let limnifs_core::dictionary_section::DictionaryEntry::ByDropId { drop_id, .. } =
+                entry
+            {
+                referenced.insert(*drop_id);
+            }
+        }
+    }
 
     let mut total_drops = 0;
     let mut garbage_drops = 0;
@@ -6631,11 +6674,11 @@ fn check_cmd(image: &Path) -> Result<(), CliError> {
 
     let slab_store = limnifs_core::slab_store::SlabStore::load_mmap(image, &slab_index)
         .map_err(map_err)
-        .map(|mut s| {
+        .and_then(|mut s| {
             if let Some(d) = &_dict_section {
-                install_dicts(&mut s, d);
+                install_dicts(&mut s, d).map_err(map_err)?;
             }
-            s
+            Ok(s)
         })?;
 
     let mut checked = 0usize;
@@ -6862,7 +6905,7 @@ fn por_prepare(
     let mut store =
         limnifs_core::slab_store::SlabStore::load_mmap(image, &slab_index).map_err(map_err)?;
     if let Some(d) = &dict_section {
-        install_dicts(&mut store, d);
+        install_dicts(&mut store, d).map_err(map_err)?;
     }
     let challenges =
         limnifs_core::por::challenge_drops(&store, &drops, seed, n).map_err(|source| {
@@ -7658,7 +7701,7 @@ fn load_image(
         limnifs_core::MetadataBlob,
         u64,
         limnifs_core::SlabIndex,
-        Option<limnifs_core::dictionary_section::DictionarySection>,
+        Option<limnifs_core::dictionary_section::ParsedDictionarySection>,
     ),
     CliError,
 > {
@@ -7686,13 +7729,12 @@ fn load_image(
     }
     // History may or may not be present; ignore errors.
     let _ = parse_history(&mut cursor);
-    // Optional: dictionary_section (added in v0.2.3). Best-effort
-    // parse — older manifests don't have one and that's fine.
-    let dict_section = if cursor.remaining_len() > 0 {
-        parse_dictionary_section(&mut cursor).ok()
-    } else {
-        None
-    };
+    // Optional dictionary section (trailer, after the profile
+    // descriptor): v1 inline bytes or v2 content-addressed drop ids.
+    // Parsed through the shared trailer walk so a preceding profile
+    // descriptor does not hide it; absent on older/small images.
+    let dict_section =
+        limnifs_core::verify::dictionary_section_from_manifest(manifest_bytes).map_err(&map_err)?;
 
     let root_inode_number = blob
         .root_inode_number()

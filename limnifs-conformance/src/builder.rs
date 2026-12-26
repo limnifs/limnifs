@@ -208,14 +208,33 @@ pub struct DictionarySpec {
     pub data: Vec<u8>,
 }
 
+/// One content-addressed dictionary entry in a version-2
+/// [`DictionarySectionSpec`]: the dictionary's bytes live in a normal
+/// drop whose `DropId` (`BLAKE3` of the dictionary bytes) is `drop_id`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictionaryDropSpec {
+    pub codec_id: u8,
+    pub class_id: u8,
+    pub drop_id: [u8; 32],
+}
+
 /// Declarative dictionary section (optional trailer).
 ///
-/// Wire form: version 1, `dict_count` (u8), then per dictionary
-/// `codec_id`, `class_id`, `data_len` (u32 LE), `data`. The section
-/// has **no Merkle slot**.
+/// Wire form version 1 (when `drops` is empty): `[version = 1][dict_count]`
+/// then per dictionary `codec_id`, `class_id`, `data_len` (u32 LE), `data`.
+///
+/// Wire form version 2 (when `drops` is non-empty): `[version = 2][dict_count]`
+/// then per dictionary `codec_id`, `class_id`, `drop_id` (32 bytes) —
+/// no inline bytes. `dicts` and `drops` are mutually exclusive.
+///
+/// The section has **no Merkle slot** (v2 entries commit to their
+/// dictionary bytes transitively through the drop's `DropId`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DictionarySectionSpec {
+    /// Version-1 inline entries (empty for a version-2 section).
     pub dicts: Vec<DictionarySpec>,
+    /// Version-2 content-addressed entries (empty for a version-1 section).
+    pub drops: Vec<DictionaryDropSpec>,
 }
 
 /// Mirror of [`limnifs_core::delta_linkage::TreeOpKind`] for specs.
@@ -508,6 +527,20 @@ impl ManifestBuilder {
         let Some(section) = &self.spec.dictionary_section else {
             return;
         };
+        if !section.drops.is_empty() {
+            assert!(
+                section.dicts.is_empty(),
+                "a dictionary section is either v1 inline entries or v2 drop-id entries, not both"
+            );
+            out.push(limnifs_core::dictionary_section::DICTIONARY_SECTION_VERSION_V2);
+            out.push(u8::try_from(section.drops.len()).expect("dictionary count fits u8"));
+            for entry in &section.drops {
+                out.push(entry.codec_id);
+                out.push(entry.class_id);
+                out.extend_from_slice(&entry.drop_id);
+            }
+            return;
+        }
         out.push(limnifs_core::dictionary_section::DICTIONARY_SECTION_VERSION);
         out.push(u8::try_from(section.dicts.len()).expect("dictionary count fits u8"));
         for dict in &section.dicts {

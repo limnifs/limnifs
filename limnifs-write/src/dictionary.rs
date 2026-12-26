@@ -86,16 +86,16 @@ impl TrainedDictionary {
     }
 }
 
-/// Adopt the ZSTD dictionaries carried in a base image's
-/// `dictionary_section` for reuse by a layer write. Non-ZSTD
-/// entries and unknown class ids are skipped (forward
+/// Adopt dictionaries already resolved to concrete bytes — from a
+/// base image's version-1 (inline) section or a version-2
+/// (content-addressed) section resolved through the base slab store.
+/// Non-ZSTD entries and unknown class ids are skipped (forward
 /// compatibility: ids 0 = text, 1 = binary today).
 #[must_use]
-pub fn adopt_from_section(
-    section: limnifs_core::dictionary_section::DictionarySection,
+pub fn adopt_dictionaries(
+    dicts: Vec<limnifs_core::dictionary_section::Dictionary>,
 ) -> Vec<TrainedDictionary> {
-    section
-        .dicts
+    dicts
         .into_iter()
         .filter(|d| d.codec_id == limnifs_core::codec::CODEC_ZSTD && matches!(d.class_id, 0 | 1))
         .map(|d| TrainedDictionary {
@@ -104,6 +104,17 @@ pub fn adopt_from_section(
             content: d.data,
         })
         .collect()
+}
+
+/// Adopt the ZSTD dictionaries carried inline in a version-1
+/// `dictionary_section` for reuse by a layer write. Version-2 sections
+/// are resolved through the base slab store and adopted with
+/// [`adopt_dictionaries`].
+#[must_use]
+pub fn adopt_from_section(
+    section: limnifs_core::dictionary_section::DictionarySection,
+) -> Vec<TrainedDictionary> {
+    adopt_dictionaries(section.dicts)
 }
 
 /// Train a ZSTD dictionary from `samples` using the default

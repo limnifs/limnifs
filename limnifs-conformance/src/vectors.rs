@@ -22,10 +22,10 @@
 #![warn(clippy::pedantic)]
 
 use crate::builder::{
-    DeltaLinkageSpec, DictionarySectionSpec, DictionarySpec, DmsPolicySpec, EcOverrideSpec,
-    EcParamsSpec, FeatureFlagSpec, HeaderSpec, HistoryEntrySpec, HistoryOpSpec, ManifestSpec,
-    MetadataReferenceSpec, ProfileDescriptorSpec, ShareRecordSpec, SlabIndexEntrySpec,
-    TreeOpKindSpec, TreeOpSpec,
+    DeltaLinkageSpec, DictionaryDropSpec, DictionarySectionSpec, DictionarySpec, DmsPolicySpec,
+    EcOverrideSpec, EcParamsSpec, FeatureFlagSpec, HeaderSpec, HistoryEntrySpec, HistoryOpSpec,
+    ManifestSpec, MetadataReferenceSpec, ProfileDescriptorSpec, ShareRecordSpec,
+    SlabIndexEntrySpec, TreeOpKindSpec, TreeOpSpec,
 };
 use limnifs_core::{hash_section, KNOWN_FEATURE_FLAGS};
 use limnifs_format::{ManifestRoot, SlabId};
@@ -2281,6 +2281,20 @@ fn dictionary_one() -> DictionarySectionSpec {
             class_id: 0x00,
             data: pattern_bytes(1024, 0x42),
         }],
+        drops: Vec::new(),
+    }
+}
+
+/// Version-2 content-addressed dictionary section with one entry: the
+/// dictionary bytes live in a drop whose `DropId` is `BLAKE3` of them.
+fn dictionary_v2_one() -> DictionarySectionSpec {
+    DictionarySectionSpec {
+        dicts: Vec::new(),
+        drops: vec![DictionaryDropSpec {
+            codec_id: 0x02,
+            class_id: 0x00,
+            drop_id: hash_section(b"limnifs-conformance-dictionary-v2-text"),
+        }],
     }
 }
 
@@ -2344,7 +2358,10 @@ fn trailer_vectors() -> Vec<Vector> {
         "trailer-dictionary-empty",
         "Trailer with an empty dictionary section",
     );
-    empty_dict.spec.dictionary_section = Some(DictionarySectionSpec { dicts: Vec::new() });
+    empty_dict.spec.dictionary_section = Some(DictionarySectionSpec {
+        dicts: Vec::new(),
+        drops: Vec::new(),
+    });
     out.push(empty_dict);
 
     let mut one_dict = trailer_vector("trailer-dictionary-one", "Trailer with one zstd dictionary");
@@ -2365,6 +2382,7 @@ fn trailer_vectors() -> Vec<Vector> {
                 data: pattern_bytes(256, 0x52),
             },
         ],
+        drops: Vec::new(),
     });
     out.push(two_dicts);
 
@@ -2390,6 +2408,7 @@ fn trailer_vectors() -> Vec<Vector> {
                 data: pattern_bytes(32, 0x63),
             },
         ],
+        drops: Vec::new(),
     });
     out.push(three_dicts);
 
@@ -2403,6 +2422,7 @@ fn trailer_vectors() -> Vec<Vector> {
             class_id: 0x00,
             data: Vec::new(),
         }],
+        drops: Vec::new(),
     });
     out.push(empty_data);
 
@@ -2433,8 +2453,49 @@ fn trailer_vectors() -> Vec<Vector> {
                 data: pattern_bytes(16, 0x74),
             },
         ],
+        drops: Vec::new(),
     });
     out.push(codec_ids);
+
+    let mut v2_one = trailer_vector(
+        "trailer-dictionary-v2-one",
+        "Trailer with a version-2 content-addressed dictionary section (one entry)",
+    );
+    v2_one.spec.dictionary_section = Some(dictionary_v2_one());
+    out.push(v2_one);
+
+    let mut v2_two = trailer_vector(
+        "trailer-dictionary-v2-two",
+        "Trailer with a version-2 content-addressed dictionary section (two entries)",
+    );
+    v2_two.spec.dictionary_section = Some(DictionarySectionSpec {
+        dicts: Vec::new(),
+        drops: vec![
+            DictionaryDropSpec {
+                codec_id: 0x02,
+                class_id: 0x00,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v2-text-2"),
+            },
+            DictionaryDropSpec {
+                codec_id: 0x02,
+                class_id: 0x01,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v2-binary-2"),
+            },
+        ],
+    });
+    out.push(v2_two);
+
+    let mut v2_profile_delta = trailer_vector(
+        "trailer-dictionary-v2-profile-delta",
+        "Version-2 dictionary section between a profile descriptor and delta linkage",
+    );
+    v2_profile_delta.spec.profile_descriptor = Some(profile_with_defaults(Some("balanced")));
+    v2_profile_delta.spec.dictionary_section = Some(dictionary_v2_one());
+    v2_profile_delta.spec.delta_linkage = Some(DeltaLinkageSpec {
+        base_root: root(0xFE),
+        tree_ops: Vec::new(),
+    });
+    out.push(v2_profile_delta);
 
     let mut delta_minimal = trailer_vector(
         "trailer-delta-minimal",
@@ -2656,6 +2717,14 @@ mod tests {
         assert!(vectors
             .iter()
             .any(|vector| vector.spec.dictionary_section.is_some()));
+        assert!(vectors
+            .iter()
+            .filter_map(|vector| vector.spec.dictionary_section.as_ref())
+            .any(|section| !section.dicts.is_empty()));
+        assert!(vectors
+            .iter()
+            .filter_map(|vector| vector.spec.dictionary_section.as_ref())
+            .any(|section| !section.drops.is_empty()));
         assert!(vectors
             .iter()
             .any(|vector| vector.spec.delta_linkage.is_some()));

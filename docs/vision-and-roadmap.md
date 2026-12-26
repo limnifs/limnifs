@@ -140,8 +140,10 @@ registered at runtime without forking LimniFS.
 >   replication, selective disclosure and cryptographic erasure — **shipped
 >   early in 0.3.94/0.4.0**.
 > - Still open from the v0.2 wish-list: shell completions, `--dry-run`,
->   `limni convert`. Known pre-1.0 format gaps: the dictionary section Merkle
->   slot (spec gap) and the EC/DMS reader/writer section-hash asymmetry.
+>   `limni convert`. Known pre-1.0 format gaps (both since closed):
+>   the dictionary section Merkle slot (#533 switched the section to
+>   content-addressed drop ids — v2 — so the ten-slot root needs no
+>   slot) and the EC/DMS reader/writer section-hash asymmetry (#521).
 >
 > The tables below are the original 2026-08 plan, kept for reference.
 

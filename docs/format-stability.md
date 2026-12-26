@@ -53,18 +53,57 @@ digest of any emitted byte stream (manifest, slabs, metadata sidecar)
 changes. Updating those digests is a major-version event, not a routine
 test refresh.
 
-### Open pre-1.0 item: the dictionary section is not committed by the root
+### Resolved: dictionary section v2 — content-addressed (#533)
 
-The ten-slot root (§5.10) has no slot for the trailing dictionary
-section, so two manifests that differ only in dictionary bytes share a
-`ManifestRoot`. Drop content stays anchored (`DropId = BLAKE3(plaintext)`
-fails on read under a substituted dictionary, and `verify --deep` catches
-it), but plain `verify`, `.limsig`, anchors and proofs never cover the
-dictionary. The section is default output for trees with ≥ 1 MiB of
-sampled text/binary chunks, so this is not an opt-in concern. Options,
-compatibility impact and a recommendation are in
-[dictionary-merkle-slot.md](dictionary-merkle-slot.md); the decision is
-pending, so 1.x must not be read as having accepted the gap.
+The ten-slot root (§5.10) keeps **no** slot for the trailing dictionary
+section; instead, the dictionary section is now **version 2**, an
+index of content-addressed drop ids:
+
+```
+version (1) = 2 | dict_count (1)
+per dict: codec_id (1) | class_id (1) | drop_id (32)      // no inline bytes
+```
+
+Each dictionary's bytes live in a normal drop (`DropId = BLAKE3(bytes)`,
+STORE representation, `dict_id = NO_DICT`, deduplicated by `DropId`
+like any content). The commitment is therefore transitive:
+
+`ManifestRoot → slab_index → SlabId → slab bytes → dictionary drop
+record → DropId → BLAKE3(dictionary bytes)`
+
+A reader resolving a v2 entry through the loaded slab store verifies
+`BLAKE3(plaintext) == drop_id` and fails closed (`Corrupt`) on a
+mismatch, a missing drop, or a decode failure. Tampering the dictionary
+bytes fails that check; swapping two entries' drop ids leaves each id
+naming a real drop but makes dict-aided drops decode against the wrong
+dictionary, failing their own `DropId` verification. The section is an
+index, not root-committed (two manifests differing only in dictionary
+section bytes share a root). The decision and analysis are in
+[dictionary-merkle-slot.md](dictionary-merkle-slot.md); spec §5.13 +
+`bit-level/55-dictionary-section.md` (limnifs/spec#44).
+
+**Trailer dictionary section v2 (compatibility).**
+
+- **Dictionary-free images are byte-identical.** The section is absent
+  and no drop is added: `v1_freeze_pin` is untouched, the default
+  output for a tree below the dictionary training floor is unchanged,
+  and every released reader keeps reading it.
+- **A dictionary-bearing image from this writer needs a v2-aware
+  reader.** Tree with ≥ 1 MiB of sampled ZSTD-eligible chunks (default
+  writer path, dictionaries enabled) emit the v2 section and a
+  dictionary drop. Released readers ≤ 0.4.1 know only the v1 inline
+  layout: they reject the section (`UnsupportedFeature` in
+  `parse_dictionary_section`; `limni` records no dictionaries) and
+  cannot decode the dict-aided drops. The reader knowledge lands in
+  the same release as the writer change; the reader/writer pair moves
+  together.
+- **Version 1 (inline bytes) stays readable** for every existing
+  image; readers switch on the section version byte and unknown
+  versions fail closed (`UnsupportedFeature`).
+- **Cross-version gate scope.** The gate builds with `--profile
+  balanced` (dictionaries disabled), so its fixture carries no
+  dictionary section and the pinned 0.3.66 / 0.3.87 readers are
+  unaffected.
 
 The library API compatibility contract for the published crates is
 separate: [docs/api-stability.md](api-stability.md).
@@ -158,8 +197,12 @@ in #457) and **0.3.87** (release before the gate landed).
   profiles) have their own tests.
 - **What the gate does not check**: it compares extracted bytes, not
   the `ManifestRoot` an old reader reports for the image — a change to
-  the root derivation (see the dictionary-slot item above) leaves the
-  gate green while old and new readers disagree on the root.
+  the root derivation leaves the gate green while old and new readers
+  disagree on the root. It also does not exercise dictionary-bearing
+  images (`--profile balanced` disables dictionaries): dictionary
+  section v2 changes what a dictionary-bearing image needs from its
+  reader (see the resolved item above), which is outside the gate's
+  default-profile fixture.
 
 ## Changelog / compatibility note requirement
 
