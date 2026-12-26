@@ -4319,6 +4319,20 @@ impl WriteContext {
             {
                 continue;
             }
+            // A group never exceeds `group_bytes`: a member that would
+            // overflow it opens the next group instead of overshooting.
+            // Group ids are plaintext hashes and members are whole, so
+            // this only moves boundary members — but it is what keeps a
+            // 64 MiB group inside the reader's default drop ceiling
+            // (`DEFAULT_DROP_MAX_PLAINTEXT_BYTES`, spec bit-level/31
+            // rule 2), which a chunk of overshoot would breach.
+            if !buf.is_empty() && buf.len() + plain.len() > group_bytes {
+                groups.push(SolidGroup {
+                    first_idx,
+                    buf: std::mem::take(&mut buf),
+                    members: std::mem::take(&mut members),
+                });
+            }
             if buf.is_empty() {
                 first_idx = i;
             }
@@ -4461,7 +4475,8 @@ impl WriteContext {
         // (probe: gpt2 −0.0866 pp and whisper-tiny −0.0102 pp of group,
         // but resnet50's third group +0.0015 pp; full-corpus resnet50
         // +180 B = +0.0002 pp). Text-class groups keep the profile's
-        // 32 MiB dictionary, where every probed group improves.
+        // dictionary (64 MiB, the full group window), where every
+        // probed group improves.
         let mut weight_tunables = tunables.clone();
         if weight_tunables.xz_pb != Some(2) {
             weight_tunables.xz_pb = Some(2);

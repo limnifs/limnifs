@@ -79,7 +79,9 @@ fn parse_blob(art: &limnifs_write::WriteArtifact) -> limnifs_core::MetadataBlob 
 fn solid_config() -> WriteConfig {
     let mut cfg = WriteConfig::default_v0_1();
     cfg.defaults.seekable_drops = false;
-    cfg.solid_group_bytes = 100_000; // ~2.5 files per group
+    // Two 40 KB files per group; a member that would overflow the cap
+    // opens the next group, so five files form 2 + 2 + 1.
+    cfg.solid_group_bytes = 100_000;
     cfg
 }
 
@@ -95,8 +97,9 @@ fn solid_groups_round_trip_through_both_read_paths() {
 
     let art = write_directory_with_config(&src, &solid_config()).expect("write");
     assert_eq!(
-        art.drop_count, 2,
-        "solid grouping must collapse the 5 per-file drops into 2 groups, got {}",
+        art.drop_count, 3,
+        "solid grouping must collapse the 5 per-file drops into 3 groups (2 + 2 + 1, never \
+         over solid_group_bytes), got {}",
         art.drop_count
     );
     // The grouped slices must address sub-ranges of their group drop.
@@ -233,7 +236,7 @@ fn shared_group_drop_decodes_once_across_files() {
         std::fs::write(src.join(format!("f{i}.txt")), text_file(i, 40_000)).expect("write");
     }
     let art = write_directory_with_config(&src, &solid_config()).expect("write");
-    assert_eq!(art.drop_count, 2, "two group drops");
+    assert_eq!(art.drop_count, 3, "three group drops (2 + 2 + 1 files)");
     let blob = parse_blob(&art);
     let slab_bytes: Vec<Vec<u8>> = art.slabs.iter().map(|s| s.bytes.clone()).collect();
 
@@ -254,9 +257,9 @@ fn shared_group_drop_decodes_once_across_files() {
     }
     assert_eq!(decoded, 5, "five files decoded");
     let stats = cached.cache_stats();
-    assert_eq!(stats.misses, 2, "each group drop decoded once: {stats:?}");
+    assert_eq!(stats.misses, 3, "each group drop decoded once: {stats:?}");
     assert!(
-        stats.hits >= 3,
+        stats.hits >= 2,
         "remaining slices reuse the cached group: {stats:?}"
     );
 

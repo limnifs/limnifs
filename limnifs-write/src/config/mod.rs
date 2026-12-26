@@ -866,6 +866,21 @@ impl WriteConfig {
                     .into(),
             });
         }
+        // A solid group is one drop on the wire, and the reader's default
+        // drop ceiling (spec bit-level/31 rule 2) rejects a larger
+        // `plaintext_len` as Corrupt — refuse the knob instead of writing
+        // an image a stock reader cannot open.
+        let ceiling = limnifs_core::drop_record::DEFAULT_DROP_MAX_PLAINTEXT_BYTES;
+        if u64::from(self.solid_group_bytes) > ceiling {
+            return Err(ConfigError::InvalidValue {
+                field: "solid_group_bytes".into(),
+                reason: format!(
+                    "solid_group_bytes ({}) exceeds the reader's default drop ceiling ({ceiling}); \
+                     a solid group above it is rejected as Corrupt on read",
+                    self.solid_group_bytes
+                ),
+            });
+        }
         if self.tournament.short_circuit_threshold > 1000 {
             return Err(ConfigError::InvalidValue {
                 field: "tournament.short_circuit_threshold".into(),

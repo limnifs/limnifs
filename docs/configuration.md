@@ -115,7 +115,7 @@ are stored as seekable containers of independent ~256 KiB frames — an
   of `seekable_frame_bytes` frames (#477). A group's ratio comes from
   cross-drop context, so this trades ratio for bounded random reads on
   the archive tier; combined with `seekable_frame_bytes = 4194304` it
-  turns a 32 MiB xz group into eight independently decodable 4 MiB
+  turns a 64 MiB xz group into sixteen independently decodable 4 MiB
   frames. Every profile except `max-ratio-seekable` / `archive` keeps
   unseekable groups.
 
@@ -167,7 +167,7 @@ and the section carries no Merkle slot. `WriteConfig` carries no name
 | `balanced` (default) | all-round | The v0.1 defaults; 64 KiB average chunks |
 | `web` | serving preset for static-site / web-asset trees | `balanced` with a smaller decode unit: 32 KiB average chunks (4–128 KiB) and 64 KiB seekable frames (`seekable_frame_bytes = 65536`); ZSTD text / LZ4 binary, no trained dictionaries, fast-tier create CPU |
 | `max-ratio-fast` | near-max ratio at balanced-class speed | ZSTD quality 19 over 8 MiB solid-window groups (deterministic deferred compression) |
-| `max-ratio` | smallest output | `{xz, zstd-19}` tournament — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2 first, ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 32 MiB solid-window groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
+| `max-ratio` | smallest output | `{xz, zstd-19}` tournament — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2 first, ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 64 MiB solid-window groups with a 64 MiB xz dictionary for text-class groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group — silesia 23.25%, python 20.33%, linux 9.81%; a cold random 8 KiB read decodes the group, 1.1 s CPU on python; peak RSS ≈ 1 GB per core, bound it with `RAYON_NUM_THREADS`; `solid_group_bytes` may not exceed the reader's 64 MiB drop ceiling), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
 | `archive` | archive tier: smallest output with bounded random reads | alias of `max-ratio-seekable`: `max-ratio` with solid groups emitted as 4 MiB LMSK frames — python 21.36%, random 8 KiB 0.14 s CPU, 4.3 MB file read 0.21 s CPU |
 | `max-ratio-seekable` | archive tier with bounded random reads (#481) | `max-ratio` with `seekable_frame_bytes = 4194304` and `seekable_solid_groups = true`: each solid group is an LMSK container of 4 MiB frames — python 21.36% (vs 20.59%) with random 8 KiB 0.14 s CPU (vs 0.79 s) and a 4.3 MB file read at 0.21 s (vs 0.72 s); the group codec is picked on a frame-sized probe (#482) so the group is never encoded monolithically first |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |

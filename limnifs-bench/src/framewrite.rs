@@ -18,6 +18,10 @@ pub struct Options {
     pub frame_bytes: Option<u32>,
     /// `defaults.seekable_solid_groups`.
     pub solid_groups: bool,
+    /// Override `solid_group_bytes` (None = the profile's value).
+    pub solid_group_bytes: Option<u32>,
+    /// Override the xz dictionary size in MiB (None = the profile's value).
+    pub xz_dict_mb: Option<u32>,
 }
 
 /// Write the image and return its total bytes (manifest + slab
@@ -36,6 +40,12 @@ pub fn run(opts: &Options) -> Result<u64, String> {
     }
     if opts.solid_groups {
         cfg.defaults.seekable_solid_groups = true;
+    }
+    if let Some(solid_group_bytes) = opts.solid_group_bytes {
+        cfg.solid_group_bytes = solid_group_bytes;
+    }
+    if let Some(xz_dict_mb) = opts.xz_dict_mb {
+        cfg.codec_tunables.xz.dict_size_mb = xz_dict_mb;
     }
 
     let started = std::time::Instant::now();
