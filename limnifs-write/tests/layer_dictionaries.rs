@@ -201,7 +201,7 @@ fn layer_adopts_base_dictionaries_and_round_trips() {
                     .or_else(|| base_store.plaintext_for(id))
             })
             .expect("layer dictionary drops resolve and verify");
-        assert!(!entries.is_empty());
+        assert!(!entries.is_empty(), "layer dictionary entries resolve");
         for d in &entries {
             assert!(
                 d.class_id == 0 && d.data == dict_content,

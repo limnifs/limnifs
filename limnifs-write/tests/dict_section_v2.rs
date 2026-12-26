@@ -331,7 +331,10 @@ fn dictionary_image_write_is_deterministic() {
     // its drops are part of the compared bytes.
     let section = parse_section(&first.bytes);
     assert_eq!(section.version(), 2);
-    assert!(!section.is_empty());
+    assert!(
+        !section.is_empty(),
+        "written image carries the dictionary section"
+    );
 
     let _ = std::fs::remove_dir_all(&temp);
 }

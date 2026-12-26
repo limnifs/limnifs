@@ -105,7 +105,7 @@ fn dict_compressed_image_round_trips() {
             2,
             "writer must emit the content-addressed dictionary section"
         );
-        assert!(!section.is_empty());
+        assert!(!section.is_empty(), "dictionary section present");
     }
 
     // Build SlabStore + install dicts (v2 entries resolve their
