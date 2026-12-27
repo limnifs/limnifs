@@ -1151,6 +1151,7 @@ mod tests {
             "max-ratio",
             "max-ratio-fast",
             "max-ratio-ultra",
+            "balanced-solid",
             "max-speed",
             "balanced",
             "competitive",
