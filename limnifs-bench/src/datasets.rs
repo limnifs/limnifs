@@ -520,15 +520,26 @@ fn generate_synthetic(name: &str, dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Measure the total size of all files under a directory.
+/// Measure the total size of all regular files under a directory.
+///
+/// Symlinks are not followed and not counted: neither the writer nor an
+/// archiver stores a link's target bytes, so following them inflated the
+/// linux corpus's denominator by 39,679,909 B (51 links) and made every
+/// linux ratio in the scorecard 0.29 pp optimistic (#556).
 pub fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 total += dir_size(&p);
-            } else if let Ok(meta) = entry.metadata() {
+            } else {
                 total += meta.len();
             }
         }
@@ -561,6 +572,29 @@ mod tests {
             "limnifs-bench-datasets-{tag}-{}",
             std::process::id()
         ))
+    }
+
+    /// #556: a symlink to a file or a directory is a link, not data —
+    /// `dir_size` must not follow it (the linux corpus's 51 links added
+    /// 39.7 MB to its denominator).
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_does_not_follow_symlinks() {
+        let root = temp_path("dir-size-symlink");
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::write(root.join("file.bin"), vec![7u8; 4096]).expect("write");
+        std::fs::write(sub.join("inner.bin"), vec![7u8; 1024]).expect("write inner");
+        std::os::unix::fs::symlink(root.join("file.bin"), root.join("link-file"))
+            .expect("symlink file");
+        std::os::unix::fs::symlink(&sub, root.join("link-dir")).expect("symlink dir");
+        assert_eq!(
+            dir_size(&root),
+            4096 + 1024,
+            "links and their targets are not corpus data"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

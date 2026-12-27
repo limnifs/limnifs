@@ -3919,3 +3919,39 @@ section above. Every weight group below picked `shuffle+xz`.
   (xz decode plus one byte transpose).
 - `item_size` is fixed at 4 (float32 / int32). float16/bfloat16 weight
   files (`item_size` 2) and a per-group item-size probe are follow-ups.
+
+## Competitor matrix — enwik9, linux, gpt2 rows — 2026-12-28 (#556)
+
+The three rows the first matrix table left measuring, same method and
+host (`brotli -q 11 --large_window=30` alone ran 99 min on enwik9 and
+56 min on linux). The LimniFS column is `max-ratio` on `main` after
+#582 (`text-xform`) and #583 (`shuffle+xz`).
+
+**Denominator correction.** `limnifs-bench`'s `dir_size` followed
+symlinks (`entry.metadata()`), so the linux corpus's denominator in
+this document (1,393,179,806 B) included 39,679,909 B of symlink
+targets that neither LimniFS nor any archiver stores; the tree holds
+**1,353,499,897 B** of regular files. Every earlier linux ratio here is
+therefore 0.29 pp optimistic — `max-ratio`'s 9.8136% is 10.1013% on
+the real input. `dir_size` now reads `symlink_metadata` and skips
+links; the rows below use regular-file bytes.
+
+| corpus (input B) | `max-ratio` | 7z -mx9 | xz -9e | brotli q11 lw | zstd -22 long | verdict |
+|---|---:|---:|---:|---:|---:|---|
+| enwik9 (1,000,000,000) | 211,822,268 = **21.1822%** | 210,644,341 = 21.0644% | 213,369,812 = 21.3370% | **199,102,769** = 19.9103% | 211,525,037 = 21.1525% | ahead of `xz -9e` by 1,547,544 B (−0.15 pp) and of the pre-wave image by 9,148,993 B; behind `zstd -22` by 297,231 B (+0.03 pp), `7z` by 1,177,927 B (+0.12 pp), brotli by 12,719,499 B (+1.27 pp) |
+| linux (1,353,499,897) | 134,228,213 = **9.9171%** | 134,860,129 = 9.9638% | 134,986,300 = 9.9731% | **130,145,962** = 9.6155% | 135,994,773 = 10.0476% | ahead of `7z` by 631,916 B (−0.05 pp), `xz -9e` by 758,087 B (−0.06 pp), `zstd -22` by 1,766,560 B (−0.13 pp); behind brotli by 4,082,251 B (+0.30 pp) |
+| gpt2 (548,105,171) | 424,497,913 = **77.4483%** | 448,840,309 = 81.8894% | 451,690,068 = 82.4094% | 457,097,389 = 83.3959% | 461,994,557 = 84.2894% | ahead of every tool by at least 24,342,396 B (−4.44 pp); the pre-wave image (456,812,225 B) trailed `7z` and `xz -9e` |
+
+Wall time, same order (xz / 7z / zstd / brotli): enwik9 1,540 / 412 /
+1,041 / 5,931 s; linux 1,198 / 163 / 659 / 3,385 s; gpt2 280 / 36 /
+166 / 2,040 s. LimniFS create CPU: enwik9 1,235 s, linux 872 s, gpt2
+537 s.
+
+- After the wave `max-ratio` leads `7z -mx9` and `xz -9e` on linux,
+  enwik9 (against xz) and gpt2, and the first table's rows moved too:
+  php 8.3844% (within 0.014 pp of `7z`), python 20.1723% (now ahead of
+  `zstd -22`, 0.15–0.31 pp behind `xz -9e`, `7z` and brotli), silesia
+  unchanged at 23.2518%.
+- brotli q11 large-window stays ahead on the text corpora (enwik9
+  +1.27 pp, linux +0.30 pp) at 4–5× the wall time; its edge is the
+  context-mixing coder, which the transforms do not replace.
