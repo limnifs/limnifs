@@ -178,7 +178,7 @@ not the whole drop. Decoded drops and frames live in bounded SIEVE caches
 ### Feature flags
 
 `http` (HTTP/S3/IPFS locators), `http-tls` (`https://` locators via rustls +
-ring + webpki-roots; opt-in because ring builds C/asm), `fuse` (Unix read-only mount), `tar` (tar streaming),
+aws-lc-rs + webpki-roots; opt-in because aws-lc-rs builds C/asm), `fuse` (Unix read-only mount), `tar` (tar streaming),
 `sparse-index` (layer-build Bloom fast path), `xattr` (extended attributes), `key-wrap`
 (HPKE X25519), `signing` (Ed25519 manifests), `signing-mldsa` (ML-DSA-65/87 manifest
 signing, FIPS 204; opt-in, pulls `fips204`). Defaults must stay air-gapped: no network or system FUSE requirement unless the feature is enabled.

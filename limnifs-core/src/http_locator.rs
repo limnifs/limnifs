@@ -13,15 +13,15 @@
 //! ## TLS (`http-tls` feature, #515)
 //!
 //! With the opt-in `http-tls` feature, `https://` URIs go through
-//! the `rustls` crate with its `ring` crypto provider (the provider is
-//! passed explicitly, so no process-global `CryptoProvider` is
+//! the `rustls` crate with its `aws-lc-rs` crypto provider (the provider
+//! is passed explicitly, so no process-global `CryptoProvider` is
 //! installed) and `webpki-roots` (Mozilla's root bundle) as the
 //! default trust store; the server name for SNI and certificate
 //! validation comes from the URI host. Private CAs are trusted through
 //! `HttpLocator::with_root_store` (replaces the defaults) or
-//! `HttpLocator::with_extra_trust_anchors` (adds to them). `ring`
-//! builds C and assembly, so the feature needs a C toolchain — that is
-//! why it is opt-in and default builds stay C-free.
+//! `HttpLocator::with_extra_trust_anchors` (adds to them). `aws-lc-rs`
+//! builds C and assembly (AWS-LC), so the feature needs a C/C++
+//! toolchain — that is why it is opt-in and default builds stay C-free.
 //!
 //! Without the feature `https://` fails closed with
 //! [`LocatorError::UnsupportedScheme`]: terminate TLS at a local proxy
@@ -413,18 +413,15 @@ fn add_trust_anchors(
     Ok(())
 }
 
-/// The ring-backed [`rustls::crypto::CryptoProvider`] for `https://`.
+/// The `aws-lc-rs`-backed [`rustls::crypto::CryptoProvider`] for `https://`.
 ///
-/// `#[allow(deprecated)]`: rustls 0.23.48 deprecates its ring provider
-/// because it has no post-quantum key exchange — that needs the
-/// `aws-lc-rs` provider, a much heavier C build (AWS-LC via cmake/C++).
-/// #515 chose ring deliberately: the smaller C/assembly footprint, and
-/// it builds on every platform CI covers (Linux/macOS/Windows, x86_64
-/// and aarch64).
+/// #522 moved this from the `ring` provider, deprecated in rustls
+/// 0.23.48 because it has no post-quantum key exchange. aws-lc-rs is
+/// rustls' maintained default provider and offers X25519MLKEM768; the
+/// cost is the AWS-LC C build (see `docs/rustls-provider-evaluation.md`).
 #[cfg(feature = "http-tls")]
-#[allow(deprecated)]
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Build the TLS client configuration for `roots`.
@@ -437,7 +434,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn tls_client_config(
     roots: Arc<rustls::RootCertStore>,
 ) -> Result<rustls::ClientConfig, LocatorError> {
-    Ok(rustls::ClientConfig::builder_with_provider(ring_provider())
+    Ok(rustls::ClientConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
         .with_root_certificates(roots)
@@ -766,7 +763,7 @@ mod tests {
         let cert = params.self_signed(&key_pair).expect("self-signed cert");
         let key = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der())
             .expect("PKCS#8 key");
-        let config = rustls::ServerConfig::builder_with_provider(ring_provider())
+        let config = rustls::ServerConfig::builder_with_provider(tls_provider())
             .with_safe_default_protocol_versions()
             .expect("default protocol versions")
             .with_no_client_auth()
