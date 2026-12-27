@@ -35,7 +35,7 @@
 
 use omnizip_filters::Filter;
 
-use crate::codec::{compress, decompress, Codec, CoreError};
+use crate::codec::{compress, compress_with_tunables, decompress, Codec, CodecTunables, CoreError};
 
 /// Apply `filter.encode(plaintext)` then `compress(inner_codec, ...)`,
 /// prefixing the result with the filtered-byte count so the decoder
@@ -47,7 +47,28 @@ pub fn filter_then_compress<F: Filter>(
 ) -> Result<Vec<u8>, CoreError> {
     let filtered = filter.encode(plaintext);
     let inner = compress(inner_codec, &filtered)?;
-    let filtered_len = u32::try_from(filtered.len()).unwrap_or(u32::MAX);
+    frame_filtered(filtered.len(), inner)
+}
+
+/// [`filter_then_compress`] with the caller's tunables reaching the
+/// inner codec — for composites whose inner stream is tuned by the
+/// profile (the xz step of the ratio tiers).
+pub fn filter_then_compress_with_tunables<F: Filter>(
+    plaintext: &[u8],
+    filter: &F,
+    inner_codec: u8,
+    tunables: &CodecTunables,
+) -> Result<Vec<u8>, CoreError> {
+    let filtered = filter.encode(plaintext);
+    let inner = compress_with_tunables(inner_codec, &filtered, tunables)?;
+    frame_filtered(filtered.len(), inner)
+}
+
+/// `[filtered_len: u32 LE][inner]`.
+fn frame_filtered(filtered_len: usize, inner: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+    let filtered_len = u32::try_from(filtered_len).map_err(|_| CoreError::Corrupt {
+        reason: "composite: filtered length exceeds u32".to_owned(),
+    })?;
     let mut out = Vec::with_capacity(4 + inner.len());
     out.extend_from_slice(&filtered_len.to_le_bytes());
     out.extend_from_slice(&inner);

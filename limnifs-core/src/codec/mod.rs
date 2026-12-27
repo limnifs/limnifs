@@ -41,6 +41,7 @@ mod ppmd;
 mod ppmd8;
 mod ricepp;
 mod shuffle_lz4;
+mod shuffle_xz;
 mod shuffle_zstd;
 mod snappy;
 mod store;
@@ -172,6 +173,12 @@ pub const CODEC_METADATA_XFORM: u8 = 0x29;
 /// (decodes to the exact input bytes) with a raw-mode fallback
 /// (#568). Spec: `bit-level/57-text-xform-container.md`.
 pub const CODEC_TEXT_XFORM: u8 = 0x32;
+
+/// Codec id `0x33`: shuffle + xz composite (`shuffle+xz`) — BLOSC2 byte
+/// shuffle (float32 `item_size`) ahead of the profile's tuned xz stream
+/// for the weight class; same `[filtered_len][inner]` composite layout
+/// as `0x0E` (#568).
+pub const CODEC_SHUFFLE_XZ: u8 = 0x33;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -537,6 +544,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(ppmd8::Ppmd8Codec::new()));
         registry.register(Box::new(glza::GlzaCodec));
         registry.register(Box::new(shuffle_zstd::shuffle_zstd()));
+        // Shuffle + tuned XZ for the weight class (`0x33`, #568).
+        registry.register(Box::new(shuffle_xz::ShuffleXzCodec::new()));
         registry.register(Box::new(bitshuffle_lz4::bitshuffle_lz4()));
         registry.register(Box::new(bzip2::Bzip2Codec::new()));
         registry.register(Box::new(deflate64::Deflate64Codec::new()));
