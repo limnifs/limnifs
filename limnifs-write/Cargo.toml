@@ -38,10 +38,9 @@ workspace = true
 
 [target.'cfg(unix)'.dependencies]
 xattr = { version = "1.7.0", optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Bulk directory survey (`getattrlistbulk`, `openat`) — every unsafe
-# call carries an audited SAFETY comment.
+# macOS bulk directory survey (`getattrlistbulk`, `openat`) and the
+# installed-RAM query behind the solid-group memory budget (`sysconf`)
+# — every unsafe call carries an audited SAFETY comment.
 libc = "0.2.192"
 
 [dev-dependencies]

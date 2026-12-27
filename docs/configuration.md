@@ -133,7 +133,7 @@ linux 6.65 → 9.8 GB, enwik9 5.76 → 9.0 GB.
 LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB=4096 limni limn SRC out.lim --profile max-ratio
 ```
 
-`LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (MiB, default **8192**) caps how
+`LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (MiB) caps how
 many group encoders run at once: `budget / per-encoder estimate`, where
 the estimate is `10 B × dictionary + 2 B × group + 8 MiB` fitted from
 measurement (0.81 GB against the 0.58 GB per-encoder marginal cost
@@ -141,9 +141,14 @@ measured on the linux corpus) and deliberately over-predicting so it
 never under-predicts. A counting gate inside the pass's existing
 `par_iter` holds the extra encoders back, so rayon's work stealing and
 the result re-sequencing by group order are untouched — **the output
-bytes do not change**, only the concurrency. On a 64 MiB dictionary
-(776 MiB per encoder) the default budget admits 11 encoders, i.e. no cap
-on a 10-core host; 4096 caps it at 6 and 2048 at 3.
+bytes do not change**, only the concurrency.
+
+**Default: half of the installed RAM, clamped to 2–8 GiB** (8192 MiB
+when the RAM cannot be read, e.g. on Windows). An 8 GiB host gets 4096,
+a 16 GiB host 8192, anything smaller than 4 GiB the 2048 floor. On a
+64 MiB dictionary (776 MiB per encoder) an 8192 budget admits 11
+encoders, i.e. no cap on a 10-core host; 4096 caps it at 6 and 2048
+at 3 — so on a small-RAM machine the pass bounds itself without a knob.
 
 - The knob bounds **this pass only**. `RAYON_NUM_THREADS` remains the
   manual override when the whole process must fit a memory envelope; the
