@@ -3563,3 +3563,103 @@ pre-change writer): silesia 49,248,113 (23.2373%), python 20,139,757
 (20.1742%) — but 3.6 GB peak RSS for a single 100 MB group encoder, and
 above the reader's default drop ceiling, so it needs a memory-bounded
 group pass and a ceiling decision first (tracked separately).
+
+## max-ratio memory-bounded solid-group pass — 2026-12-27
+
+#544 part 1: the solid-group pass takes a memory budget, so peak RSS
+stops scaling with `cores × dictionary`. The pass compresses every
+group in one work-stealing parallel pass with one LZMA encoder per
+rayon thread; a BT4 match finder alone holds two `u32` tree entries per
+dictionary byte (8 B per dictionary byte — 512 MiB at the 64 MiB
+dictionary #543 shipped). `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (MiB,
+default 8192) caps how many group encoders run at once at
+`budget / per-encoder estimate`.
+
+| | |
+|---|---|
+| Engine | this change on `main` @ `b0a22b0` (v0.4.3), `limnifs-bench` release build; `framewrite <tree> --profile max-ratio` (64 MiB solid groups, 64 MiB text-class xz dictionary) with `RAYON_NUM_THREADS` unset (10) and `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` unset / 4096 / 2048 / 512 |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine, load 60–110 |
+| Accounting | `/usr/bin/time -l`; CPU = user+sys seconds, RSS = maximum resident set size; image = manifest + slab sidecars + metadata sidecar |
+| Verify | all rows byte-identical (below); `limnifs-write/tests/solid_group_memory_budget.rs` writes one tree at a one-encoder budget and at the default and compares every emitted byte |
+
+### Per-encoder estimate
+
+`solid_encoder_estimate_bytes(dict, group) = 10 B × dict + 2 B × group + 8 MiB`
+— `10 B` is the BT4 `son` table (`2 × u32` per cyclic position =
+8 B/dict byte, every page touched by `vec![EMPTY; n]`) plus the hash
+table and probability models; `2 B × group` is the group plaintext the
+pass holds plus the encoder's window copy; `8 MiB` is the range coder
+and output buffer. The dictionary floor is the LZMA default 16 MiB,
+which is also what weight-class groups keep (#454).
+
+1-thread python sweep, peak RSS by dictionary size (64 MiB group, one
+encoder at a time, `--xz-dict-mb` 16 / 32 / 64):
+
+| xz dictionary | peak RSS (1 thread) |
+|---|---:|
+| 16 MiB | 0.786 GiB |
+| 32 MiB | 0.862 GiB |
+| 64 MiB | 1.354 GiB |
+
+The model is fitted to the **marginal** cost, not to absolute RSS: from
+the linux rows below, 9.09 GB at 10 encoders → 5.00 GB at 3 is
+**0.58 GB per encoder** at a 64 MiB dictionary and group, while the
+model gives **0.81 GB**. It over-predicts on purpose — an
+under-prediction would silently reintroduce the unbounded peak — and
+the headroom is free on a 10-core host: at the default 8192 MiB budget
+the model admits 11 encoders, so nothing is capped at 10 cores either
+way.
+
+### Budget in effect (same binary, same tree)
+
+| corpus | budget | encoders admitted | create CPU | wall | peak RSS |
+|---|---:|---:|---:|---:|---:|
+| linux (1.39 GB, 102 drops) | unset (8192) | 10 of 10 | 519.7 s | 136 s | 9.09 GB |
+| linux | 4096 | 6 | 505.1 s | 126 s | **6.96 GB** |
+| linux | 2048 | 3 | 521.9 s | 335 s | **5.00 GB** |
+| python (100 MB, 48 drops) | unset (8192) | 10 of 10 | 49.1 s | 258 s | 2.30 GB |
+| python | 4096 | 6 | 45.7 s | 62 s | 1.94 GB |
+| python | 2048 | 3 | 49.4 s | 157 s | 1.93 GB |
+| python | 512 | 1 | 48.1 s | 103 s | **1.87 GB** |
+
+Create CPU is flat within the host's ±8% run spread in every row: the
+budget bounds concurrency, not work. The trade is wall clock, and only
+once the cap actually bites — on linux, 6 encoders is as fast as
+uncapped (126 vs 136 s) while 3 encoders costs 2.5× wall (335 s), the
+same per-encoder CPU spread #386 saw when it removed fixed batches.
+Python forms only ~3 solid groups, so its cap barely binds (limit 3 and
+limit 6 produce the same work) and its RSS spread is scheduling noise;
+its 512 MiB row is the one true single-encoder measurement.
+
+### Output is unchanged
+
+Every row above wrote the same bytes. linux: manifest
+`a1a14125a06be0215f90ebb308190db8`, 136,714,217 B, slab-0/1/2 +
+`metadata-e3414548.bin`. python: manifest
+`5cea159d32680d8277e8a3d9c9e2e76b`, 20,296,967 B, `slab-0-c7fdaf2b.bin`
+(sha256 `64c9cc28b0e3fd8e836865aa8fcd49b5b54346a662404fdbc1dc967cb6fcb215`
+for `img.lim`, `8ff0e6148c05b81c8ce3981bc746abb6372051d45db2e36da6c4802a58923a9e`
+for the slab). The budget is a counting gate inside the pass's existing
+`par_iter`, so the indexed collect still re-sequences results by group
+order and rayon's work stealing is untouched.
+
+The python and linux image sizes differ slightly from the v0.4.3
+scorecard figures (+8 B on 20,296,959, −6,664 B on 136,720,881). That
+drift is not the budget: the uncapped path is code-identical to the
+pre-change pass — the gate admits all `threads` encoders at the default
+budget, so no encoder ever waits — and every budget row above reproduces
+the uncapped bytes exactly. The v0.4.3 figures were measured at
+`omnizip` 0.21.139 and the release shipped the 0.21.144 pin (see
+"omnizip-lzma 0.21.139 adoption — 2026-12-26").
+
+A dedicated `rayon::ThreadPoolBuilder::new().num_threads(limit)` pool
+under `install` was built and measured first and rejected: output
+byte-identical, but it spawns threads for no gain and its python peak
+RSS did not fall when capped — 2.50 GB at both 2048 and 4096 MiB against
+1.94 GB uncapped with the same binary, while the gate's does (2.30 GB
+uncapped → 1.87 GB at one encoder). Python's peak RSS has a ±0.36 GB
+run-to-run spread on this host (the uncapped path measured 1.94 GB with
+the pool binary and 2.30 GB with the gate binary), so the pool's apparent
+*regression* is at the edge of noise; the decision rests on the gate
+being free when the cap does not bind and the pool's cap having no
+measurable effect.

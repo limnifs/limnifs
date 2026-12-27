@@ -119,6 +119,43 @@ are stored as seekable containers of independent ~256 KiB frames — an
   frames. Every profile except `max-ratio-seekable` / `archive` keeps
   unseekable groups.
 
+## Solid-group memory budget
+
+`solid_group_bytes > 0` (e.g. `max-ratio`'s 64 MiB groups) makes the
+writer compress every group in one work-stealing parallel pass with one
+LZMA encoder per rayon thread. Peak RSS therefore scales with
+`cores × (dictionary + group plaintext)` — a BT4 match finder alone
+holds 8 B per dictionary byte, so a 64 MiB dictionary is 512 MiB of
+match finder per encoder. Measured on 10 cores: python 1.7 → 2.1 GB,
+linux 6.65 → 9.8 GB, enwik9 5.76 → 9.0 GB.
+
+```bash
+LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB=4096 limni limn SRC out.lim --profile max-ratio
+```
+
+`LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (MiB, default **8192**) caps how
+many group encoders run at once: `budget / per-encoder estimate`, where
+the estimate is `10 B × dictionary + 2 B × group + 8 MiB` fitted from
+measurement (0.81 GB against the 0.58 GB per-encoder marginal cost
+measured on the linux corpus) and deliberately over-predicting so it
+never under-predicts. A counting gate inside the pass's existing
+`par_iter` holds the extra encoders back, so rayon's work stealing and
+the result re-sequencing by group order are untouched — **the output
+bytes do not change**, only the concurrency. On a 64 MiB dictionary
+(776 MiB per encoder) the default budget admits 11 encoders, i.e. no cap
+on a 10-core host; 4096 caps it at 6 and 2048 at 3.
+
+- The knob bounds **this pass only**. `RAYON_NUM_THREADS` remains the
+  manual override when the whole process must fit a memory envelope; the
+  two compose (the effective limit is `min(budget limit, threads)`).
+- Unset, empty, non-numeric, or `0` selects the default. A budget too
+  small for even one encoder still admits one — the pass always makes
+  progress.
+- Part 1 of [#544](https://github.com/limnifs/limnifs/issues/544) only:
+  groups above the reader's 64 MiB drop ceiling
+  (`DEFAULT_DROP_MAX_PLAINTEXT_BYTES`) are still a config error, and
+  `solid_group_bytes` defaults are unchanged.
+
 ## Reproducible imaging
 
 Rebuilding an unchanged tree produces byte-identical image bytes when
@@ -167,7 +204,7 @@ and the section carries no Merkle slot. `WriteConfig` carries no name
 | `balanced` (default) | all-round | The v0.1 defaults; 64 KiB average chunks |
 | `web` | serving preset for static-site / web-asset trees | `balanced` with a smaller decode unit: 32 KiB average chunks (4–128 KiB) and 64 KiB seekable frames (`seekable_frame_bytes = 65536`); ZSTD text / LZ4 binary, no trained dictionaries, fast-tier create CPU |
 | `max-ratio-fast` | near-max ratio at balanced-class speed | ZSTD quality 19 over 8 MiB solid-window groups (deterministic deferred compression) |
-| `max-ratio` | smallest output | `{xz, zstd-19}` tournament — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2 first, ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 64 MiB solid-window groups with a 64 MiB xz dictionary for text-class groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group — silesia 23.25%, python 20.33%, linux 9.81%; a cold random 8 KiB read decodes the group, 1.1 s CPU on python; peak RSS ≈ 1 GB per core, bound it with `RAYON_NUM_THREADS`; `solid_group_bytes` may not exceed the reader's 64 MiB drop ceiling), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
+| `max-ratio` | smallest output | `{xz, zstd-19}` tournament — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2 first, ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 64 MiB solid-window groups with a 64 MiB xz dictionary for text-class groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group — silesia 23.25%, python 20.33%, linux 9.81%; a cold random 8 KiB read decodes the group, 1.1 s CPU on python; peak RSS ≈ 1 GB per core, bound it with `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (see "Solid-group memory budget") or `RAYON_NUM_THREADS`; `solid_group_bytes` may not exceed the reader's 64 MiB drop ceiling), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
 | `archive` | archive tier: smallest output with bounded random reads | alias of `max-ratio-seekable`: `max-ratio` with solid groups emitted as 4 MiB LMSK frames — python 21.36%, random 8 KiB 0.14 s CPU, 4.3 MB file read 0.21 s CPU |
 | `max-ratio-seekable` | archive tier with bounded random reads (#481) | `max-ratio` with `seekable_frame_bytes = 4194304` and `seekable_solid_groups = true`: each solid group is an LMSK container of 4 MiB frames — python 21.36% (vs 20.59%) with random 8 KiB 0.14 s CPU (vs 0.79 s) and a 4.3 MB file read at 0.21 s (vs 0.72 s); the group codec is picked on a frame-sized probe (#482) so the group is never encoded monolithically first |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |
