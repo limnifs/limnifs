@@ -3821,3 +3821,61 @@ raw stream at +13 B per drop.
   groups carry a dictionary, +3% on gpt2 (weights form none). The
   decode path is unchanged — the token stream expands to the plaintext
   right after xz.
+## Competitor matrix at the strongest same-class settings — 2026-12-28 (#556)
+
+The competitor column of this scorecard is the shipped default
+(`tar+xz-6`, `tar+zstd-1`). This section fixes the strong reference
+points: `benchmarks/competitor_matrix.py` (Python stdlib) pipes the same
+`tar cf - <corpus>` stream into each tool at its maximum same-class
+settings, counts the compressed bytes without storing them, and reports
+the ratio against the corpus's plaintext bytes (sum of regular files).
+
+| | |
+|---|---|
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine; wall times are single-shot |
+| Tools | xz 5.8.4 (`-9e --lzma2=dict=64MiB -T1`) · 7-Zip 17.05 (`-mx=9 -md=256m`, archive mode) · zstd 1.6.0 (`--ultra -22 --long=31`) · brotli 1.2.1 (`-q 11 --large_window=30`, 1 GiB window) · zpaq (not installed, `n/a`) |
+| Input | tar stream of the corpus directory — the same shape as the `tar+xz-6` baseline; the tools see one contiguous stream with one dictionary |
+| LimniFS rows | the `max-ratio` / `max-ratio-ultra` images of the sections above (manifest + slabs + metadata sidecar) |
+
+### Compression ratio (%, lower is better)
+
+| corpus (plaintext B) | max-ratio | max-ratio-ultra | 7z -mx9 | xz -9e | brotli q11 lw | zstd -22 long | tar+xz-6 | best | gap, max-ratio → best |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| silesia (211,938,580) | 23.2517% | — | **22.9967%** | 23.0099% | 23.3763% | 24.6634% | 23.3550% | 7z | +540,562 B (+0.255 pp) |
+| php (146,847,088) | 8.4791% | 8.4243% | 8.3703% | 8.4420% | **8.2849%** | 8.5900% | 8.80% | brotli | +285,176 B (+0.194 pp) |
+| python (99,829,285) | 20.3317% | 20.2810% | 19.9454% | 20.0252% | **19.8659%** | 20.2957% | 20.67% | brotli | +465,004 B (+0.466 pp) |
+
+Wall time on the same host: 7z 94 / 50 / 42 s, xz 162 / 58 / 118 s,
+zstd 192 / 162 / 96 s, brotli 808 / 267 / 330 s (silesia / php / python);
+`max-ratio` create wall 98 / 49 / 83 s, `max-ratio-ultra` 81 / 40 s
+(php / python).
+
+### Verdict
+
+- **Against the shipped default, unchanged:** `max-ratio` beats
+  `tar+xz-6` on all three corpora (−0.10 / −0.32 / −0.34 pp).
+- **Against the strongest LZMA2 settings, `max-ratio` trails on every
+  row:** +0.11 to +0.39 pp behind `7z -mx9` and +0.04 to +0.31 pp behind
+  `xz -9e`. `max-ratio-ultra` closes the xz gap on php (−25,965 B,
+  −0.02 pp) but not on python (+0.26 pp) and never the 7z gap. It beats
+  `zstd -22 --long=31` on php and python; `max-ratio` beats it on silesia
+  (−1.41 pp) and php (−0.11 pp) but not python (+0.04 pp).
+- **brotli q11 with the 1 GiB window is the strongest tool on the two
+  source-code corpora** (php, python) at 2.8–4.6× the wall time of
+  `xz -9e` and 5.3–7.9× that of 7z; on the mixed silesia tree `max-ratio`
+  beats it by 263,906 B. Its edge on source code is the context-mixing
+  prefix coder, not the match finder — the lever it points at is a text
+  transform ahead of LZMA (#568), not a deeper search.
+- **Where the gap comes from.** A competitor spends its whole dictionary on
+  one stream; `max-ratio` cuts the tree into FastCDC chunks grouped into
+  ≤ 64 MiB solid groups (silesia is four groups), pays for content
+  addressing, drop records, the manifest and Merkle structure, and keeps
+  per-drop random access and verify. The entropy coder is the same
+  `-9e`-class LZMA (omnizip). The gap is 1.1–2.3% of the image, and the
+  program's ratio levers now target context across the boundaries it
+  pays for: similarity-ordered packing (#565), a shared corpus
+  dictionary (#564), cross-group seeding (#557), and text transforms
+  (#568).
+
+Reproduce with `python3 benchmarks/competitor_matrix.py <corpus-dir> …`
+(`--json` for the raw rows; a tool missing from `PATH` prints `n/a`).
