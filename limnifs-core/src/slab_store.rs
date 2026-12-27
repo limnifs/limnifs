@@ -630,6 +630,22 @@ impl SlabStore {
         len: usize,
         file: &std::fs::File,
     ) -> Option<Result<bool, CoreError>> {
+        // #567: a STORE drop's window bytes are its plaintext — write the
+        // mapped slab slice straight into the file (no decoded buffer, no
+        // second copy). A plain sequential write, so the path exists on
+        // every platform; the seekable and num-xform decoders below need
+        // positioned writes and stay unix-only.
+        if let Some((bytes, start, end)) = self.locate_store_window(drop_id, off, len) {
+            use std::io::Write as _;
+            let mut out = file;
+            return Some(
+                out.write_all(&bytes[start..end])
+                    .map(|()| true)
+                    .map_err(|e| CoreError::Corrupt {
+                        reason: format!("store: write failed: {e}"),
+                    }),
+            );
+        }
         #[allow(unused_variables)]
         let _ = (drop_id, off, len, file);
         #[cfg(unix)]
@@ -653,23 +669,6 @@ impl SlabStore {
                     file,
                 ));
             }
-            if record.representation.codec == crate::codec::CODEC_STORE {
-                // #567: a STORE drop's window bytes are its plaintext —
-                // write the mapped slab slice straight into the file
-                // (no decoded buffer, no second copy).
-                if raw.len() != usize::try_from(record.plaintext_len).unwrap_or(usize::MAX) {
-                    return None;
-                }
-                use std::io::Write as _;
-                let mut out = file;
-                return Some(
-                    out.write_all(raw)
-                        .map(|()| true)
-                        .map_err(|e| CoreError::Corrupt {
-                            reason: format!("store: write failed: {e}"),
-                        }),
-                );
-            }
             if record.representation.codec != crate::codec::CODEC_NUM_XFORM {
                 return None;
             }
@@ -683,6 +682,28 @@ impl SlabStore {
         {
             None
         }
+    }
+
+    /// The slab bytes and window of a whole-drop slice over an
+    /// unencrypted, dictionary-free, non-seekable STORE drop — the bytes
+    /// to write verbatim (#567). `None` for any other shape.
+    fn locate_store_window<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<(&'a [u8], usize, usize)> {
+        let (bytes, record, (start, end), _) = self.locate_window(drop_id)?;
+        let whole = u64::try_from(len).ok() == Some(u64::from(record.plaintext_len))
+            && end - start == usize::try_from(record.plaintext_len).unwrap_or(usize::MAX);
+        (record.representation.aead == 0
+            && record.solid_window_index == 0
+            && record.dict_id == crate::drop_record::NO_DICT
+            && record.flags & crate::seekable::DROP_FLAG_SEEKABLE == 0
+            && record.representation.codec == crate::codec::CODEC_STORE
+            && off == 0
+            && whole)
+            .then_some((bytes, start, end))
     }
 
     /// Locate a drop: its slab's bytes, its record, and its resolved
