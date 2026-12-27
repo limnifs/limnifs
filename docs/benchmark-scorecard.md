@@ -3772,3 +3772,52 @@ column).
   are per-file sequential reads through the frame path on the loaded
   host and are not comparable to the group-decode sequential path; not
   used for the verdict.
+
+## text-xform — the word transform in the ratio tier — 2026-12-28 (#568)
+
+`max-ratio`'s xz step now runs through `text-xform` (codec `0x32`,
+`TXF1` container): the block's frequent words (`[A-Za-z0-9_]` runs of
+2–64 bytes seen at least twice, at most 16,384 of them) become two-byte
+codes ahead of the same xz stream — first byte `0x80..=0xBF` (word id)
+or `0xC0..=0xFF` (`" "` + word id; a leading literal space is
+swallowed), second byte the low id bits; bytes `0x00..=0x7E` stay
+literal and `0x7F` escapes `0x7F` and `>= 0x80`. The dictionary is
+emitted in lexicographic id order. Whether the word form pays is
+content-dependent, so the encoder compresses **both** the word payload
+and the plaintext with the profile's xz tunables and keeps the smaller
+stream (the mode byte in the container says which): source trees and
+Wikipedia XML win, prose word lists and binary weights fall back to the
+raw stream at +13 B per drop.
+
+| | |
+|---|---|
+| Engine | `limnifs-bench framewrite <tree> --profile max-ratio`, this change vs `main` @ `bbc522e` (v0.4.4 + #577), same host, both binaries release builds |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine — a competitor-matrix job (#556) ran alongside, so wall and CPU are inflated on both sides |
+| Accounting | manifest + slab sidecars + metadata sidecar; enwik9 is the directory holding the single 1 GB file, both runs on the same input |
+
+| corpus (input B) | main | text-xform | Δ | ratio | create CPU |
+|---|---:|---:|---:|---|---|
+| enwik9 (1,000,000,000) | 220,971,261 | **211,822,268** | −9,148,993 (−4.14% rel) | 22.0971% → **21.1822%** | 904 → 1,235 s |
+| linux (1,393,179,806) | 136,720,881 | **134,228,213** | −2,492,668 (−1.82% rel) | 9.8136% → **9.6347%** | 559 → 872 s |
+| php (146,847,088) | 12,451,331 | **12,312,185** | −139,146 (−1.12% rel) | 8.4791% → **8.3844%** | 35 → 55 s |
+| python (99,829,285) | 20,296,967 | **20,137,893** | −159,074 (−0.78% rel) | 20.3317% → **20.1723%** | 49 → 81 s |
+| silesia (211,938,580) | 49,279,409 | 49,279,461 | +52 (4 × 13 B headers) | 23.2517% → 23.2518% | 109 → 172 s |
+| gpt2 (548,105,171) | 456,812,225 | 456,812,342 | +117 (9 × 13 B headers) | 83.3439% → 83.3439% | 217 → 222 s |
+
+- **enwik9 −0.91 pp (−4.1% relative).** Wikipedia XML has a closed
+  vocabulary — tag and attribute names, English words — so nearly
+  every word is a dictionary code. On the strong-competitor matrix
+  (#556) the image moves from 0.76 pp behind `xz -9e` (21.3370%) to
+  0.15 pp ahead of it, 0.03 pp behind `zstd -22 --long=31` (21.1525%)
+  and 0.12 pp behind `7z -mx9` (21.0644%).
+- **linux −0.18 pp, python −0.16 pp, php −0.09 pp.** Source trees keep
+  their directory vocabulary in the group dictionary; php lands within
+  0.014 pp of `7z -mx9` (8.3703%).
+- **silesia and gpt2 are neutral by construction**: where the word form
+  loses (prose, word lists, numeric tables, weights) the both-streams
+  choice takes the raw stream, and the only cost is the container
+  header.
+- **Cost is the second xz pass**: +37–67% create CPU on corpora whose
+  groups carry a dictionary, +3% on gpt2 (weights form none). The
+  decode path is unchanged — the token stream expands to the plaintext
+  right after xz.
