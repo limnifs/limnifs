@@ -653,6 +653,23 @@ impl SlabStore {
                     file,
                 ));
             }
+            if record.representation.codec == crate::codec::CODEC_STORE {
+                // #567: a STORE drop's window bytes are its plaintext —
+                // write the mapped slab slice straight into the file
+                // (no decoded buffer, no second copy).
+                if raw.len() != usize::try_from(record.plaintext_len).unwrap_or(usize::MAX) {
+                    return None;
+                }
+                use std::io::Write as _;
+                let mut out = file;
+                return Some(
+                    out.write_all(raw)
+                        .map(|()| true)
+                        .map_err(|e| CoreError::Corrupt {
+                            reason: format!("store: write failed: {e}"),
+                        }),
+                );
+            }
             if record.representation.codec != crate::codec::CODEC_NUM_XFORM {
                 return None;
             }
@@ -1070,6 +1087,46 @@ mod tests {
 
         // Missing drop -> None.
         assert!(store.slice_plaintext(&[0u8; 32], 0, 1).is_none());
+    }
+
+    #[test]
+    fn decode_slice_to_file_writes_store_drops_directly() {
+        let (store, store_id, store_pt, lz4_id, _lz4_pt) = two_drop_slab();
+        let tmp = std::env::temp_dir().join(format!(
+            "limnifs-store-direct-{}-{}.bin",
+            std::process::id(),
+            store_pt.len()
+        ));
+        let file = std::fs::File::create(&tmp).expect("create temp");
+        let handled = store
+            .decode_slice_to_file(&store_id, 0, store_pt.len(), &file)
+            .expect("STORE drop takes the direct write")
+            .expect("write succeeds");
+        assert!(handled, "the STORE fast path handled the whole drop");
+        drop(file);
+        let written = std::fs::read(&tmp).expect("read back");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(written, store_pt, "the file holds the mapped plaintext");
+
+        // A compressed drop still returns None: the caller falls back to
+        // the decode path.
+        let file = std::fs::File::create(&tmp).expect("create temp");
+        assert!(store
+            .decode_slice_to_file(&lz4_id, 0, 4096, &file)
+            .is_none());
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+
+        // A partial range does not take the whole-drop fast path.
+        let file = std::fs::File::create(&tmp).expect("create temp");
+        assert!(
+            store
+                .decode_slice_to_file(&store_id, 0, 100, &file)
+                .is_none(),
+            "a 100-byte range of a 4096-byte drop stays on the generic path"
+        );
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
