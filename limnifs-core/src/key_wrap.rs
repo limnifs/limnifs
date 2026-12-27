@@ -241,7 +241,7 @@ mod tests {
     use super::*;
 
     fn dev_urandom_rng(out: &mut [u8]) -> Result<(), KeyWrapError> {
-        getrandom::getrandom(out).map_err(|e| KeyWrapError::Crypto(format!("csprng: {e}")))
+        getrandom::fill(out).map_err(|e| KeyWrapError::Crypto(format!("csprng: {e}")))
     }
 
     #[test]

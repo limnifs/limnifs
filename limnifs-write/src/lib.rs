@@ -4848,7 +4848,7 @@ impl WriteContext {
                     recipients,
                 } => {
                     let key = limnifs_core::vault_crypto::VaultKey::generate(|out: &mut [u8]| {
-                        getrandom::getrandom(out).map_err(|e| limnifs_core::CoreError::Corrupt {
+                        getrandom::fill(out).map_err(|e| limnifs_core::CoreError::Corrupt {
                             reason: format!("per-drop key CSPRNG: {e}"),
                         })
                     })

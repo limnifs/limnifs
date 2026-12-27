@@ -64,11 +64,9 @@ impl Aead for XChaCha20Poly1305Aead {
             msg: plaintext,
             aad,
         };
+        let nonce: &chacha20poly1305::XNonce = nonce.try_into().expect("24-byte nonce");
         cipher
-            .encrypt(
-                chacha20poly1305::aead::generic_array::GenericArray::from_slice(nonce),
-                payload,
-            )
+            .encrypt(nonce, payload)
             .map_err(|_| CoreError::Corrupt {
                 reason: "xchacha20: encrypt failed".into(),
             })
@@ -91,11 +89,9 @@ impl Aead for XChaCha20Poly1305Aead {
             msg: ciphertext,
             aad,
         };
+        let nonce: &chacha20poly1305::XNonce = nonce.try_into().expect("24-byte nonce");
         cipher
-            .decrypt(
-                chacha20poly1305::aead::generic_array::GenericArray::from_slice(nonce),
-                payload,
-            )
+            .decrypt(nonce, payload)
             .map_err(|_| CoreError::Corrupt {
                 reason: "xchacha20: decrypt failed".into(),
             })
@@ -136,8 +132,9 @@ impl Aead for Aes256GcmAead {
             msg: plaintext,
             aad,
         };
+        let nonce: &Nonce<_> = nonce.try_into().expect("12-byte nonce");
         cipher
-            .encrypt(Nonce::from_slice(nonce), payload)
+            .encrypt(nonce, payload)
             .map_err(|_| CoreError::Corrupt {
                 reason: "aes-gcm: encrypt failed".into(),
             })
@@ -159,8 +156,9 @@ impl Aead for Aes256GcmAead {
             msg: ciphertext,
             aad,
         };
+        let nonce: &Nonce<_> = nonce.try_into().expect("12-byte nonce");
         cipher
-            .decrypt(Nonce::from_slice(nonce), payload)
+            .decrypt(nonce, payload)
             .map_err(|_| CoreError::Corrupt {
                 reason: "aes-gcm: decrypt failed".into(),
             })

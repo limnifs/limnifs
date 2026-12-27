@@ -5,11 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure-Rust OCB3 (RFC 7253) AEAD on stable aes 0.8 — no RC dependencies"
+description = "Pure-Rust OCB3 (RFC 7253) AEAD on aes 0.9 — no RC dependencies"
 
 [dependencies]
-aes = "0.8.4"
-cipher = "0.4.4"
+aes = "0.9"
+cipher = "0.5"
 
 [lints]
 workspace = true

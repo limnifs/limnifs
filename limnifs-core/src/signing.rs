@@ -1247,7 +1247,7 @@ mod tests {
     use super::*;
 
     fn dev_urandom_rng(out: &mut [u8]) -> Result<(), SignError> {
-        getrandom::getrandom(out).map_err(|e| SignError::Crypto(format!("csprng: {e}")))
+        getrandom::fill(out).map_err(|e| SignError::Crypto(format!("csprng: {e}")))
     }
 
     #[test]

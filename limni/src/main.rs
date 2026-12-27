@@ -2181,7 +2181,7 @@ fn ed25519_sign_keygen_cmd(out_dir: Option<&Path>) -> Result<(), CliError> {
 
     let dir = out_dir.unwrap_or_else(|| std::path::Path::new("."));
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).map_err(|e| CliError::SignatureFailed {
+    getrandom::fill(&mut seed).map_err(|e| CliError::SignatureFailed {
         reason: format!("keygen: CSPRNG failed: {e}"),
     })?;
     let kp = SigningKeyPair::from_bytes(seed);
@@ -2226,7 +2226,7 @@ fn mldsa_sign_keygen_cmd(
 
     let dir = out_dir.unwrap_or_else(|| std::path::Path::new("."));
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).map_err(|e| CliError::SignatureFailed {
+    getrandom::fill(&mut seed).map_err(|e| CliError::SignatureFailed {
         reason: format!("keygen: CSPRNG failed: {e}"),
     })?;
     let kp = MlDsaKeyPair::from_seed(scheme, &seed).map_err(|e| CliError::SignatureFailed {
@@ -7419,7 +7419,7 @@ fn benchmark() -> Result<(), CliError> {
 /// Generate a random AEAD key (XChaCha20-Poly1305, 32 bytes).
 fn keygen() -> Result<(), CliError> {
     let mut key = vec![0u8; 32];
-    getrandom::getrandom(&mut key).map_err(|e| CliError::FormatFailed {
+    getrandom::fill(&mut key).map_err(|e| CliError::FormatFailed {
         path: PathBuf::from("csprng"),
         source: CoreError::Corrupt {
             reason: format!("keygen: CSPRNG failed: {e}"),
@@ -7448,7 +7448,7 @@ fn seal_cmd(input: &Path, output: &Path, key_hex: &str) -> Result<(), CliError> 
         source,
     })?;
     let mut nonce = vec![0u8; 24];
-    getrandom::getrandom(&mut nonce).map_err(|e| CliError::FormatFailed {
+    getrandom::fill(&mut nonce).map_err(|e| CliError::FormatFailed {
         path: input.to_path_buf(),
         source: CoreError::Corrupt {
             reason: format!("seal: CSPRNG failed: {e}"),
@@ -7761,7 +7761,7 @@ fn shamir_combine(shares: &[PathBuf], output: &Path) -> Result<(), CliError> {
 
 /// RNG closure that pulls from getrandom (CSPRNG).
 fn getrandom_rng(out: &mut [u8]) -> Result<(), limnifs_core::shamir::ShamirError> {
-    getrandom::getrandom(out).map_err(|e| limnifs_core::shamir::ShamirError::RngFailed {
+    getrandom::fill(out).map_err(|e| limnifs_core::shamir::ShamirError::RngFailed {
         reason: format!("getrandom: {e}"),
     })
 }
@@ -8120,7 +8120,7 @@ mod tests {
 
         // keygen via the same code path as sign_keygen_cmd
         let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).expect("rng");
+        getrandom::fill(&mut seed).expect("rng");
         let kp = SigningKeyPair::from_bytes(seed);
         let mut pub_bytes = [0u8; 32];
         pub_bytes.copy_from_slice(kp.public().as_bytes());

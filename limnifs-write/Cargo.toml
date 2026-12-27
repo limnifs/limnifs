@@ -15,7 +15,7 @@ memmap2.workspace = true
 omnizip-flac = "0.21.136"
 rayon.workspace = true
 serde.workspace = true
-thiserror = "1.0.69"
+thiserror = "2"
 toml.workspace = true
 
 [features]
