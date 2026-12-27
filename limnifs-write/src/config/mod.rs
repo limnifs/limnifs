@@ -1150,6 +1150,7 @@ mod tests {
         for name in [
             "max-ratio",
             "max-ratio-fast",
+            "max-ratio-ultra",
             "max-speed",
             "balanced",
             "competitive",
