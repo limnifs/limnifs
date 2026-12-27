@@ -3737,3 +3737,38 @@ sidecar.
 - Update-transfer rows (`docs/real-workloads.md`, OCI / crate mirror)
   are measured with `balanced` and were not re-run here: the vault
   write path would need `balanced-solid` selected to benefit — follow-up.
+
+## max-ratio-blocks — the LMSK frame-size trade — 2026-12-28
+
+The `max-ratio-blocks` profile (#555): `max-ratio` with each 64 MiB solid
+group emitted as an LMSK container of two 32 MiB frames — the frame
+footer is the block index, so a read decodes one frame instead of the
+group and extract decodes frames in parallel. No format change: any
+frame size decodes from the footer (#477).
+
+`limnifs-bench framewrite --profile max-ratio --solid-groups
+--frame-bytes N` on the python corpus (99,829,285 B) and `readbench
+--file /Python-3.12.0/Modules/unicodename_db.h` (cold random 8 KiB
+windows, 24 windows, caches bypassed), release build, 10-core arm64
+macOS (shared host, loaded — wall times inflated; CPU is the stable
+column).
+
+| frame | image B | ratio | Δ vs max-ratio | cold 8 KiB CPU | image CPU |
+|---|---:|---:|---:|---:|---:|
+| none (`max-ratio`) | 20,296,967 | 20.3317% | — | 1.14 s | 48.6 s |
+| 32 MiB (`max-ratio-blocks`) | 20,551,345 | **20.5865%** | **+0.25 pp** | **0.41 s** | 65.2 s |
+| 16 MiB | 20,787,715 | 20.8232% | +0.49 pp | 0.28 s | 59.4 s |
+| 8 MiB | 21,038,403 | 21.0743% | +0.74 pp | 0.17 s | 47.1 s |
+| 4 MiB (`max-ratio-seekable`) | 21,310,035 | 21.3465% | +1.01 pp | 0.06 s | 39.9 s |
+
+- The ratio cost is per-frame independence (each frame restarts the
+  LZMA model) and grows smoothly as frames shrink; the cold read cost
+  grows with frame size. No frame size meets both of the issue's
+  targets at once (≤ 0.3 pp and ≤ 0.2 s CPU).
+- `max-ratio-blocks` takes the ratio-first point: +0.25 pp on python
+  for a 2.8× lower cold read; `max-ratio-seekable` stays the
+  latency-first point.
+- The readbench `seq read` figures for the framed images (2–16 MB/s)
+  are per-file sequential reads through the frame path on the loaded
+  host and are not comparable to the group-decode sequential path; not
+  used for the verdict.
