@@ -2889,6 +2889,30 @@ pub(crate) struct MetadataPolicy {
     /// When set, capture platform-native extended metadata (birthtime,
     /// BSD flags, Windows attributes) into `system`/`limnifs.meta.*`.
     capture_extended_metadata: bool,
+    /// When set, every mtime is truncated to whole seconds before it is
+    /// recorded (`LIMNIFS_TIMESTAMP_RESOLUTION=sec`, #566) — the fidelity
+    /// squashfs and most archive formats keep, which saves the
+    /// sub-second bytes in the metadata blob. Lossy by design; the
+    /// default keeps nanoseconds.
+    second_resolution_mtime: bool,
+}
+
+/// Environment knob selecting whole-second mtimes: `sec` (also `s`,
+/// `seconds`) turns the truncation on; anything else keeps nanoseconds.
+pub(crate) const TIMESTAMP_RESOLUTION_ENV: &str = "LIMNIFS_TIMESTAMP_RESOLUTION";
+
+/// Whether [`TIMESTAMP_RESOLUTION_ENV`] selects whole-second mtimes.
+/// Unset, empty, or unrecognized keeps nanosecond precision — the same
+/// silent-fallback contract as the solid-group memory budget knob.
+pub(crate) fn second_resolution_mtime_from_env() -> bool {
+    std::env::var(TIMESTAMP_RESOLUTION_ENV)
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "sec" | "s" | "seconds"
+            )
+        })
+        .unwrap_or(false)
 }
 
 impl MetadataPolicy {
@@ -2916,12 +2940,16 @@ impl MetadataPolicy {
             pin_mtime_ns,
             normalize_identity: config.normalize_metadata,
             capture_extended_metadata: config.capture_extended_metadata,
+            second_resolution_mtime: second_resolution_mtime_from_env(),
         })
     }
 
     fn apply(&self, meta: &mut SurveyMeta) {
         if let Some(pin) = self.pin_mtime_ns {
             meta.mtime_ns = pin;
+        }
+        if self.second_resolution_mtime {
+            meta.mtime_ns -= meta.mtime_ns % 1_000_000_000;
         }
         #[cfg(unix)]
         if self.normalize_identity {
@@ -7119,5 +7147,56 @@ mod tests {
             "corpus below the floor must not train"
         );
         assert!(ctx.dict_samples_by_class.is_empty(), "samples released");
+    }
+
+    #[test]
+    fn timestamp_resolution_env_selects_whole_second_mtime() {
+        let _guard = crate::solid_budget::env_lock();
+        std::env::remove_var(crate::TIMESTAMP_RESOLUTION_ENV);
+        assert!(
+            !crate::second_resolution_mtime_from_env(),
+            "unset → nanoseconds"
+        );
+        for on in ["sec", " SEC ", "s", "seconds"] {
+            std::env::set_var(crate::TIMESTAMP_RESOLUTION_ENV, on);
+            assert!(
+                crate::second_resolution_mtime_from_env(),
+                "{on:?} must enable whole-second mtimes"
+            );
+        }
+        for off in ["", "ns", "ms", "milliseconds", "bogus"] {
+            std::env::set_var(crate::TIMESTAMP_RESOLUTION_ENV, off);
+            assert!(
+                !crate::second_resolution_mtime_from_env(),
+                "{off:?} must keep nanosecond precision"
+            );
+        }
+        std::env::remove_var(crate::TIMESTAMP_RESOLUTION_ENV);
+    }
+
+    #[test]
+    fn second_resolution_policy_truncates_mtime_to_whole_seconds() {
+        let policy = MetadataPolicy {
+            second_resolution_mtime: true,
+            ..MetadataPolicy::default()
+        };
+        let mut sub_second = SurveyMeta {
+            mtime_ns: 1_700_000_000_987_654_321,
+            ..SurveyMeta::default()
+        };
+        policy.apply(&mut sub_second);
+        assert_eq!(sub_second.mtime_ns, 1_700_000_000_000_000_000);
+        let mut exact = SurveyMeta {
+            mtime_ns: 1_700_000_000_000_000_000,
+            ..SurveyMeta::default()
+        };
+        policy.apply(&mut exact);
+        assert_eq!(exact.mtime_ns, 1_700_000_000_000_000_000);
+        let mut kept = SurveyMeta {
+            mtime_ns: 1_700_000_000_987_654_321,
+            ..SurveyMeta::default()
+        };
+        MetadataPolicy::default().apply(&mut kept);
+        assert_eq!(kept.mtime_ns, 1_700_000_000_987_654_321);
     }
 }

@@ -161,6 +161,22 @@ at 3 — so on a small-RAM machine the pass bounds itself without a knob.
   (`DEFAULT_DROP_MAX_PLAINTEXT_BYTES`) are still a config error, and
   `solid_group_bytes` defaults are unchanged.
 
+## Timestamp resolution
+
+```bash
+LIMNIFS_TIMESTAMP_RESOLUTION=sec limni limn SRC out.lim
+```
+
+`LIMNIFS_TIMESTAMP_RESOLUTION=sec` (also `s`, `seconds`) records every
+mtime truncated to whole seconds — the fidelity squashfs and most archive
+formats keep — which drops the sub-second part from the metadata blob
+(~6 bytes per file on the fidelity note of the scorecard). The default
+(unset, `ns`, or anything unrecognized) keeps nanosecond precision. It is
+an environment knob for the same reason as the memory budget: `WriteConfig`
+is exhaustively constructible and a new field would break semver.
+`SOURCE_DATE_EPOCH` / `source_date_epoch` pins already land on whole
+seconds, so the two compose without conflict. Lossy by design.
+
 ## Reproducible imaging
 
 Rebuilding an unchanged tree produces byte-identical image bytes when
