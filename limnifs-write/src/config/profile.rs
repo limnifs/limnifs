@@ -45,6 +45,7 @@ pub const MAX_RATIO_FAST: &str = "max-ratio-fast";
 pub const MAX_RATIO_SEEKABLE: &str = "max-ratio-seekable";
 pub const MAX_RATIO_ULTRA: &str = "max-ratio-ultra";
 pub const BALANCED_SOLID: &str = "balanced-solid";
+pub const MAX_RATIO_BLOCKS: &str = "max-ratio-blocks";
 pub const MAX_SPEED: &str = "max-speed";
 pub const BALANCED: &str = "balanced";
 pub const COMPETITIVE: &str = "competitive";
@@ -68,6 +69,7 @@ pub fn select(name: &str) -> Option<WriteConfig> {
         MAX_RATIO_SEEKABLE => Some(max_ratio_seekable()),
         MAX_RATIO_ULTRA => Some(max_ratio_ultra()),
         BALANCED_SOLID => Some(balanced_solid()),
+        MAX_RATIO_BLOCKS => Some(max_ratio_blocks()),
         MAX_SPEED => Some(max_speed()),
         BALANCED => Some(balanced()),
         COMPETITIVE => Some(competitive()),
@@ -372,6 +374,26 @@ pub fn max_ratio_ultra() -> WriteConfig {
         skip_insert_stride: 1,
         dict_size_mb: 64,
     };
+    cfg
+}
+
+/// Block-indexed archive tier (#555): [`max_ratio`] with each 64 MiB
+/// solid group emitted as an LMSK container of two 32 MiB frames. The
+/// frame footer is the block index: a read decodes the one frame
+/// covering its range instead of the whole group, and extract decodes
+/// frames in parallel. The ratio cost is per-frame independence, and
+/// the frame size is the whole trade — measured on python (max-ratio
+/// 20.3317%, cold random 8 KiB 1.14 s CPU): 32 MiB 20.5865% / 0.41 s,
+/// 16 MiB 20.8232% / 0.28 s, 8 MiB 21.0743% / 0.17 s, 4 MiB (the
+/// [`max_ratio_seekable`] point) 21.3465% / 0.06 s. 32 MiB is the
+/// ratio-first point: +0.25 pp for a 2.8× lower cold read. No format
+/// change: every released reader decodes any frame size from the
+/// footer (#477).
+#[must_use]
+pub fn max_ratio_blocks() -> WriteConfig {
+    let mut cfg = max_ratio();
+    cfg.defaults.seekable_frame_bytes = Some(32 * 1024 * 1024);
+    cfg.defaults.seekable_solid_groups = true;
     cfg
 }
 
@@ -1443,6 +1465,23 @@ mod tests {
         assert_eq!(mr.codec_tunables.xz.preset, 5);
         assert_eq!(mr.codec_tunables.xz.nice_match, 64);
         assert_eq!(mr.codec_tunables.xz.skip_insert_stride, 2);
+    }
+
+    #[test]
+    fn max_ratio_blocks_is_max_ratio_with_32mib_frames() {
+        // #555: same encoder settings as max-ratio; the only change is
+        // that each solid group is an LMSK container of 32 MiB frames.
+        let mr = max_ratio();
+        let blocks = select(MAX_RATIO_BLOCKS).expect("max-ratio-blocks exists");
+        assert_eq!(blocks.defaults.seekable_frame_bytes, Some(32 * 1024 * 1024));
+        assert!(blocks.defaults.seekable_solid_groups);
+        assert_eq!(blocks.codec_tunables.xz.clone(), mr.codec_tunables.xz);
+        assert_eq!(blocks.solid_group_bytes, mr.solid_group_bytes);
+        assert_eq!(blocks.tournament.codecs, mr.tournament.codecs);
+        blocks.validate().expect("max-ratio-blocks validates");
+        // max-ratio keeps unseekable groups at the 256 KiB frame default.
+        assert!(!mr.defaults.seekable_solid_groups);
+        assert_eq!(mr.defaults.seekable_frame_bytes, None);
     }
 
     #[test]
