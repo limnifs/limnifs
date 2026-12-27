@@ -3663,3 +3663,36 @@ the pool binary and 2.30 GB with the gate binary), so the pool's apparent
 *regression* is at the edge of noise; the decision rests on the gate
 being free when the cap does not bind and the pool's cap having no
 measurable effect.
+
+## max-ratio-ultra — 2026-12-28
+
+The opt-in `max-ratio-ultra` profile (#569): `max-ratio` with the xz step
+at the `-9e` class — preset 9 (chain depth 48, the deepest omnizip's
+tuning table exposes), `nice_match` 273, `greedy_match_len` 64,
+`skip_insert_stride` 1 (every skipped position enters the BT4 finder;
+`max-ratio` inserts every second one), `lc 4`, `pb 0`, 64 MiB dictionary.
+Same 64 MiB solid groups, transforms, dictionaries and format; the
+`zpaq` / `glza` codecs stay out of the tournament (`glza` is O(n²) and
+cannot take a 64 MiB group; the phase-2 `zpaq` model is weaker than xz).
+
+`limnifs-bench framewrite <tree> --profile <p>`, release build, 10-core
+arm64 macOS (shared host), `RAYON_NUM_THREADS` unset, CPU = user+sys,
+RSS = `/usr/bin/time -l` maximum resident set size. Accounting = manifest
++ slabs + metadata sidecar.
+
+| corpus (input B) | profile | image B | ratio | wall | CPU | peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| php (146,847,088) | max-ratio | 12,451,331 | 8.4791% | 48.7 s | 35.1 s | 2.13 GB |
+| php | max-ratio-ultra | 12,370,847 | **8.4243%** | 80.9 s | 45.1 s | 2.12 GB |
+| python (99,829,285) | max-ratio | 20,296,967 | 20.3317% | 83.0 s | 48.6 s | 2.67 GB |
+| python | max-ratio-ultra | 20,246,351 | **20.2810%** | 39.7 s | 47.9 s | 2.10 GB |
+
+- **Gain: −0.055 pp on php (−0.65% relative), −0.051 pp on python
+  (−0.25% relative).** Real but small: `max-ratio` already runs an
+  optimal parser on a 64 MiB dictionary, so the `-9e` class mainly buys
+  the longer `nice_match` search and the stride-1 insertion.
+- **Cost: php create CPU 35.1 → 45.1 s (+28%); python CPU flat within
+  the host's spread** (the wall figures are scheduling noise on the
+  shared host — the python max-ratio run landed at 83 s wall while the
+  ultra run took 39.7 s). Output bytes change; the decode path and the
+  memory budget are identical to `max-ratio`.

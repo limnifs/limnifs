@@ -43,6 +43,7 @@ use crate::config::{
 pub const MAX_RATIO: &str = "max-ratio";
 pub const MAX_RATIO_FAST: &str = "max-ratio-fast";
 pub const MAX_RATIO_SEEKABLE: &str = "max-ratio-seekable";
+pub const MAX_RATIO_ULTRA: &str = "max-ratio-ultra";
 pub const MAX_SPEED: &str = "max-speed";
 pub const BALANCED: &str = "balanced";
 pub const COMPETITIVE: &str = "competitive";
@@ -64,6 +65,7 @@ pub fn select(name: &str) -> Option<WriteConfig> {
         MAX_RATIO => Some(max_ratio()),
         MAX_RATIO_FAST => Some(max_ratio_fast()),
         MAX_RATIO_SEEKABLE => Some(max_ratio_seekable()),
+        MAX_RATIO_ULTRA => Some(max_ratio_ultra()),
         MAX_SPEED => Some(max_speed()),
         BALANCED => Some(balanced()),
         COMPETITIVE => Some(competitive()),
@@ -329,6 +331,46 @@ pub fn max_ratio_seekable() -> WriteConfig {
 #[must_use]
 pub fn archive() -> WriteConfig {
     max_ratio_seekable()
+}
+
+/// Ratio-tier maximum (#569): [`max_ratio`] with its LZMA options pushed
+/// to the xz `-9e` class. Everything else — 64 MiB solid groups, 64 MiB
+/// text-class dictionary, transforms, dictionaries, metadata-xform — is
+/// unchanged, so the two profiles share a decode path and a memory
+/// profile; only the encoder works harder.
+///
+/// - `preset 9` selects the deepest chain omnizip's tuning table exposes
+///   (48 — the table caps there for levels 6..=9; a `-9e` depth of 512
+///   would need a new public tunable, which semver forbids adding to the
+///   exhaustively constructible `CodecTunables`).
+/// - `nice_match 273` (the LZMA maximum) with the greedy short-circuit
+///   kept at 64: the optimal parser keeps searching for long matches
+///   instead of accepting a 64-byte one (#380's speed trade, undone).
+/// - `skip_insert_stride 1`: every skipped position enters the BT4
+///   match finder (`max-ratio` inserts every second one, +0.026 pp on
+///   python by #440's measurement).
+/// - `lc 4 / pb 0` and the 64 MiB dictionary as in `max-ratio`.
+///
+/// The registered context-mixing and grammar codecs (`zpaq`, `glza`)
+/// stay out of the tournament on purpose: omnizip's `glza` builds its
+/// grammar in O(n²) and cannot take a 64 MiB group, and the phase-2
+/// `zpaq` model (4 models + mixer) measures worse than xz on source
+/// text — neither can win a smallest-output pick, so both would only
+/// cost create time. A CM-class ratio tier needs a stronger model in
+/// omnizip first (see the issue).
+#[must_use]
+pub fn max_ratio_ultra() -> WriteConfig {
+    let mut cfg = max_ratio();
+    cfg.codec_tunables.xz = crate::config::XzTunables {
+        preset: 9,
+        nice_match: 273,
+        lc: Some(4),
+        pb: Some(0),
+        greedy_match_len: 64,
+        skip_insert_stride: 1,
+        dict_size_mb: 64,
+    };
+    cfg
 }
 
 /// Maximum speed. Single-codec per content class, no tournament.
@@ -1321,6 +1363,50 @@ mod tests {
             );
             assert_eq!(cfg.to_core_tunables().xz_dict_mb, 0);
         }
+    }
+
+    #[test]
+    fn max_ratio_ultra_is_max_ratio_with_9e_class_lzma() {
+        // #569: the ultra profile differs from max-ratio in the xz
+        // tunables only — same groups, transforms, dictionary and format.
+        let mr = max_ratio();
+        let ultra = select(MAX_RATIO_ULTRA).expect("max-ratio-ultra exists");
+        let xz = ultra.codec_tunables.xz.clone();
+        assert_eq!(
+            xz.preset, 9,
+            "preset 9: the deepest chain the tuning table exposes"
+        );
+        assert_eq!(xz.nice_match, 273, "the LZMA maximum nice_match");
+        assert_eq!(
+            xz.skip_insert_stride, 1,
+            "every skipped position enters the match finder"
+        );
+        assert_eq!(
+            xz.greedy_match_len, 64,
+            "the greedy short-circuit stays at max-ratio's 64"
+        );
+        assert_eq!((xz.lc, xz.pb), (Some(4), Some(0)));
+        assert_eq!(
+            xz.dict_size_mb, 64,
+            "the 64 MiB text-class dictionary stays"
+        );
+        let core = ultra.to_core_tunables();
+        assert_eq!(core.xz_level, 9);
+        assert_eq!(core.xz_nice_match, 273);
+        assert_eq!(core.xz_skip_insert_stride, 1);
+        assert_eq!(
+            ultra.tournament.codecs, mr.tournament.codecs,
+            "same tournament"
+        );
+        assert_eq!(
+            ultra.solid_group_bytes, mr.solid_group_bytes,
+            "same solid groups"
+        );
+        ultra.validate().expect("max-ratio-ultra validates");
+        // max-ratio itself is untouched.
+        assert_eq!(mr.codec_tunables.xz.preset, 5);
+        assert_eq!(mr.codec_tunables.xz.nice_match, 64);
+        assert_eq!(mr.codec_tunables.xz.skip_insert_stride, 2);
     }
 
     #[test]
