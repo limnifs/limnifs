@@ -302,13 +302,12 @@ fn read_line(stream: &mut impl Read) -> Option<String> {
     Some(String::from_utf8_lossy(&line).into_owned())
 }
 
-/// The ring-backed crypto provider — deprecated in rustls 0.23.48 only
-/// for lacking post-quantum key exchange (the `aws-lc-rs` provider
-/// would need a far heavier C build); #515 chose ring on purpose.
+/// The `aws-lc-rs` crypto provider for the in-process TLS test server —
+/// rustls' maintained default; #522 moved here from `ring`, which
+/// rustls 0.23.48 deprecated for lacking post-quantum key exchange.
 #[cfg(feature = "http-tls")]
-#[allow(deprecated)]
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A self-signed server certificate (SAN `localhost` + `127.0.0.1`)
@@ -327,7 +326,7 @@ fn tls_server_config() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let cert = params.self_signed(&key_pair).expect("self-signed cert");
     let key =
         rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).expect("PKCS#8 key");
-    let config = rustls::ServerConfig::builder_with_provider(ring_provider())
+    let config = rustls::ServerConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")
         .with_no_client_auth()

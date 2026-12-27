@@ -242,8 +242,8 @@ dependencies:
 limnifs-core = { version = "0.3", features = ["http-tls"] }
 ```
 
-`http-tls` implies `http`. It adds **rustls** (TLS 1.2 + 1.3, `ring`
-crypto provider), **ring**, and **webpki-roots** (Mozilla's root
+`http-tls` implies `http`. It adds **rustls** (TLS 1.2 + 1.3, `aws-lc-rs`
+crypto provider), **aws-lc-rs**, and **webpki-roots** (Mozilla's root
 bundle, compiled in). The same hand-rolled HTTP/1.1 client runs over
 the TLS stream: `TcpStream::connect_timeout` → `rustls::ClientConnection`
 → `rustls::StreamOwned`, with the URI host used for SNI and certificate
@@ -286,14 +286,18 @@ let reader = ImageReader::open_manifest_only_with_locator(
 use the webpki roots; a private-CA object store is reachable today only
 by composing `S3Locator::with_endpoint_and_agent` yourself.)
 
-**The ring caveat.** `ring` builds C and assembly (AES, SHA, the
-big-integer and curve code), so enabling `http-tls` requires a C
-toolchain: clang/gcc on Unix; MSVC on Windows x86_64 (ring ships its
-assembly as pregenerated objects, so no Perl or NASM is needed); clang
-on Windows ARM64 (ring compiles its C with clang there). This is the
-accepted trade-off for an opt-in feature: the default build remains
-pure Rust and C-free, and `cargo deny` keeps the license boundary (ISC
-for the ring provider chain, CDLA-Permissive-2.0 for webpki-roots).
+**The aws-lc-rs caveat.** `aws-lc-rs` builds C and assembly (AWS-LC,
+via the `cc` crate — no CMake needed for non-FIPS builds), so enabling
+`http-tls` requires a C/C++ toolchain. Windows x86_64 needs NASM
+unless prebuilt objects are used — rustls' `aws_lc_rs` feature enables
+`aws-lc-rs/prebuilt-nasm`, covering that case; `aws-lc-sys` ships
+pre-generated bindings for the CI targets. This is the accepted
+trade-off for an opt-in feature: the default build remains pure Rust
+and C-free, and `cargo deny` keeps the license boundary (ISC for the
+aws-lc-rs provider chain, CDLA-Permissive-2.0 for webpki-roots). The
+provider offers X25519MLKEM768 post-quantum key exchange (rustls'
+default provider; #522 moved here from `ring`, whose provider rustls
+deprecated for lacking PQ).
 
 Deployment models, in order of preference:
 

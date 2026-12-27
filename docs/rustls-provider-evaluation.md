@@ -1,12 +1,65 @@
 # rustls crypto provider evaluation for `http-tls` (#522)
 
-> **Owner decision — no provider change is made by this document.**
+> **Decision (2026-12-27): Option A — move to `aws-lc-rs`** (section
+> below). The evaluation is kept as the record of the alternatives.
 > Evaluation spike, 2026-12-25, branch `impl-522` (from `main` @ `c87e99b`,
 > v0.4.0). All measurements are from one loaded macOS arm64 host (Apple
 > clang 15.0.0, cmake 4.4.4 present, load average 65–90 during the timing
 > runs, `-j 4`); treat times as indicative, not benchmarks.
 
-## Current state
+## Decision (2026-12-27) — Option A, `aws-lc-rs`
+
+The owner chose the switch (#522). Shipped in `limnifs-core`'s
+`http-tls` feature exactly as prototyped above:
+
+- `rustls` features `ring` → `aws-lc-rs` (keeping `std`, `tls12`);
+- the direct optional dependency `ring 0.17.14` → `aws-lc-rs 1.20` —
+  it plays the same role it did for ring: pinning the provider's
+  version in this tree instead of letting it float with rustls'
+  requirement (one `aws-lc-rs` in the tree);
+- the `http-tls` feature takes `dep:aws-lc-rs`;
+- the `rcgen` dev-dependency moves from feature `ring` to `aws_lc_rs`
+  (staying on 0.13: 0.14 declares rust-version 1.88, above the 1.85
+  floor);
+- `ring_provider()` → `tls_provider()`, returning
+  `rustls::crypto::aws_lc_rs::default_provider()`, in
+  `limnifs-core/src/http_locator.rs` and `limnifs-core/tests/network_first.rs`.
+  Both `#[allow(deprecated)]` attributes are gone; nothing else in the
+  tree used `ring`.
+
+Reasons:
+
+- rustls 0.23.48 deprecates its ring provider because *ring* has no
+  post-quantum algorithms; `aws-lc-rs` is rustls' maintained default
+  provider.
+- `https://` reads gain X25519MLKEM768 post-quantum key exchange
+  (first in the provider's default `DEFAULT_KX_GROUPS`), plus the
+  P-384 preference the ring provider lacked.
+- Nothing in LimniFS *depends* on TLS for integrity: image bytes
+  verify end-to-end through BLAKE3 drop ids and the manifest Merkle
+  root, so the provider only carries transport confidentiality. A
+  wrong choice here is a confidentiality trade, never a data-integrity
+  one.
+
+Costs (measured above): a C/C++ toolchain through `cc` (non-FIPS
+builds do not invoke CMake), ≈+50 s on a cold build (`aws-lc-sys`'s
+build script alone: 39 s, 391 C/asm objects), and six more lock
+packages including a second `untrusted` (0.7.1 beside 0.9.0 —
+`multiple-versions = "warn"` in `deny.toml`). `deny.toml`'s allowlist
+is unchanged: the licenses were already satisfiable.
+
+Six-OS CI matrix (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`,
+`macos-15-intel`, `windows-latest`, `windows-11-arm`, all
+`--all-features`): **green on all six** (PR #549) — `aws-lc-sys 0.48.0`
+builds and `cargo build/test` pass everywhere, including Windows x86_64
+and Windows ARM64, the two legs the evaluation could not check locally.
+The same run is green on the native `Windows check` jobs (both ISAs,
+with `http-tls` in the feature list), the `MSRV (1.85)` leg,
+`License scan (cargo-deny)`, `Semver checks`, `WASM check + JS smoke`,
+`Read-path canary` and both CLI E2E legs. The remaining proof Option A
+asked for is therefore on record.
+
+## Current state before the decision (2026-12-25)
 
 - `limnifs-core`'s `http-tls` feature (#515) pins **rustls 0.23.49** with
   the `ring` provider, `ring 0.17.14` as a direct optional dependency
@@ -133,6 +186,9 @@ production", no PQ).
 
 ## Recommendation (owner's call)
 
+> Superseded on 2026-12-27: the owner chose (a) — see the decision
+> section at the top. Kept for the reasoning it records.
+
 1. **Do not switch to `rustls-rustcrypto`** — not viable on MSRV 1.85 and
    not production-ready by its own README, and it lacks PQ anyway.
 2. **Short term: stay on `ring`** for the 0.23.x line. It is deprecated
@@ -153,8 +209,9 @@ production", no PQ).
 ## Reproduce
 
 ```sh
-# Option A (throwaway): limnifs-core/Cargo.toml rustls features = ["aws-lc-rs","std","tls12"],
-# optional dep aws-lc-rs = "1.18", feature http-tls uses dep:aws-lc-rs, rcgen feature "aws_lc_rs",
+# Option A is now the shipped config (limnifs-core/Cargo.toml): rustls
+# features ["aws-lc-rs","std","tls12"], optional dep aws-lc-rs = "1.20",
+# feature http-tls uses dep:aws-lc-rs, rcgen feature "aws_lc_rs",
 # http_locator.rs + tests/network_first.rs: rustls::crypto::aws_lc_rs::default_provider()
 rustup run 1.94.0 cargo test -p limnifs-core --features http-tls --lib --test network_first --timings -j 4
 rustup run 1.85.0 cargo check -p limnifs-core --features http-tls

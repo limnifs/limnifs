@@ -50,25 +50,27 @@ omnizip-snappy = "0.21.136"
 omnizip-zpaq = "0.21.136"
 omnizip-zstd = "0.21.136"
 rayon.workspace = true
-# SHA-256 backs the anchoring proof ops (OTS `sha256` op + Bitcoin
-# merkle-root path); serde/serde_json back the `limnifs-anchor-v1`
-# JSON proof model. All three are workspace deps (pure Rust).
-ring = { version = "0.17.14", optional = true }
-# `http-tls` (#515): TLS for network-first reads. rustls is the
-# protocol; `ring` is its crypto provider (the explicit provider is
-# passed to `ClientConfig::builder_with_provider`, so no process-global
-# `CryptoProvider::install_default` is needed). `ring` is also a direct
-# dependency so the provider's version is pinned here rather than
-# floating with rustls' requirement (one ring in the tree). webpki-roots
-# is the default trust store (Mozilla's root bundle, compiled in).
-# NOTE: ring builds C and assembly (a C toolchain is required); the
-# feature is opt-in so default builds stay C-free.
+# `http-tls` (#515, #522): TLS for network-first reads. rustls is the
+# protocol; `aws-lc-rs` is its crypto provider (the explicit provider
+# is passed to `ClientConfig::builder_with_provider`, so no
+# process-global `CryptoProvider::install_default` is needed).
+# `aws-lc-rs` is also a direct dependency so the provider's version is
+# pinned here rather than floating with rustls' requirement (one
+# aws-lc-rs in the tree; #522 moved this from `ring`, whose rustls
+# provider is deprecated for lacking post-quantum key exchange).
+# webpki-roots is the default trust store (Mozilla's root bundle,
+# compiled in). NOTE: aws-lc-rs builds C via AWS-LC (a C/C++ toolchain
+# is required); the feature is opt-in so default builds stay C-free.
+aws-lc-rs = { version = "1.20", optional = true }
 rustls = { version = "0.23.49", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
     "tls12",
 ], optional = true }
 webpki-roots = { version = "1.0.12", optional = true }
+# SHA-256 backs the anchoring proof ops (OTS `sha256` op + Bitcoin
+# merkle-root path); serde/serde_json back the `limnifs-anchor-v1`
+# JSON proof model. All three are workspace deps (pure Rust).
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -96,19 +98,20 @@ brotli-decompressor = "5"
 getrandom = { workspace = true }
 limnifs-write = { path = "../limnifs-write" }
 # Self-signed test certificates for the in-process TLS servers in the
-# `http-tls` tests (dev-only; `ring` provider so no second crypto
-# library enters the test build).
-rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+# `http-tls` tests (dev-only; the `aws_lc_rs` provider so no second
+# crypto library enters the test build).
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 serde_json.workspace = true
 tempfile = "3"
 
 [features]
 default = []
 http = []
-# TLS for the `http` locators: `https://` URIs through rustls (ring
-# provider) with webpki-roots as the default trust store (#515). Builds
-# C/assembly via ring — opt-in, never in the default set.
-http-tls = ["http", "dep:rustls", "dep:ring", "dep:webpki-roots"]
+# TLS for the `http` locators: `https://` URIs through rustls
+# (aws-lc-rs provider) with webpki-roots as the default trust store
+# (#515, #522). Builds C/assembly via aws-lc-rs — opt-in, never in the
+# default set.
+http-tls = ["http", "dep:rustls", "dep:aws-lc-rs", "dep:webpki-roots"]
 key-wrap = ["dep:hkdf", "dep:x25519-dalek"]
 signing = ["dep:ed25519-dalek"]
 signing-mldsa = ["signing", "dep:fips204"]

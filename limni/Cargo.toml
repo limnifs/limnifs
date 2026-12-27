@@ -42,8 +42,8 @@ tar = ["dep:tar", "dep:memmap2", "dep:sha2", "dep:omnizip-libdeflate"]
 xattr = ["limnifs-write/xattr", "dep:xattr"]
 sparse-index = ["limnifs-write/sparse-index"]
 signing-mldsa = ["limnifs-core/signing-mldsa"]
-# TLS for network-first `https://` slab locators (rustls + ring; see
-# limnifs-core `http-tls`).
+# TLS for network-first `https://` slab locators (rustls + aws-lc-rs;
+# see limnifs-core `http-tls`).
 http-tls = ["limnifs-core/http-tls"]
 
 [dev-dependencies]
