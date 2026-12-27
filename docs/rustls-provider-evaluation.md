@@ -50,8 +50,14 @@ is unchanged: the licenses were already satisfiable.
 
 Six-OS CI matrix (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`,
 `macos-15-intel`, `windows-latest`, `windows-11-arm`, all
-`--all-features`): pending the PR run; the result is recorded here once
-it has completed.
+`--all-features`): **green on all six** (PR #549) — `aws-lc-sys 0.48.0`
+builds and `cargo build/test` pass everywhere, including Windows x86_64
+and Windows ARM64, the two legs the evaluation could not check locally.
+The same run is green on the native `Windows check` jobs (both ISAs,
+with `http-tls` in the feature list), the `MSRV (1.85)` leg,
+`License scan (cargo-deny)`, `Semver checks`, `WASM check + JS smoke`,
+`Read-path canary` and both CLI E2E legs. The remaining proof Option A
+asked for is therefore on record.
 
 ## Current state before the decision (2026-12-25)
 
