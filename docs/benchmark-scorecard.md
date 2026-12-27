@@ -3879,3 +3879,43 @@ zstd 192 / 162 / 96 s, brotli 808 / 267 / 330 s (silesia / php / python);
 
 Reproduce with `python3 benchmarks/competitor_matrix.py <corpus-dir> …`
 (`--json` for the raw rows; a tool missing from `PATH` prints `n/a`).
+
+## shuffle+xz — the weight-class transform — 2026-12-28 (#568)
+
+Model weights do not repeat as strings: an LZ match finder sees
+near-random mantissas, and `max-ratio` landed at 92% of a safetensors
+slice. `shuffle+xz` (codec `0x33`, the `0x0E` composite layout with the
+profile's xz tunables reaching the inner stream) transposes the bytes by
+position within the 4-byte item first: the exponent plane — small
+weights share an exponent — compresses, the mantissa planes stay as
+they are. A 16 MiB probe on three gpt2 slices: `xz -6` 92.2% → 84.4%
+with the shuffle (−8.5% relative; `item_size` 2 gives −6.5%, 8 the same
+as 4).
+
+The codec is the second entry of `max-ratio`'s tournament
+(`text-xform`, `shuffle+xz`, `zstd-19`). Groups that reach the 40%
+short-circuit ratio on the first codec never reach it, so text trees are
+untouched: php and silesia images are byte-identical to the text-xform
+section above. Every weight group below picked `shuffle+xz`.
+
+| | |
+|---|---|
+| Engine | `limnifs-bench framewrite <tree> --profile max-ratio`, this change vs the text-xform build (`main` + #582), same host, both release builds |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine |
+| Accounting | manifest + slab sidecars + metadata sidecar |
+
+| corpus (input B) | before | shuffle+xz | Δ | ratio | create CPU |
+|---|---:|---:|---:|---|---|
+| gpt2 (548,105,171) | 456,812,225 | **424,497,913** | −32,314,312 (−7.1% rel) | 83.3439 → **77.4483%** | 217 → 537 s |
+| whisper-tiny (151,061,672) | 68,214,361 | **64,967,661** | −3,246,700 (−4.8% rel) | 45.1566 → **43.0074%** | — → 323 s |
+| resnet50 (102,157,946) | 94,306,395 | **86,942,695** | −7,363,700 (−7.8% rel) | 92.3143 → **85.1062%** | — → 95 s |
+
+- **gpt2 77.45%** clears the issue's ≤ 82.5% target by 5 pp; the row
+  was the thinnest win on the scorecard (83.34% vs tar+xz-6 83.69%)
+  and is now 6.2 pp ahead of that baseline.
+- **Cost is the extra encoder pass on weight groups only**: gpt2 create
+  CPU 217 → 537 s (three encodes per group — the raw xz of
+  `text-xform`, the shuffled xz, zstd-19). Decode cost is unchanged
+  (xz decode plus one byte transpose).
+- `item_size` is fixed at 4 (float32 / int32). float16/bfloat16 weight
+  files (`item_size` 2) and a per-group item-size probe are follow-ups.

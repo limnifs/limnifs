@@ -139,6 +139,7 @@ is one new file + one `register()` call — the dispatch code never changes
 | 0x28 | pcm-xform | PCM-audio sample-delta transform (WAV/AIFF, `PXF1`) |
 | 0x29 | metadata-xform | metadata-blob columnar transform (`MXF1`) |
 | 0x32 | text-xform | word-replacing text transform over xz (`TXF1`) — frequent words as two-byte codes, raw fallback |
+| 0x33 | shuffle+xz | float32 byte-shuffle ahead of the tuned xz stream (weight class; `0x0E` composite layout) |
 
 Full rows and bit-level containers: [limnifs/spec registries/11-codec.md](https://github.com/limnifs/spec/blob/main/registries/11-codec.md).
 
@@ -208,7 +209,7 @@ layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 | `balanced` | Default general use | 64 KiB avg chunks, `{store, lz4, zstd}` tournament, no trained dictionaries |
 | `web` | Static-site / web-asset serving | `balanced` with a smaller decode unit: 32 KiB avg chunks (4–128 KiB), 64 KiB seekable frames |
 | `max-ratio-fast` | Near-max ratio at fast-tier speed | ZSTD-19 over 8 MiB solid-window groups |
-| `max-ratio` | Smallest output | xz preset 5 (nice 64, lc 4, pb 0, greedy 64, stride 2) over 64 MiB solid groups, run through the `text-xform` word transform (#568: frequent words become 2-byte codes ahead of xz; the encoder keeps whichever of the word or raw stream compresses smaller — enwik9 −0.91 pp, linux −0.18 pp, php −0.09 pp, at the cost of a second xz pass) — 64 MiB dict for text groups, pb 2 for weight groups; 16 MiB CSV segments; metadata-xform; coalesced incompressible drops; no seekable containers. Peak RSS scales with `cores × dictionary`, so the pass runs at most `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (default: half the installed RAM, 2–8 GiB) worth of concurrent group encoders |
+| `max-ratio` | Smallest output | xz preset 5 (nice 64, lc 4, pb 0, greedy 64, stride 2) over 64 MiB solid groups, run through the `text-xform` word transform (#568: frequent words become 2-byte codes ahead of xz; the encoder keeps whichever of the word or raw stream compresses smaller — enwik9 −0.91 pp, linux −0.18 pp, php −0.09 pp, at the cost of a second xz pass), with `shuffle+xz` (#568) competing for the weight bands the word form cannot take (gpt2 83.34 → 77.45%, whisper-tiny 45.16 → 43.01%, resnet50 92.31 → 85.11%) — 64 MiB dict for text groups, pb 2 for weight groups; 16 MiB CSV segments; metadata-xform; coalesced incompressible drops; no seekable containers. Peak RSS scales with `cores × dictionary`, so the pass runs at most `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (default: half the installed RAM, 2–8 GiB) worth of concurrent group encoders |
 | `max-ratio-ultra` | Ratio-tier maximum (opt-in, slow) | `max-ratio` with LZMA pushed to the xz `-9e` class: preset 9 (deepest chain the tuning table exposes), nice_match 273, every position inserted (stride 1), lc 4, pb 0, 64 MiB dict — same 64 MiB solid groups and format, same decode path |
 | `balanced-solid` | Fast-tier solid compression | `max-ratio-fast` (ZSTD-19 over 8 MiB solid groups) with the metadata blob through `metadata-xform` at xz preset 1 |
 | `max-ratio-blocks` | Archive tier, block-indexed groups | `max-ratio` with each solid group emitted as an LMSK container of two 32 MiB frames — the frame footer is the block index; a cold random read decodes one frame (2.8× less CPU than the 64 MiB group) at +0.25 pp on python |

@@ -187,7 +187,12 @@ pub fn max_ratio() -> WriteConfig {
             // #568: the xz step runs through `text-xform` — a word
             // dictionary ahead of the same xz stream. Non-text payloads
             // (raw mode) pay only the 13-byte container header.
-            codecs: vec!["text-xform".into(), "zstd".into()],
+            // #568 (item 3): `shuffle+xz` competes for the bands the
+            // first codec cannot take below the short-circuit ratio —
+            // model weights: the float32 byte planes compress where the
+            // interleaved stream does not. Text groups short-circuit
+            // before it, so it costs nothing there.
+            codecs: vec!["text-xform".into(), "shuffle+xz".into(), "zstd".into()],
             min_size_threshold: 256,
             skip_for_binary: false,
             short_circuit_threshold: 400,
@@ -1267,7 +1272,11 @@ mod tests {
             let cfg = select(name).expect("profile exists");
             assert_eq!(
                 cfg.tournament.codecs,
-                vec!["text-xform".to_string(), "zstd".to_string()],
+                vec![
+                    "text-xform".to_string(),
+                    "shuffle+xz".to_string(),
+                    "zstd".to_string()
+                ],
                 "{name}"
             );
         }
@@ -1336,8 +1345,12 @@ mod tests {
         let mr = select(MAX_RATIO).expect("max-ratio exists");
         assert_eq!(
             mr.tournament.codecs,
-            vec!["text-xform".to_string(), "zstd".to_string()],
-            "max-ratio runs xz (through text-xform) first, zstd as the binary-band fallback"
+            vec![
+                "text-xform".to_string(),
+                "shuffle+xz".to_string(),
+                "zstd".to_string()
+            ],
+            "max-ratio runs xz (through text-xform) first, shuffle+xz and zstd as the binary-band fallbacks"
         );
         assert_eq!(mr.tournament.short_circuit_threshold, 400);
         assert_eq!(mr.codec_tunables.xz.preset, 5);

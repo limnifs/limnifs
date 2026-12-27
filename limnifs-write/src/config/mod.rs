@@ -923,6 +923,7 @@ impl WriteConfig {
         registry.insert("ppmd", 0x0C);
         registry.insert("glza", 0x0D);
         registry.insert("shuffle+zstd", 0x0E);
+        registry.insert("shuffle+xz", 0x33);
         registry.insert("bitshuffle+lz4", 0x0F);
         registry.insert("bzip2", 0x10);
         registry.insert("deflate64", 0x11);
