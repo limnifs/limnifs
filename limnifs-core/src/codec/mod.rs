@@ -132,6 +132,22 @@ pub const CODEC_BCJ_X86_ZSTD: u8 = 0x21;
 pub const CODEC_BCJ_ARM64_LZ4: u8 = 0x23;
 /// Codec id 0x24: BCJ-ARM64 filter + ZSTD.
 pub const CODEC_BCJ_ARM64_ZSTD: u8 = 0x24;
+/// Codec id 0x2A: BCJ-ARM filter + LZ4. For 32-bit ARM executables (#558).
+pub const CODEC_BCJ_ARM_LZ4: u8 = 0x2A;
+/// Codec id 0x2B: BCJ-ARM filter + ZSTD.
+pub const CODEC_BCJ_ARM_ZSTD: u8 = 0x2B;
+/// Codec id 0x2C: BCJ-ARM-Thumb filter + LZ4. For Thumb (ARMNT/PE) code.
+pub const CODEC_BCJ_ARM_THUMB_LZ4: u8 = 0x2C;
+/// Codec id 0x2D: BCJ-ARM-Thumb filter + ZSTD.
+pub const CODEC_BCJ_ARM_THUMB_ZSTD: u8 = 0x2D;
+/// Codec id 0x2E: BCJ-PowerPC filter + LZ4. For PowerPC / PowerPC64 executables.
+pub const CODEC_BCJ_POWERPC_LZ4: u8 = 0x2E;
+/// Codec id 0x2F: BCJ-PowerPC filter + ZSTD.
+pub const CODEC_BCJ_POWERPC_ZSTD: u8 = 0x2F;
+/// Codec id 0x30: BCJ-SPARC filter + LZ4. For SPARC executables.
+pub const CODEC_BCJ_SPARC_LZ4: u8 = 0x30;
+/// Codec id 0x31: BCJ-SPARC filter + ZSTD.
+pub const CODEC_BCJ_SPARC_ZSTD: u8 = 0x31;
 /// Codec id 0x25: typed CSV/TSV columnar transform graph (`csv-xform`,
 /// spec `registries/11-codec.md` — delta + byte-transpose + ZSTD).
 pub const CODEC_CSV_XFORM: u8 = 0x25;
@@ -523,6 +539,14 @@ impl Default for CodecRegistry {
         registry.register(Box::new(bcj_composites::bcj_x86_zstd()));
         registry.register(Box::new(bcj_composites::bcj_arm64_lz4()));
         registry.register(Box::new(bcj_composites::bcj_arm64_zstd()));
+        registry.register(Box::new(bcj_composites::bcj_arm_lz4()));
+        registry.register(Box::new(bcj_composites::bcj_arm_zstd()));
+        registry.register(Box::new(bcj_composites::bcj_arm_thumb_lz4()));
+        registry.register(Box::new(bcj_composites::bcj_arm_thumb_zstd()));
+        registry.register(Box::new(bcj_composites::bcj_powerpc_lz4()));
+        registry.register(Box::new(bcj_composites::bcj_powerpc_zstd()));
+        registry.register(Box::new(bcj_composites::bcj_sparc_lz4()));
+        registry.register(Box::new(bcj_composites::bcj_sparc_zstd()));
         // Typed CSV columnar transform graph (spec `0x25`, #322 GO spike).
         registry.register(Box::new(transform_csv::CsvXformCodec));
         registry.register(Box::new(transform_num::NxXformCodec));
