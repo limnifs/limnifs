@@ -48,6 +48,7 @@ pub mod transform_csv;
 pub mod transform_metadata;
 pub mod transform_num;
 pub mod transform_pcm;
+pub mod transform_text;
 mod xz;
 mod zpaq;
 mod zstd;
@@ -164,6 +165,13 @@ pub const CODEC_PCM_XFORM: u8 = 0x28;
 /// directory-node columns feeding the profile's xz stream; decodes to
 /// the byte-exact v0.1 metadata blob (#450).
 pub const CODEC_METADATA_XFORM: u8 = 0x29;
+
+/// Codec id `0x32`: text word-replacing transform (`text-xform`,
+/// `TXF1` container) — frequent words of the block become short
+/// binary codes ahead of the profile's xz stream; lossless
+/// (decodes to the exact input bytes) with a raw-mode fallback
+/// (#568). Spec: `bit-level/57-text-xform-container.md`.
+pub const CODEC_TEXT_XFORM: u8 = 0x32;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -554,6 +562,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(transform_pcm::PcmXformCodec));
         // Metadata-blob columnar transform (`0x29`, #450).
         registry.register(Box::new(transform_metadata::MetadataXformCodec));
+        // Text word-replacing transform (`0x32`, #568).
+        registry.register(Box::new(transform_text::TextXformCodec));
         registry
     }
 }

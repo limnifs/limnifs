@@ -90,7 +90,10 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 ///
 /// - Tournament: XZ preset 5 then ZSTD L19 — xz runs first and a ≤40%
 ///   ratio short-circuits the zstd pass (#380); codecs that never win
-///   the final pick were cut from the tournament (#355)
+///   the final pick were cut from the tournament (#355). The xz step
+///   runs through `text-xform` (#568): frequent words become two-byte
+///   codes ahead of the same xz stream, and the encoder keeps the
+///   smaller of the word and raw streams.
 /// - Binary: same tournament (`skip_for_binary` off)
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
 /// - Chunks: 128 KB average (better tournament amortisation)
@@ -181,7 +184,10 @@ pub fn max_ratio() -> WriteConfig {
             // sit at 11-17%); zstd still competes on the high-entropy
             // binary bands where xz cannot reach 40%, so model-weight
             // groups keep their tournament winner.
-            codecs: vec!["xz".into(), "zstd".into()],
+            // #568: the xz step runs through `text-xform` — a word
+            // dictionary ahead of the same xz stream. Non-text payloads
+            // (raw mode) pay only the 13-byte container header.
+            codecs: vec!["text-xform".into(), "zstd".into()],
             min_size_threshold: 256,
             skip_for_binary: false,
             short_circuit_threshold: 400,
@@ -1253,6 +1259,26 @@ mod tests {
     }
 
     #[test]
+    fn max_ratio_runs_xz_through_text_xform() {
+        // #568: the ratio tier's xz step is the word transform, which
+        // compresses both the word payload and the plaintext and keeps
+        // the smaller — plain `xz` is no longer a separate candidate.
+        for name in [MAX_RATIO, MAX_RATIO_ULTRA, MAX_RATIO_SEEKABLE] {
+            let cfg = select(name).expect("profile exists");
+            assert_eq!(
+                cfg.tournament.codecs,
+                vec!["text-xform".to_string(), "zstd".to_string()],
+                "{name}"
+            );
+        }
+        let registry = max_ratio().codec_registry().expect("registry");
+        assert_eq!(registry.lookup_by_name("text-xform"), Some(0x32));
+        // The default profile is untouched.
+        let default = WriteConfig::default_v0_1();
+        assert!(!default.tournament.codecs.iter().any(|c| c == "text-xform"));
+    }
+
+    #[test]
     fn balanced_is_the_fast_tier_profile() {
         // #453: the trailing Brotli tournament pass won 1.6 KB across
         // the whole scorecard corpus (php 628 B, python 941 B, linux
@@ -1304,12 +1330,14 @@ mod tests {
         // tar+xz-6 and dwarfs). #380: xz runs FIRST at preset 5 and a
         // 40% short-circuit skips the zstd-19 pass on source-tree
         // groups; high-entropy binary groups still get the zstd
-        // comparison.
+        // comparison. #568: the xz step runs through `text-xform`,
+        // which wraps the same tunables and falls back to the raw xz
+        // stream where the word form loses.
         let mr = select(MAX_RATIO).expect("max-ratio exists");
         assert_eq!(
             mr.tournament.codecs,
-            vec!["xz".to_string(), "zstd".to_string()],
-            "max-ratio runs xz first, zstd as the binary-band fallback"
+            vec!["text-xform".to_string(), "zstd".to_string()],
+            "max-ratio runs xz (through text-xform) first, zstd as the binary-band fallback"
         );
         assert_eq!(mr.tournament.short_circuit_threshold, 400);
         assert_eq!(mr.codec_tunables.xz.preset, 5);

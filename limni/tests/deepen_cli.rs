@@ -5,7 +5,7 @@
 //! op, `limni cat` reads the file back byte-exact, and the drop
 //! identities / codecs changed as expected.
 
-use limnifs_core::codec::{CODEC_LZ4, CODEC_XZ, CODEC_ZSTD};
+use limnifs_core::codec::{CODEC_LZ4, CODEC_TEXT_XFORM, CODEC_XZ, CODEC_ZSTD};
 use limnifs_core::{
     parse_feature_flags_section, parse_manifest_header, parse_metadata_reference, parse_slab,
     parse_slab_index, ManifestCursor,
@@ -112,8 +112,8 @@ fn deepen_cli_round_trip_verify_and_history() {
     assert!(
         after_codecs
             .iter()
-            .all(|&c| c == CODEC_XZ || c == CODEC_ZSTD),
-        "deepened drops should be xz/zstd, got {after_codecs:?}"
+            .all(|&c| c == CODEC_XZ || c == CODEC_TEXT_XFORM || c == CODEC_ZSTD),
+        "deepened drops should be xz/text-xform/zstd, got {after_codecs:?}"
     );
 
     // `limni verify --deep` is clean on the deepened image.
