@@ -3,7 +3,8 @@
 # Skips cleanly when the `limnifs-wasm` crate is not yet in the tree.
 #
 # npm trusted publishing uses OIDC: no long-lived NPM_TOKEN secret.
-# Triggered on release tags (v*.*.*) and via workflow_dispatch.
+# Triggered on release tags (v*.*.*) and via workflow_dispatch; a manual
+# run publishes to npm only when dispatched with `publish: true`.
 
 name: Release WASM
 
@@ -12,6 +13,11 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the built package to npm"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -63,6 +69,14 @@ jobs:
             --release \
             --scope limnifs
 
+      - name: Set the npm package name
+        if: steps.wasm_crate.outputs.present == 'true'
+        # wasm-pack names the package after the crate (@limnifs/limnifs-wasm);
+        # the published name is @limnifs/limni-wasm (limnifs-wasm/README.md,
+        # docs/wasm-ops.md).
+        run: npm pkg set name=@limnifs/limni-wasm
+        working-directory: limnifs-wasm/pkg
+
       - name: Inspect package
         if: steps.wasm_crate.outputs.present == 'true'
         run: ls -la limnifs-wasm/pkg/
@@ -98,7 +112,7 @@ jobs:
   publish-npm:
     needs: build-wasm
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') && needs.build-wasm.outputs.present == 'true'
+    if: (startsWith(github.ref, 'refs/tags/') || inputs.publish == true) && needs.build-wasm.outputs.present == 'true'
     permissions:
       id-token: write
       contents: read
