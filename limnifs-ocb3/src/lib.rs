@@ -1,16 +1,16 @@
 //! `limnifs-ocb3` — Pure-Rust OCB3 AEAD (RFC 7253).
 //!
 //! A standalone implementation of the Offset Codebook Mode v3
-//! authenticated encryption, built on the stable `aes 0.8` crate.
-//! No release-candidate dependencies.
+//! authenticated encryption, built on the `aes 0.9` / `cipher 0.5` line.
 //!
 //! ## Why this crate exists
 //!
-//! The `ocb3` crate from `RustCrypto` depends on RC versions of
-//! `cipher 0.5` / `aes 0.9` that conflict with the stable `aes-gcm`
-//! and `chacha20poly1305` crates. This crate implements the same
-//! algorithm using only the stable `aes 0.8` / `cipher 0.4`
-//! ecosystem.
+//! `limnifs-ocb3` keeps OCB3 on the same `RustCrypto` generation as the
+//! rest of the workspace (`aes-gcm 0.11` / `chacha20poly1305 0.11` use
+//! the same `cipher 0.5` / `aes 0.9` line since #542). It was added
+//! when the `ocb3` crate depended on pre-release `cipher 0.5` / `aes
+//! 0.9` while `aes-gcm` / `chacha20poly1305` were still on the
+//! `cipher 0.4` line.
 //!
 //! ## API
 //!
@@ -43,7 +43,7 @@
 #![warn(clippy::pedantic)]
 #![allow(clippy::module_name_repetitions)]
 
-use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::Aes256;
 
 /// AES block size in bytes.
@@ -78,7 +78,7 @@ impl Ocb3Aes256 {
     /// Create a new OCB3 instance from a 32-byte AES-256 key.
     #[must_use]
     pub fn new(key: &[u8; 32]) -> Self {
-        let cipher = Aes256::new(GenericArray::from_slice(key));
+        let cipher = Aes256::new(&Array::from(*key));
         let (ll_star, ll_dollar, ll) = Self::derive_key_variables(&cipher);
         Self {
             cipher,
@@ -211,19 +211,23 @@ impl Ocb3Aes256 {
 
     // ── Internal helpers ───────────────────────────────────────
 
+    /// Encrypt one 16-byte block in place. The length is fixed by the
+    /// caller (`BLOCK_SIZE` slices and whole blocks), so the conversion
+    /// cannot fail; `TryFrom` is the array type's non-deprecated
+    /// slice-to-array path (`hybrid-array` deprecated `from_mut_slice`).
     fn encrypt_block(&self, block: &mut [u8]) {
-        self.cipher
-            .encrypt_block(GenericArray::from_mut_slice(&mut block[..BLOCK_SIZE]));
+        let block: &mut Array<u8, _> = block.try_into().expect("16-byte block");
+        self.cipher.encrypt_block(block);
     }
 
     fn decrypt_block(&self, block: &mut [u8]) {
-        self.cipher
-            .decrypt_block(GenericArray::from_mut_slice(&mut block[..BLOCK_SIZE]));
+        let block: &mut Array<u8, _> = block.try_into().expect("16-byte block");
+        self.cipher.decrypt_block(block);
     }
 
     fn derive_key_variables(cipher: &Aes256) -> (Block, Block, [Block; L_TABLE_SIZE]) {
         let mut ll_star: Block = [0; BLOCK_SIZE];
-        cipher.encrypt_block(GenericArray::from_mut_slice(&mut ll_star));
+        cipher.encrypt_block((&mut ll_star[..]).try_into().expect("16-byte block"));
 
         let ll_dollar = dbl(&ll_star);
 

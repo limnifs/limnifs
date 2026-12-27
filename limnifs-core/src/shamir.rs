@@ -16,7 +16,7 @@
 //! All coefficient bytes come from a caller-supplied CSPRNG closure.
 //! The library never invokes `getrandom` itself — that would couple
 //! the math to system RNG and make the caller's entropy choice opaque.
-//! Callers typically pass `|out| getrandom::getrandom(out).map_err(...)`
+//! Callers typically pass `|out| getrandom::fill(out).map_err(...)`
 //! (or any wrapper that fits their threat model).
 //!
 //! ## Wire format
@@ -293,7 +293,7 @@ mod tests {
         // test, not a randomness-quality test — the latter would need
         // NIST-style vectors and is out of scope.
         let mut seed = vec![0u8; 256];
-        getrandom::getrandom(&mut seed).expect("csprng");
+        getrandom::fill(&mut seed).expect("csprng");
         let mut iter = seed.into_iter();
         let rng = |out: &mut [u8]| {
             for b in out.iter_mut() {
