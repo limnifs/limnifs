@@ -630,6 +630,22 @@ impl SlabStore {
         len: usize,
         file: &std::fs::File,
     ) -> Option<Result<bool, CoreError>> {
+        // #567: a STORE drop's window bytes are its plaintext — write the
+        // mapped slab slice straight into the file (no decoded buffer, no
+        // second copy). A plain sequential write, so the path exists on
+        // every platform; the seekable and num-xform decoders below need
+        // positioned writes and stay unix-only.
+        if let Some((bytes, start, end)) = self.locate_store_window(drop_id, off, len) {
+            use std::io::Write as _;
+            let mut out = file;
+            return Some(
+                out.write_all(&bytes[start..end])
+                    .map(|()| true)
+                    .map_err(|e| CoreError::Corrupt {
+                        reason: format!("store: write failed: {e}"),
+                    }),
+            );
+        }
         #[allow(unused_variables)]
         let _ = (drop_id, off, len, file);
         #[cfg(unix)]
@@ -666,6 +682,28 @@ impl SlabStore {
         {
             None
         }
+    }
+
+    /// The slab bytes and window of a whole-drop slice over an
+    /// unencrypted, dictionary-free, non-seekable STORE drop — the bytes
+    /// to write verbatim (#567). `None` for any other shape.
+    fn locate_store_window<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<(&'a [u8], usize, usize)> {
+        let (bytes, record, (start, end), _) = self.locate_window(drop_id)?;
+        let whole = u64::try_from(len).ok() == Some(u64::from(record.plaintext_len))
+            && end - start == usize::try_from(record.plaintext_len).unwrap_or(usize::MAX);
+        (record.representation.aead == 0
+            && record.solid_window_index == 0
+            && record.dict_id == crate::drop_record::NO_DICT
+            && record.flags & crate::seekable::DROP_FLAG_SEEKABLE == 0
+            && record.representation.codec == crate::codec::CODEC_STORE
+            && off == 0
+            && whole)
+            .then_some((bytes, start, end))
     }
 
     /// Locate a drop: its slab's bytes, its record, and its resolved
@@ -1070,6 +1108,46 @@ mod tests {
 
         // Missing drop -> None.
         assert!(store.slice_plaintext(&[0u8; 32], 0, 1).is_none());
+    }
+
+    #[test]
+    fn decode_slice_to_file_writes_store_drops_directly() {
+        let (store, store_id, store_pt, lz4_id, _lz4_pt) = two_drop_slab();
+        let tmp = std::env::temp_dir().join(format!(
+            "limnifs-store-direct-{}-{}.bin",
+            std::process::id(),
+            store_pt.len()
+        ));
+        let file = std::fs::File::create(&tmp).expect("create temp");
+        let handled = store
+            .decode_slice_to_file(&store_id, 0, store_pt.len(), &file)
+            .expect("STORE drop takes the direct write")
+            .expect("write succeeds");
+        assert!(handled, "the STORE fast path handled the whole drop");
+        drop(file);
+        let written = std::fs::read(&tmp).expect("read back");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(written, store_pt, "the file holds the mapped plaintext");
+
+        // A compressed drop still returns None: the caller falls back to
+        // the decode path.
+        let file = std::fs::File::create(&tmp).expect("create temp");
+        assert!(store
+            .decode_slice_to_file(&lz4_id, 0, 4096, &file)
+            .is_none());
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+
+        // A partial range does not take the whole-drop fast path.
+        let file = std::fs::File::create(&tmp).expect("create temp");
+        assert!(
+            store
+                .decode_slice_to_file(&store_id, 0, 100, &file)
+                .is_none(),
+            "a 100-byte range of a 4096-byte drop stays on the generic path"
+        );
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

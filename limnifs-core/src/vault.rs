@@ -1512,6 +1512,45 @@ impl SlabSource for VaultSlabSource {
         store.plaintext_for(drop_id)
     }
 
+    /// Dispatch to the owning slab's store so the store's fast paths
+    /// (zero-copy STORE borrow, frame-parallel seekable decode) are
+    /// reached through the vault too (#567). The store is opened lazily
+    /// behind an `Arc`, so a borrowed STORE slice is copied once here —
+    /// the trait's default would decode the whole drop and copy the
+    /// slice a second time.
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<crate::slab_source::PlaintextSlice<'a>, CoreError>> {
+        use crate::slab_source::PlaintextSlice;
+        let slab_id = self.index.slab_of(drop_id)?;
+        let store = self.slab_store(&slab_id)?;
+        Some(match store.slice_plaintext(drop_id, off, len)? {
+            Ok(PlaintextSlice::Borrowed(bytes)) => Ok(PlaintextSlice::Owned(bytes.to_vec())),
+            Ok(PlaintextSlice::Owned(v)) => Ok(PlaintextSlice::Owned(v)),
+            Ok(PlaintextSlice::Shared { arc, start, len }) => {
+                Ok(PlaintextSlice::Shared { arc, start, len })
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Whole-drop direct-to-file path (STORE drops write the mapped slab
+    /// bytes straight into the file, no decoded buffer) (#567).
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        let slab_id = self.index.slab_of(drop_id)?;
+        let store = self.slab_store(&slab_id)?;
+        store.decode_slice_to_file(drop_id, off, len, file)
+    }
+
     fn slab_count(&self) -> usize {
         self.index.slab_count()
     }
@@ -2168,6 +2207,80 @@ mod tests {
                 crate::live_tree::file_plaintext(inode, Some(&source)).expect("read back");
             assert_eq!(&read_back, expected, "mismatch at {name}");
         }
+    }
+
+    #[test]
+    fn vault_source_store_drops_take_the_direct_paths() {
+        let work = workdir("storefast");
+        let tree = work.join("tree");
+        std::fs::create_dir_all(&tree).expect("tree");
+        // Deterministic pseudo-random bytes: incompressible, so the writer
+        // stores them verbatim (CODEC_STORE).
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let data: Vec<u8> = (0..90_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        std::fs::write(tree.join("rand.bin"), &data).expect("rand");
+
+        let img_dir = work.join("imgs");
+        std::fs::create_dir_all(&img_dir).expect("imgs");
+        let art = limnifs_write::write_directory(&tree).expect("write");
+        let man = img_dir.join("base.lim");
+        std::fs::write(&man, &art.bytes).expect("man");
+        for s in &art.slabs {
+            let name = s.locator.rsplit(['/', ':']).next().expect("name");
+            std::fs::write(img_dir.join(name), &s.bytes).expect("slab");
+        }
+        let mut vault = VaultIndex::new();
+        let adopted = adopt_chain(&[&man], &mut vault).expect("adopt");
+        let mut c = ManifestCursor::new(&adopted.thin_manifest);
+        parse_manifest_header(&mut c).expect("h");
+        parse_feature_flags_section(&mut c).expect("f");
+        let mr = parse_metadata_reference(&mut c).expect("mr");
+        let blob = crate::parse_metadata_blob(&mut ManifestCursor::new(
+            mr.inline_metadata.as_deref().expect("inline"),
+        ))
+        .expect("blob");
+        let root = blob.root_inode_number().expect("root");
+        let paths = crate::query::path_map(&blob, root).expect("paths");
+        let ino = paths.get(Path::new("rand.bin")).expect("path").inode_number;
+        let inode = blob.inode_by_number(ino).expect("inode");
+        let source = VaultSlabSource::new(Arc::new(vault), &img_dir);
+
+        // Whole-file read through the vault's slice path.
+        let full = crate::live_tree::file_plaintext(inode, Some(&source)).expect("read back");
+        assert_eq!(full, data, "vault slice path must return the STORE bytes");
+
+        let crate::inode::ContentHandle::SliceMap(slices) = &inode.content_handle else {
+            panic!("expected slice map");
+        };
+        let first = &slices[0];
+        let len = first.drop_byte_len as usize;
+        // The overridden slice_plaintext returns the bytes.
+        let got = source
+            .slice_plaintext(first.drop_id.as_bytes(), 0, len)
+            .expect("present")
+            .expect("ok");
+        assert_eq!(got.as_slice(), &data[..len]);
+        // decode_slice_to_file writes the STORE drop straight into a file.
+        let tmp = work.join("direct.bin");
+        let file = std::fs::File::create(&tmp).expect("create");
+        let handled = source
+            .decode_slice_to_file(first.drop_id.as_bytes(), 0, len, &file)
+            .expect("STORE drop takes the direct write")
+            .expect("write ok");
+        assert!(handled, "vault delegates the STORE direct-write fast path");
+        drop(file);
+        assert_eq!(
+            std::fs::read(&tmp).expect("read"),
+            &data[..len],
+            "the direct write must reproduce the drop plaintext"
+        );
     }
 
     fn record(name: &str) -> VaultSlabRecord {
