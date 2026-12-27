@@ -37,6 +37,7 @@ pub mod plan;
 pub mod progress;
 pub mod rw;
 pub mod slab_hints;
+mod solid_budget;
 #[cfg(feature = "sparse-index")]
 pub mod sparse_index;
 pub mod stream;
@@ -4482,6 +4483,22 @@ impl WriteContext {
             weight_tunables.xz_pb = Some(2);
         }
         weight_tunables.xz_dict_mb = 0;
+        // #544: bound concurrent group encoders by the memory budget.
+        // The budget only bounds concurrency — results are still
+        // re-sequenced by group order, so the output bytes are unchanged.
+        // Weight-class groups keep the LZMA default dictionary, so the
+        // estimate covers whichever class is wider.
+        let threads = rayon::current_num_threads();
+        let dict_mib = tunables.xz_dict_mb.max(solid_budget::LZMA_DEFAULT_DICT_MIB);
+        let dict_bytes = usize::try_from(dict_mib)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(1024 * 1024);
+        let gate = solid_budget::EncoderGate::new(solid_budget::solid_encoder_limit(
+            threads,
+            solid_budget::memory_budget_bytes(),
+            dict_bytes,
+            group_bytes,
+        ));
         // #482: with `seekable.solid_groups` the group is emitted as a
         // frame container, so the monolithic tournament encode would be
         // discarded. Pick the group codec on a frame-sized probe
@@ -4490,6 +4507,7 @@ impl WriteContext {
         let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>, bool)> = groups
             .par_iter()
             .map(|group| {
+                let _permit = gate.acquire();
                 let class = classifier.classify_solid_majority(&group.buf);
                 let group_tunables = if class == classifier::Class::Binary {
                     &weight_tunables
