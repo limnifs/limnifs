@@ -44,6 +44,22 @@ pub const CODEC_BCJ_X86_ZSTD: u8 = 0x21;
 pub const CODEC_BCJ_ARM64_LZ4: u8 = 0x23;
 /// Codec id 0x24: BCJ-ARM64 filter + ZSTD.
 pub const CODEC_BCJ_ARM64_ZSTD: u8 = 0x24;
+/// Codec id 0x2A: BCJ-ARM filter + LZ4.
+pub const CODEC_BCJ_ARM_LZ4: u8 = 0x2A;
+/// Codec id 0x2B: BCJ-ARM filter + ZSTD.
+pub const CODEC_BCJ_ARM_ZSTD: u8 = 0x2B;
+/// Codec id 0x2C: BCJ-ARM-Thumb filter + LZ4.
+pub const CODEC_BCJ_ARM_THUMB_LZ4: u8 = 0x2C;
+/// Codec id 0x2D: BCJ-ARM-Thumb filter + ZSTD.
+pub const CODEC_BCJ_ARM_THUMB_ZSTD: u8 = 0x2D;
+/// Codec id 0x2E: BCJ-PowerPC filter + LZ4.
+pub const CODEC_BCJ_POWERPC_LZ4: u8 = 0x2E;
+/// Codec id 0x2F: BCJ-PowerPC filter + ZSTD.
+pub const CODEC_BCJ_POWERPC_ZSTD: u8 = 0x2F;
+/// Codec id 0x30: BCJ-SPARC filter + LZ4.
+pub const CODEC_BCJ_SPARC_LZ4: u8 = 0x30;
+/// Codec id 0x31: BCJ-SPARC filter + ZSTD.
+pub const CODEC_BCJ_SPARC_ZSTD: u8 = 0x31;
 
 /// Minimum input size worth running through BCJ. The filter has no
 /// effect on tiny inputs (no calls to convert) and adds overhead.
@@ -58,6 +74,22 @@ pub type BcjX86ZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjX
 pub type BcjArm64Lz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjArm64Filter>;
 /// BCJ-ARM64 filter + ZSTD composite (id 0x24).
 pub type BcjArm64ZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjArm64Filter>;
+/// BCJ-ARM filter + LZ4 composite (id 0x2A).
+pub type BcjArmLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjArmFilter>;
+/// BCJ-ARM filter + ZSTD composite (id 0x2B).
+pub type BcjArmZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjArmFilter>;
+/// BCJ-ARM-Thumb filter + LZ4 composite (id 0x2C).
+pub type BcjArmThumbLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjArmThumbFilter>;
+/// BCJ-ARM-Thumb filter + ZSTD composite (id 0x2D).
+pub type BcjArmThumbZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjArmThumbFilter>;
+/// BCJ-PowerPC filter + LZ4 composite (id 0x2E).
+pub type BcjPowerPcLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjPowerPcFilter>;
+/// BCJ-PowerPC filter + ZSTD composite (id 0x2F).
+pub type BcjPowerPcZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjPowerPcFilter>;
+/// BCJ-SPARC filter + LZ4 composite (id 0x30).
+pub type BcjSparcLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjSparcFilter>;
+/// BCJ-SPARC filter + ZSTD composite (id 0x31).
+pub type BcjSparcZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjSparcFilter>;
 
 /// Minimum input size worth running through BCJ: the filter has no
 /// effect on tiny inputs (no relative calls to convert) and adds
@@ -107,6 +139,102 @@ pub fn bcj_arm64_zstd() -> BcjArm64ZstdCodec {
         crate::codec::CODEC_ZSTD,
         CODEC_BCJ_ARM64_ZSTD,
         "bcj-arm64-zstd",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-ARM + LZ4.
+#[must_use]
+pub fn bcj_arm_lz4() -> BcjArmLz4Codec {
+    BcjArmLz4Codec::new(
+        omnizip_filters::BcjArmFilter,
+        crate::codec::CODEC_LZ4,
+        CODEC_BCJ_ARM_LZ4,
+        "bcj-ARM-lz4",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-ARM + ZSTD.
+#[must_use]
+pub fn bcj_arm_zstd() -> BcjArmZstdCodec {
+    BcjArmZstdCodec::new(
+        omnizip_filters::BcjArmFilter,
+        crate::codec::CODEC_ZSTD,
+        CODEC_BCJ_ARM_ZSTD,
+        "bcj-ARM-zstd",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-ARM-Thumb + LZ4.
+#[must_use]
+pub fn bcj_arm_thumb_lz4() -> BcjArmThumbLz4Codec {
+    BcjArmThumbLz4Codec::new(
+        omnizip_filters::BcjArmThumbFilter,
+        crate::codec::CODEC_LZ4,
+        CODEC_BCJ_ARM_THUMB_LZ4,
+        "bcj-ARM-Thumb-lz4",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-ARM-Thumb + ZSTD.
+#[must_use]
+pub fn bcj_arm_thumb_zstd() -> BcjArmThumbZstdCodec {
+    BcjArmThumbZstdCodec::new(
+        omnizip_filters::BcjArmThumbFilter,
+        crate::codec::CODEC_ZSTD,
+        CODEC_BCJ_ARM_THUMB_ZSTD,
+        "bcj-ARM-Thumb-zstd",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-PowerPC + LZ4.
+#[must_use]
+pub fn bcj_powerpc_lz4() -> BcjPowerPcLz4Codec {
+    BcjPowerPcLz4Codec::new(
+        omnizip_filters::BcjPowerPcFilter,
+        crate::codec::CODEC_LZ4,
+        CODEC_BCJ_POWERPC_LZ4,
+        "bcj-PowerPC-lz4",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-PowerPC + ZSTD.
+#[must_use]
+pub fn bcj_powerpc_zstd() -> BcjPowerPcZstdCodec {
+    BcjPowerPcZstdCodec::new(
+        omnizip_filters::BcjPowerPcFilter,
+        crate::codec::CODEC_ZSTD,
+        CODEC_BCJ_POWERPC_ZSTD,
+        "bcj-PowerPC-zstd",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-SPARC + LZ4.
+#[must_use]
+pub fn bcj_sparc_lz4() -> BcjSparcLz4Codec {
+    BcjSparcLz4Codec::new(
+        omnizip_filters::BcjSparcFilter,
+        crate::codec::CODEC_LZ4,
+        CODEC_BCJ_SPARC_LZ4,
+        "bcj-SPARC-lz4",
+        MIN_BCJ_SIZE,
+    )
+}
+
+/// BCJ-SPARC + ZSTD.
+#[must_use]
+pub fn bcj_sparc_zstd() -> BcjSparcZstdCodec {
+    BcjSparcZstdCodec::new(
+        omnizip_filters::BcjSparcFilter,
+        crate::codec::CODEC_ZSTD,
+        CODEC_BCJ_SPARC_ZSTD,
+        "bcj-SPARC-zstd",
         MIN_BCJ_SIZE,
     )
 }
@@ -186,6 +314,30 @@ mod tests {
             .decompress(&compressed, input.len() as u32)
             .expect("decompress");
         assert_eq!(recovered, input);
+    }
+
+    #[test]
+    fn new_bcj_filters_round_trip() {
+        // #558: ARM / ARM-Thumb / PowerPC / SPARC composites (lz4 and
+        // zstd each) must invert their filter exactly on any input.
+        let input = synthetic_x86_calls(32 * 1024);
+        let codecs: Vec<(Box<dyn Codec>, &str)> = vec![
+            (Box::new(bcj_arm_lz4()), "arm-lz4"),
+            (Box::new(bcj_arm_zstd()), "arm-zstd"),
+            (Box::new(bcj_arm_thumb_lz4()), "thumb-lz4"),
+            (Box::new(bcj_arm_thumb_zstd()), "thumb-zstd"),
+            (Box::new(bcj_powerpc_lz4()), "ppc-lz4"),
+            (Box::new(bcj_powerpc_zstd()), "ppc-zstd"),
+            (Box::new(bcj_sparc_lz4()), "sparc-lz4"),
+            (Box::new(bcj_sparc_zstd()), "sparc-zstd"),
+        ];
+        for (codec, name) in codecs {
+            let compressed = codec.compress(&input).expect("compress");
+            let recovered = codec
+                .decompress(&compressed, input.len() as u32)
+                .unwrap_or_else(|e| panic!("{name} decompress: {e}"));
+            assert_eq!(recovered, input, "{name} must round-trip");
+        }
     }
 
     #[test]
