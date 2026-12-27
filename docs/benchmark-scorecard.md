@@ -3696,3 +3696,44 @@ RSS = `/usr/bin/time -l` maximum resident set size. Accounting = manifest
   shared host — the python max-ratio run landed at 83 s wall while the
   ultra run took 39.7 s). Output bytes change; the decode path and the
   memory budget are identical to `max-ratio`.
+## balanced-solid — fast-tier solid compression with the ratio metadata path — 2026-12-28
+
+The `balanced-solid` profile (#559): `max-ratio-fast` (ZSTD-19 over
+8 MiB solid-window groups, FastCover dictionaries) with the metadata
+blob through `metadata-xform` at xz preset 1 — `max-ratio`'s metadata
+path at its lightest preset. On the php corpus the metadata sidecar was
+the fast tier's remaining gap: 3.90 MB under `max-ratio-fast`'s brotli
+q7 against 2.91 MB under `metadata-xform` + xz-1, for identical slab
+bytes.
+
+`limnifs-bench framewrite <tree> --profile <p>`, release build,
+10-core arm64 macOS (shared host, load average ~70 from other
+sessions — wall figures are the minimum of three interleaved runs,
+CPU is user+sys of that run). Accounting = manifest + slabs + metadata
+sidecar.
+
+| corpus (input B) | profile | image B | ratio | min wall | CPU |
+|---|---|---:|---:|---:|---:|
+| php (146,847,088) | balanced | 28,549,746 | 19.44% | 1.5 s | 1.9 s |
+| php | max-ratio-fast | 16,273,336 | 11.08% | 1.70 s | 5.15 s |
+| php | **balanced-solid** | 15,281,028 | **10.41%** | 2.70 s (54 MB/s) | 6.52 s |
+| php reference | tar+zstd-15 | 14,726,051 | 10.03% | — | — |
+| php reference | tar+zstd-19 | 13,174,752 | 8.97% | — | — |
+| python (99,829,285) | balanced | 35,639,527 | 35.70% | 2.5 s | 1.4 s |
+| python | max-ratio-fast | 24,003,201 | 24.04% | 2.00 s | 6.96 s |
+| python | **balanced-solid** | 23,801,111 | **23.84%** | 1.90 s (53 MB/s) | 7.12 s |
+
+- **php 10.41% at 54 MB/s** clears the issue's targets (≤ 12.5% at
+  ≥ 45 MB/s) and sits between `squashfs-zstd15` (11.26% at 50 MB/s,
+  v0.3.88 scorecard) and `tar+zstd-15` (10.03%); `max-ratio` itself is
+  8.48% at ~3 MB/s.
+- **Sidecar decomposition on php**: slab 12,369,371 B (identical for
+  `max-ratio-fast` and `balanced-solid`), metadata 3,903,769 →
+  2,911,461 B. The metadata pass runs on a worker thread beside the
+  group pass, so its CPU (+1.4 s) only reaches the wall when it outlasts
+  the groups — which is what the 1.70 → 2.70 s php wall shows.
+- **python**: the metadata is inline (manifest 917,921 → 715,831 B),
+  slab identical; wall is within the host's spread.
+- Update-transfer rows (`docs/real-workloads.md`, OCI / crate mirror)
+  are measured with `balanced` and were not re-run here: the vault
+  write path would need `balanced-solid` selected to benefit — follow-up.

@@ -44,6 +44,7 @@ pub const MAX_RATIO: &str = "max-ratio";
 pub const MAX_RATIO_FAST: &str = "max-ratio-fast";
 pub const MAX_RATIO_SEEKABLE: &str = "max-ratio-seekable";
 pub const MAX_RATIO_ULTRA: &str = "max-ratio-ultra";
+pub const BALANCED_SOLID: &str = "balanced-solid";
 pub const MAX_SPEED: &str = "max-speed";
 pub const BALANCED: &str = "balanced";
 pub const COMPETITIVE: &str = "competitive";
@@ -66,6 +67,7 @@ pub fn select(name: &str) -> Option<WriteConfig> {
         MAX_RATIO_FAST => Some(max_ratio_fast()),
         MAX_RATIO_SEEKABLE => Some(max_ratio_seekable()),
         MAX_RATIO_ULTRA => Some(max_ratio_ultra()),
+        BALANCED_SOLID => Some(balanced_solid()),
         MAX_SPEED => Some(max_speed()),
         BALANCED => Some(balanced()),
         COMPETITIVE => Some(competitive()),
@@ -578,6 +580,22 @@ pub fn embedded() -> WriteConfig {
     };
     cfg.defaults.max_drop_size = 1024 * 1024;
     cfg.defaults.seekable_frame_bytes = Some(64 * 1024);
+    cfg
+}
+
+/// Fast-tier solid compression with `max-ratio`'s metadata encoding
+/// (#559): [`max_ratio_fast`] — ZSTD-19 over 8 MiB solid-window groups —
+/// plus the metadata blob through `metadata-xform` at xz preset 1
+/// (`max-ratio`'s metadata path at its lightest preset). On the php
+/// corpus the metadata sidecar is 3.90 MB under `max-ratio-fast`'s zstd
+/// q3 and ~3.0 MB under `metadata-xform` + xz-1 for the same slab bytes,
+/// closing the gap to `squashfs-zstd15` (11.26% at 50 MB/s) while
+/// staying in the fast tier.
+#[must_use]
+pub fn balanced_solid() -> WriteConfig {
+    let mut cfg = max_ratio_fast();
+    cfg.defaults.metadata_codec = "metadata-xform".into();
+    cfg.defaults.metadata_quality = 1;
     cfg
 }
 
@@ -1310,6 +1328,24 @@ mod tests {
                 "{name} must keep solid grouping off"
             );
         }
+    }
+
+    #[test]
+    fn balanced_solid_is_max_ratio_fast_with_the_ratio_metadata_path() {
+        // #559: the fast-solid profile keeps max-ratio-fast's ZSTD-19
+        // 8 MiB solid groups and takes max-ratio's metadata encoding at
+        // its lightest preset.
+        let fast = max_ratio_fast();
+        let solid = select(BALANCED_SOLID).expect("balanced-solid exists");
+        assert_eq!(solid.solid_group_bytes, fast.solid_group_bytes);
+        assert_eq!(solid.tournament.codecs, fast.tournament.codecs);
+        assert_eq!(solid.codec_tunables.zstd.quality, 19);
+        assert_eq!(solid.defaults.metadata_codec, "metadata-xform");
+        assert_eq!(solid.defaults.metadata_quality, 1);
+        solid.validate().expect("balanced-solid validates");
+        // max-ratio-fast itself is untouched.
+        assert_eq!(fast.defaults.metadata_codec, "brotli");
+        assert_eq!(fast.defaults.metadata_quality, 7);
     }
 
     #[test]
