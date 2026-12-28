@@ -419,6 +419,22 @@ enum Command {
         #[arg(long, value_name = "URI")]
         slab_uri_prefix: String,
     },
+    /// Emit a lazy-pull TOC for an image: a JSON sidecar mapping every
+    /// regular file to the exact compressed slab byte ranges a client
+    /// must fetch to reconstruct it (the eStargz / zstd:chunked style
+    /// lazy-pull index).
+    ///
+    /// The TOC binds the image's `ManifestRoot` and lists per drop the
+    /// slab sidecar name and `[offset, offset + length)` range; an
+    /// HTTP locator fetches only those ranges and every fetched window
+    /// is verified against its `DropId` (`limnifs_core::toc`).
+    Toc {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Write the TOC JSON here (stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Extract an image's contents to a filesystem directory.
     Extract {
         image: PathBuf,
@@ -1075,6 +1091,7 @@ fn run() -> Result<(), CliError> {
             out,
             slab_uri_prefix,
         } => export_manifest(&image, &out, &slab_uri_prefix),
+        Command::Toc { image, out } => toc_cmd(&image, out.as_deref()),
         Command::Extract {
             image,
             dest,
@@ -3832,6 +3849,72 @@ fn export_manifest(image: &Path, out: &Path, slab_uri_prefix: &str) -> Result<()
         suffix = if view.slab_index_len == 1 { "y" } else { "ies" },
         prefix = slab_uri_prefix.trim_end_matches('/'),
     );
+    Ok(())
+}
+
+/// `limni toc <image> [--out toc.json]` — emit the lazy-pull TOC
+/// (`limnifs_core::toc`) for a local image: the per-file → slab-byte
+/// range index an HTTP client fetches only the needed regions from.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when the manifest or a slab sidecar does not
+/// parse, a slab entry has no `file:` locator, or the TOC JSON cannot
+/// be written.
+fn toc_cmd(image: &Path, out: Option<&Path>) -> Result<(), CliError> {
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let (blob, root_inode_number, slab_index, _dict_section) =
+        load_image(&manifest_bytes, image, map_err)?;
+    let dir = image.parent().unwrap_or_else(|| Path::new("."));
+    let mut slabs: Vec<Vec<u8>> = Vec::with_capacity(slab_index.entries.len());
+    for entry in &slab_index.entries {
+        let name = entry
+            .locators
+            .iter()
+            .find_map(|loc| limnifs_core::locator::local_sidecar_name(&loc.uri).ok())
+            .ok_or_else(|| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source: CoreError::Corrupt {
+                    reason: "slab index entry carries no file: locator".into(),
+                },
+            })?;
+        let path = dir.join(name);
+        let bytes = std::fs::read(&path).map_err(|source| CliError::ReadFailed {
+            path: path.clone(),
+            source,
+        })?;
+        slabs.push(bytes);
+    }
+    let slab_refs: Vec<&[u8]> = slabs.iter().map(Vec::as_slice).collect();
+    let toc = limnifs_core::toc::build_toc(&manifest_bytes, &blob, root_inode_number, &slab_refs)
+        .map_err(map_err)?;
+    let json = toc.to_json().map_err(map_err)?;
+    match out {
+        Some(out_path) => {
+            std::fs::write(out_path, format!("{json}\n")).map_err(|source| {
+                CliError::ReadFailed {
+                    path: out_path.to_path_buf(),
+                    source,
+                }
+            })?;
+            println!(
+                "wrote TOC for {} files, {} drops over {} slabs to {} (root {})",
+                toc.files.len(),
+                toc.drops.len(),
+                toc.slabs.len(),
+                out_path.display(),
+                toc.root
+            );
+        }
+        None => println!("{json}"),
+    }
     Ok(())
 }
 

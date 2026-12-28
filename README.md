@@ -64,6 +64,14 @@ cargo build --release
   --slab-uri-prefix <uri>`, or record them in the vault registry through
   `commit_vault_snapshot_with_slab_uri_prefix`. See
   [docs/read-api.md](docs/read-api.md).
+- **Lazy-pull TOC.** `limni toc <image> --out toc.json` emits a sidecar
+  mapping every regular file to the exact compressed slab byte ranges
+  a client needs (`limnifs_core::toc`): an HTTP locator fetches only
+  those ranges (`read_file_via_locator`, one range request per covering
+  drop, every window verified against its `DropId`), and without a TOC
+  the manifest-only reader is the fallback
+  (`read_file_via_locator_or_image`). See
+  [docs/lazy-pull-toc.md](docs/lazy-pull-toc.md).
 - **FUSE mount.** Read-only mount on Linux and macOS.
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
   (mmap'd, staged, packed across cores — nothing materialised);

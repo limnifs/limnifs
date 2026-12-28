@@ -99,6 +99,7 @@ pub mod slab_index;
 pub mod slab_reader;
 pub mod slab_source;
 pub mod slab_store;
+pub mod toc;
 pub mod vault;
 pub mod vault_crypto;
 pub mod verify;
@@ -181,6 +182,9 @@ pub use slab_index::{
     SLAB_INDEX_SECTION_VERSION,
 };
 pub use slab_reader::{parse_slab, SlabView};
+pub use toc::{
+    build_toc, read_file_via_locator, Toc, TocDrop, TocFile, TocSlab, TocSlice, TOC_FORMAT,
+};
 
 #[cfg(feature = "http")]
 pub use http_locator::HttpLocator;
