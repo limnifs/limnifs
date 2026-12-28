@@ -84,6 +84,12 @@ fn run(args: &[&str]) -> std::process::Output {
         .expect("spawn limni")
 }
 
+fn slice_range(content: &[u8], offset: u64, length: u64) -> &[u8] {
+    let start = usize::try_from(offset).expect("offset fits usize");
+    let end = usize::try_from(offset + length).expect("range end fits usize");
+    &content[start..end]
+}
+
 #[test]
 fn prove_and_verify_round_trip() {
     let fx = Fixture::build("membership");
@@ -274,7 +280,7 @@ fn range_proof_round_trip() {
     assert_eq!(value["membership"]["path"], "/big.bin");
     assert_eq!(value["offset"], offset);
     assert_eq!(value["length"], length);
-    assert!(!value["drops"].as_array().expect("drops").is_empty());
+    assert_ne!(value["drops"].as_array().expect("drops").len(), 0);
     assert!(!proof_text.contains("secret.txt"), "other path leaked");
 
     // Verify against the writer's root and write the verified bytes out.
@@ -300,7 +306,7 @@ fn range_proof_round_trip() {
     assert!(stdout.contains("proof verified: range"), "got: {stdout}");
     assert!(stdout.contains("/big.bin"), "got: {stdout}");
     let verified = std::fs::read(&bytes_path).expect("verified bytes");
-    assert_eq!(verified, &big[offset as usize..(offset + length) as usize]);
+    assert_eq!(verified, slice_range(&big, offset, length));
 
     // Without --root the proof is checked for internal consistency.
     let out = run(&["verify-range", proof_path.to_str().unwrap()]);
@@ -395,7 +401,7 @@ fn inline_range_proof_round_trip() {
     let proof_text = String::from_utf8(out.stdout).expect("utf8 stdout");
     let value: serde_json::Value = serde_json::from_str(&proof_text).expect("valid proof JSON");
     assert_eq!(value["membership"]["path"], "/visible.txt");
-    assert!(value["drops"].as_array().expect("drops").is_empty());
+    assert_eq!(value["drops"].as_array().expect("drops").len(), 0);
 
     let proof_path = fx.dir.join("inline-range.json");
     std::fs::write(&proof_path, &proof_text).expect("write proof");

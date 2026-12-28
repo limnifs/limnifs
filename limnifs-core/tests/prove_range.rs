@@ -97,6 +97,12 @@ fn slice_statements(image: &Image, path: &str) -> Vec<SliceStatement> {
     }
 }
 
+fn slice_range(content: &[u8], offset: u64, length: u64) -> &[u8] {
+    let start = usize::try_from(offset).expect("offset fits usize");
+    let end = usize::try_from(offset + length).expect("range end fits usize");
+    &content[start..end]
+}
+
 #[test]
 fn inline_range_proof_returns_the_committed_bytes() {
     let image = build_image();
@@ -108,7 +114,7 @@ fn inline_range_proof_returns_the_committed_bytes() {
     let proof =
         prove_range(&image.manifest, &image.blob, "/small.txt", 6, 6, &never).expect("prove");
     assert_eq!(proof.version, PROOF_VERSION);
-    assert!(proof.drops.is_empty());
+    assert_eq!(proof.drops.len(), 0);
     assert_eq!(proof.declared_root(), image.root);
     let verified = verify_range(image.root, &proof).expect("verify");
     assert_eq!(verified.bytes, &INLINE[6..12]);
@@ -134,10 +140,13 @@ fn inline_range_proof_returns_the_committed_bytes() {
     );
     let empty =
         prove_range(&image.manifest, &image.blob, "/small.txt", 5, 0, &never).expect("empty");
-    assert!(verify_range(image.root, &empty)
-        .expect("verify empty")
-        .bytes
-        .is_empty());
+    assert_eq!(
+        verify_range(image.root, &empty)
+            .expect("verify empty")
+            .bytes
+            .len(),
+        0
+    );
     let at_eof = prove_range(
         &image.manifest,
         &image.blob,
@@ -147,10 +156,13 @@ fn inline_range_proof_returns_the_committed_bytes() {
         &never,
     )
     .expect("eof");
-    assert!(verify_range(image.root, &at_eof)
-        .expect("verify eof")
-        .bytes
-        .is_empty());
+    assert_eq!(
+        verify_range(image.root, &at_eof)
+            .expect("verify eof")
+            .bytes
+            .len(),
+        0
+    );
 
     // Ranges past EOF and overflowing ranges are refused at generation.
     assert!(prove_range(
@@ -218,7 +230,7 @@ fn shared_inline_range_proof_verifies() {
     let proof =
         prove_range(&image.manifest, &image.blob, "/dup-b.txt", 7, 10, &never).expect("prove");
     assert!(proof.membership.witness.shared_inline.is_some());
-    assert!(proof.drops.is_empty());
+    assert_eq!(proof.drops.len(), 0);
     let verified = verify_range(image.root, &proof).expect("verify");
     assert_eq!(verified.bytes, &SHARED[7..17]);
 }
@@ -264,7 +276,7 @@ fn slice_range_proofs_verify_across_chunks_and_slices() {
             .unwrap_or_else(|e| panic!("verify [{offset}, +{length}): {e}"));
         assert_eq!(
             verified.bytes,
-            &image.big[offset as usize..(offset + length) as usize],
+            slice_range(&image.big, offset, length),
             "range [{offset}, +{length})"
         );
         assert_eq!(verified.offset, offset);
@@ -292,11 +304,14 @@ fn slice_range_proofs_verify_across_chunks_and_slices() {
     // A zero-length range needs no drop proofs and verifies empty.
     let zero =
         prove_range(&image.manifest, &image.blob, "/big.bin", 123_456, 0, &fetch).expect("zero");
-    assert!(zero.drops.is_empty());
-    assert!(verify_range(image.root, &zero)
-        .expect("verify zero")
-        .bytes
-        .is_empty());
+    assert_eq!(zero.drops.len(), 0);
+    assert_eq!(
+        verify_range(image.root, &zero)
+            .expect("verify zero")
+            .bytes
+            .len(),
+        0
+    );
 
     // Ranges past EOF are refused at generation.
     assert!(prove_range(
@@ -356,7 +371,7 @@ fn tampered_range_proofs_fail_closed() {
     assert!(base.drops.len() >= 2, "expected >= 2 covering drops");
     assert_eq!(
         verify_range(image.root, &base).unwrap().bytes,
-        &image.big[offset as usize..(offset + length) as usize]
+        slice_range(&image.big, offset, length)
     );
     assert!(
         !base.drops[0].chunks[0].siblings.is_empty(),
