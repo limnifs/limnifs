@@ -50,6 +50,7 @@ pub mod transform_metadata;
 pub mod transform_num;
 pub mod transform_pcm;
 pub mod transform_text;
+pub mod transform_xml;
 mod xz;
 mod zpaq;
 mod zstd;
@@ -179,6 +180,15 @@ pub const CODEC_TEXT_XFORM: u8 = 0x32;
 /// for the weight class; same `[filtered_len][inner]` composite layout
 /// as `0x0E` (#568).
 pub const CODEC_SHUFFLE_XZ: u8 = 0x33;
+
+/// Codec id `0x34`: word + XML markup-token transform (`xml-xform`,
+/// `XMF1` container) — frequent words (`[A-Za-z0-9_]` runs) as the
+/// same two-byte codes `text-xform` defines, and frequent `<...>` tag
+/// tokens as three-byte codes in a separate dictionary, ahead of the
+/// profile's xz stream; the word-only payload is `text-xform`'s word
+/// payload byte for byte, with raw and word-only fallbacks (#568).
+/// Spec: `bit-level/58-xml-xform-container.md`.
+pub const CODEC_XML_XFORM: u8 = 0x34;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -573,6 +583,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(transform_metadata::MetadataXformCodec));
         // Text word-replacing transform (`0x32`, #568).
         registry.register(Box::new(transform_text::TextXformCodec));
+        // Word + XML markup-token transform (`0x34`, #568 item 2).
+        registry.register(Box::new(transform_xml::XmlXformCodec));
         registry
     }
 }

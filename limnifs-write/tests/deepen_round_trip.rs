@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use limnifs_core::codec::{CODEC_LZ4, CODEC_TEXT_XFORM, CODEC_XZ, CODEC_ZSTD};
+use limnifs_core::codec::{CODEC_LZ4, CODEC_TEXT_XFORM, CODEC_XML_XFORM, CODEC_XZ, CODEC_ZSTD};
 use limnifs_core::read::{ImageReader, ReadConfig};
 use limnifs_core::{
     parse_feature_flags_section, parse_history, parse_manifest_header, parse_metadata_reference,
@@ -133,13 +133,14 @@ fn deepen_lz4_image_replaces_codecs_and_keeps_identity() {
     );
 
     // Codec actually changes: LZ4 -> xz/zstd with fewer stored bytes
-    // (#568: max-ratio's xz step is the text-xform container).
+    // (#568: max-ratio's xz step is the xml-xform container).
     let after_codecs = codec_ids(&after_slabs);
     assert!(
-        after_codecs
-            .iter()
-            .all(|&c| c == CODEC_XZ || c == CODEC_TEXT_XFORM || c == CODEC_ZSTD),
-        "deepened drops must be xz, text-xform or zstd, got {after_codecs:?}"
+        after_codecs.iter().all(|&c| c == CODEC_XZ
+            || c == CODEC_TEXT_XFORM
+            || c == CODEC_XML_XFORM
+            || c == CODEC_ZSTD),
+        "deepened drops must be xz, text-xform, xml-xform or zstd, got {after_codecs:?}"
     );
     assert!(result.recompressed_drops > 0);
     assert!(
