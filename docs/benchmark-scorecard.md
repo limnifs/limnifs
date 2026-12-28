@@ -4032,3 +4032,49 @@ The python slice wins big because it is full of XML test fixtures; the
 php and linux slices lose ~0.08–0.29% relative to word-only (tag tokens
 displacing word codes) — which is why the codec compresses the
 word-only candidate and keeps it when the tag form does not win.
+
+## Lazy-pull TOC — `limni toc` — 2026-12-28 (#561)
+
+`limnifs_core::toc` + `limni toc <image> --out toc.json` emit the
+lazy-pull index of an image (#561): per regular file, the exact
+compressed slab byte ranges (`slab`, `offset`, `length`) a client must
+fetch to reconstruct it, plus the drops' `drop_id`, codec, flags and
+`plaintext_len`. `read_file_via_locator` fetches one range per covering
+drop through a `Locator` (`HttpLocator`: one HTTP Range request each)
+and verifies every window against its `DropId` before returning bytes;
+without a TOC, `read_file_via_locator_or_image` falls back to the
+manifest-only `ImageReader::open_manifest_only` path. Docs:
+`docs/lazy-pull-toc.md`.
+
+Workload: a `balanced` image of the `python` corpus tree
+(99,829,285 B input) built with `limni limn` — manifest 929,132 B
+(inline metadata) + one slab 34,710,406 B = **35,639,538 B image**,
+4,434 files, 3,241 drops. Compact TOC JSON: **1,264,390 B** (3.5% of
+the image). Bytes-on-first-file-read measured over the in-process HTTP
+range server (`limnifs-core/tests/network_first.rs`, `toc_corpus_bench`,
+served-byte counter), TOC route vs manifest-only route:
+
+| file (size B, slices) | TOC route bytes | TOC requests | manifest-only bytes | Δ |
+|---|---:|---:|---:|---:|
+| `/Python-3.12.0/Misc/svnmap.txt` (4,289,021, 39) | **1,737,463** | 39 | 2,359,296 | −26% |
+| `/Python-3.12.0/Parser/parser.c` (1,443,147, 7) | **148,803** | 7 | 786,432 | −81% |
+| `/Python-3.12.0/Tools/build/smelly.py` (5,022, 1) | **1,979** | 1 | 524,288 | −99.6% |
+
+- The TOC route fetches exactly the covering drop windows — no slab
+  record-table page (256 KiB per slab), no 256 KiB page rounding. The
+  manifest-only path pays one 256 KiB record-table page on open plus
+  page-rounded drop windows (consecutive drop pages collapse under the
+  `PagedBytes` cache, which is why the 4.3 MB file's manifest-only
+  total is 9 pages rather than one per drop).
+- Index size: the compact TOC (1,264,390 B) is 36% larger than the
+  compressed manifest (929,132 B) — the manifest carries the
+  zstd-compressed metadata blob, the TOC plain JSON. Counting the index
+  once, the TOC route is still smaller for each file read above
+  (svnmap.txt 3,001,853 vs 3,288,428 B; parser.c 1,413,193 vs
+  1,715,564 B; smelly.py 1,266,369 vs 1,453,420 B); every later file
+  read pays drop bytes only.
+- **nydus / zstd:chunked not measured**: neither toolchain nor the OCI
+  layer workload data (`docs/real-workloads.md` §1) was present on this
+  host, so the table is the LimniFS-side measurement of the same
+  bytes-on-first-file-read metric; the nydus / zstd:chunked rows are
+  left for a host that carries them.

@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[cfg(feature = "http-tls")]
 use limnifs_core::http_locator::HttpLocator;
 use limnifs_core::locator::local_sidecar_name;
 use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocatorEndpoints};
@@ -457,6 +456,13 @@ struct Fixture {
     /// True when at least one slab record carries the seekable flag.
     has_seekable_drop: bool,
     slab_total_bytes: u64,
+    /// Writer output kept for the lazy-pull TOC tests: the original
+    /// manifest bytes, the metadata blob, the root inode, and the slab
+    /// sidecar bytes in slab-ordinal order.
+    manifest_bytes: Vec<u8>,
+    blob: Vec<u8>,
+    root_inode: u64,
+    slabs: Vec<Vec<u8>>,
 }
 
 fn write_config() -> limnifs_write::WriteConfig {
@@ -559,6 +565,24 @@ fn build_fixture_serving(
         files,
         has_seekable_drop,
         slab_total_bytes,
+        manifest_bytes: artifact.bytes.clone(),
+        blob: {
+            let mut cursor = ManifestCursor::new(&artifact.bytes);
+            parse_manifest_header(&mut cursor).expect("header");
+            parse_feature_flags_section(&mut cursor).expect("flags");
+            let mut meta_ref = parse_metadata_reference(&mut cursor).expect("meta ref");
+            match meta_ref.inline_metadata.take() {
+                Some(inline) => inline,
+                None => artifact
+                    .metadata_sidecar
+                    .as_ref()
+                    .expect("external metadata sidecar")
+                    .bytes
+                    .clone(),
+            }
+        },
+        root_inode: artifact.root_inode_number,
+        slabs: artifact.slabs.iter().map(|s| s.bytes.clone()).collect(),
     }
 }
 
@@ -1341,4 +1365,211 @@ fn seekable_remote_window_fetches_only_covering_frame() {
         read_window(&file, 200_000, 4096),
         &content[200_000..204_096]
     );
+}
+
+// -------------------- lazy-pull TOC (#561) --------------------
+
+#[test]
+fn lazy_pull_toc_reads_a_file_from_its_ranges_only() {
+    let fx = build_fixture();
+    let blob =
+        limnifs_core::parse_metadata_blob(&mut ManifestCursor::new(&fx.blob)).expect("blob parse");
+    let slab_refs: Vec<&[u8]> = fx.slabs.iter().map(Vec::as_slice).collect();
+    let toc = limnifs_core::toc::build_toc(&fx.manifest_bytes, &blob, fx.root_inode, &slab_refs)
+        .expect("build toc");
+    let locator = HttpLocator::new();
+    let prefix = format!("{}://{}", fx.server.scheme(), fx.server.addr);
+
+    // The TOC path: one HTTP range request per covering drop of the file.
+    let big = &fx
+        .files
+        .iter()
+        .find(|f| f.name == "big.txt")
+        .expect("big.txt")
+        .bytes;
+    let bytes_before = fx.server.served_bytes();
+    let requests_before = fx.server.requests();
+    let got = limnifs_core::toc::read_file_via_locator(&toc, "/big.txt", &locator, &prefix)
+        .expect("read via toc");
+    assert_eq!(&got, big, "toc read byte-exact over HTTP");
+    let toc_bytes = fx.server.served_bytes() - bytes_before;
+    let toc_requests = fx.server.requests() - requests_before;
+    let file = toc.file("/big.txt").expect("file indexed");
+    let drops: std::collections::HashSet<u32> = file.slices.iter().map(|s| s.drop).collect();
+    assert_eq!(
+        toc_requests,
+        drops.len() as u64,
+        "one request per covering drop"
+    );
+
+    // The fallback path (no TOC): the manifest-only reader fetches the
+    // slab record-table pages and paged drop windows.
+    let bytes_before = fx.server.served_bytes();
+    let reader = ImageReader::open_manifest_only(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open manifest-only");
+    let mut f = reader.file("/big.txt").expect("file");
+    let mut out = Vec::new();
+    f.read_to_end(&mut out).expect("read");
+    let fallback_bytes = fx.server.served_bytes() - bytes_before;
+    assert_eq!(out, *big);
+
+    // The TOC route fetches only the covering drop windows: no more
+    // than the manifest-only path (record-table page + page-rounded
+    // windows), and the TOC itself is smaller than the image.
+    assert!(
+        toc_bytes > 0 && toc_requests > 0,
+        "toc route must fetch the covering ranges over HTTP"
+    );
+    assert!(
+        toc_bytes <= fallback_bytes,
+        "toc route fetched {toc_bytes} B, manifest-only {fallback_bytes} B"
+    );
+    // The helper: TOC first, and with no TOC the manifest-only reader
+    // path still reconstructs the file.
+    let via_toc = limnifs_core::toc::read_file_via_locator_or_image(
+        Some(&toc),
+        &fx.manifest_path,
+        "/big.txt",
+        &locator,
+        &prefix,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("toc path");
+    assert_eq!(via_toc, *big);
+    let via_image = limnifs_core::toc::read_file_via_locator_or_image(
+        None,
+        &fx.manifest_path,
+        "/big.txt",
+        &locator,
+        &prefix,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("fallback path");
+    assert_eq!(via_image, *big);
+
+    let toc_json = toc.to_json().expect("toc json");
+    let image_bytes: u64 = fx.slabs.iter().map(|s| s.len() as u64).sum();
+    assert!(
+        toc_json.len() as u64 <= image_bytes,
+        "toc {} B vs slabs {image_bytes} B",
+        toc_json.len()
+    );
+    println!(
+        "toc bytes={} json={} requests={} | manifest-only bytes={}",
+        toc_bytes,
+        toc_json.len(),
+        toc_requests,
+        fallback_bytes
+    );
+}
+
+#[test]
+#[ignore = "manual corpus bench: set LIMNIFS_TOC_BENCH_DIR to an image dir (image.lim + slabs)"] // TODO.impl/561-toc-corpus-bench.md
+fn toc_corpus_bench() {
+    let dir = PathBuf::from(std::env::var("LIMNIFS_TOC_BENCH_DIR").expect("LIMNIFS_TOC_BENCH_DIR"));
+    let files_arg = std::env::var("LIMNIFS_TOC_BENCH_FILES").unwrap_or_default();
+    let manifest_path = dir.join("image.lim");
+    let manifest_bytes = std::fs::read(&manifest_path).expect("manifest");
+    let mut cursor = ManifestCursor::new(&manifest_bytes);
+    parse_manifest_header(&mut cursor).expect("header");
+    parse_feature_flags_section(&mut cursor).expect("flags");
+    let mut meta_ref = parse_metadata_reference(&mut cursor).expect("meta ref");
+    let blob_bytes = match meta_ref.inline_metadata.take() {
+        Some(inline) => inline,
+        None => limnifs_core::read_external_metadata(&meta_ref, &manifest_path)
+            .expect("external metadata"),
+    };
+    let blob = limnifs_core::parse_metadata_blob(&mut ManifestCursor::new(&blob_bytes))
+        .expect("blob parse");
+    let root_inode = blob.root_inode_number().expect("root inode");
+    let slab_index = parse_slab_index(&mut cursor).expect("slab index");
+    let slab_names: Vec<String> = slab_index
+        .entries
+        .iter()
+        .map(|e| {
+            local_sidecar_name(&e.locators[0].uri)
+                .expect("file locator")
+                .to_owned()
+        })
+        .collect();
+    let slabs: Vec<Vec<u8>> = slab_names
+        .iter()
+        .map(|n| std::fs::read(dir.join(n)).expect("slab"))
+        .collect();
+    let slab_refs: Vec<&[u8]> = slabs.iter().map(Vec::as_slice).collect();
+    let toc = limnifs_core::toc::build_toc(&manifest_bytes, &blob, root_inode, &slab_refs)
+        .expect("build toc");
+    let server_files: HashMap<String, Vec<u8>> = slab_names
+        .iter()
+        .cloned()
+        .zip(slabs.iter().cloned())
+        .collect();
+    let server = SlabServer::start(server_files);
+    let remote_manifest = rewrite_slab_locators(&manifest_bytes, |uri| {
+        let name = local_sidecar_name(uri).expect("file locator");
+        server.url(name)
+    });
+    let locator = HttpLocator::new();
+    let prefix = format!("{}://{}", server.scheme(), server.addr);
+    let slab_bytes: u64 = slabs.iter().map(|s| s.len() as u64).sum();
+    let toc_json = toc.to_json().expect("toc json");
+    println!(
+        "image bytes={} manifest={} slabs={} toc_json={} files={} drops={}",
+        manifest_bytes.len() as u64 + slab_bytes,
+        manifest_bytes.len(),
+        slab_bytes,
+        toc_json.len(),
+        toc.files.len(),
+        toc.drops.len()
+    );
+    let mut paths: Vec<String> = files_arg
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if paths.is_empty() {
+        if let Some(f) = toc
+            .files
+            .iter()
+            .filter(|f| !f.inline)
+            .max_by_key(|f| f.size)
+        {
+            paths.push(f.path.clone());
+        }
+    }
+    for path in paths {
+        let file = toc.file(&path).expect("file in toc");
+        let bytes_before = server.served_bytes();
+        let requests_before = server.requests();
+        let got_toc =
+            limnifs_core::toc::read_file_via_locator(&toc, &path, &locator, &prefix).expect("toc");
+        let toc_bytes = server.served_bytes() - bytes_before;
+        let toc_requests = server.requests() - requests_before;
+        let bytes_before = server.served_bytes();
+        let reader = ImageReader::from_parts_manifest_only_with_locator(
+            &remote_manifest,
+            &dir,
+            ReadConfig::default(),
+            RemoteFetchBudget::default(),
+            &RemoteLocatorEndpoints::default(),
+            Arc::new(HttpLocator::new()),
+        )
+        .expect("manifest-only open");
+        let mut f = reader.file(&path).expect("file");
+        let mut got_mo = Vec::new();
+        f.read_to_end(&mut got_mo).expect("read");
+        let mo_bytes = server.served_bytes() - bytes_before;
+        assert_eq!(got_toc, got_mo, "{path}");
+        println!(
+            "file {path} size={} slices={} toc_bytes={toc_bytes} toc_requests={toc_requests} manifest_only_bytes={mo_bytes}",
+            file.size,
+            file.slices.len()
+        );
+    }
 }
