@@ -1,12 +1,18 @@
 name: Nightly fuzz
 
 # Per TODO.impl/02-conformance/02-fuzz-corpus.md: nightly fuzz window
-# across all manifest/slab parsers. The default cargo-fuzz target is
-# 30 minutes per fuzz_target; this workflow runs all 9 targets in
-# parallel.
+# across all manifest/slab parsers, the LMSK frame decoder, OCB3, key
+# wrap, locators and the remote (paged slab) read path (#572). The
+# default cargo-fuzz target is 30 minutes per fuzz_target; this
+# workflow runs all 17 targets in parallel.
 #
-# Crashes auto-file as artifacts attached to the workflow run; every
-# crash becomes a permanent regression vector before the fix merges.
+# Each target's corpus is seeded from the conformance vectors
+# (`limnifs-conformance` `dump_fuzz_seeds`) and fuzzed with the
+# wire-format magic dictionary (`fuzz/dictionaries/magic.dict`).
+#
+# Crashes auto-file as artifacts attached to the workflow run; triage
+# follows SECURITY.md and every crash becomes a permanent regression
+# vector before the fix merges.
 
 on:
   schedule:
@@ -44,6 +50,14 @@ jobs:
           - slab_header
           - drop_record
           - locator_entry
+          - manifest_root
+          - locator_entries
+          - profile_descriptor
+          - slab_decode
+          - lmsk_frames
+          - ocb3_decrypt
+          - key_wrap_envelope
+          - remote_read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,11 +68,13 @@ jobs:
           key: fuzz-${{ matrix.target }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked --version ^0.12
+      - name: Seed corpus from conformance vectors
+        run: cargo run --quiet -p limnifs-conformance --example dump_fuzz_seeds -- fuzz/corpus/${{ matrix.target }}
       - name: Fuzz ${{ matrix.target }}
         working-directory: fuzz
         run: |
           timeout --signal=SIGINT ${{ inputs.duration || '600' }}s \
-            cargo +nightly fuzz run ${{ matrix.target }} -- -max_len=65536 -len_control=0 || true
+            cargo +nightly fuzz run ${{ matrix.target }} -- -max_len=65536 -len_control=0 -dict=dictionaries/magic.dict || true
       - name: Upload crash artifacts
         if: always()
         uses: actions/upload-artifact@v4

@@ -78,9 +78,12 @@ cd fuzz
 cargo +nightly fuzz run manifest_header
 ```
 
-Targets: `manifest_header`, `feature_flags`, `metadata_reference`, `slab_index`, `history`,
-`metadata_blob`, `slab_header`, `drop_record`, `locator_entry`. Nightly CI runs all nine;
-crashes become permanent regression vectors before the fix merges.
+Targets (17): `manifest_header`, `feature_flags`, `metadata_reference`, `slab_index`,
+`history`, `metadata_blob`, `slab_header`, `drop_record`, `locator_entry`, `manifest_root`,
+`locator_entries`, `profile_descriptor`, `slab_decode`, `lmsk_frames`, `ocb3_decrypt`,
+`key_wrap_envelope`, `remote_read`. Nightly CI seeds each corpus from the conformance
+vectors (`dump_fuzz_seeds`) and runs all 17 with `fuzz/dictionaries/magic.dict`; crashes
+become permanent regression vectors before the fix merges (triage: SECURITY.md).
 
 ### CLI smoke test
 

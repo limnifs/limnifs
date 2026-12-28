@@ -14,7 +14,10 @@ cargo-fuzz = true
 [dependencies]
 # No version req: the path dep always resolves, so the workspace
 # version bumps (0.1 → 0.3.x) can't silently break nightly fuzz.
-limnifs-core = { path = "../limnifs-core" }
+# `key-wrap` enables the X25519 envelope decoder the key_wrap_envelope
+# target fuzzes.
+limnifs-core = { path = "../limnifs-core", features = ["key-wrap"] }
+limnifs-ocb3 = { path = "../limnifs-ocb3" }
 libfuzzer-sys = "0.4"
 
 [[bin]]
@@ -52,5 +55,37 @@ path = "fuzz_targets/drop_record.rs"
 [[bin]]
 name = "locator_entry"
 path = "fuzz_targets/locator_entry.rs"
+
+[[bin]]
+name = "manifest_root"
+path = "fuzz_targets/manifest_root.rs"
+
+[[bin]]
+name = "locator_entries"
+path = "fuzz_targets/locator_entries.rs"
+
+[[bin]]
+name = "profile_descriptor"
+path = "fuzz_targets/profile_descriptor.rs"
+
+[[bin]]
+name = "slab_decode"
+path = "fuzz_targets/slab_decode.rs"
+
+[[bin]]
+name = "lmsk_frames"
+path = "fuzz_targets/lmsk_frames.rs"
+
+[[bin]]
+name = "ocb3_decrypt"
+path = "fuzz_targets/ocb3_decrypt.rs"
+
+[[bin]]
+name = "key_wrap_envelope"
+path = "fuzz_targets/key_wrap_envelope.rs"
+
+[[bin]]
+name = "remote_read"
+path = "fuzz_targets/remote_read.rs"
 
 [workspace]
