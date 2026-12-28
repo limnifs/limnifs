@@ -160,11 +160,11 @@ pub use paged_slab::{
     DEFAULT_REMOTE_MAX_TOTAL_BYTES, PAGED_CACHE_PAGES, PAGED_PAGE_SIZE,
 };
 pub use prove::{
-    parse_root_text, prove_membership, prove_predicate, verify, verify_membership,
-    verify_predicate, ChunkProof, ContentStatement, Hash32, InodeStatement, MembershipProof,
-    PathStep, PathWitness, Predicate, PredicateProof, Proof, RecordSpan, SectionHashProof,
-    SharedInlineWitness, SliceStatement, VerifiedMembership, VerifiedPredicate, VerifiedProof,
-    PROOF_VERSION,
+    parse_root_text, prove_membership, prove_predicate, prove_range, verify, verify_membership,
+    verify_predicate, verify_range, ChunkProof, ContentStatement, DropProof, Hash32,
+    InodeStatement, MembershipProof, PathStep, PathWitness, Predicate, PredicateProof, Proof,
+    RangeProof, RecordSpan, SectionHashProof, SharedInlineWitness, SliceStatement,
+    VerifiedMembership, VerifiedPredicate, VerifiedProof, VerifiedRange, PROOF_VERSION,
 };
 pub use slab::{
     parse_slab_header, parse_slab_header_with_ceiling, SlabHeader, CRYPTO_HINT_EXTENDED,

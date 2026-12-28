@@ -1,8 +1,8 @@
-# Selective disclosure: membership and predicate proofs
+# Selective disclosure: membership, predicate, and range proofs
 
 `limnifs-core::prove` lets a holder of a LimniFS image produce a compact JSON
 proof that an independent verifier holding **only the image's `ManifestRoot`**
-can check — without the image, the slabs, or the rest of the tree. Two proof
+can check — without the image, the slabs, or the rest of the tree. Three proof
 kinds share one membership core:
 
 - **Membership** — the regular file at `path` exists in the image with the
@@ -10,6 +10,10 @@ kinds share one membership core:
   drop IDs).
 - **Predicate** — that file additionally satisfies simple predicates:
   `size<=N` and/or `BLAKE3(content)` starts with a hex prefix.
+- **Range** — the bytes of `[offset, offset + length)` of that file, each
+  byte bound to the manifest root through the 1 KiB BLAKE3 leaf chunks of the
+  covering drop plaintexts up to the committed drop IDs (proof-carrying
+  range reads, issue #563; see also `docs/por.md`).
 
 There is **no zero-knowledge machinery** and no wire-format change.
 
@@ -29,11 +33,20 @@ limni prove-verify proof.json --root 6f1c...
 
 # Verify internal consistency and print the root the proof binds
 limni prove-verify proof.json
+
+# Range proof: 4 KiB at offset 1 MiB, and verify it (writing the bytes out)
+limni prove-range image.lim --path /var/lib/app.db --offset 1048576 --length 4096 \
+    --out range.json
+limni verify-range range.json --root 6f1c... --out range.bin
 ```
 
-`prove-verify` exits `0` only when every check passes; any tampered chunk,
-directory entry, inode field, section hash, predicate, or root mismatch exits
-non-zero.
+`prove-verify` and `verify-range` exit `0` only when every check passes; any
+tampered chunk, directory entry, inode field, section hash, predicate, drop
+proof, or root mismatch exits non-zero. `verify-range` takes `--offset` /
+`--length` to pin the range the proof must be for; without them the proof's
+declared range is verified (the returned bytes are committed content at that
+range). Without `--root` the proof is checked for internal consistency and the
+root it binds is printed.
 
 ## Proof shape
 
@@ -56,6 +69,16 @@ A predicate proof (`proof_type: "predicate"`) wraps a membership proof plus
 `[{ "kind": "hash_prefix", "prefix": "<hex>" }]`) and an optional
 `content_hash` (the digest the `hash-prefix` predicates were checked against).
 
+A range proof (`limnifs_core::prove::RangeProof`, emitted by `limni
+prove-range`) has its own shape:
+
+| Field | Meaning |
+|---|---|
+| `version` | Proof schema version (`1`). |
+| `membership` | The membership proof for the file (path, inode statement, slice map or inline content, metadata-blob chunks). |
+| `offset`, `length` | The declared file range `[offset, offset + length)`. |
+| `drops` | One `DropProof` per drop the intersected slices reference (empty for inline files): `drop_id` (the committed `b3:<base32>` ID), `plaintext_len` (the drop plaintext byte length that fixes the BLAKE3 tree shape), and `chunks` — revealed 1 KiB BLAKE3 leaf chunks of the drop plaintext (`offset`, `length`, `data` hex, `siblings` bottom-up) covering every drop byte the range touches. |
+
 ## How verification works
 
 1. **Root.** Recompute `BLAKE3("limnifs/v1" || ten section hashes)` from
@@ -77,6 +100,20 @@ A predicate proof (`proof_type: "predicate"`) wraps a membership proof plus
 5. **Predicates.** `size<=N` compares the committed size. `hash-prefix`
    compares the digest: for inline files it is recomputed from committed
    bytes; for slice-backed files it is the prover-supplied `content_hash`.
+6. **Range (range proofs only).** Steps 1–4 verify the file's membership and
+   its committed content statement; the range `[offset, offset + length)` is
+   checked against the committed size, then:
+   - *inline files* — the proof must carry no drop proofs; the bytes are cut
+     from the committed inline content (already recovered by step 4);
+   - *slice-backed files* — each slice intersecting the range maps to a drop
+     byte range `[drop_byte_start + Δ, …)`; for every such drop the proof must
+     carry exactly one `DropProof` whose `drop_id` equals the committed slice
+     statement's drop ID. Each revealed chunk is verified with BLAKE3's
+     canonical tree against that drop ID (the leaf chaining value binds the
+     chunk's offset and bytes; the siblings fix the rest of the drop at
+     `plaintext_len`), duplicate/missing/extra drop proofs and chunks are
+     rejected, and the range bytes are cut from the revealed chunks in slice
+     order (`read_span`); the total must equal `length` exactly.
 
 ## Privacy: what a proof reveals
 
@@ -94,8 +131,15 @@ proof is not zero-knowledge; it reveals:
 - the ten section hashes (public image-identity commitments).
 
 Everything else in the metadata blob contributes only 32-byte sibling
-chaining values. Slice-backed file contents are never revealed — only the
-per-drop BLAKE3 IDs and slice ranges.
+chaining values. Slice-backed file contents are never revealed by a membership
+or predicate proof — only the per-drop BLAKE3 IDs and slice ranges.
+
+A **range proof** additionally reveals, for each drop the range touches, the
+1 KiB BLAKE3 leaf chunks of the drop plaintext covering the range (at most
+1 KiB before it and < 1 KiB after it per drop) plus one 32-byte sibling CV per
+tree level, and that drop's `plaintext_len`. The rest of the drop stays hidden
+behind chaining values. Inline ranges reveal nothing beyond the membership
+proof.
 
 ## Limits
 
@@ -120,6 +164,14 @@ per-drop BLAKE3 IDs and slice ranges.
   blob. This is inherent to a flat-blob commitment with no wire change.
 - **Hash prefix width.** Prefixes are byte-aligned (`1..=32` bytes, even-length
   hex).
+- **Range binding.** A range proof binds the `(offset, length)` it declares;
+  `verify_range` returns the committed bytes at that range. A verifier that
+  requires a specific range must compare `verified.offset` / `verified.length`
+  (or pin them in the CLI with `--offset` / `--length`). The prover must
+  decode each covering drop (whole plaintext) to build the chunk proofs; the
+  verifier only sees the revealed 1 KiB chunks. Drop plaintext length is
+  authenticated through the root (a forged length changes the tree shape or
+  the final chunk length and fails).
 
 ## Compatibility
 
