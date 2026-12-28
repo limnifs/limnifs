@@ -798,6 +798,56 @@ enum Command {
         #[arg(long)]
         root: Option<String>,
     },
+    /// Produce a range proof for `--length` bytes at `--offset` of a file.
+    ///
+    /// Emits a JSON proof that an independent verifier holding only
+    /// the image's `ManifestRoot` can check without the image or the
+    /// slabs: the file's membership (path, inode statement, slice map)
+    /// plus the 1 KiB BLAKE3 leaf chunks of each covering drop that
+    /// the range touches, each authenticated by its chaining-value
+    /// path up to the drop ID the slice map commits. Inline files need
+    /// no drop proofs — the bytes sit in the revealed metadata chunk.
+    /// See `docs/selective-disclosure.md` and `docs/por.md`.
+    ProveRange {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Slash-separated path of the regular file to prove.
+        #[arg(long)]
+        path: String,
+        /// Start byte offset of the range.
+        #[arg(long)]
+        offset: u64,
+        /// Number of bytes to prove.
+        #[arg(long)]
+        length: u64,
+        /// Write the proof JSON here (stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a range proof JSON.
+    ///
+    /// Recomputes the manifest root, verifies the membership proof,
+    /// checks every drop chunk's BLAKE3 inclusion path against the
+    /// committed drop ID, and cuts the range bytes out of the verified
+    /// chunks. Exits 0 only when every check passes.
+    VerifyRange {
+        /// Range proof JSON produced by `limni prove-range`.
+        proof: PathBuf,
+        /// Expected manifest root: 64-character hex or `b3:<base32>`.
+        /// When omitted the proof is checked for internal consistency
+        /// and the root it binds is printed.
+        #[arg(long)]
+        root: Option<String>,
+        /// Write the verified range bytes here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Require the proof to be for this offset.
+        #[arg(long)]
+        offset: Option<u64>,
+        /// Require the proof to be for this length.
+        #[arg(long)]
+        length: Option<u64>,
+    },
 }
 
 /// Subcommands of `limni por`: spot-check proof-of-replication over
@@ -1172,6 +1222,20 @@ fn run() -> Result<(), CliError> {
             out,
         } => prove_cmd(&image, &path, &predicate, out.as_deref()),
         Command::ProveVerify { proof, root } => prove_verify_cmd(&proof, root.as_deref()),
+        Command::ProveRange {
+            image,
+            path,
+            offset,
+            length,
+            out,
+        } => prove_range_cmd(&image, &path, offset, length, out.as_deref()),
+        Command::VerifyRange {
+            proof,
+            root,
+            out,
+            offset,
+            length,
+        } => verify_range_cmd(&proof, root.as_deref(), out.as_deref(), offset, length),
         #[cfg(all(feature = "fuse", unix))]
         Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
     }
@@ -5472,6 +5536,150 @@ fn prove_verify_cmd(proof_path: &Path, root: Option<&str>) -> Result<(), CliErro
                 println!("  holds:    {predicate}");
             }
         }
+    }
+    Ok(())
+}
+
+/// `limni prove-range` — emit a range proof JSON for a file byte range.
+fn prove_range_cmd(
+    image: &Path,
+    path: &str,
+    offset: u64,
+    length: u64,
+    out: Option<&Path>,
+) -> Result<(), CliError> {
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let blob = metadata_blob_bytes(&manifest_bytes, image).map_err(map_err)?;
+    let reader =
+        limnifs_core::read::ImageReader::open(image, limnifs_core::read::ReadConfig::default())
+            .map_err(map_err)?;
+    let drop_plaintext = |drop_id: &[u8; 32]| -> Result<Vec<u8>, CoreError> {
+        match reader.decoded(drop_id) {
+            Some(Ok(bytes)) => Ok(bytes.to_vec()),
+            Some(Err(source)) => Err(source),
+            None => Err(CoreError::Corrupt {
+                reason: format!("drop {} is missing from every slab", hex_encode(drop_id)),
+            }),
+        }
+    };
+    let proof = limnifs_core::prove::prove_range(
+        &manifest_bytes,
+        &blob,
+        path,
+        offset,
+        length,
+        &drop_plaintext,
+    )
+    .map_err(map_err)?;
+    let json = serde_json::to_string_pretty(&proof).map_err(|e| CliError::Unsupported {
+        reason: format!("serialize proof: {e}"),
+    })?;
+    match out {
+        Some(out_path) => {
+            std::fs::write(out_path, format!("{json}\n")).map_err(|source| {
+                CliError::ReadFailed {
+                    path: out_path.to_path_buf(),
+                    source,
+                }
+            })?;
+            println!(
+                "wrote range proof for {:?} [{offset}, {}) to {} (root {})",
+                path,
+                offset.saturating_add(length),
+                out_path.display(),
+                proof.declared_root().to_text()
+            );
+        }
+        None => println!("{json}"),
+    }
+    Ok(())
+}
+
+/// `limni verify-range` — verify a range proof JSON, optionally writing
+/// the verified bytes to a file.
+fn verify_range_cmd(
+    proof_path: &Path,
+    root: Option<&str>,
+    out: Option<&Path>,
+    expected_offset: Option<u64>,
+    expected_length: Option<u64>,
+) -> Result<(), CliError> {
+    let text = std::fs::read_to_string(proof_path).map_err(|source| CliError::ReadFailed {
+        path: proof_path.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: proof_path.to_path_buf(),
+        source,
+    };
+    let proof: limnifs_core::prove::RangeProof =
+        serde_json::from_str(&text).map_err(|e| CliError::FormatFailed {
+            path: proof_path.to_path_buf(),
+            source: CoreError::Corrupt {
+                reason: format!("invalid range proof JSON: {e}"),
+            },
+        })?;
+    if let Some(want) = expected_offset {
+        if proof.offset != want {
+            return Err(map_err(CoreError::Corrupt {
+                reason: format!(
+                    "range proof is for offset {}, expected {want}",
+                    proof.offset
+                ),
+            }));
+        }
+    }
+    if let Some(want) = expected_length {
+        if proof.length != want {
+            return Err(map_err(CoreError::Corrupt {
+                reason: format!(
+                    "range proof is for length {}, expected {want}",
+                    proof.length
+                ),
+            }));
+        }
+    }
+    let (expected_root, pinned) = match root {
+        Some(text) => (
+            limnifs_core::prove::parse_root_text(text).map_err(map_err)?,
+            true,
+        ),
+        None => (proof.declared_root(), false),
+    };
+    let verified = limnifs_core::prove::verify_range(expected_root, &proof).map_err(map_err)?;
+    if let Some(out_path) = out {
+        std::fs::write(out_path, &verified.bytes).map_err(|source| CliError::ReadFailed {
+            path: out_path.to_path_buf(),
+            source,
+        })?;
+    }
+    let anchor = if pinned {
+        "pinned"
+    } else {
+        "from proof; pass --root to pin"
+    };
+    println!("proof verified: range");
+    println!(
+        "  root:     {} [{anchor}]",
+        verified.membership.root.to_text()
+    );
+    println!("  path:     {}", verified.membership.path);
+    println!("  inode:    {}", verified.membership.inode_number);
+    println!(
+        "  range:    offset={} length={} ({} bytes verified)",
+        verified.offset,
+        verified.length,
+        verified.bytes.len()
+    );
+    if let Some(out_path) = out {
+        println!("  bytes:    {}", out_path.display());
     }
     Ok(())
 }

@@ -1,9 +1,13 @@
-//! Selective disclosure: membership and predicate proofs over an
-//! image's `ManifestRoot` (issue #497, v2.0).
+//! Selective disclosure: membership, predicate, and range proofs
+//! over an image's `ManifestRoot` (issues #497, #563, v2.0).
 //!
 //! An independent verifier holding only the 32-byte `ManifestRoot`
 //! can check that a path exists in an image — and that simple
 //! predicates on it hold — without the image or the rest of the tree.
+//! A range proof additionally carries the bytes of a file range plus
+//! the inclusion chain that binds them to the root: 1 KiB BLAKE3 leaf
+//! chunks of the drop plaintext up to the drop ID committed in the
+//! file's slice map (see [`RangeProof`]).
 //!
 //! ## What a proof establishes
 //!
@@ -246,12 +250,13 @@ pub struct RecordSpan {
     pub len: u32,
 }
 
-/// One revealed BLAKE3 leaf chunk of the metadata blob plus the
-/// sibling chaining values (leaf-to-root order) that authenticate it
-/// against `BLAKE3(metadata_blob)`.
+/// One revealed BLAKE3 leaf chunk of an uncompressed blob (the
+/// metadata blob or a drop plaintext) plus the sibling chaining
+/// values (leaf-to-root order) that authenticate it against
+/// `BLAKE3(blob)`.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ChunkProof {
-    /// Byte offset of the chunk in the uncompressed metadata blob
+    /// Byte offset of the chunk in the uncompressed blob
     /// (a multiple of 1024).
     pub offset: u64,
     /// Chunk byte length (`<= 1024`; shorter only for the final chunk).
@@ -458,6 +463,76 @@ pub struct PredicateProof {
     pub content_hash: Option<Hash32>,
 }
 
+/// One drop's plaintext-chunk inclusion proofs for a [`RangeProof`].
+///
+/// The revealed 1 KiB BLAKE3 leaf chunks of the drop plaintext cover
+/// every drop byte the requested file range touches, authenticated by
+/// their chaining-value paths up to `BLAKE3(drop_plaintext)` — the
+/// drop's identity, which the file's committed slice map references.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct DropProof {
+    /// Drop identity in multihash text form (`b3:<base32>`), matching
+    /// the committed slice statement's `drop_id`.
+    pub drop_id: String,
+    /// Byte length of the drop's full plaintext (the BLAKE3 tree's
+    /// input length).
+    pub plaintext_len: u64,
+    /// Revealed leaf chunks of the drop plaintext with their sibling
+    /// chaining values (bottom-up).
+    pub chunks: Vec<ChunkProof>,
+}
+
+/// Proof of the bytes in `[offset, offset + length)` of the regular
+/// file at `path` in the image identified by `root`.
+///
+/// The chain the verifier checks:
+///
+/// 1. [`RangeProof::membership`] — the manifest root commits the
+///    section hashes; the metadata slot commits the revealed metadata
+///    chunks; the replayed path resolves to the target inode whose
+///    statement carries the file's committed inline content or slice
+///    map (with drop IDs).
+/// 2. For a slice-backed file, each [`DropProof`] proves the revealed
+///    chunks are part of the drop plaintext whose BLAKE3 equals the
+///    drop ID the slice map commits for that drop.
+/// 3. The requested bytes are cut from those verified chunks; an
+///    inline file needs no drop proofs — its content is already in
+///    the revealed metadata chunks.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct RangeProof {
+    pub version: u8,
+    /// Membership proof for the file: path, inode statement, and the
+    /// committed inline content or slice map.
+    pub membership: MembershipProof,
+    /// Start byte offset of the proved range in the file.
+    pub offset: u64,
+    /// Byte length of the proved range.
+    pub length: u64,
+    /// One drop proof per drop referenced by the slices the range
+    /// intersects (empty for inline files), in slice-map order.
+    pub drops: Vec<DropProof>,
+}
+
+impl RangeProof {
+    /// The manifest root the proof claims to bind to.
+    #[must_use]
+    pub fn declared_root(&self) -> ManifestRoot {
+        ManifestRoot::from_bytes(*self.membership.root.as_bytes())
+    }
+}
+
+/// Result of verifying a [`RangeProof`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedRange {
+    pub membership: VerifiedMembership,
+    /// Start byte offset of the proved range in the file.
+    pub offset: u64,
+    /// Byte length of the proved range.
+    pub length: u64,
+    /// The verified bytes of `[offset, offset + length)`.
+    pub bytes: Vec<u8>,
+}
+
 /// Either proof kind, as serialized by `limni prove`.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(tag = "proof_type", rename_all = "snake_case")]
@@ -536,60 +611,97 @@ pub fn parse_root_text(s: &str) -> Result<ManifestRoot, CoreError> {
 }
 
 // ---------------------------------------------------------------------
-// BLAKE3 tree inclusion proofs over the metadata blob
+// BLAKE3 tree inclusion proofs over uncompressed blobs
 // ---------------------------------------------------------------------
 
-/// Non-root chaining value of a canonical BLAKE3 subtree at
-/// `blob[start..start + len]`.
-fn subtree_cv(blob: &[u8], start: usize, len: usize) -> [u8; 32] {
-    use blake3::hazmat::{merge_subtrees_non_root, HasherExt, Mode};
-    if len <= CHUNK_LEN {
-        let mut hasher = blake3::Hasher::new();
-        let _ = hasher.set_input_offset(start as u64);
-        hasher.update(&blob[start..start + len]);
-        return hasher.finalize_non_root();
-    }
-    let left_len = blake3::hazmat::left_subtree_len(len as u64) as usize;
-    let left = subtree_cv(blob, start, left_len);
-    let right = subtree_cv(blob, start + left_len, len - left_len);
-    merge_subtrees_non_root(&left, &right, Mode::Hash)
+/// One node of the canonical BLAKE3 tree over a blob, with its
+/// non-root chaining value computed once. Building the tree is O(n)
+/// in the blob length; collecting one leaf's sibling CVs is then O(log
+/// n), so revealing k leaf chunks costs O(n + k log n) rather than
+/// re-hashing the blob per chunk.
+struct Subtree {
+    start: usize,
+    cv: [u8; 32],
+    children: Option<(Box<Subtree>, Box<Subtree>)>,
 }
 
-/// Push the sibling chaining values for the chunk at `target` (a
-/// blob byte offset), leaf-to-root.
-fn collect_siblings(blob: &[u8], start: usize, len: usize, target: usize, out: &mut Vec<[u8; 32]>) {
-    if len <= CHUNK_LEN {
-        return;
+impl Subtree {
+    fn build(blob: &[u8], start: usize, len: usize) -> Self {
+        use blake3::hazmat::{merge_subtrees_non_root, HasherExt, Mode};
+        if len <= CHUNK_LEN {
+            let mut hasher = blake3::Hasher::new();
+            let _ = hasher.set_input_offset(start as u64);
+            hasher.update(&blob[start..start + len]);
+            return Self {
+                start,
+                cv: hasher.finalize_non_root(),
+                children: None,
+            };
+        }
+        let left_len = blake3::hazmat::left_subtree_len(len as u64) as usize;
+        let left = Self::build(blob, start, left_len);
+        let right = Self::build(blob, start + left_len, len - left_len);
+        let cv = merge_subtrees_non_root(&left.cv, &right.cv, Mode::Hash);
+        Self {
+            start,
+            cv,
+            children: Some((Box::new(left), Box::new(right))),
+        }
     }
-    let left_len = blake3::hazmat::left_subtree_len(len as u64) as usize;
-    let mid = start + left_len;
-    if target < mid {
-        collect_siblings(blob, start, left_len, target, out);
-        out.push(subtree_cv(blob, mid, len - left_len));
-    } else {
-        collect_siblings(blob, mid, len - left_len, target, out);
-        out.push(subtree_cv(blob, start, left_len));
+
+    /// Push the sibling chaining values for the chunk at
+    /// `target_offset` (a blob byte offset), leaf-to-root.
+    fn collect_siblings(&self, target_offset: usize, out: &mut Vec<[u8; 32]>) {
+        let Some((left, right)) = &self.children else {
+            return;
+        };
+        if target_offset < right.start {
+            left.collect_siblings(target_offset, out);
+            out.push(right.cv);
+        } else {
+            right.collect_siblings(target_offset, out);
+            out.push(left.cv);
+        }
     }
+}
+
+/// Build leaf-chunk inclusion proofs for the requested chunk indices
+/// of `blob`, in the requested order.
+fn build_chunk_proofs(blob: &[u8], chunk_indices: &[usize]) -> Vec<ChunkProof> {
+    if chunk_indices.is_empty() {
+        return Vec::new();
+    }
+    let total = blob.len();
+    // A single-chunk blob (including the empty blob) carries no siblings.
+    let tree = (total > CHUNK_LEN).then(|| Subtree::build(blob, 0, total));
+    chunk_indices
+        .iter()
+        .map(|&chunk_index| {
+            let offset = chunk_index * CHUNK_LEN;
+            let length = (total - offset).min(CHUNK_LEN);
+            let mut siblings = Vec::new();
+            if let Some(tree) = &tree {
+                tree.collect_siblings(offset, &mut siblings);
+            }
+            ChunkProof {
+                offset: offset as u64,
+                length: length as u32,
+                data: blob[offset..offset + length].to_vec(),
+                siblings: siblings.into_iter().map(Hash32::from).collect(),
+            }
+        })
+        .collect()
 }
 
 fn build_chunk_proof(blob: &[u8], chunk_index: usize) -> ChunkProof {
-    let total = blob.len();
-    let offset = chunk_index * CHUNK_LEN;
-    let length = (total - offset).min(CHUNK_LEN);
-    let mut siblings = Vec::new();
-    if total > CHUNK_LEN {
-        collect_siblings(blob, 0, total, offset, &mut siblings);
-    }
-    ChunkProof {
-        offset: offset as u64,
-        length: length as u32,
-        data: blob[offset..offset + length].to_vec(),
-        siblings: siblings.into_iter().map(Hash32::from).collect(),
-    }
+    let mut proofs = build_chunk_proofs(blob, &[chunk_index]);
+    proofs
+        .pop()
+        .expect("one requested chunk index yields one proof")
 }
 
 fn verify_chunk_inclusion(
-    metadata_hash: &[u8; 32],
+    blob_hash: &[u8; 32],
     blob_len: u64,
     chunk: &ChunkProof,
 ) -> Result<(), CoreError> {
@@ -597,7 +709,7 @@ fn verify_chunk_inclusion(
     let chunk_len = CHUNK_LEN as u64;
     if blob_len == 0 {
         return Err(CoreError::Corrupt {
-            reason: "metadata_blob_len is zero".into(),
+            reason: "blob length is zero".into(),
         });
     }
     if chunk.offset % chunk_len != 0 {
@@ -611,7 +723,7 @@ fn verify_chunk_inclusion(
     if chunk.offset >= blob_len {
         return Err(CoreError::Corrupt {
             reason: format!(
-                "chunk offset {} is outside metadata_blob_len {blob_len}",
+                "chunk offset {} is outside blob length {blob_len}",
                 chunk.offset
             ),
         });
@@ -628,13 +740,12 @@ fn verify_chunk_inclusion(
     if blob_len <= chunk_len {
         if chunk.offset != 0 || !chunk.siblings.is_empty() {
             return Err(CoreError::Corrupt {
-                reason: "single-chunk metadata blob proof must carry offset 0 and no siblings"
-                    .into(),
+                reason: "single-chunk blob proof must carry offset 0 and no siblings".into(),
             });
         }
-        if hash_section(&chunk.data) != *metadata_hash {
+        if hash_section(&chunk.data) != *blob_hash {
             return Err(CoreError::Corrupt {
-                reason: "metadata blob hash mismatch".into(),
+                reason: "single-chunk blob hash mismatch".into(),
             });
         }
         return Ok(());
@@ -693,10 +804,10 @@ fn verify_chunk_inclusion(
             merge_subtrees_non_root(&left, &right, Mode::Hash)
         };
     }
-    if cv != *metadata_hash {
+    if cv != *blob_hash {
         return Err(CoreError::Corrupt {
             reason: format!(
-                "chunk at offset {} does not hash into the manifest's metadata slot",
+                "chunk at offset {} does not hash into the expected root",
                 chunk.offset
             ),
         });
@@ -706,12 +817,12 @@ fn verify_chunk_inclusion(
 
 fn verify_chunks<'a>(
     blob_len: u64,
-    metadata_hash: &[u8; 32],
+    blob_hash: &[u8; 32],
     chunks: &'a [ChunkProof],
 ) -> Result<BTreeMap<u64, &'a ChunkProof>, CoreError> {
     let mut map = BTreeMap::new();
     for chunk in chunks {
-        verify_chunk_inclusion(metadata_hash, blob_len, chunk)?;
+        verify_chunk_inclusion(blob_hash, blob_len, chunk)?;
         if map.insert(chunk.offset, chunk).is_some() {
             return Err(CoreError::Corrupt {
                 reason: format!("duplicate chunk at offset {}", chunk.offset),
@@ -739,7 +850,7 @@ fn read_span(chunks: &BTreeMap<u64, &ChunkProof>, span: RecordSpan) -> Result<Ve
     while pos < end {
         let chunk_start = (pos / chunk_len) * chunk_len;
         let chunk = chunks.get(&chunk_start).ok_or_else(|| CoreError::Corrupt {
-            reason: format!("proof does not reveal metadata chunk at offset {chunk_start}"),
+            reason: format!("proof does not reveal chunk at offset {chunk_start}"),
         })?;
         let in_chunk = usize::try_from(pos - chunk_start).expect("offset within chunk fits usize");
         if in_chunk >= chunk.data.len() {
@@ -1152,10 +1263,7 @@ pub fn prove_membership(
     }
     chunk_indices.sort_unstable();
     chunk_indices.dedup();
-    let chunks = chunk_indices
-        .into_iter()
-        .map(|index| build_chunk_proof(blob, index))
-        .collect();
+    let chunks = build_chunk_proofs(blob, &chunk_indices);
     Ok(MembershipProof {
         version: PROOF_VERSION,
         root: Hash32::from(*root.as_bytes()),
@@ -1235,6 +1343,152 @@ pub fn prove_predicate(
     })
 }
 
+/// Validate a file range and return its end offset `offset + length`.
+fn check_range(size: u64, offset: u64, length: u64) -> Result<u64, CoreError> {
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: format!("range offset {offset} + length {length} overflows u64"),
+        })?;
+    if end > size {
+        return Err(CoreError::Corrupt {
+            reason: format!("range [{offset}, {end}) exceeds the file size {size}"),
+        });
+    }
+    Ok(end)
+}
+
+/// Group the drop-plaintext byte ranges the file range `[offset, end)`
+/// touches by drop ID (first-appearance order in the slice map). Each
+/// entry is one drop's `[start, end)` drop-plaintext ranges.
+fn range_drop_spans(
+    slices: &[SliceStatement],
+    offset: u64,
+    end: u64,
+) -> Result<Vec<(String, Vec<(u64, u64)>)>, CoreError> {
+    let mut out: Vec<(String, Vec<(u64, u64)>)> = Vec::new();
+    if offset == end {
+        return Ok(out);
+    }
+    for slice in slices {
+        if slice.file_byte_end <= offset || slice.file_byte_start >= end {
+            continue;
+        }
+        let from_abs = offset.max(slice.file_byte_start);
+        let to_abs = end.min(slice.file_byte_end);
+        let delta = from_abs - slice.file_byte_start;
+        let drop_start = u64::from(slice.drop_byte_start) + delta;
+        let drop_end = drop_start + (to_abs - from_abs);
+        let slice_drop_end = u64::from(slice.drop_byte_start) + u64::from(slice.drop_byte_len);
+        if drop_end > slice_drop_end {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "file range [{offset}, {end}) exceeds the slice's drop extent for {}",
+                    slice.drop_id
+                ),
+            });
+        }
+        match out.iter_mut().find(|(id, _)| *id == slice.drop_id) {
+            Some((_, ranges)) => ranges.push((drop_start, drop_end)),
+            None => out.push((slice.drop_id.clone(), vec![(drop_start, drop_end)])),
+        }
+    }
+    Ok(out)
+}
+
+/// The distinct leaf-chunk indices (in a blob of `blob_len` bytes) that
+/// cover the given `[start, end)` ranges.
+fn covering_chunk_indices(blob_len: u64, ranges: &[(u64, u64)]) -> Result<Vec<usize>, CoreError> {
+    let chunk_len = CHUNK_LEN as u64;
+    let mut indices: Vec<usize> = Vec::new();
+    for (start, end) in ranges {
+        if start == end {
+            continue;
+        }
+        if *end > blob_len {
+            return Err(CoreError::Corrupt {
+                reason: format!("range [{start}, {end}) exceeds blob length {blob_len}"),
+            });
+        }
+        let first = usize::try_from(start / chunk_len).map_err(|_| CoreError::Corrupt {
+            reason: format!("chunk index for offset {start} exceeds usize"),
+        })?;
+        let last = usize::try_from((end - 1) / chunk_len).map_err(|_| CoreError::Corrupt {
+            reason: format!("chunk index for offset {} exceeds usize", end - 1),
+        })?;
+        indices.extend(first..=last);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    Ok(indices)
+}
+
+/// Generate a [`RangeProof`] for the bytes in `[offset, offset + length)`
+/// of the regular file at `path`.
+///
+/// `drop_plaintext` returns the full plaintext of the drop identified
+/// by its 32-byte ID (e.g. from `ImageReader::decoded`); it is called
+/// once per distinct drop the range touches — never for an inline
+/// file, whose content is already in the metadata chunk the
+/// membership proof reveals. A supplied plaintext whose BLAKE3 does
+/// not equal the drop ID is rejected: a proof generator never signs
+/// off on mislabeled data.
+///
+/// The proof reveals only the 1 KiB BLAKE3 leaf chunks of each
+/// covering drop that the range actually touches, plus their sibling
+/// chaining values.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if the membership proof fails, the range
+/// overflows or exceeds the file size, a slice's drop extent is
+/// inconsistent, or a drop plaintext is missing or does not hash to
+/// its drop ID.
+pub fn prove_range(
+    manifest: &[u8],
+    blob: &[u8],
+    path: &str,
+    offset: u64,
+    length: u64,
+    drop_plaintext: &dyn Fn(&[u8; 32]) -> Result<Vec<u8>, CoreError>,
+) -> Result<RangeProof, CoreError> {
+    let membership = prove_membership(manifest, blob, path)?;
+    let end = check_range(membership.inode.size, offset, length)?;
+    let mut drops = Vec::new();
+    if let ContentStatement::Slices { slices } = &membership.inode.content {
+        for (drop_id_text, ranges) in range_drop_spans(slices, offset, end)? {
+            let drop_id = DropId::parse_text(&drop_id_text).ok_or_else(|| CoreError::Corrupt {
+                reason: format!("slice statement carries an invalid drop id {drop_id_text:?}"),
+            })?;
+            let plaintext = drop_plaintext(drop_id.as_bytes())?;
+            let actual = hash_section(&plaintext);
+            if actual != *drop_id.as_bytes() {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "drop {drop_id_text} plaintext hashes to {}",
+                        hex_encode(&actual)
+                    ),
+                });
+            }
+            let plaintext_len = plaintext.len() as u64;
+            let chunk_indices = covering_chunk_indices(plaintext_len, &ranges)?;
+            let chunks = build_chunk_proofs(&plaintext, &chunk_indices);
+            drops.push(DropProof {
+                drop_id: drop_id_text,
+                plaintext_len,
+                chunks,
+            });
+        }
+    }
+    Ok(RangeProof {
+        version: PROOF_VERSION,
+        membership,
+        offset,
+        length,
+        drops,
+    })
+}
+
 // ---------------------------------------------------------------------
 // Verification
 // ---------------------------------------------------------------------
@@ -1253,6 +1507,17 @@ pub fn verify_membership(
     expected_root: ManifestRoot,
     proof: &MembershipProof,
 ) -> Result<VerifiedMembership, CoreError> {
+    verify_membership_with_content(expected_root, proof).map(|(membership, _)| membership)
+}
+
+/// [`verify_membership`] plus the committed inline content (for inline
+/// and shared-inline files), which [`verify_range`] needs to cut the
+/// requested range out of.
+#[allow(clippy::too_many_lines)]
+fn verify_membership_with_content(
+    expected_root: ManifestRoot,
+    proof: &MembershipProof,
+) -> Result<(VerifiedMembership, Option<Vec<u8>>), CoreError> {
     if proof.version != PROOF_VERSION {
         return Err(CoreError::UnsupportedFeature {
             feature: format!("selective-disclosure proof version {}", proof.version),
@@ -1525,14 +1790,17 @@ pub fn verify_membership(
         ContentStatement::Inline { digest, .. } => Some(*digest),
         ContentStatement::Slices { .. } => None,
     };
-    Ok(VerifiedMembership {
-        path: proof.path.clone(),
-        root: expected_root,
-        inode_number: current.number,
-        size,
-        content_digest,
-        drop_ids,
-    })
+    Ok((
+        VerifiedMembership {
+            path: proof.path.clone(),
+            root: expected_root,
+            inode_number: current.number,
+            size,
+            content_digest,
+            drop_ids,
+        },
+        inline_data,
+    ))
 }
 
 fn check_predicates(
@@ -1607,6 +1875,174 @@ pub fn verify_predicate(
         membership,
         predicates: proof.predicates.clone(),
         content_digest,
+    })
+}
+
+/// Verify a [`RangeProof`] against an expected manifest root.
+///
+/// Returns the verified bytes of the range plus the verified
+/// membership. The proof binds the `(offset, length)` it declares:
+/// every returned byte is committed content at that range, and a
+/// caller that asked for a specific range must compare
+/// `verified.offset` / `verified.length` against its request
+/// (`limni verify-range --offset/--length`).
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if the version is unsupported, the
+/// membership proof fails, the range overflows or exceeds the file
+/// size, a drop proof's chunks do not hash into the committed drop
+/// ID, a needed chunk is missing or duplicated, a drop proof is
+/// missing, extra, or duplicated, or the slice map does not yield
+/// exactly `length` bytes.
+#[allow(clippy::too_many_lines)]
+pub fn verify_range(
+    expected_root: ManifestRoot,
+    proof: &RangeProof,
+) -> Result<VerifiedRange, CoreError> {
+    if proof.version != PROOF_VERSION {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!("selective-disclosure proof version {}", proof.version),
+        });
+    }
+    let (membership, inline) = verify_membership_with_content(expected_root, &proof.membership)?;
+    let end = check_range(membership.size, proof.offset, proof.length)?;
+    let bytes = match &proof.membership.inode.content {
+        ContentStatement::Inline { .. } => {
+            if !proof.drops.is_empty() {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "inline range proof must not carry drop proofs (got {})",
+                        proof.drops.len()
+                    ),
+                });
+            }
+            let content = inline.ok_or_else(|| CoreError::Corrupt {
+                reason: "committed inline content is missing from the proof".into(),
+            })?;
+            let start = usize::try_from(proof.offset).map_err(|_| CoreError::Corrupt {
+                reason: format!("range offset {} exceeds usize", proof.offset),
+            })?;
+            let stop = usize::try_from(end).map_err(|_| CoreError::Corrupt {
+                reason: format!("range end {end} exceeds usize"),
+            })?;
+            content
+                .get(start..stop)
+                .ok_or_else(|| CoreError::Corrupt {
+                    reason: format!("range [{}, {end}) exceeds inline content", proof.offset),
+                })?
+                .to_vec()
+        }
+        ContentStatement::Slices { slices } => {
+            let spans = range_drop_spans(slices, proof.offset, end)?;
+            let mut proofs: BTreeMap<&str, &DropProof> = BTreeMap::new();
+            for drop in &proof.drops {
+                if proofs.insert(drop.drop_id.as_str(), drop).is_some() {
+                    return Err(CoreError::Corrupt {
+                        reason: format!("duplicate drop proof for {}", drop.drop_id),
+                    });
+                }
+            }
+            for drop in &proof.drops {
+                if !spans.iter().any(|(id, _)| id == &drop.drop_id) {
+                    return Err(CoreError::Corrupt {
+                        reason: format!(
+                            "drop proof for {} does not cover any byte of the requested range",
+                            drop.drop_id
+                        ),
+                    });
+                }
+            }
+            let mut verified: BTreeMap<&str, BTreeMap<u64, &ChunkProof>> = BTreeMap::new();
+            for (drop_id_text, ranges) in &spans {
+                let drop_proof =
+                    proofs
+                        .get(drop_id_text.as_str())
+                        .ok_or_else(|| CoreError::Corrupt {
+                            reason: format!(
+                                "range proof is missing the drop proof for {drop_id_text}"
+                            ),
+                        })?;
+                let drop_id =
+                    DropId::parse_text(drop_id_text).ok_or_else(|| CoreError::Corrupt {
+                        reason: format!(
+                            "slice statement carries an invalid drop id {drop_id_text:?}"
+                        ),
+                    })?;
+                let mut chunks = BTreeMap::new();
+                for chunk in &drop_proof.chunks {
+                    verify_chunk_inclusion(drop_id.as_bytes(), drop_proof.plaintext_len, chunk)?;
+                    if chunks.insert(chunk.offset, chunk).is_some() {
+                        return Err(CoreError::Corrupt {
+                            reason: format!(
+                                "duplicate chunk at offset {} in the drop proof for {drop_id_text}",
+                                chunk.offset
+                            ),
+                        });
+                    }
+                }
+                for (start, stop) in ranges {
+                    if *stop > drop_proof.plaintext_len {
+                        return Err(CoreError::Corrupt {
+                            reason: format!(
+                                "drop range [{start}, {stop}) exceeds drop {drop_id_text} plaintext length {}",
+                                drop_proof.plaintext_len
+                            ),
+                        });
+                    }
+                }
+                verified.insert(drop_id_text.as_str(), chunks);
+            }
+            let mut out: Vec<u8> = Vec::new();
+            for slice in slices {
+                if slice.file_byte_end <= proof.offset || slice.file_byte_start >= end {
+                    continue;
+                }
+                let from_abs = proof.offset.max(slice.file_byte_start);
+                let to_abs = end.min(slice.file_byte_end);
+                let want = to_abs - from_abs;
+                if want == 0 {
+                    continue;
+                }
+                let drop_start =
+                    u64::from(slice.drop_byte_start) + (from_abs - slice.file_byte_start);
+                let len = u32::try_from(want).map_err(|_| CoreError::Corrupt {
+                    reason: format!("range length {want} exceeds u32"),
+                })?;
+                let chunks =
+                    verified
+                        .get(slice.drop_id.as_str())
+                        .ok_or_else(|| CoreError::Corrupt {
+                            reason: format!(
+                                "range proof is missing the drop proof for {}",
+                                slice.drop_id
+                            ),
+                        })?;
+                out.extend_from_slice(&read_span(
+                    chunks,
+                    RecordSpan {
+                        offset: drop_start,
+                        len,
+                    },
+                )?);
+            }
+            if out.len() as u64 != proof.length {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "slice map yields {} bytes for the requested range, expected {}",
+                        out.len(),
+                        proof.length
+                    ),
+                });
+            }
+            out
+        }
+    };
+    Ok(VerifiedRange {
+        membership,
+        offset: proof.offset,
+        length: proof.length,
+        bytes,
     })
 }
 

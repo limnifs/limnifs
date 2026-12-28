@@ -45,6 +45,117 @@ Only LMSK **v2** drops have these commitments:
   helpers return `frame_layout == None` (or a `Corrupt` error for a
   direct `respond`/`verify_response` call).
 
+## Proof-carrying range reads
+
+LMSK v2 frame commitments authenticate a frame against the drop's
+footer, and that footer is not committed by the drop ID — so a
+verifier that trusts only the `ManifestRoot` cannot check one frame
+from its per-frame hash alone. `limnifs_core::prove::{prove_range,
+verify_range}` (and `limni prove-range` / `limni verify-range`) close
+that gap for file byte ranges using only the existing commitments,
+with no wire change. The chain from a range's bytes to the manifest
+root:
+
+1. **Chunk → drop.** Each revealed 1 KiB leaf chunk of the drop
+   plaintext is hashed at its absolute drop offset and merged with its
+   sibling chaining values along BLAKE3's canonical tree up to
+   `BLAKE3(drop_plaintext)` — the drop's `DropId`.
+2. **Drop → inode.** That drop ID is the one the file's committed slice
+   map references (`SliceStatement { file_byte_start, file_byte_end,
+   drop_id, drop_byte_start, drop_byte_len }`) for the slices the range
+   intersects.
+3. **Inode → root.** The inode record is committed by revealed 1 KiB
+   chunks of the metadata blob (BLAKE3 chaining-value path up to the
+   metadata slot), the path is replayed through the committed directory
+   nodes, and the ten section hashes recompute the `ManifestRoot` —
+   exactly the membership proof of `docs/selective-disclosure.md`.
+
+A `RangeProof` carries the membership proof, the declared `offset` and
+`length`, and one `DropProof { drop_id, plaintext_len, chunks }` per
+covering drop. An inline file needs no drop proofs: its bytes sit in
+the revealed metadata chunk.
+
+### Guarantees
+
+- **Byte-exact and tamper-proof.** Every byte returned by
+  `verify_range(root, &proof)` belongs to a leaf chunk that hashes into
+  a committed `DropId`, at the offset the committed slice map assigns
+  it. Flipping a chunk byte, a sibling chaining value, the drop
+  plaintext length, a drop ID, a range bound, or any membership field
+  fails verification (closed).
+- **Bounded disclosure.** Only the covering 1 KiB leaf chunks of each
+  touching drop are revealed (at most 1 KiB before the range and
+  < 1 KiB after it per drop, plus one 32-byte sibling CV per tree
+  level), in addition to what the membership proof reveals. The rest
+  of the drop and the rest of the image stay behind chaining values.
+  `plaintext_len` of each covering drop is revealed: it fixes the
+  BLAKE3 tree shape and is authenticated through the root.
+- **No wire change.** The chain uses BLAKE3's own canonical tree over
+  the drop plaintext and the existing metadata-blob tree.
+
+The proof binds the `(offset, length)` it declares: verification returns
+the committed bytes at that range. A caller that requires a specific
+range pins it (`limni verify-range --offset --length`; a mismatch fails).
+The range must lie within the file size (`offset + length <= size`);
+zero-length ranges need no drop proofs.
+
+### CLI
+
+```console
+$ limni prove-range image.lim --path /big.bin --offset 4096 --length 1024 --out range.json
+$ limni verify-range range.json --root <64-hex|b3:...> --out chunk.bin
+proof verified: range
+  root:     ... [pinned]
+  path:     /big.bin
+  inode:    12
+  range:    offset=4096 length=1024 (1024 bytes verified)
+  bytes:    chunk.bin
+```
+
+- `prove-range` decodes each covering drop (the prover holds the image)
+  and emits the JSON proof (stdout when `--out` is omitted).
+- `verify-range` needs only the JSON proof and the expected root;
+  `--out` writes the verified bytes and `--offset` / `--length` pin the
+  requested range. Without `--root` the proof is checked for internal
+  consistency and the root it binds is printed.
+
+Network readers: a manifest-only `ImageReader` answers `decoded(drop_id)`
+through the same locator path (HTTP/S3/IPFS), so a prover reading over
+the network produces range proofs with the same call and the verifier
+still needs only the `ManifestRoot`.
+
+### Library API
+
+| Item | Purpose |
+|---|---|
+| `prove_range(manifest, blob, path, offset, length, drop_plaintext) -> RangeProof` | Build the proof; `drop_plaintext` supplies a drop's full plaintext by its 32-byte ID (rejected unless `BLAKE3(plaintext) == drop_id`). Never called for inline files. |
+| `verify_range(root, &RangeProof) -> VerifiedRange` | Verify the membership proof and every drop chunk proof; returns the verified bytes (`offset`, `length`, `bytes`). |
+| `RangeProof::declared_root()` | The root the proof binds. |
+
+```rust
+use limnifs_core::prove::{prove_range, verify_range};
+use limnifs_core::read::{ImageReader, ReadConfig};
+
+let reader = ImageReader::open(image_path, ReadConfig::default())?;
+let fetch = |id: &[u8; 32]| -> Result<Vec<u8>, limnifs_core::CoreError> {
+    match reader.decoded(id) {
+        Some(Ok(bytes)) => Ok(bytes.to_vec()),
+        Some(Err(e)) => Err(e),
+        None => Err(limnifs_core::CoreError::Corrupt {
+            reason: "drop missing".into(),
+        }),
+    }
+};
+let proof = prove_range(&manifest_bytes, &blob_bytes, "/big.bin", 4096, 1024, &fetch)?;
+let verified = verify_range(root, &proof)?;
+assert_eq!(verified.bytes.len(), 1024);
+```
+
+Tests: `limnifs-core/tests/prove_range.rs` (inline, shared-inline,
+slice-spanning, chunk-spanning, zero-length, and every tamper case),
+`limni/tests/prove_cli.rs` (CLI round trip + tamper). Spec:
+`docs/selective-disclosure.md`.
+
 ## Protocol
 
 ### 1. Challenge
@@ -123,9 +234,12 @@ This is **PoR-lite / spot-check PoR**, not a full PoR or PDP scheme:
   without replacement within a challenge, so the miss probability is
   slightly below the with-replacement approximation shown.
 - **No compact proof.** The verifier receives the sampled frame
-  plaintexts in full. There is no Merkle/erasure-coded proof, no
-  homomorphic commitment, and no audit of unsampled frames. Use
-  `limni verify` / `limni verify --deep` for whole-drop integrity.
+  plaintexts in full. This protocol has no Merkle/erasure-coded proof,
+  no homomorphic commitment, and no audit of unsampled frames. (Range
+  proofs in [Proof-carrying range reads](#proof-carrying-range-reads)
+  are a different, non-interactive mechanism: they prove specific byte
+  ranges to a root-only verifier, not possession of sampled frames.)
+  Use `limni verify` / `limni verify --deep` for whole-drop integrity.
 - **v2 only, opt-in.** LMSK v1, monolithic, and sealed drops have no
   frame commitments and are skipped by `challenge_drops` (and rejected
   by `respond` / `verify_response`). Because v2 is opt-in, a default
