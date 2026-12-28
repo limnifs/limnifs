@@ -1,4 +1,5 @@
-//! `text-xform` (codec `0x32`, #568) in the `max-ratio` tournament:
+//! `text-xform` (codec `0x32`, #568) and its word+markup successor
+//! `xml-xform` (codec `0x34`) in the `max-ratio` tournament:
 //! source-code text comes out through the word transform, the image
 //! reads back byte-exact through `ImageReader`, and a second write of
 //! the same tree is byte-identical (the dictionary and the
@@ -6,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use limnifs_core::codec::CODEC_TEXT_XFORM;
+use limnifs_core::codec::{CODEC_TEXT_XFORM, CODEC_XML_XFORM};
 use limnifs_core::read::{ImageReader, ReadConfig};
 use limnifs_core::slab_reader::parse_slab;
 use limnifs_write::{profile, write_directory_with_config, WriteArtifact};
@@ -106,10 +107,13 @@ fn max_ratio_packs_source_text_through_text_xform_and_reads_it_back() {
     let files = 24;
     let expected = stage(&src, files, 48 * 1024);
     let cfg = profile::select(profile::MAX_RATIO).expect("max-ratio exists");
+    let registry = cfg.codec_registry().expect("registry");
+    // max-ratio's xz step is xml-xform (the word dictionary text-xform
+    // used, extended with `<...>` tag tokens); text-xform stays
+    // registered for images written before #568 item 2.
+    assert_eq!(registry.lookup_by_name("xml-xform"), Some(CODEC_XML_XFORM));
     assert_eq!(
-        cfg.codec_registry()
-            .expect("registry")
-            .lookup_by_name("text-xform"),
+        registry.lookup_by_name("text-xform"),
         Some(CODEC_TEXT_XFORM)
     );
     let art = write_directory_with_config(&src, &cfg).expect("write");
@@ -117,12 +121,12 @@ fn max_ratio_packs_source_text_through_text_xform_and_reads_it_back() {
     let codecs = drop_codecs(&art);
     let transformed: Vec<u64> = codecs
         .iter()
-        .filter(|(codec, _)| *codec == CODEC_TEXT_XFORM)
+        .filter(|(codec, _)| *codec == CODEC_XML_XFORM)
         .map(|(_, len)| *len)
         .collect();
     assert!(
         transformed.iter().any(|&len| len > 1024 * 1024),
-        "the solid group of 1.1 MiB of source text is a text-xform drop: {codecs:?}"
+        "the solid group of 1.1 MiB of source text is an xml-xform drop: {codecs:?}"
     );
 
     let image = materialize(&temp.join("image"), &art);

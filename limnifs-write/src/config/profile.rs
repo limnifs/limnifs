@@ -91,9 +91,12 @@ pub fn select(name: &str) -> Option<WriteConfig> {
 /// - Tournament: XZ preset 5 then ZSTD L19 — xz runs first and a ≤40%
 ///   ratio short-circuits the zstd pass (#380); codecs that never win
 ///   the final pick were cut from the tournament (#355). The xz step
-///   runs through `text-xform` (#568): frequent words become two-byte
-///   codes ahead of the same xz stream, and the encoder keeps the
-///   smaller of the word and raw streams.
+///   runs through `xml-xform` (#568): frequent words become the same
+///   two-byte codes `text-xform` defines and frequent `<...>` XML tag
+///   tokens become three-byte codes in a separate dictionary ahead of
+///   the same xz stream; the encoder keeps the smallest of the raw,
+///   word-only and word + tag streams (the word-only payload is
+///   `text-xform`'s byte for byte).
 /// - Binary: same tournament (`skip_for_binary` off)
 /// - Categorizers: all enabled (FLAC, Rice++, FSST+Brotli)
 /// - Chunks: 128 KB average (better tournament amortisation)
@@ -184,15 +187,18 @@ pub fn max_ratio() -> WriteConfig {
             // sit at 11-17%); zstd still competes on the high-entropy
             // binary bands where xz cannot reach 40%, so model-weight
             // groups keep their tournament winner.
-            // #568: the xz step runs through `text-xform` — a word
-            // dictionary ahead of the same xz stream. Non-text payloads
+            // #568: the xz step runs through `xml-xform` — `text-xform`'s
+            // word dictionary and word codes plus a second dictionary of
+            // frequent `<...>` XML tag tokens (three-byte codes), ahead of
+            // the same xz stream. The encoder keeps the smallest of the
+            // raw, word-only and word + tag streams. Non-markup payloads
             // (raw mode) pay only the 13-byte container header.
             // #568 (item 3): `shuffle+xz` competes for the bands the
             // first codec cannot take below the short-circuit ratio —
             // model weights: the float32 byte planes compress where the
             // interleaved stream does not. Text groups short-circuit
             // before it, so it costs nothing there.
-            codecs: vec!["text-xform".into(), "shuffle+xz".into(), "zstd".into()],
+            codecs: vec!["xml-xform".into(), "shuffle+xz".into(), "zstd".into()],
             min_size_threshold: 256,
             skip_for_binary: false,
             short_circuit_threshold: 400,
@@ -1264,16 +1270,17 @@ mod tests {
     }
 
     #[test]
-    fn max_ratio_runs_xz_through_text_xform() {
-        // #568: the ratio tier's xz step is the word transform, which
-        // compresses both the word payload and the plaintext and keeps
-        // the smaller — plain `xz` is no longer a separate candidate.
+    fn max_ratio_runs_xz_through_xml_xform() {
+        // #568: the ratio tier's xz step is the word + XML tag-token
+        // transform, which compresses both the token payload and the
+        // plaintext and keeps the smaller — plain `xz` is no longer a
+        // separate candidate.
         for name in [MAX_RATIO, MAX_RATIO_ULTRA, MAX_RATIO_SEEKABLE] {
             let cfg = select(name).expect("profile exists");
             assert_eq!(
                 cfg.tournament.codecs,
                 vec![
-                    "text-xform".to_string(),
+                    "xml-xform".to_string(),
                     "shuffle+xz".to_string(),
                     "zstd".to_string()
                 ],
@@ -1281,10 +1288,16 @@ mod tests {
             );
         }
         let registry = max_ratio().codec_registry().expect("registry");
+        assert_eq!(registry.lookup_by_name("xml-xform"), Some(0x34));
+        // `text-xform` stays registered (images written by v0.4.5 use 0x32).
         assert_eq!(registry.lookup_by_name("text-xform"), Some(0x32));
         // The default profile is untouched.
         let default = WriteConfig::default_v0_1();
-        assert!(!default.tournament.codecs.iter().any(|c| c == "text-xform"));
+        assert!(!default
+            .tournament
+            .codecs
+            .iter()
+            .any(|c| c == "xml-xform" || c == "text-xform"));
     }
 
     #[test]
@@ -1339,18 +1352,18 @@ mod tests {
         // tar+xz-6 and dwarfs). #380: xz runs FIRST at preset 5 and a
         // 40% short-circuit skips the zstd-19 pass on source-tree
         // groups; high-entropy binary groups still get the zstd
-        // comparison. #568: the xz step runs through `text-xform`,
+        // comparison. #568: the xz step runs through `xml-xform`,
         // which wraps the same tunables and falls back to the raw xz
-        // stream where the word form loses.
+        // stream where the token form loses.
         let mr = select(MAX_RATIO).expect("max-ratio exists");
         assert_eq!(
             mr.tournament.codecs,
             vec![
-                "text-xform".to_string(),
+                "xml-xform".to_string(),
                 "shuffle+xz".to_string(),
                 "zstd".to_string()
             ],
-            "max-ratio runs xz (through text-xform) first, shuffle+xz and zstd as the binary-band fallbacks"
+            "max-ratio runs xz (through xml-xform) first, shuffle+xz and zstd as the binary-band fallbacks"
         );
         assert_eq!(mr.tournament.short_circuit_threshold, 400);
         assert_eq!(mr.codec_tunables.xz.preset, 5);

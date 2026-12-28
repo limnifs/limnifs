@@ -3955,3 +3955,80 @@ Wall time, same order (xz / 7z / zstd / brotli): enwik9 1,540 / 412 /
 - brotli q11 large-window stays ahead on the text corpora (enwik9
   +1.27 pp, linux +0.30 pp) at 4–5× the wall time; its edge is the
   context-mixing coder, which the transforms do not replace.
+
+## xml-xform — the markup-token transform in the ratio tier — 2026-12-28 (#568 item 2)
+
+`max-ratio`'s xz step now runs through `xml-xform` (codec `0x34`, `XMF1`
+container): `text-xform`'s word dictionary and two-byte word codes
+unchanged, plus a second dictionary of frequent markup-shaped `<...>`
+tag tokens (`<` optional `/`, name `[A-Za-z_][A-Za-z0-9_:.-]*`, then
+`>`, `/>`, or whitespace plus printable attribute text up to the next
+`>`, 3–256 bytes) as three-byte codes (`0x7F hi lo`, `hi <= 0x3F`, at
+most 16,384 tags, `count >= 2` and `count × (len − 3) > len + 2`). The
+encoder compresses three candidates with the profile's xz tunables and
+keeps the smallest stream: the plaintext (`mode 1`), the word-only
+payload (`mode 2` — the exact `TXF1` word payload `text-xform` emits)
+and the word + tag payload (`mode 0`); ties keep the earlier candidate.
+An input with no markup tokens therefore encodes exactly like
+`text-xform` (same word payload bytes), and no input loses to plain xz
+by more than the 13-byte container header. `text-xform` stays
+registered (`0x32`) for images written by v0.4.5; the default profile
+and `v1_freeze_pin` are untouched. Spec:
+`bit-level/58-xml-xform-container.md` (limnifs/spec#51).
+
+| | |
+|---|---|
+| Engine | `limnifs-bench framewrite <tree> --profile max-ratio`, this change vs clean `main` @ `190e2bc` (v0.4.5), same host, both release builds |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine |
+| Accounting | manifest + slab sidecars + metadata sidecar |
+
+| corpus (input B) | main | xml-xform | Δ | ratio | create CPU |
+|---|---:|---:|---:|---|---|
+| enwik9 (1,000,000,000) | 211,822,268 | **211,567,552** | −254,716 (−0.12% rel) | 21.1822% → **21.1568%** | 1,143 → 1,512 s |
+| silesia (211,938,580) | 49,343,335 | **49,340,307** | −3,028 (−0.006% rel) | 23.2819% → **23.2805%** | 160 → 242 s |
+| php (146,847,088) | 12,312,185 | 12,312,185 | 0 | 8.3844% | 50 → 67 s |
+| python (99,829,285) | 20,137,893 | 20,137,893 | 0 | 20.1723% | 67 → 95 s |
+| linux (1,353,499,897) | 134,228,213 | **134,222,553** | −5,660 (−0.004% rel) | 9.9171% → **9.9167%** | 808 → 1,080 s |
+
+- **enwik9 −0.0255 pp (−0.12% relative).** Wikipedia XML carries 58
+  distinct tags (`</id>`, `<id>`, `<page>`, `<title>`,
+  `<text xml:space="preserve">`, …); they become three-byte codes in
+  the second dictionary where the word form alone spelled them as `<` +
+  word code + `>`. The image moves ahead of `xz -9e` (21.3370%) by
+  1,802,260 B, to 42,515 B (+0.004 pp) behind `zstd -22 --long=31`
+  (21.1525%) and 0.09 pp behind `7z -mx9` (21.0644%); brotli q11 stays
+  at 19.9103%.
+- **linux −5,660 B, two groups** (7,738,481 → 7,734,133 B on the
+  best-changing group; the other groups kept the word-only payload
+  with window sizes identical or within 24 B). **silesia −3,028 B, one
+  group**: only the xml-bearing group uses the tag dictionary
+  (382,493 → 379,465 B on the 4,596,247-byte group). The clean v0.4.5
+  `main` baseline on silesia is 49,343,335 B (10 drops) — the
+  49,279,461 B recorded for the #582/#583 rows came from a pre-#579
+  binary (before the PE BCJ routing claimed the MZ-premiered `ooffice`
+  whole-file, which moved it out of the text groups).
+- **php and python are byte-identical**: their text groups took the
+  word-only payload (`mode 2`), whose stream is `text-xform`'s byte for
+  byte.
+- **Cost is a third xz pass per group when tag tokens are present**
+  (word-only + word + tag + raw; `text-xform` paid two): enwik9 create
+  CPU 1,143 → 1,512 s (+32%), wall 219 → 270 s; php +17 s, python
+  +28 s, silesia +53 s, linux +273 s. Groups without a word dictionary
+  (model weights) still take one xz pass, as `text-xform` did.
+
+Probes behind the shape (`xz -c -T1 --lzma2=preset=5,nice=64,lc=4,pb=0,dict=64MiB`,
+same dictionary caps, payload sizes are the compressed payloads without
+the 13-byte header):
+
+| slice | plain xz | word-only | word + tags |
+|---|---:|---:|---:|
+| silesia `xml` (5,345,280 B) | 453,808 | 430,240 | **425,796** |
+| enwik9 first 4 MiB | 1,177,660 | 1,154,804 | **1,154,304** |
+| python corpus 4 MiB (gcc-xml fixtures) | 496,544 | 466,416 | **463,684** |
+| php corpus 4 MiB | 450,284 | **437,984** | 438,324 |
+| linux corpus 4 MiB | 702,104 | **703,372** | 705,400 |
+
+The python slice wins big because it is full of XML test fixtures; the
+php and linux slices lose ~0.08–0.29% relative to word-only (tag tokens
+displacing word codes) — which is why the codec compresses the
+word-only candidate and keeps it when the tag form does not win.
