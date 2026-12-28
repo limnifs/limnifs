@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.5] — 2026-12-28
+
+`max-ratio` compresses further: its xz step now runs through `text-xform` (codec `0x32` — frequent words as two-byte codes ahead of xz, the smaller of the word and raw streams kept per block: enwik9 22.0971% → 21.1822%, php 8.4791% → 8.3844%, python 20.3317% → 20.1723%, linux 9.9171% on the corrected regular-file denominator) and a `shuffle+xz` composite (codec `0x33`, float32 byte-shuffle ahead of the tuned xz stream) takes the weight bands (gpt2 83.3439% → 77.4483%, whisper-tiny 45.1566% → 43.0074%, resnet50 92.3143% → 85.1062%); the archive tier gains `max-ratio-ultra` (`-9e`-class LZMA), `max-ratio-blocks` (32 MiB LMSK frames as the block index), the `balanced-solid` fast tier, BCJ composites for ARM / ARM-Thumb / PowerPC / SPARC (`0x2A`–`0x31`), the solid-group memory budget default (half the installed RAM, 2–8 GiB), an optional whole-second mtime knob and direct STORE writes; the scorecard gains the strong-competitor matrix (with `dir_size` no longer counting symlink targets). The default profile and `v1_freeze_pin` are untouched; `max-ratio` images change (new codec ids). MSRV 1.85.
+
 ### Changed
 
 - **`max-ratio-ultra` profile — LZMA at the xz `-9e` class (#569)** — `max-ratio` with preset 9, `nice_match` 273 (the optimal parser's tree-walk depth then follows xz's automatic `16 + nice/2`), `greedy_match_len` 64, `skip_insert_stride` 1 (every skipped position enters the BT4 finder; `max-ratio` inserts every second one), `lc 4`, `pb 0`, 64 MiB dictionary; same 64 MiB solid groups, transforms and format, so the decode path and memory budget are unchanged. Measured (release, 10-core arm64): php 8.4791% → **8.4243%** (−0.055 pp, create CPU 35.1 → 45.1 s), python 20.3317% → **20.2810%** (−0.051 pp, CPU flat). `zpaq`/`glza` stay out of the tournament on purpose: `omnizip-glza` is O(n²) and cannot take a 64 MiB group, and the phase-2 `omnizip-zpaq` model measures worse than xz on source text — a CM-class ratio tier needs a stronger omnizip model first. No public API change.

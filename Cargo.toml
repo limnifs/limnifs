@@ -4,7 +4,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0 OR MIT"
@@ -38,10 +38,10 @@ serde_json = "1.0.157"
 # Internal crates (omnizip-style: members reference these as
 # `limnifs-core.workspace = true`; release-plz bumps the shared
 # workspace version once and publishes in DAG order).
-limnifs-format = { path = "limnifs-format", version = "0.4.4" }
-limnifs-ocb3 = { path = "limnifs-ocb3", version = "0.4.4" }
-limnifs-core = { path = "limnifs-core", version = "0.4.4" }
-limnifs-write = { path = "limnifs-write", version = "0.4.4" }
+limnifs-format = { path = "limnifs-format", version = "0.4.5" }
+limnifs-ocb3 = { path = "limnifs-ocb3", version = "0.4.5" }
+limnifs-core = { path = "limnifs-core", version = "0.4.5" }
+limnifs-write = { path = "limnifs-write", version = "0.4.5" }
 # RustCrypto 0.11 line (#542). `sha2` and `hkdf` stay on the 0.10/0.12
 # digest line, and the lock pins `aes-gcm` 0.11.0 and `universal-hash`
 # 0.6.0, all for the same reason: `ctutils` enters the tree through
