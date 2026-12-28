@@ -12,8 +12,7 @@ use limnifs_conformance::vectors::all_vectors;
 fn main() {
     let out = std::env::args()
         .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("fuzz/corpus"));
+        .map_or_else(|| PathBuf::from("fuzz/corpus"), PathBuf::from);
     std::fs::create_dir_all(&out).expect("create seed dir");
     let mut written = 0usize;
     for vector in all_vectors() {
