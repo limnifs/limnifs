@@ -15,7 +15,7 @@ The JSON Schema files live in [`docs/schemas/`](schemas/):
 | [`schemas/selective-disclosure-v1.schema.json`](schemas/selective-disclosure-v1.schema.json) | **v1** (`PROOF_VERSION = 1`) | `Proof` (membership / predicate), `Predicate`, `VerifiedProof` (`limnifs_core::prove`) |
 | [`schemas/anchor-report-v1.schema.json`](schemas/anchor-report-v1.schema.json) | **v1** | `AnchorReport` / `AnchorStatus` (`limnifs_core::anchor`); the anchor proof itself uses the `limnifs-anchor-v1` format ([anchoring.md](anchoring.md)) |
 | [`schemas/erasure-v1.schema.json`](schemas/erasure-v1.schema.json) | **v1** | `ErasureRecord`, `ErasureAuditReport` (`limnifs_core::erasure`) |
-| `schemas/deep-repair-v1.schema.json` | **v1** | `DeepRepairReport` (`limnifs_core::deep_repair`) — added with the deep verify + repair orchestrator (#592) |
+| [`schemas/deep-repair-v1.schema.json`](schemas/deep-repair-v1.schema.json) | **v1** (`DEEP_REPAIR_JSON_VERSION = 1`) | `DeepRepairReport`, `SlabIssue` (`limnifs_core::deep_repair`) — see [deep-verify-repair.md](deep-verify-repair.md) |
 
 ## PoR documents (`limnifs_core::por`)
 

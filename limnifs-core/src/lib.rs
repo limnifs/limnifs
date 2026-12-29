@@ -45,6 +45,7 @@ pub mod compression_tournament_config;
 pub mod crypto;
 pub mod cuckoo;
 pub mod cursor;
+pub mod deep_repair;
 pub mod delta_linkage;
 pub mod dictionary_section;
 pub mod directory_node;

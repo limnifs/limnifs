@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "mode": "full",
+  "read_only": false,
+  "slabs_total": 2,
+  "slabs_ok": 2,
+  "drops_verified": 5,
+  "frames_verified": 0,
+  "slabs_repaired": 1,
+  "slabs_unrepairable": 0,
+  "issues": [
+    {
+      "ordinal": 0,
+      "slab_hash": "6666666666666666666666666666666666666666666666666666666666666666",
+      "problem": "corrupt",
+      "status": "repaired",
+      "reconstructed": [
+        1
+      ],
+      "failed_drops": [
+        "7777777777777777777777777777777777777777777777777777777777777777"
+      ]
+    }
+  ]
+}

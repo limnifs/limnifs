@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use limnifs_core::anchor::{AnchorReport, AnchorStatus};
+use limnifs_core::deep_repair::{DeepRepairReport, RepairStatus};
 use limnifs_core::erasure::{ErasureAuditReport, ErasureRecord};
 use limnifs_core::por::{ChallengeSet, DropChallenge, FrameLayout, FrameResponse, PorVerdict};
 use limnifs_core::prove::{Predicate, Proof, VerifiedProof};
@@ -66,4 +67,17 @@ fn erasure_and_anchor_vectors_round_trip() {
     assert!(matches!(report.status, AnchorStatus::Verified { .. }));
     let pending: AnchorReport = roundtrip("anchor-report-pending.json");
     assert!(matches!(pending.status, AnchorStatus::Pending));
+}
+
+#[test]
+fn deep_repair_report_vector_round_trips() {
+    let report: DeepRepairReport = roundtrip("deep-repair-report.json");
+    assert_eq!(
+        report.version,
+        limnifs_core::deep_repair::DEEP_REPAIR_JSON_VERSION
+    );
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(report.issues[0].status, RepairStatus::Repaired);
+    assert!(report.is_healthy());
+    assert!(!report.is_clean());
 }

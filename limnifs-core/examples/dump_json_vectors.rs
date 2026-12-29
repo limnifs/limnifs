@@ -13,6 +13,9 @@
 use std::path::{Path, PathBuf};
 
 use limnifs_core::anchor::{AnchorReport, AnchorStatus};
+use limnifs_core::deep_repair::{
+    DeepRepairReport, RepairStatus, SlabIssue, SlabProblem, DEEP_REPAIR_JSON_VERSION,
+};
 use limnifs_core::erasure::{ErasureAuditReport, ErasureRecord};
 use limnifs_core::por::{
     challenge_set, frame_layout, respond, verify_response, DropChallenge, FrameResponse, PorVerdict,
@@ -209,4 +212,29 @@ fn main() {
         status: AnchorStatus::Pending,
     };
     write_json(&out, "anchor-report-pending.json", &pending);
+
+    // ---- Deep verify + repair report (#592) --------------------------
+    let deep = DeepRepairReport {
+        version: DEEP_REPAIR_JSON_VERSION,
+        mode: "full".into(),
+        sample_seed: None,
+        sample_count: None,
+        read_only: false,
+        slabs_total: 2,
+        slabs_ok: 2,
+        drops_verified: 5,
+        frames_verified: 0,
+        slabs_repaired: 1,
+        slabs_unrepairable: 0,
+        issues: vec![SlabIssue {
+            ordinal: 0,
+            slab_hash: [0x66; 32],
+            problem: SlabProblem::Corrupt,
+            status: RepairStatus::Repaired,
+            reconstructed: vec![1],
+            failed_drops: vec![[0x77; 32]],
+            detail: None,
+        }],
+    };
+    write_json(&out, "deep-repair-report.json", &deep);
 }
