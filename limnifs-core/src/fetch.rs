@@ -16,9 +16,11 @@
 //! | `ipfs:` | _future_ | IPFS CAR (Phase 3) |
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::error::CoreError;
+use crate::paged_slab::PositionedReader;
 
 /// Error from a [`Locator`] operation.
 #[derive(Debug)]
@@ -357,7 +359,7 @@ impl LocatorPositionedReader {
     }
 }
 
-impl crate::paged_slab::PositionedReader for LocatorPositionedReader {
+impl PositionedReader for LocatorPositionedReader {
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
         let length = u64::try_from(len).map_err(|_| CoreError::Corrupt {
             reason: format!("read length {len} exceeds u64"),
@@ -371,6 +373,188 @@ impl crate::paged_slab::PositionedReader for LocatorPositionedReader {
                     classify_locator_error(&e).as_str()
                 ),
             })
+    }
+}
+
+/// One candidate locator of a [`FailoverPositionedReader`]: a
+/// positioned reader (typically a budget-bounded
+/// [`LocatorPositionedReader`]) and the locator URI it serves, named
+/// in failover error messages (#612).
+pub struct FailoverTarget {
+    uri: String,
+    reader: Arc<dyn PositionedReader>,
+}
+
+impl FailoverTarget {
+    /// Bind `reader` (serving range reads for `uri`) as one failover
+    /// candidate.
+    #[must_use]
+    pub fn new(uri: impl Into<String>, reader: Arc<dyn PositionedReader>) -> Self {
+        Self {
+            uri: uri.into(),
+            reader,
+        }
+    }
+
+    /// The locator URI this target serves.
+    #[must_use]
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+}
+
+/// Ordered failover across a slab's locator list (#612).
+///
+/// One `FailoverPositionedReader` sits behind every remote slab of a
+/// manifest-only open: it holds one budget-bounded positioned reader
+/// per candidate locator (each a [`LocatorPositionedReader`] over the
+/// slab's URI on that locator, wrapped in
+/// [`crate::paged_slab::BoundedPositionedReader`]) and serves every
+/// ranged read — the record-table parse at open, drop payload pages,
+/// and seekable `LMSK` per-frame fetches — from the first candidate
+/// that succeeds.
+///
+/// # Failover and retry policy
+///
+/// Candidates are tried in preference order: the manifest's locator
+/// order on the first read, then starting from the candidate that
+/// last served a read (so a dead primary is not re-hit on every page
+/// once a mirror has served one). Every failure is classified with
+/// [`classify_remote_error`]:
+///
+/// | Class | Behaviour |
+/// |---|---|
+/// | [`RemoteErrorClass::Unavailable`] — transport I/O error, timeout, connection reset, truncated response, HTTP 408 / 429 / 5xx | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts, then advances to the next locator |
+/// | [`RemoteErrorClass::NotFound`] — HTTP 404 / 410, missing object (`LocatorError::NotFound`) | **not on this mirror**: advances to the next locator immediately (no retry) |
+/// | [`RemoteErrorClass::BudgetExhausted`] — a `FetchBudget` per-request or lifetime refusal | returned immediately — failover never routes around the budget |
+/// | [`RemoteErrorClass::Corrupt`] — other HTTP statuses (e.g. 403), an over-delivering source, invalid response data | returned immediately — reported, never masked |
+/// | [`RemoteErrorClass::Unsupported`] — malformed URI, unsupported scheme, missing TLS | returned immediately — deterministic, not retried |
+///
+/// Budget accounting is per attempt: each candidate is wrapped in its
+/// own [`crate::paged_slab::BoundedPositionedReader`] over the shared
+/// [`crate::paged_slab::FetchBudget`], so bytes requested from failed
+/// or redundant attempts count toward the lifetime budget. A budget
+/// refusal mid-failover is returned immediately with the refusing
+/// locator named (it is not skipped over to the next mirror), and any
+/// [`RemoteErrorClass::Corrupt`] / [`RemoteErrorClass::Unsupported`]
+/// failure likewise stops failover and is reported with its locator.
+/// Content-integrity failures happen above this layer (drop decode,
+/// `BLAKE3` verification) and are likewise never retried or masked.
+///
+/// When every candidate fails, the returned [`CoreError::Corrupt`]
+/// names each tried locator with its attempt count and embeds the
+/// last error, so [`classify_remote_error`] reports the last failure's
+/// class.
+pub struct FailoverPositionedReader {
+    targets: Vec<FailoverTarget>,
+    max_attempts_per_locator: usize,
+    /// Index of the target that last served a read; the next read
+    /// starts there.
+    preferred: AtomicUsize,
+}
+
+impl FailoverPositionedReader {
+    /// Compose `targets` (in preference order) into one positioned
+    /// reader that retries transient failures and fails over to the
+    /// next locator.
+    ///
+    /// `max_attempts_per_locator` bounds the attempts per locator for
+    /// one read: `1` tries each locator once, `2` (the default in
+    /// [`crate::read::RemoteFetchBudget`]) retries a transient
+    /// (`Unavailable`) failure once before moving on. Values below `1`
+    /// are treated as `1`.
+    #[must_use]
+    pub fn new(targets: Vec<FailoverTarget>, max_attempts_per_locator: usize) -> Self {
+        Self {
+            targets,
+            max_attempts_per_locator: max_attempts_per_locator.max(1),
+            preferred: AtomicUsize::new(0),
+        }
+    }
+
+    /// The candidate locator URIs, in preference order.
+    #[must_use]
+    pub fn uris(&self) -> Vec<&str> {
+        self.targets.iter().map(|t| t.uri.as_str()).collect()
+    }
+}
+
+impl PositionedReader for FailoverPositionedReader {
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
+        let count = self.targets.len();
+        if count == 0 {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "failover read at offset {offset} length {len}: no locator targets"
+                ),
+            });
+        }
+        let start = self.preferred.load(Ordering::Acquire) % count;
+        let max_attempts = self.max_attempts_per_locator;
+        let mut tried: Vec<String> = Vec::with_capacity(count);
+        let mut last: Option<CoreError> = None;
+        for step in 0..count {
+            let index = (start + step) % count;
+            let target = &self.targets[index];
+            let mut attempts = 0usize;
+            loop {
+                attempts += 1;
+                match target.reader.read_at(offset, len) {
+                    Ok(bytes) => {
+                        self.preferred.store(index, Ordering::Release);
+                        return Ok(bytes);
+                    }
+                    Err(error) => {
+                        let class = classify_remote_error(&error);
+                        match class {
+                            // Transient: retry this locator up to the
+                            // attempt bound, then advance to the next one.
+                            RemoteErrorClass::Unavailable if attempts < max_attempts => {
+                                last = Some(error);
+                                continue;
+                            }
+                            // Not on this mirror (or transient attempts
+                            // exhausted): advance to the next locator.
+                            RemoteErrorClass::Unavailable | RemoteErrorClass::NotFound => {
+                                last = Some(error);
+                            }
+                            // Budget refusals, corrupt responses and
+                            // unsupported schemes stop failover and are
+                            // reported with the locator that produced
+                            // them (never masked or routed around).
+                            RemoteErrorClass::BudgetExhausted
+                            | RemoteErrorClass::Corrupt
+                            | RemoteErrorClass::Unsupported => {
+                                let detail = match error {
+                                    CoreError::Corrupt { reason } => reason,
+                                    other => other.to_string(),
+                                };
+                                return Err(CoreError::Corrupt {
+                                    reason: format!(
+                                        "failover read at offset {offset} length {len}: locator {} [{}]: {detail}",
+                                        target.uri,
+                                        class.as_str()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            tried.push(format!("{} ({attempts} attempt(s))", target.uri));
+        }
+        let last_reason = match last {
+            Some(CoreError::Corrupt { reason }) => reason,
+            Some(other) => other.to_string(),
+            None => "unknown error".to_owned(),
+        };
+        Err(CoreError::Corrupt {
+            reason: format!(
+                "failover read at offset {offset} length {len} failed on all {count} locator(s); tried [{}]: last error: {last_reason}",
+                tried.join(", ")
+            ),
+        })
     }
 }
 
@@ -706,5 +890,275 @@ mod tests {
             }),
             Unsupported
         );
+    }
+
+    // -------------------- multi-locator failover (#612) --------------------
+
+    /// A mock positioned source for the failover tests: counts every
+    /// call and answers through `respond(call_number, len)`.
+    fn mock_reader(
+        calls: &std::sync::Arc<AtomicUsize>,
+        respond: impl Fn(usize, usize) -> Result<Vec<u8>, CoreError> + Send + Sync + 'static,
+    ) -> Arc<dyn PositionedReader> {
+        let calls = std::sync::Arc::clone(calls);
+        let closure = move |_offset: u64, len: usize| -> Result<Vec<u8>, CoreError> {
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            respond(n, len)
+        };
+        let reader: Arc<dyn PositionedReader> = Arc::new(closure);
+        reader
+    }
+
+    fn unavailable(uri: &str) -> CoreError {
+        CoreError::Corrupt {
+            reason: format!("range fetch {uri} [unavailable]: I/O error: down"),
+        }
+    }
+
+    fn not_found(uri: &str) -> CoreError {
+        CoreError::Corrupt {
+            reason: format!("range fetch {uri} [not_found]: resource not found"),
+        }
+    }
+
+    #[test]
+    fn failover_retries_a_transient_error_once_then_advances() {
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&primary_calls, |_, _| Err(unavailable("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0xAB; len]));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new("mem://primary", primary),
+                FailoverTarget::new("mem://secondary", secondary),
+            ],
+            2,
+        );
+        assert_eq!(reader.uris(), vec!["mem://primary", "mem://secondary"]);
+        assert_eq!(
+            reader.read_at(0, 4).expect("secondary serves"),
+            vec![0xAB; 4]
+        );
+        assert_eq!(
+            primary_calls.load(Ordering::Acquire),
+            2,
+            "one retry on the transient primary failure"
+        );
+        assert_eq!(secondary_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn failover_advances_on_not_found_without_retrying() {
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&primary_calls, |_, _| Err(not_found("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0xCD; len]));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new("mem://primary", primary),
+                FailoverTarget::new("mem://secondary", secondary),
+            ],
+            2,
+        );
+        assert_eq!(
+            reader.read_at(0, 2).expect("secondary serves"),
+            vec![0xCD; 2]
+        );
+        assert_eq!(
+            primary_calls.load(Ordering::Acquire),
+            1,
+            "a not-found mirror is not retried"
+        );
+        assert_eq!(secondary_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn failover_reports_corrupt_without_masking_or_advancing() {
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&primary_calls, |_, _| {
+            Err(CoreError::Corrupt {
+                reason: "range fetch mem://primary [corrupt]: HTTP 403: forbidden".into(),
+            })
+        });
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0xEE; len]));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new("mem://primary", primary),
+                FailoverTarget::new("mem://secondary", secondary),
+            ],
+            2,
+        );
+        let err = reader.read_at(0, 2).expect_err("corrupt is reported");
+        assert_eq!(classify_remote_error(&err), RemoteErrorClass::Corrupt);
+        assert_eq!(primary_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            secondary_calls.load(Ordering::Acquire),
+            0,
+            "corrupt responses stop failover"
+        );
+    }
+
+    #[test]
+    fn failover_charges_failed_and_redundant_attempts_to_the_budget() {
+        use crate::paged_slab::{BoundedPositionedReader, FetchBudget};
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let budget = std::sync::Arc::new(FetchBudget::new(100, 300));
+        let primary = mock_reader(&primary_calls, |_, _| Err(unavailable("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0x5A; len]));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new(
+                    "mem://primary",
+                    std::sync::Arc::new(BoundedPositionedReader::new(
+                        primary,
+                        std::sync::Arc::clone(&budget),
+                    )),
+                ),
+                FailoverTarget::new(
+                    "mem://secondary",
+                    std::sync::Arc::new(BoundedPositionedReader::new(
+                        secondary,
+                        std::sync::Arc::clone(&budget),
+                    )),
+                ),
+            ],
+            2,
+        );
+        assert_eq!(reader.read_at(0, 100).expect("secondary serves").len(), 100);
+        assert_eq!(primary_calls.load(Ordering::Acquire), 2);
+        assert_eq!(secondary_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            budget.fetched_bytes(),
+            300,
+            "two failed primary attempts plus the secondary attempt are all charged"
+        );
+    }
+
+    #[test]
+    fn failover_stops_on_a_budget_refusal_without_advancing() {
+        use crate::paged_slab::{BoundedPositionedReader, FetchBudget};
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        // Room for exactly the two failed primary attempts.
+        let budget = std::sync::Arc::new(FetchBudget::new(100, 200));
+        let primary = mock_reader(&primary_calls, |_, _| Err(unavailable("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0x5A; len]));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new(
+                    "mem://primary",
+                    std::sync::Arc::new(BoundedPositionedReader::new(
+                        primary,
+                        std::sync::Arc::clone(&budget),
+                    )),
+                ),
+                FailoverTarget::new(
+                    "mem://secondary",
+                    std::sync::Arc::new(BoundedPositionedReader::new(
+                        secondary,
+                        std::sync::Arc::clone(&budget),
+                    )),
+                ),
+            ],
+            2,
+        );
+        let err = reader.read_at(0, 100).expect_err("budget is exhausted");
+        assert_eq!(
+            classify_remote_error(&err),
+            RemoteErrorClass::BudgetExhausted
+        );
+        assert_eq!(primary_calls.load(Ordering::Acquire), 2);
+        assert_eq!(
+            secondary_calls.load(Ordering::Acquire),
+            0,
+            "a budget refusal must never be routed around to the next locator"
+        );
+        assert_eq!(budget.fetched_bytes(), 200);
+    }
+
+    #[test]
+    fn failover_sticks_to_the_last_successful_locator() {
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&primary_calls, |_, _| Err(unavailable("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0x11; len]));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new("mem://primary", primary),
+                FailoverTarget::new("mem://secondary", secondary),
+            ],
+            1,
+        );
+        assert_eq!(reader.read_at(0, 1).expect("first read"), vec![0x11]);
+        assert_eq!(primary_calls.load(Ordering::Acquire), 1);
+        assert_eq!(secondary_calls.load(Ordering::Acquire), 1);
+        // The next read starts at the locator that served the first.
+        assert_eq!(reader.read_at(1, 1).expect("second read"), vec![0x11]);
+        assert_eq!(
+            primary_calls.load(Ordering::Acquire),
+            1,
+            "a failed primary is not re-hit once a mirror served"
+        );
+        assert_eq!(secondary_calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn failover_exhausted_error_names_tried_locators_and_last_error() {
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&primary_calls, |_, _| Err(unavailable("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, _| Err(not_found("mem://secondary")));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new("mem://primary", primary),
+                FailoverTarget::new("mem://secondary", secondary),
+            ],
+            2,
+        );
+        let err = reader.read_at(8, 16).expect_err("all locators fail");
+        let CoreError::Corrupt { reason } = &err else {
+            panic!("expected Corrupt, got {err:?}");
+        };
+        assert!(reason.contains("mem://primary (2 attempt(s))"), "{reason}");
+        assert!(
+            reason.contains("mem://secondary (1 attempt(s))"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("last error: range fetch mem://secondary [not_found]"),
+            "{reason}"
+        );
+        assert_eq!(
+            classify_remote_error(&err),
+            RemoteErrorClass::NotFound,
+            "the last error's class is preserved"
+        );
+    }
+
+    #[test]
+    fn failover_with_no_targets_is_a_named_error() {
+        let reader = FailoverPositionedReader::new(Vec::new(), 2);
+        assert_eq!(reader.uris().len(), 0);
+        let err = reader.read_at(0, 1).expect_err("no targets");
+        assert_eq!(classify_remote_error(&err), RemoteErrorClass::Corrupt);
+        match &err {
+            CoreError::Corrupt { reason } => {
+                assert!(reason.contains("no locator targets"), "{reason}");
+            }
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failover_zero_attempts_is_treated_as_one() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&calls, |_, _| Err(unavailable("mem://only")));
+        let reader =
+            FailoverPositionedReader::new(vec![FailoverTarget::new("mem://only", primary)], 0);
+        let err = reader.read_at(0, 1).expect_err("single target fails");
+        assert_eq!(classify_remote_error(&err), RemoteErrorClass::Unavailable);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 }

@@ -57,6 +57,13 @@ pub const DEFAULT_REMOTE_MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
 /// further remote reads fail closed.
 pub const DEFAULT_REMOTE_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Default maximum fetch attempts per locator for one remote range
+/// read before failover advances to the next locator (#612): one
+/// retry of a transient (`Unavailable`) failure. `1` disables the
+/// retry; see [`crate::fetch::FailoverPositionedReader`] for the
+/// policy.
+pub const DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR: usize = 2;
+
 /// Sentinel for "object length not yet known" (before the slab header
 /// is parsed / EOF is observed).
 const UNKNOWN_LEN: u64 = u64::MAX;

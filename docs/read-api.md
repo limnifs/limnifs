@@ -61,12 +61,15 @@ constructible).
 | Field | Default | Meaning |
 |---|---|---|
 | `max_fetch_bytes` | 64 MiB | Per-request ceiling for remote slab range reads (the slab ceiling, `DEFAULT_SLAB_MAX_BYTES`); an over-ceiling request fails closed before network I/O. |
-| `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; once exhausted, further remote reads fail closed. |
+| `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; charges accrue per attempt (failed and redundant failover attempts included). Once exhausted, further remote reads fail closed. |
+| `max_attempts_per_locator` | 2 | Fetch attempts per locator for one remote range read before failover moves on: `1` tries each locator once, `2` retries a *transient* failure once on the same locator (#612). See [Failover and retry](#failover-and-retry). |
 
 Construct it with `RemoteFetchBudget::default()`,
 `RemoteFetchBudget::new(max_fetch_bytes, max_total_bytes)`, or a `mut`
 default whose public fields are set after construction
 (`let mut b = RemoteFetchBudget::default(); b.max_fetch_bytes = 1 << 20;`).
+The retry knob lives on this `#[non_exhaustive]` struct rather than on
+`ReadConfig` so `ReadConfig` stays exhaustively constructible.
 
 ## What happens under a windowed read
 
@@ -180,11 +183,12 @@ How it works:
    directory.
 2. **Slab resolution:** for each slab index entry, an existing local
    sidecar named by a flat `file:` locator wins (same precedence as
-   the local path); otherwise the first supported remote locator
-   becomes a `LocatorPositionedReader` over its backend: `http://`
+   the local path); otherwise every supported remote locator on the
+   entry is a failover target, in manifest order: `http://`
    (`HttpLocator`; `https://` too with the `http-tls` feature),
-   `s3://bucket/key` (`S3Locator`), or `ipfs://cid/path`
-   (`IpfsLocator`) — HTTP/1.1 byte ranges,
+   `s3://bucket/key` (`S3Locator`), `ipfs://cid/path` (`IpfsLocator`),
+   or any custom scheme the caller-supplied locator serves — each a
+   `LocatorPositionedReader` over HTTP/1.1 byte ranges,
    connection-close, one request per coalesced page run. The slab is
    opened as a `PagedSlab` (`PagedSlabSet` when any slab is remote).
    Each slab's record table is parsed eagerly — header + drop records
@@ -203,6 +207,36 @@ How it works:
    `CachedSlabStore` paths used for local images. The remote store
    supplies `plaintext_for`, `drop_is_seekable`, and `window_location`
    through the paged reader; nothing above the store changes.
+
+### Failover and retry
+
+A slab entry may list several locators (mirrors, local + remote,
+several schemes). They are tried in manifest order — local sidecar
+first, then each supported remote locator — through
+`limnifs_core::fetch::FailoverPositionedReader` (#612); every ranged
+read (the record-table parse at open, drop payload pages, and seekable
+`LMSK` per-frame fetches) uses the same failover resolution. Once a
+locator has served a read, later reads start there.
+
+| Outcome | Class | Failover behaviour |
+|---|---|---|
+| timeout, connection reset, truncated response, HTTP 408/429/5xx, transport I/O error | `Unavailable` | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts (default 2), then the next locator is tried |
+| HTTP 404/410, missing object | `NotFound` | **not on this mirror**: next locator immediately (no retry) |
+| `RemoteFetchBudget` per-request or lifetime refusal | `BudgetExhausted` | returned immediately — failover never routes around the budget |
+| other HTTP statuses (e.g. 403), over-delivering source, invalid response data | `Corrupt` | returned immediately — reported, never masked |
+| malformed URI, unsupported scheme, missing `http-tls` | `Unsupported` | returned immediately — deterministic, never retried |
+
+Budget accounting is per attempt: each target is its own
+`BoundedPositionedReader` over the single shared `FetchBudget`, so
+bytes requested from failed or redundant attempts count toward
+`max_total_bytes`. Content-integrity failures happen above the
+transport layer (drop decode / `BLAKE3` verification) and are never
+retried or masked. When every locator fails, the error is a
+`CoreError::Corrupt` naming each tried locator with its attempt count
+and embedding the last error (so `classify_remote_error` reports the
+last failure's class). Without the `http-tls` feature an `https://`
+locator is skipped when another supported locator is present and fails
+closed with `UnsupportedFeature` when none is.
 
 **Custom transports.** A third-party `Locator` for a custom URI scheme
 (`gs:`, `az:`, `mem://`, ...) registers through `MultiLocator::register`
