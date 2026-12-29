@@ -254,6 +254,11 @@ The Rust API semver contract for the published crates — public surface,
 breaking-change definition, and the one-minor deprecation window — is in
 [docs/api-stability.md](docs/api-stability.md).
 
+The standalone, versioned entry point to the container format — version
+table, frozen-v1 declaration, normative document index,
+SHA-256-pinned conformance vectors with a one-command runner, and the
+minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
+
 ## Crate structure
 
 | Crate | Description |
@@ -263,6 +268,7 @@ breaking-change definition, and the one-minor deprecation window — is in
 | [`limnifs-write`] | Writer pipeline (FastCDC, classifier, slab packing, deepening) |
 | [`limnifs-conformance`] | Test vectors and differential harness |
 | [`limni`] | The `limni` CLI binary |
+| [`limnifs-reader`] | Minimal independent read-only reader (no `limnifs-core` dependency) |
 
 ## Feature flags
 
@@ -352,7 +358,7 @@ Apache-2.0 OR MIT.
 
 ## Links
 
-- [Format specification](https://github.com/limnifs/spec)
+- [Format specification](https://github.com/limnifs/spec) and the [versioned v1 spec entry point](docs/format-spec.md)
 - [Python reference reader](https://github.com/limnifs/limnifs-py)
 - [Website](https://limnifs.org)
 - [omnizip-rs](https://github.com/omnizip/omnizip-rs) — pure-Rust codec ports
