@@ -413,7 +413,7 @@ pub struct CachedSlabStore {
     /// Bounded readahead: maximum number of upcoming remote frames
     /// (seekable drops) or drops (non-seekable drops) to prefetch after
     /// a file read. `0` (the default) disables prefetch; set from
-    /// [`crate::read::ReadConfig::remote_prefetch_frames`].
+    /// [`crate::read::RemoteFetchBudget::remote_prefetch_frames`].
     remote_prefetch_frames: usize,
 }
 

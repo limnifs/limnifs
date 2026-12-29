@@ -50,7 +50,6 @@ corrupt slabs fail at `open`, never mid-read.
 | `cache_entries` | 1024 | Entry cap (whichever bound hits first evicts). |
 | `parallel_decode` | false | `extract_file` decodes drops on rayon. |
 | `frame_cache_bytes` | 32 MiB | Byte budget of the seekable frame cache. |
-| `remote_prefetch_frames` | 0 | Readahead for remote (manifest-only) reads: after each file read, prefetch up to this many upcoming frames (seekable drops) or drops (non-seekable drops) of the same file. `0` disables prefetch. See [Readahead prefetch](#readahead-prefetch-remote-reads). |
 
 ### RemoteFetchBudget
 
@@ -64,6 +63,7 @@ exhaustively constructible).
 | `max_fetch_bytes` | 64 MiB | Per-request ceiling for remote slab range reads (the slab ceiling, `DEFAULT_SLAB_MAX_BYTES`); an over-ceiling request fails closed before network I/O. |
 | `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; charges accrue per attempt (failed and redundant failover attempts included). Once exhausted, further remote reads fail closed. |
 | `max_attempts_per_locator` | 2 | Fetch attempts per locator for one remote range read before failover moves on: `1` tries each locator once, `2` retries a *transient* failure once on the same locator (#612). See [Failover and retry](#failover-and-retry). |
+| `remote_prefetch_frames` | 0 | Readahead for remote (manifest-only) reads: after each file read, prefetch up to this many upcoming frames (seekable drops) or drops (non-seekable drops) of the same file. `0` disables prefetch. See [Readahead prefetch](#readahead-prefetch-remote-reads). |
 
 Construct it with `RemoteFetchBudget::default()`,
 `RemoteFetchBudget::new(max_fetch_bytes, max_total_bytes)`, or a `mut`
@@ -243,7 +243,7 @@ closed with `UnsupportedFeature` when none is.
 
 ### Readahead prefetch (remote reads)
 
-`ReadConfig::remote_prefetch_frames` (default `0`, off) opts into
+`RemoteFetchBudget::remote_prefetch_frames` (default `0`, off) opts into
 bounded readahead for sequential `FileReader::read_at` / `Read` calls
 (including sequential `extract_file`) on a remote (manifest-only)
 image. After a file read returns, if the store serves remote slabs it
@@ -270,14 +270,12 @@ into the frame/drop caches, so the next windows are cache hits.
   from cache with zero fetches.
 
 ```rust
-let config = ReadConfig {
-    remote_prefetch_frames: 4,
-    ..ReadConfig::default()
-};
+let mut budget = RemoteFetchBudget::default();
+budget.remote_prefetch_frames = 4;
 let reader = ImageReader::open_manifest_only(
     std::path::Path::new("manifest.lim"),
-    config,
-    RemoteFetchBudget::default(),
+    ReadConfig::default(),
+    budget,
 )?;
 ```
 

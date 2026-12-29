@@ -259,19 +259,19 @@ fn serve_connection_on(
             total = body.len(),
             len = chunk.len(),
         );
+        served_bytes.fetch_add(chunk.len() as u64, Ordering::AcqRel);
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(chunk);
         let _ = stream.flush();
-        served_bytes.fetch_add(chunk.len() as u64, Ordering::AcqRel);
     } else {
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
+        served_bytes.fetch_add(body.len() as u64, Ordering::AcqRel);
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(&body);
         let _ = stream.flush();
-        served_bytes.fetch_add(body.len() as u64, Ordering::AcqRel);
     }
 }
 
@@ -877,13 +877,10 @@ fn remote_prefetch_reads_ahead_matches_source_and_repeats_zero() {
 
     // Prefetch on: the same read pulls upcoming frames ahead of demand.
     fx.server.reset_counters();
-    let config = ReadConfig {
-        remote_prefetch_frames: 8,
-        ..ReadConfig::default()
-    };
-    let on =
-        ImageReader::open_manifest_only(&fx.manifest_path, config, RemoteFetchBudget::default())
-            .expect("open prefetch on");
+    let mut budget = RemoteFetchBudget::default();
+    budget.remote_prefetch_frames = 8;
+    let on = ImageReader::open_manifest_only(&fx.manifest_path, ReadConfig::default(), budget)
+        .expect("open prefetch on");
     let file_on = on.file("/big.bin").expect("file");
     let mut head_on = vec![0u8; 8192];
     let n = file_on.read_at(0, &mut head_on).expect("head read on");
@@ -968,17 +965,15 @@ fn remote_prefetch_respects_a_tight_fetch_budget() {
 
     // Tight budget: exactly enough for open + the foreground window,
     // nothing left for readahead.
-    let tight = RemoteFetchBudget::new(
+    let mut tight = RemoteFetchBudget::new(
         limnifs_core::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
         open_bytes + foreground_bytes,
     );
+    tight.remote_prefetch_frames = 8;
     fx.server.reset_counters();
-    let config = ReadConfig {
-        remote_prefetch_frames: 8,
-        ..ReadConfig::default()
-    };
-    let reader = ImageReader::open_manifest_only(&fx.manifest_path, config, tight.clone())
-        .expect("open within tight budget");
+    let reader =
+        ImageReader::open_manifest_only(&fx.manifest_path, ReadConfig::default(), tight.clone())
+            .expect("open within tight budget");
     assert_eq!(fx.server.served_bytes(), open_bytes);
     let file = reader.file("/big.bin").expect("file");
     let mut got = vec![0u8; 8192];
