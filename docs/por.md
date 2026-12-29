@@ -367,3 +367,5 @@ assert!(verdict.is_ok());
 Tests: `limnifs-core/src/por.rs` (unit), `limnifs-core/tests/por_roundtrip.rs`
 (real v2 image, decode count is exactly the challenged count),
 `limni/tests/por_cli.rs` (CLI round trip + tamper).
+
+JSON: the PoR types derive `serde` (`DropChallenge`, `FrameResponse`, `FrameLayout`, `PorVerdict`, and the versioned multi-drop `ChallengeSet` built by `challenge_set`); schema [`docs/schemas/por-v1.schema.json`](schemas/por-v1.schema.json), vectors `limnifs-conformance/vectors/por-*.json`, overview [json-schemas.md](json-schemas.md).

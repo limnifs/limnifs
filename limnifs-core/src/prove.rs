@@ -554,21 +554,24 @@ impl Proof {
 }
 
 /// Result of verifying a [`MembershipProof`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedMembership {
     pub path: String,
+    #[serde(with = "crate::serde_hex::manifest_root_hex")]
     pub root: ManifestRoot,
     pub inode_number: u64,
     pub size: u64,
     /// `BLAKE3(content)` recomputed from committed inline bytes;
     /// `None` for slice-backed files.
     pub content_digest: Option<Hash32>,
-    /// Drop IDs referenced by the file's slice map (empty for inline).
+    /// Drop IDs referenced by the file's slice map (empty for inline;
+    /// hex strings in JSON).
+    #[serde(with = "crate::serde_hex::drop_id_vec_hex")]
     pub drop_ids: Vec<DropId>,
 }
 
 /// Result of verifying a [`PredicateProof`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedPredicate {
     pub membership: VerifiedMembership,
     pub predicates: Vec<Predicate>,
@@ -577,7 +580,8 @@ pub struct VerifiedPredicate {
 }
 
 /// Result of verifying either proof kind.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "proof_type", rename_all = "snake_case")]
 pub enum VerifiedProof {
     Membership(VerifiedMembership),
     Predicate(VerifiedPredicate),

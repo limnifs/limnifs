@@ -178,3 +178,5 @@ proof.
 No wire-format change: proofs are an offline artifact over the existing
 manifest sections and metadata blob. `limnifs-core` gains a `serde`
 dependency for the proof schema (already in the workspace dependency graph).
+
+JSON: `Proof` / `Predicate` / `VerifiedProof` derive `serde` with hex hashes and ids; schema [`docs/schemas/selective-disclosure-v1.schema.json`](schemas/selective-disclosure-v1.schema.json), vectors `limnifs-conformance/vectors/proof-*.json`, overview [json-schemas.md](json-schemas.md).

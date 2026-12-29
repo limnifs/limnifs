@@ -1,0 +1,18 @@
+{
+  "proof_type": "predicate",
+  "membership": {
+    "path": "/visible.txt",
+    "root": "261e3e325a2df6ef012a2f6332a7761bc1d82b777a9986a3aee38cff64913cc8",
+    "inode_number": 6,
+    "size": 20,
+    "content_digest": "ba5a8ebb55bab2b524c8e27243f21705f132003dba1517b01c11f21033651bc2",
+    "drop_ids": []
+  },
+  "predicates": [
+    {
+      "kind": "size_le",
+      "max": 1000
+    }
+  ],
+  "content_digest": "ba5a8ebb55bab2b524c8e27243f21705f132003dba1517b01c11f21033651bc2"
+}

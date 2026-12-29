@@ -557,20 +557,24 @@ impl AnchorAttestation {
 }
 
 /// Result status of [`AnchorProof::verify`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum AnchorStatus {
     /// Pending calendar attestation only; no Bitcoin commitment yet.
     Pending,
     /// The ops path reaches `merkle_root`, but no block header was
     /// available to confirm it.
     PathVerified {
-        /// Commitment reached by replaying `ops` from the digest.
+        /// Commitment reached by replaying `ops` from the digest
+        /// (hex in JSON).
+        #[serde(with = "crate::serde_hex::hex_array32")]
         merkle_root: [u8; 32],
     },
     /// The ops path reaches the supplied block header's merkle root.
     Verified {
         /// Commitment reached by replaying `ops` from the digest
-        /// (equal to the header's merkle root).
+        /// (equal to the header's merkle root; hex in JSON).
+        #[serde(with = "crate::serde_hex::hex_array32")]
         merkle_root: [u8; 32],
         /// Block height named by the attestation.
         block_height: u64,
@@ -581,9 +585,11 @@ pub enum AnchorStatus {
 
 /// Outcome of verifying a proof against an image digest and an
 /// optional Bitcoin block header.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnchorReport {
-    /// The proof digest (equal to the image `ManifestRoot` on success).
+    /// The proof digest (equal to the image `ManifestRoot` on success;
+    /// hex in JSON).
+    #[serde(with = "crate::serde_hex::hex_array32")]
     pub digest: [u8; 32],
     /// What the proof established.
     pub status: AnchorStatus,

@@ -129,3 +129,5 @@ Cryptographic erasure is only as complete as key custody:
 Nothing in this workflow touches the default unencrypted write/read path:
 plain vaults have no `drop-keys/` directory and `limni erase` refuses
 them. `limni seal` / `limni open` (standalone file AEAD) are untouched.
+
+JSON: `ErasureRecord` and `ErasureAuditReport` derive `serde` (hex hashes and drop ids); schema [`docs/schemas/erasure-v1.schema.json`](schemas/erasure-v1.schema.json), vectors `limnifs-conformance/vectors/erasure-*.json`, overview [json-schemas.md](json-schemas.md).
