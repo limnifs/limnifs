@@ -31,10 +31,10 @@ fn weight_payload(seed: u64, elems: usize) -> Vec<u8> {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let m0 = state as u8;
-        let m1 = (state >> 16) as u8;
-        let m2 = ((state >> 32) as u8) & 0x7F;
-        let exp = 0x3c + ((state >> 40) as u8 & 0x07);
+        let m0 = u8::try_from(state & 0xFF).expect("fits u8");
+        let m1 = u8::try_from((state >> 16) & 0xFF).expect("fits u8");
+        let m2 = u8::try_from((state >> 32) & 0x7F).expect("fits u8");
+        let exp = 0x3C + u8::try_from((state >> 40) & 0x07).expect("fits u8");
         out.extend_from_slice(&[m0, m1, m2, exp]);
     }
     out
