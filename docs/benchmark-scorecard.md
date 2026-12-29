@@ -4139,9 +4139,13 @@ preset dictionary.
   128 MiB working set and chains are depth-bounded at 64. Sequential
   extraction therefore pays roughly one extra source decode per warm
   group on first touch — the price of not storing the multi-MiB prefix
-  — and random access needs that chain materialised. `limni verify
-  --deep`, `limni extract`, `limni deepen` and vault reads all decode
-  warm groups; seekable-group profiles (`max-ratio-seekable`, `archive`,
+  — and random access needs that chain materialised. Measured on the
+  silesia image with `limni verify --deep` (decodes every drop in
+  parallel): v0.4.6 baseline image 1.49 s real / 3.29 s user, 277 MB
+  peak RSS; warm image 2.85 s real / 6.04 s user, 414 MB peak RSS
+  (×1.8 user CPU, ×1.5 peak RSS). `limni verify --deep`, `limni
+  extract`, `limni deepen` and vault reads all decode warm groups;
+  seekable-group profiles (`max-ratio-seekable`, `archive`,
   `max-ratio-blocks`) keep the no-seed mode.
 - **Ties and cold fallback**: the warm candidate only replaces the cold
   stream when it is strictly smaller, and the cold encode of every
