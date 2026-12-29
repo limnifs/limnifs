@@ -4153,3 +4153,101 @@ preset dictionary.
   content is byte-identical to the cold encode except for where the warm
   stream shaved bytes. Default profile and `v1_freeze_pin` untouched;
   old images (dictionary section v1/v2) read unchanged.
+
+## Shared corpus dictionary — 2026-12-29 (#564)
+
+`max-ratio` solid groups can be seeded from a caller-supplied reusable
+corpus dictionary (`limni limn --profile max-ratio --corpus-dictionary
+<blob>`; library
+`limnifs_write::write_directory_with_config_and_profile_and_corpus_dictionary`):
+every text-class group (`Text`/`Code`/`Sparse` majority) competes
+warm-started from the dictionary beside the previous-group seed of
+#557 — each prefix-capable tournament codec against the dictionary's
+canonical prefix view, plus raw `xz` (0x03) against the dictionary
+bytes themselves (covers raw-mode payloads and word lists that do not
+coincide) — and the dictionary is emitted as a normal content-addressed
+drop (`DropId = BLAKE3(bytes)`, compressed with the tournament,
+`dict_id = NO_DICT`) with one 34-byte version-3 prefix entry per seeded
+group **only when the aggregate saving pays for the drop plus
+entries**. A dictionary that does not pay is rejected and the image is
+byte-identical to a write without one. The candidate never changes the
+baseline tournament's short-circuit choices.
+
+| | |
+|---|---|
+| Engine | `limnifs-bench framewrite <tree> --profile max-ratio`, this change on `main` @ `e58a1fb` (v0.4.6 + #557 + #594), release build |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine, load 50–110 |
+| Accounting | manifest + slab sidecars + metadata sidecar |
+
+### Corpus dictionary on php (146,847,088 B)
+
+Dictionary `php-dict-lines-2m.bin`: the 29,583 most frequent php source
+lines (≥ 2 occurrences, 12–240 B, ranked by count × (len − 4)),
+2,097,151 B of text; 65% of its line bytes occur verbatim in a 64 MiB
+sorted-file php chunk.
+
+| run | image | Δ | note |
+|---|---:|---:|---|
+| baseline (`max-ratio`) | 12,294,933 | — | matches the #557 row |
+| `--corpus-dictionary php-dict-lines-2m.bin` | 12,294,933 | 0 | dictionary rejected by the pay gate |
+| `--solid-group-bytes 36711772` (`total/4`) | 12,375,389 | +80,456 (+0.055 pp) | adaptive-sizing probe — regresses |
+
+- **The dictionary candidate won on both php groups (66.96 MB and
+  57.55 MB plaintext) but does not pay for itself.** `LIMNIFS_TRACE_SOLID=1`
+  reports `seeded_groups=2 total_saving=17520 dict_stored=313805
+  overhead=313925 accepted=false`: seeding the two groups saves
+  17,520 B in total, the dictionary itself stores at 313,805 B
+  (xml-xform), so the gate reverts both groups to their baseline
+  streams and the image comes out byte-identical (same size:
+  12,294,933 B, 53 drops; create wall 310 s / CPU 264 s vs the
+  dictionary-free 200 s / 146 s on the loaded host — the extra
+  candidates cost roughly one more xz pass per group). **The issue's
+  ≥ 0.3 pp php acceptance is not reachable with a stored dictionary:**
+  0.3 pp is 440,541 B — 25× the total saving the 2 MiB dictionary
+  produces, and the dictionary's own stored size is 18× the saving.
+- **Why: the dictionary's match value is bounded by its stored bytes.**
+  A preset-dictionary match saves roughly the compressed cost of the
+  matched bytes, and a group can match each dictionary line at most
+  once (first occurrence; repetitions inside the group are already
+  matched by the group's own history). The dictionary is stored in the
+  same representation, so content that appears in two groups returns at
+  most ~2× its stored bytes before distance/match-token overheads. On
+  php the first group's baseline is cold (so the dictionary's whole
+  gain lands there), while group 1's baseline is already warm-started
+  from group 0 (#557) and the dictionary adds only what the previous
+  group lacks — the two groups' total saving is 17,520 B against a
+  313,805 B dictionary.
+- **Probe** (sorted-file 16 / 32 / 64 MiB php chunks, max-ratio
+  tunables): dictionary-warm xml-xform recovered 9,756 / 12,072 /
+  9,796 B over its cold stream and raw xz-warm 31,184 / 39,744 B over
+  its cold stream (32 MiB chunk: cold xml-xform 2,191,929 B, cold xz
+  2,285,976 B, warm xz 2,246,232 B) — in every case below the cold
+  xml-xform winner (by 41 KB on the 32 MiB chunk) and 10–30× below the
+  313,805 B dictionary store. Warm streams round-trip byte-exact.
+
+### Adaptive group size (issue #564 item 2) — not shipped
+
+`min(64 MiB, total / 4)` on php is 36,711,772 B, which splits the
+124.5 MB of grouped plaintext into 4 groups instead of 2 — *more* model
+resets, not fewer. Measured: 12,375,389 B (+80,456 B, +0.055 pp) vs the
+64 MiB groups' 12,294,933 B (55 drops). The 128 MiB probe recorded in
+"max-ratio 64 MiB solid groups" bounds the opposite direction (larger
+groups) at ~0.015 pp on silesia (0.16 pp on python, above the reader's
+drop ceiling), and the #564 comment already declined the half as
+no-win. Not shipped: `solid_group_bytes` stays the profile's 64 MiB.
+
+### Synthetic acceptance coverage
+
+`limnifs-write/tests/issue_564_corpus_dictionary.rs` builds a 3-group
+closed-vocabulary fixture (every stream selects the same word list) in
+which groups 0 and 2 share a 38 KiB boilerplate block and group 1 does
+not — the adjacency gap leaves the dictionary something #557's
+previous-group seed cannot supply. Dictionary = the shared block: the
+dictionary candidate saves 7,952 B (3,976 B per seeded group) and
+stores at 4,465 B (overhead 4,585 B) → accepted; the manifest's
+version-3 prefix entries name the dictionary drop, every file reads
+back byte-exact, every drop hashes to its `DropId`, the same dictionary
+blob yields the same `DropId` in two images, compaction keeps the
+dictionary drop (the carried v3 entry references it), vault prune
+counts it live (`add_snapshot_with_dictionaries`), writes are
+reproducible, and a non-paying dictionary is rejected byte-identically.
