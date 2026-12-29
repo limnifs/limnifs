@@ -47,6 +47,7 @@ mod snappy;
 mod store;
 pub mod transform_csv;
 pub mod transform_metadata;
+pub mod transform_ml;
 pub mod transform_num;
 pub mod transform_pcm;
 pub mod transform_text;
@@ -189,6 +190,15 @@ pub const CODEC_SHUFFLE_XZ: u8 = 0x33;
 /// payload byte for byte, with raw and word-only fallbacks (#568).
 /// Spec: `bit-level/58-xml-xform-container.md`.
 pub const CODEC_XML_XFORM: u8 = 0x34;
+
+/// Codec id `0x35`: ML model-container canonicalization transform
+/// (`ml-xform`, `MLF1` container) — parses `safetensors`, PyTorch zip
+/// and HDF5 weight files, emits tensors sorted by `(name, shape,
+/// dtype)` with a uniform row-major layout (byte-identical canonical
+/// streams for the same weights across containers), and reconstructs
+/// the exact original container bytes on decode; unparseable input
+/// falls back to opaque bytes (#560). Spec note: `docs/ml-xform.md`.
+pub const CODEC_ML_XFORM: u8 = 0x35;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -585,6 +595,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(transform_text::TextXformCodec));
         // Word + XML markup-token transform (`0x34`, #568 item 2).
         registry.register(Box::new(transform_xml::XmlXformCodec));
+        // ML model-container canonicalization transform (`0x35`, #560).
+        registry.register(Box::new(transform_ml::MlXformCodec));
         registry
     }
 }
