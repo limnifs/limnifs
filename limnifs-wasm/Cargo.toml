@@ -19,12 +19,13 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 limnifs-core.workspace = true
 limnifs-format.workspace = true
+# In-memory image creation (#616) — the no-filesystem StreamWriter seam.
+# Comments in `src/create.rs` list the wasm-safety constraints this wires
+# into the writer's assemble path.
+limnifs-write.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wasm-bindgen = "0.2.131"
-
-[dev-dependencies]
-limnifs-write = { path = "../limnifs-write" }
 
 [lints]
 workspace = true

@@ -18,6 +18,11 @@
 //!   over `(manifest bytes, packed slab bundle)`: list paths + sizes,
 //!   read a file, verify the manifest root and every drop hash,
 //!   summarize drops/slabs/codecs, and diff two images.
+//! - The in-memory creator ([`create`], re-exported to JS as
+//!   [`ImageBuilder`] → [`CreatedImage`], #616) — deterministic packing
+//!   of `(path, bytes)` entries into the same `(manifest, packed slab
+//!   bundle)` shape every reader and op accepts. No filesystem, no
+//!   threads, no clock at runtime on wasm.
 
 use std::path::Path;
 
@@ -27,6 +32,7 @@ use limnifs_core::verify;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
+pub mod create;
 pub mod ops;
 
 /// JSON-serialized directory entry returned by [`WasmImage::list_json`]
@@ -306,6 +312,140 @@ pub fn op_diff(
 ) -> Result<String, JsValue> {
     ops::diff(manifest_a, packed_slabs_a, manifest_b, packed_slabs_b)
         .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Builder for a deterministic in-memory `.lim` image (#616).
+///
+/// Queue entries with `addFile` / `addDir`, then `finish` to pack them
+/// into a [`CreatedImage`]. Entries are sorted by path before packing,
+/// so the call order never affects the output bytes. The resulting
+/// `manifest` and `packedSlabs` feed `openPacked`, `list`, `cat`,
+/// `verify`, `stats`, and `diff` directly.
+#[wasm_bindgen]
+pub struct ImageBuilder {
+    inner: create::Builder,
+}
+
+#[wasm_bindgen]
+impl ImageBuilder {
+    /// Start a builder. `profile` is optional: `"max-speed"` (the
+    /// default) or `"balanced"`; see `createProfiles()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error on an unknown profile name.
+    #[wasm_bindgen(constructor)]
+    pub fn new(profile: Option<String>) -> Result<Self, JsValue> {
+        let inner = create::Builder::new(profile).map_err(|e| JsValue::from_str(&e))?;
+        Ok(Self { inner })
+    }
+
+    /// Queue a regular file at `path`. `mode` (permission bits) and
+    /// `mtimeNs` (nanoseconds, a `BigInt` in JS) are optional; omitted
+    /// values use the fixed defaults (`0o644`, `0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error on an invalid or duplicate path.
+    #[wasm_bindgen(js_name = addFile)]
+    pub fn add_file(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+        mtime_ns: Option<u64>,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .add_file(path, data, mode, mtime_ns)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Queue a directory at `path` (materializes empty directories or
+    /// sets the mode/mtime of a parent directory).
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error on an invalid path.
+    #[wasm_bindgen(js_name = addDir)]
+    pub fn add_dir(
+        &mut self,
+        path: &str,
+        mode: Option<u32>,
+        mtime_ns: Option<u64>,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .add_dir(path, mode, mtime_ns)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Pack the queued entries into an image and consume the builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JS string error on an invalid or conflicting path, a
+    /// duplicate file path, or metadata above the inline ceiling.
+    #[wasm_bindgen(js_name = finish)]
+    pub fn finish(self) -> Result<CreatedImage, JsValue> {
+        let created = self.inner.finish().map_err(|e| JsValue::from_str(&e))?;
+        Ok(CreatedImage::from(created))
+    }
+}
+
+/// Result of `ImageBuilder.finish()`: the `.lim` manifest bytes, the
+/// packed slab bundle (`openPacked` format), and the `ManifestRoot`.
+#[wasm_bindgen]
+pub struct CreatedImage {
+    manifest: Vec<u8>,
+    packed_slabs: Vec<u8>,
+    merkle_root: String,
+}
+
+impl From<create::CreatedImage> for CreatedImage {
+    fn from(created: create::CreatedImage) -> Self {
+        Self {
+            manifest: created.manifest,
+            packed_slabs: created.packed_slabs,
+            merkle_root: created.merkle_root,
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl CreatedImage {
+    /// The `.lim` manifest bytes (a fresh `Uint8Array` copy on each
+    /// access — bind it to a variable before reuse).
+    #[must_use]
+    #[wasm_bindgen(getter)]
+    pub fn manifest(&self) -> Vec<u8> {
+        self.manifest.clone()
+    }
+
+    /// The length-prefixed slab bundle (`openPacked` format), a fresh
+    /// `Uint8Array` copy on each access.
+    #[must_use]
+    #[wasm_bindgen(getter, js_name = packedSlabs)]
+    pub fn packed_slabs(&self) -> Vec<u8> {
+        self.packed_slabs.clone()
+    }
+
+    /// The created image's `ManifestRoot` (`b3:...`).
+    #[must_use]
+    #[wasm_bindgen(getter, js_name = merkleRoot)]
+    pub fn merkle_root(&self) -> String {
+        self.merkle_root.clone()
+    }
+}
+
+/// `createProfiles()` — the built-in creator profiles as a JSON array
+/// of names (`["max-speed","balanced"]`).
+///
+/// # Panics
+///
+/// Panics only if serializing the static profile list fails (it cannot).
+#[must_use]
+#[wasm_bindgen(js_name = createProfiles)]
+pub fn create_profiles() -> String {
+    serde_json::to_string(&create::PROFILES).expect("profile list serializes")
 }
 
 #[cfg(test)]

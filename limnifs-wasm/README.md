@@ -1,7 +1,7 @@
 # limnifs-wasm — `@limnifs/limni-wasm`
 
-WebAssembly bindings for reading, verifying, and operating on
-[LimniFS](../README.md) `.lim` images in browsers, edge workers, and
+WebAssembly bindings for reading, creating, verifying, and operating
+on [LimniFS](../README.md) `.lim` images in browsers, edge workers, and
 JavaScript runtimes.
 
 Pure Rust, zero C dependencies, zero filesystem calls, zero threads:
@@ -172,6 +172,68 @@ timestamps: a regular file is equal iff its mode and content (inline
 bytes or slice map) are identical; directories compare by mode only
 (child changes are reported on the child paths).
 
+## Creator — `ImageBuilder`
+
+Build a `.lim` image in memory from `(path, bytes)` entries and feed
+the result straight into the reader and the ops (#616):
+
+```js
+import init, { ImageBuilder, list, cat, verify } from '@limnifs/limni-wasm';
+await init();
+
+const builder = new ImageBuilder();          // default profile: 'max-speed'
+builder.addFile('hello.txt', new TextEncoder().encode('hello\n'));
+builder.addFile('sub/big.bin', bigBytes);    // nested paths create parent dirs
+builder.addFile('exec.sh', script, 0o755, 42n); // optional mode, mtimeNs (BigInt)
+builder.addDir('empty');                     // optional empty directory
+
+const image = builder.finish();              // consumes the builder
+const manifest = image.manifest;             // Uint8Array — .lim manifest bytes
+const packedSlabs = image.packedSlabs;       // Uint8Array — openPacked bundle
+image.merkleRoot;                            // "b3:..." ManifestRoot
+
+JSON.parse(list(manifest, packedSlabs));     // [{path, size, kind}, ...]
+cat(manifest, packedSlabs, 'hello.txt');     // Uint8Array
+JSON.parse(verify(manifest, packedSlabs));   // {ok: true, ...}
+```
+
+| API | Returns |
+|---|---|
+| `new ImageBuilder(profile?)` | builder; `profile` is `"max-speed"` (default) or `"balanced"` |
+| `builder.addFile(path, data, mode?, mtimeNs?)` | queues a regular file; `mode` = permission bits (default `0o644`), `mtimeNs` = BigInt nanoseconds (default `0`) |
+| `builder.addDir(path, mode?, mtimeNs?)` | queues a directory — an empty directory, or a parent directory's mode/mtime override (default `0o755`, `0`) |
+| `builder.finish()` | consumes the builder; returns a `CreatedImage` |
+| `createProfiles()` | JSON array of profile names: `["max-speed","balanced"]` |
+| `image.manifest` | `Uint8Array` — the `.lim` manifest bytes (fresh copy per access) |
+| `image.packedSlabs` | `Uint8Array` — length-prefixed slab bundle, `openPacked` shape (fresh copy per access) |
+| `image.merkleRoot` | the created image's `ManifestRoot` (`b3:...`) |
+
+Determinism:
+
+- Entries are packed in canonical order — directories sorted by path,
+  then files sorted by path — so the `addFile` / `addDir` call order
+  never changes the output.
+- The default mtime is the fixed epoch `0`; no host clock, randomness,
+  or environment variable is read.
+- Profiles pin the metadata codec to LZ4. ZSTD's ≥4 MiB encoder runs
+  `compress_mt` (spawns threads) and Brotli's encoder reads
+  `Instant::now` (panics on `wasm32-unknown-unknown`); LZ4 is
+  clock-free, thread-free, and byte-identical across targets. Chunk
+  codecs are LZ4 (`max-speed`) or ZSTD text / LZ4 binary (`balanced`),
+  bounded by the profile's `max_chunk_size`; no categorizers,
+  dictionary training, or solid groups run.
+
+`max-speed` (the default) writes LZ4 chunks and metadata — the fastest
+create. `balanced` is the fast-tier ratio preset (ZSTD text, LZ4
+binary) with its file categorizers cleared so only wasm-safe codecs
+run.
+
+Errors are thrown as JS strings: unknown profile, invalid or
+conflicting paths (relative `/`-separated paths only — no leading or
+trailing `/`, no `.`/`..` components, no `\`), duplicate file paths,
+and images whose metadata would exceed the ~1 MiB inline ceiling (the
+wasm reader accepts inline metadata only).
+
 ## Limits
 
 - **Inline metadata only.** Images with an external metadata sidecar
@@ -182,21 +244,33 @@ bytes or slice map) are identical; directories compare by mode only
   trained dictionary from the manifest trailer fail to decode (same as
   `limni verify --deep` without them); `verify` reports them in
   `drops_failed`.
-- **No threads, no filesystem** anywhere in the wasm paths.
+- **No threads, no filesystem, no clock** anywhere in the wasm paths.
+  The creator profiles emit only STORE / LZ4 / ZSTD (`max-speed`,
+  `balanced`) so no Brotli or XZ encoder runs, and the assemble timers
+  compile out on wasm32.
+- **Creator limits.** The creator writes regular files and directories
+  (no symlinks, xattrs, encryption, or sparse/layer images) and
+  rejects an entry set whose metadata would externalize to a sidecar
+  (over ~1 MiB compressed): the wasm reader takes inline metadata only.
 - **Brotli decode on wasm32** uses `brotli-decompressor`: the
   `omnizip-brotli` decoder reads the clock (`Instant::now()`), which
   panics on `wasm32-unknown-unknown`. Brotli *encoding* stays
-  native-only.
+  native-only (the creator emits only LZ4/ZSTD/STORE and pins the
+  metadata codec to LZ4).
 
 ## Bundle size
 
-Measured at v0.3.93 with `cargo build -p limnifs-wasm --release
---target wasm32-unknown-unknown` (no `wasm-opt`): **3,465,110 bytes
-(3.3 MiB) raw, 1,164,185 bytes (1.1 MiB) gzip**. `wasm-pack --release`
-runs `wasm-opt` on top of this artifact. The dependency set is
-`limnifs-core` + `limnifs-format` + `serde_json` + `wasm-bindgen`, plus
-`brotli-decompressor` (wasm32 only) for the clock-free Brotli decode
-above; the ops add no new dependencies.
+Measured with `cargo build -p limnifs-wasm --release --target
+wasm32-unknown-unknown` (no `wasm-opt`): **3,659,397 bytes (3.5 MiB)
+raw, 1,307,121 bytes (1.25 MiB) gzip** at 0.4.7 + #616 — +339,981
+bytes raw / +103,306 bytes gzip over 0.4.7 without the creator
+(3,319,416 / 1,203,815). `wasm-pack --release` runs `wasm-opt` on top
+of this artifact. The dependency set is `limnifs-core` +
+`limnifs-format` + `limnifs-write` (creator) + `serde_json` +
+`wasm-bindgen`, plus `brotli-decompressor` (wasm32 only) for the
+clock-free Brotli decode above; no new external crate or cargo feature
+was added for the creator — `limnifs-write` was already a dev-dependency
+and moves to a regular dependency.
 
 ## Tests
 
@@ -205,8 +279,17 @@ cargo test -p limnifs-wasm
 cargo check -p limnifs-wasm --target wasm32-unknown-unknown
 ```
 
+The native suite covers the ops, the reader, and the creator
+(round-trip through `list` / `cat` / `verify` / `stats` / `WasmImage`,
+determinism and input-order independence, empty set, nested paths and
+explicit directories, a multi-chunk file, mode/mtime overrides and the
+fixed default mtime `0`, both profiles, and error paths including the
+inline-metadata ceiling).
+
 JS smoke (Node ≥ 18; runs the compiled wasm against a generated fixture
-and checks list / cat / verify / stats / diff plus the reader path):
+and checks list / cat / verify / stats / diff, the reader path, and a
+create → list → cat → verify round-trip plus determinism, mode/mtime,
+balanced profile, and error paths):
 
 ```sh
 wasm-pack build limnifs-wasm --target nodejs --dev --scope limnifs \

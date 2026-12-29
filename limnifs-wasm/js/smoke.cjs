@@ -10,8 +10,10 @@
 //   cargo run -p limnifs-wasm --example make_smoke_fixture -- <fixture-dir>
 //
 // Exercises the whole op surface from JS: list, cat, verify, stats,
-// diff, plus the existing reader (openPacked / listJson / readFile)
-// and checks every result against the fixture's expectations.
+// diff, the reader (openPacked / listJson / readFile), and the
+// in-memory image creator (#616: ImageBuilder -> finish -> list / cat /
+// verify / stats / diff), checking every result against the fixture's
+// expectations.
 
 'use strict';
 
@@ -130,11 +132,211 @@ function main() {
     img.free();
   }
 
+  // --- creator: deterministic in-memory image creation (#616) ---
+  const encoder = new TextEncoder();
+  const helloBytesUtf8 = encoder.encode(expected.hello);
+  assert.equal(Buffer.compare(Buffer.from(helloBytesUtf8), helloBytes), 0);
+
+  assert.deepEqual(
+    JSON.parse(wasm.createProfiles()),
+    ['max-speed', 'balanced'],
+    'creator profiles',
+  );
+
+  function buildWith(profile) {
+    const builder = new wasm.ImageBuilder(profile);
+    builder.addFile('hello.txt', helloBytesUtf8);
+    builder.addFile('sub/big.bin', big);
+    const created = builder.finish();
+    const built = {
+      manifest: created.manifest,
+      packedSlabs: created.packedSlabs,
+      merkleRoot: created.merkleRoot,
+    };
+    created.free();
+    return built;
+  }
+
+  const built = buildWith(undefined);
+  const builtManifest = built.manifest;
+  const builtPacked = built.packedSlabs;
+  assert.ok(builtManifest instanceof Uint8Array && builtManifest.byteLength > 0);
+  assert.ok(builtPacked instanceof Uint8Array && builtPacked.byteLength > 0);
+  assert.equal(wasm.verifyManifest(builtManifest), built.merkleRoot);
+
+  // create -> list
+  const createdListed = JSON.parse(wasm.list(builtManifest, builtPacked));
+  assert.deepEqual(
+    createdListed.map((e) => e.path),
+    ['hello.txt', 'sub', 'sub/big.bin'],
+    'created list paths',
+  );
+  assert.equal(createdListed[0].size, Buffer.byteLength(expected.hello));
+  assert.equal(createdListed[0].kind, 'file');
+  assert.equal(createdListed[1].kind, 'dir');
+  assert.equal(createdListed[2].size, big.byteLength);
+
+  // create -> cat
+  const createdHello = Buffer.from(wasm.cat(builtManifest, builtPacked, 'hello.txt'));
+  assert.equal(Buffer.compare(createdHello, helloBytes), 0, 'created cat hello.txt');
+  const createdBig = Buffer.from(wasm.cat(builtManifest, builtPacked, '/sub/big.bin'));
+  assert.equal(Buffer.compare(createdBig, big), 0, 'created cat big.bin is byte-exact');
+
+  // create -> verify
+  const createdVerified = JSON.parse(wasm.verify(builtManifest, builtPacked));
+  assert.equal(createdVerified.ok, true, JSON.stringify(createdVerified));
+  assert.equal(createdVerified.merkle_root, built.merkleRoot);
+  assert.equal(createdVerified.error, null);
+  assert.equal(createdVerified.extra_bytes, 0);
+  assert.ok(createdVerified.slabs >= 1);
+  assert.ok(createdVerified.drops_verified >= 1);
+  assert.deepEqual(createdVerified.drops_failed, []);
+  assert.deepEqual(createdVerified.missing_drops, []);
+  assert.equal(createdVerified.plaintext_bytes, big.byteLength);
+
+  // create -> stats
+  const createdStats = JSON.parse(wasm.stats(builtManifest, builtPacked));
+  assert.equal(createdStats.merkle_root, built.merkleRoot);
+  assert.equal(createdStats.regular_files, 2);
+  assert.equal(createdStats.directories, 2);
+  assert.equal(createdStats.logical_bytes, Buffer.byteLength(expected.hello) + big.byteLength);
+  assert.equal(createdStats.unresolved_drops, 0);
+  assert.ok(createdStats.slabs >= 1);
+
+  // Created image opens in the reader path too.
+  const createdReader = wasm.WasmImage.openPacked(builtManifest, builtPacked);
+  try {
+    assert.equal(createdReader.merkleRoot, built.merkleRoot);
+    assert.equal(
+      Buffer.compare(Buffer.from(createdReader.readFile('sub/big.bin')), big),
+      0,
+      'created reader readFile == cat',
+    );
+    const plain = JSON.parse(createdReader.statJson('hello.txt'));
+    assert.equal(plain.mtime_ns, 0, 'default mtime is the fixed epoch 0');
+    assert.equal(plain.mode & 0o7777, 0o644, 'default file mode is 0o644');
+    const sub = JSON.parse(createdReader.statJson('sub'));
+    assert.equal(sub.kind, 'dir');
+    assert.equal(sub.mtime_ns, 0);
+    assert.equal(sub.mode & 0o7777, 0o755);
+  } finally {
+    createdReader.free();
+  }
+
+  // Determinism: repeated builds are byte-identical, and entry order
+  // does not change the output.
+  const builtAgain = buildWith(undefined);
+  assert.equal(
+    Buffer.compare(Buffer.from(builtAgain.manifest), Buffer.from(builtManifest)),
+    0,
+    'create manifest is deterministic',
+  );
+  assert.equal(
+    Buffer.compare(Buffer.from(builtAgain.packedSlabs), Buffer.from(builtPacked)),
+    0,
+    'create slab bundle is deterministic',
+  );
+  const reordered = new wasm.ImageBuilder();
+  reordered.addFile('sub/big.bin', big);
+  reordered.addFile('hello.txt', helloBytesUtf8);
+  const reorderedImg = reordered.finish();
+  const reorderedManifest = reorderedImg.manifest;
+  const reorderedPacked = reorderedImg.packedSlabs;
+  reorderedImg.free();
+  assert.equal(
+    Buffer.compare(Buffer.from(reorderedManifest), Buffer.from(builtManifest)),
+    0,
+    'entry order does not affect the manifest',
+  );
+  assert.equal(
+    Buffer.compare(Buffer.from(reorderedPacked), Buffer.from(builtPacked)),
+    0,
+    'entry order does not affect the slabs',
+  );
+
+  // Explicit mode + mtimeNs (BigInt), plus an empty directory.
+  const metaBuilder = new wasm.ImageBuilder();
+  metaBuilder.addFile('exec.sh', encoder.encode('#!/bin/sh\n'), 0o755, 42n);
+  metaBuilder.addFile('plain.txt', encoder.encode('plain'));
+  metaBuilder.addDir('empty');
+  const metaImg = metaBuilder.finish();
+  const metaManifest = metaImg.manifest;
+  const metaPacked = metaImg.packedSlabs;
+  metaImg.free();
+  const metaReader = wasm.WasmImage.openPacked(metaManifest, metaPacked);
+  try {
+    const exec = JSON.parse(metaReader.statJson('exec.sh'));
+    assert.equal(exec.mtime_ns, 42);
+    assert.equal(exec.mode & 0o7777, 0o755);
+    const plain = JSON.parse(metaReader.statJson('plain.txt'));
+    assert.equal(plain.mtime_ns, 0);
+    assert.equal(plain.mode & 0o7777, 0o644);
+    const empty = JSON.parse(metaReader.statJson('empty'));
+    assert.equal(empty.kind, 'dir');
+    assert.equal(empty.mtime_ns, 0);
+    assert.equal(empty.mode & 0o7777, 0o755);
+  } finally {
+    metaReader.free();
+  }
+  const metaListed = JSON.parse(wasm.list(metaManifest, metaPacked));
+  assert.deepEqual(
+    metaListed.map((e) => e.path),
+    ['empty', 'exec.sh', 'plain.txt'],
+    'explicit dir and mode/mtime entries list',
+  );
+  assert.equal(JSON.parse(wasm.verify(metaManifest, metaPacked)).ok, true);
+
+  // Balanced profile round-trips through verify and cat.
+  const balanced = buildWith('balanced');
+  assert.equal(
+    JSON.parse(wasm.verify(balanced.manifest, balanced.packedSlabs)).ok,
+    true,
+    'balanced verify',
+  );
+  assert.equal(
+    Buffer.compare(
+      Buffer.from(wasm.cat(balanced.manifest, balanced.packedSlabs, 'sub/big.bin')),
+      big,
+    ),
+    0,
+    'balanced cat',
+  );
+
+  // Created image against itself is an empty diff; against the `meta`
+  // image it reports exactly the path-set difference.
+  const selfDiffCreated = JSON.parse(wasm.diff(builtManifest, builtPacked, builtManifest, builtPacked));
+  assert.deepEqual(selfDiffCreated, { added: [], removed: [], changed: [] });
+  const createdDiff = JSON.parse(wasm.diff(builtManifest, builtPacked, metaManifest, metaPacked));
+  assert.deepEqual(createdDiff.added, ['empty', 'exec.sh', 'plain.txt']);
+  assert.deepEqual(createdDiff.removed, ['hello.txt', 'sub', 'sub/big.bin']);
+  assert.deepEqual(createdDiff.changed, []);
+
+  // Error paths: unknown profile, duplicate path, invalid path.
+  assert.throws(
+    () => new wasm.ImageBuilder('max-ratio'),
+    (err) => String(err).includes('unknown create profile'),
+    'unknown profile throws',
+  );
+  const badBuilder = new wasm.ImageBuilder();
+  badBuilder.addFile('a.txt', encoder.encode('one'));
+  assert.throws(
+    () => badBuilder.addFile('a.txt', encoder.encode('two')),
+    (err) => String(err).includes('duplicate file path'),
+    'duplicate path throws',
+  );
+  assert.throws(
+    () => badBuilder.addFile('../escape', encoder.encode('x')),
+    (err) => String(err).includes('invalid entry path'),
+    'invalid path throws',
+  );
+  badBuilder.free();
+
   console.log(
     `JS smoke OK: list(${listed.length}) cat(${helloBytes.length}+${bigBytes.length}B) ` +
       `verify(${verified.drops_verified} drops) stats(${stats.slabs} slabs, ` +
       `${stats.codecs.length} codecs) diff(+${diff.added.length}/-${diff.removed.length}/` +
-      `~${diff.changed.length})`,
+      `~${diff.changed.length}) create(${builtManifest.byteLength}B manifest, ` +
+      `${builtPacked.byteLength}B slabs, ${createdVerified.drops_verified} drops)`,
   );
 }
 

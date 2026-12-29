@@ -126,10 +126,11 @@ cargo build --release
   unrecoverable) and appends a hash-chained audit record to
   `erasure.log`, while the rest of the vault stays readable. See
   [docs/cryptographic-erasure.md](docs/cryptographic-erasure.md).
-- **WASM ops.** `limnifs-wasm` (`@limnifs/limni-wasm`) reads images in
-  the browser/edge and exposes deterministic one-shot ops — `list`,
-  `cat`, `verify`, `stats`, `diff` — over in-memory manifest + slabs
-  bytes (no filesystem, no threads). See
+- **WASM ops and creator.** `limnifs-wasm` (`@limnifs/limni-wasm`) reads
+  and creates images in the browser/edge: deterministic one-shot ops —
+  `list`, `cat`, `verify`, `stats`, `diff` — over in-memory manifest +
+  slabs bytes, and an `ImageBuilder` that packs `(path, bytes)` entries
+  into that same image shape (no filesystem, no threads, no clock). See
   [limnifs-wasm/README.md](limnifs-wasm/README.md) and
   [docs/wasm-ops.md](docs/wasm-ops.md).
 
