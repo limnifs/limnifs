@@ -537,6 +537,11 @@ pub const LIMSIG_LEN: usize = 4 + 1 + 1 + 32 + 32 + 64;
 pub const LIMSIG_VERSION_V1: u8 = 1;
 /// `.limsig` version byte for the scheme-tagged layout.
 pub const LIMSIG_VERSION_V2: u8 = 2;
+/// `.limsig` version byte for the scheme-tagged layout carrying an
+/// external-key reference (#595):
+/// `LMSG | 3 | scheme u8 | mode u8 | root [32] | pk | sig |
+/// ref_len u16 LE | ref [ref_len]`.
+pub const LIMSIG_VERSION_V3: u8 = 3;
 /// Wire scheme id for Ed25519 (legacy v1 sidecars imply it).
 pub const SCHEME_ID_ED25519: u8 = 1;
 /// Wire scheme id for ML-DSA-65.
@@ -762,6 +767,14 @@ impl ManifestSignature {
         4 + 1 + 1 + 1 + 32 + scheme.public_key_len() + scheme.signature_len()
     }
 
+    /// Byte length of a version-3 `.limsig` for `scheme` carrying a
+    /// `key_reference_len`-byte external-key reference:
+    /// `v2 length + 2 + key_reference_len`.
+    #[must_use]
+    pub const fn limsig_v3_len(scheme: SignScheme, key_reference_len: usize) -> usize {
+        Self::limsig_v2_len(scheme) + 2 + key_reference_len
+    }
+
     /// Encode in the canonical `.limsig` layout.
     ///
     /// Ed25519 keypair bundles keep the byte-exact v1 layout
@@ -801,15 +814,99 @@ impl ManifestSignature {
         out.extend_from_slice(&self.signature);
         out
     }
+
+    /// Encode in the version-3 layout: the scheme-tagged layout plus an
+    /// optional external-key reference string
+    /// (`LMSG | 3 | scheme | mode | root [32] | pk | sig |
+    /// ref_len u16 LE | ref`).
+    ///
+    /// The signed material is unchanged — the signature still covers
+    /// the raw 32-byte `ManifestRoot` and verifies with
+    /// [`verify_manifest_signature`]; version 3 only carries the
+    /// non-secret key-custody metadata (e.g. the backend key label of an
+    /// [`crate::external_key::ExternalKeyHandle`], or another label such
+    /// as a hardware key id). `None` encodes an empty reference
+    /// (`ref_len = 0`). Existing v1/v2 sidecars are untouched; readers
+    /// that predate version 3 reject it with an unsupported-version
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignError::Crypto`] when the public key or signature
+    /// length does not match `scheme`, or when `key_reference` exceeds
+    /// [`crate::external_key::KEY_REFERENCE_MAX_LEN`] bytes.
+    pub fn to_limsig_with_key_reference(
+        &self,
+        key_reference: Option<&str>,
+    ) -> Result<Vec<u8>, SignError> {
+        if self.public_key.len() != self.scheme.public_key_len() {
+            return Err(SignError::Crypto(format!(
+                "limsig: {} public key must be {} bytes, got {}",
+                self.scheme.name(),
+                self.scheme.public_key_len(),
+                self.public_key.len()
+            )));
+        }
+        if self.signature.len() != self.scheme.signature_len() {
+            return Err(SignError::Crypto(format!(
+                "limsig: {} signature must be {} bytes, got {}",
+                self.scheme.name(),
+                self.scheme.signature_len(),
+                self.signature.len()
+            )));
+        }
+        let reference = key_reference.unwrap_or("");
+        if reference.len() > crate::external_key::KEY_REFERENCE_MAX_LEN {
+            return Err(SignError::Crypto(format!(
+                "limsig: key reference must be at most {} bytes, got {}",
+                crate::external_key::KEY_REFERENCE_MAX_LEN,
+                reference.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(Self::limsig_v3_len(self.scheme, reference.len()));
+        out.extend_from_slice(&LIMSIG_MAGIC);
+        out.push(LIMSIG_VERSION_V3);
+        out.push(self.scheme.id());
+        out.push(mode_to_byte(self.mode));
+        out.extend_from_slice(&self.manifest_root);
+        out.extend_from_slice(&self.public_key);
+        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(
+            &u16::try_from(reference.len())
+                .expect("key reference length is bounded by KEY_REFERENCE_MAX_LEN")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(reference.as_bytes());
+        Ok(out)
+    }
 }
 
-/// Decode a `.limsig` sidecar — legacy v1 Ed25519 or scheme-tagged v2.
+/// Decode a `.limsig` sidecar — legacy v1 Ed25519, scheme-tagged v2,
+/// or external-key version 3 — discarding any key-reference metadata.
 ///
 /// # Errors
 ///
 /// Returns [`SignError::Crypto`] on bad magic, unknown version or
 /// scheme, malformed mode, or a length that does not match the scheme.
 pub fn decode_limsig(bytes: &[u8]) -> Result<ManifestSignature, SignError> {
+    decode_limsig_with_key_reference(bytes).map(|(signature, _)| signature)
+}
+
+/// Decode a `.limsig` sidecar and return its optional external-key
+/// reference metadata.
+///
+/// Versions 1 and 2 carry no key reference (`None`); version 3 returns
+/// the recorded reference string (`None` when `ref_len = 0`). The
+/// signature itself decodes and verifies identically across versions.
+///
+/// # Errors
+///
+/// Returns [`SignError::Crypto`] on bad magic, unknown version or
+/// scheme, malformed mode, an oversized or non-UTF-8 key reference, or
+/// a length that does not match the scheme and reference length.
+pub fn decode_limsig_with_key_reference(
+    bytes: &[u8],
+) -> Result<(ManifestSignature, Option<String>), SignError> {
     if bytes.len() < 5 {
         return Err(SignError::Crypto(format!(
             "limsig: too short ({} bytes)",
@@ -820,12 +917,71 @@ pub fn decode_limsig(bytes: &[u8]) -> Result<ManifestSignature, SignError> {
         return Err(SignError::Crypto("limsig: bad magic".into()));
     }
     match bytes[4] {
-        LIMSIG_VERSION_V1 => Ok(SignatureBundle::from_limsig(bytes)?.into()),
-        LIMSIG_VERSION_V2 => decode_limsig_v2(bytes),
+        LIMSIG_VERSION_V1 => Ok((SignatureBundle::from_limsig(bytes)?.into(), None)),
+        LIMSIG_VERSION_V2 => Ok((decode_limsig_v2(bytes)?, None)),
+        LIMSIG_VERSION_V3 => decode_limsig_v3(bytes),
         other => Err(SignError::Crypto(format!(
             "limsig: unsupported version {other}"
         ))),
     }
+}
+
+fn decode_limsig_v3(bytes: &[u8]) -> Result<(ManifestSignature, Option<String>), SignError> {
+    if bytes.len() < 7 {
+        return Err(SignError::Crypto(format!(
+            "limsig: v3 payload too short ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let scheme = SignScheme::from_id(bytes[5])?;
+    let mode = mode_from_byte(bytes[6])?;
+    // magic(4) + version(1) + scheme(1) + mode(1) + root(32) + pk + sig.
+    let fixed = ManifestSignature::limsig_v2_len(scheme);
+    if bytes.len() < fixed + 2 {
+        return Err(SignError::Crypto(format!(
+            "limsig: v3 payload too short ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let ref_len = usize::from(u16::from_le_bytes(
+        bytes[fixed..fixed + 2].try_into().expect("2 bytes"),
+    ));
+    if ref_len > crate::external_key::KEY_REFERENCE_MAX_LEN {
+        return Err(SignError::Crypto(format!(
+            "limsig: key reference must be at most {} bytes, got {ref_len}",
+            crate::external_key::KEY_REFERENCE_MAX_LEN
+        )));
+    }
+    let expected = ManifestSignature::limsig_v3_len(scheme, ref_len);
+    if bytes.len() != expected {
+        return Err(SignError::Crypto(format!(
+            "limsig: expected {expected} bytes for {} v3 with a {ref_len}-byte key reference, got {}",
+            scheme.name(),
+            bytes.len()
+        )));
+    }
+    let mut manifest_root = [0u8; 32];
+    manifest_root.copy_from_slice(&bytes[7..39]);
+    let pk_start = 39;
+    let pk_end = pk_start + scheme.public_key_len();
+    let sig_end = pk_end + scheme.signature_len();
+    let key_reference = if ref_len == 0 {
+        None
+    } else {
+        let reference = std::str::from_utf8(&bytes[fixed + 2..expected])
+            .map_err(|_| SignError::Crypto("limsig: v3 key reference is not valid UTF-8".into()))?;
+        Some(reference.to_owned())
+    };
+    Ok((
+        ManifestSignature {
+            scheme,
+            mode,
+            manifest_root,
+            public_key: bytes[pk_start..pk_end].to_vec(),
+            signature: bytes[pk_end..sig_end].to_vec(),
+        },
+        key_reference,
+    ))
 }
 
 fn decode_limsig_v2(bytes: &[u8]) -> Result<ManifestSignature, SignError> {
@@ -1083,6 +1239,26 @@ mod mldsa {
                 Inner::MlDsa87 { .. } => SignScheme::MlDsa87,
             }
         }
+
+        /// Sign `message` with the FIPS 204 deterministic variant
+        /// (`rnd = 0^32`) and an empty context string, returning the
+        /// raw scheme-encoded signature.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`SignError::Crypto`] if signing fails.
+        pub(crate) fn sign_bytes(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+            match &self.inner {
+                Inner::MlDsa65 { secret, .. } => Ok(secret
+                    .try_sign_with_seed(&DETERMINISTIC_RND, message, &[])
+                    .map_err(|e| SignError::Crypto(format!("ML-DSA-65 sign: {e}")))?
+                    .to_vec()),
+                Inner::MlDsa87 { secret, .. } => Ok(secret
+                    .try_sign_with_seed(&DETERMINISTIC_RND, message, &[])
+                    .map_err(|e| SignError::Crypto(format!("ML-DSA-87 sign: {e}")))?
+                    .to_vec()),
+            }
+        }
     }
 
     /// Sign `manifest_root` with an ML-DSA keypair.
@@ -1099,32 +1275,13 @@ mod mldsa {
         signer: &MlDsaKeyPair,
         manifest_root: &[u8; 32],
     ) -> Result<ManifestSignature, SignError> {
-        match &signer.inner {
-            Inner::MlDsa65 { public, secret } => {
-                let signature = secret
-                    .try_sign_with_seed(&DETERMINISTIC_RND, manifest_root, &[])
-                    .map_err(|e| SignError::Crypto(format!("ML-DSA-65 sign: {e}")))?;
-                Ok(ManifestSignature {
-                    scheme: SignScheme::MlDsa65,
-                    mode: SignMode::Keypair,
-                    manifest_root: *manifest_root,
-                    public_key: public.clone().into_bytes().to_vec(),
-                    signature: signature.to_vec(),
-                })
-            }
-            Inner::MlDsa87 { public, secret } => {
-                let signature = secret
-                    .try_sign_with_seed(&DETERMINISTIC_RND, manifest_root, &[])
-                    .map_err(|e| SignError::Crypto(format!("ML-DSA-87 sign: {e}")))?;
-                Ok(ManifestSignature {
-                    scheme: SignScheme::MlDsa87,
-                    mode: SignMode::Keypair,
-                    manifest_root: *manifest_root,
-                    public_key: public.clone().into_bytes().to_vec(),
-                    signature: signature.to_vec(),
-                })
-            }
-        }
+        Ok(ManifestSignature {
+            scheme: signer.scheme(),
+            mode: SignMode::Keypair,
+            manifest_root: *manifest_root,
+            public_key: signer.public_bytes(),
+            signature: signer.sign_bytes(manifest_root)?,
+        })
     }
 
     /// Verify an ML-DSA signature over `manifest_root`.
@@ -1452,6 +1609,84 @@ mod tests {
         assert!(decode_limsig(&bad_mode).is_err());
         assert!(decode_limsig(&v2[..v2.len() - 1]).is_err());
         assert!(decode_limsig(&v2[..3]).is_err());
+    }
+
+    #[test]
+    fn limsig_v3_carries_key_reference_and_keeps_v1_v2_decoding() {
+        let seed: [u8; 32] = core::array::from_fn(|i| (i * 9 + 2) as u8);
+        let kp = SigningKeyPair::from_bytes(seed);
+        let root = [0x5Au8; 32];
+        let manifest = ManifestSignature::from(sign(&kp, &root).expect("sign"));
+
+        // Legacy v1 and v2 bytes decode with no key reference.
+        let v1 = manifest.to_limsig();
+        let (decoded, reference) = decode_limsig_with_key_reference(&v1).expect("v1");
+        assert_eq!(decoded, manifest);
+        assert_eq!(reference, None);
+        let v2 = manifest.to_limsig_v2();
+        let (decoded, reference) = decode_limsig_with_key_reference(&v2).expect("v2");
+        assert_eq!(decoded, manifest);
+        assert_eq!(reference, None);
+
+        // v3 with a reference round-trips and still verifies.
+        let reference_text = "secure-enclave:label=limnifs-vault";
+        let v3 = manifest
+            .to_limsig_with_key_reference(Some(reference_text))
+            .expect("encode v3");
+        assert_eq!(v3[4], LIMSIG_VERSION_V3);
+        assert_eq!(
+            v3.len(),
+            ManifestSignature::limsig_v3_len(SignScheme::Ed25519, reference_text.len())
+        );
+        let (decoded, reference) = decode_limsig_with_key_reference(&v3).expect("v3");
+        assert_eq!(decoded, manifest);
+        assert_eq!(reference.as_deref(), Some(reference_text));
+        verify_manifest_signature(&decoded).expect("verify v3");
+        assert_eq!(decode_limsig(&v3).expect("decode_limsig v3"), manifest);
+
+        // Empty reference encodes as ref_len 0 → None.
+        let v3_empty = manifest
+            .to_limsig_with_key_reference(None)
+            .expect("v3 none");
+        assert_eq!(
+            v3_empty.len(),
+            ManifestSignature::limsig_v3_len(SignScheme::Ed25519, 0)
+        );
+        let (decoded, reference) = decode_limsig_with_key_reference(&v3_empty).expect("v3 none");
+        assert_eq!(decoded, manifest);
+        assert_eq!(reference, None);
+
+        // Oversized reference on encode is rejected.
+        let too_long = "x".repeat(crate::external_key::KEY_REFERENCE_MAX_LEN + 1);
+        assert!(manifest
+            .to_limsig_with_key_reference(Some(&too_long))
+            .is_err());
+
+        // Tampered v3 framing fails closed.
+        let mut bad = v3.clone();
+        bad[0] = b'X';
+        assert!(decode_limsig(&bad).is_err());
+        let mut bad = v3.clone();
+        bad[4] = 9;
+        assert!(decode_limsig(&bad).is_err());
+        assert!(decode_limsig(&v3[..v3.len() - 1]).is_err());
+        let mut extended = v3.clone();
+        extended.push(0);
+        assert!(decode_limsig(&extended).is_err());
+        // Invalid UTF-8 in the reference.
+        let mut bad = v3.clone();
+        let ref_start = v3.len() - reference_text.len();
+        bad[ref_start] = 0xFF;
+        assert!(decode_limsig(&bad).is_err());
+        // Oversized ref_len field is rejected.
+        let fixed = ManifestSignature::limsig_v2_len(SignScheme::Ed25519);
+        let mut bad = v3[..fixed + 2].to_vec();
+        bad[fixed..fixed + 2].copy_from_slice(
+            &u16::try_from(crate::external_key::KEY_REFERENCE_MAX_LEN + 1)
+                .expect("fits")
+                .to_le_bytes(),
+        );
+        assert!(decode_limsig(&bad).is_err());
     }
 
     #[test]

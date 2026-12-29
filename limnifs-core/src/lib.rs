@@ -60,6 +60,8 @@ pub mod encryption_descriptor;
 pub mod epoch;
 pub mod erasure;
 pub mod error;
+#[cfg(any(feature = "key-wrap", feature = "signing"))]
+pub mod external_key;
 pub mod feature_flags;
 pub mod fetch;
 pub mod gf256;

@@ -355,10 +355,38 @@ pub fn hybrid_decaps(
             kem_ciphertext.len()
         )));
     }
-    let mut ct_pq = [0u8; MLKEM768_CIPHERTEXT_LEN];
+    let (ct_pq, ct_t_slice) = kem_ciphertext.split_at(MLKEM768_CIPHERTEXT_LEN);
     let mut ct_t = [0u8; X25519_LEN];
-    ct_pq.copy_from_slice(&kem_ciphertext[..MLKEM768_CIPHERTEXT_LEN]);
-    ct_t.copy_from_slice(&kem_ciphertext[MLKEM768_CIPHERTEXT_LEN..]);
+    ct_t.copy_from_slice(ct_t_slice);
+    let ss_pq = decapsulate_pq(identity, ct_pq)?;
+    let ek_t = identity.x25519_public_key();
+    let ss_t = x25519_dalek::x25519(identity.x25519_secret, ct_t);
+    Ok(combiner(&ss_pq, &ss_t, &ct_t, &ek_t))
+}
+
+/// ML-KEM-768 decapsulation only: `ML-KEM-768.Decaps(dk_PQ, ct_PQ)`
+/// returning the 32-byte shared secret `ss_PQ`.
+///
+/// Used by [`hybrid_decaps`] and the external-key path
+/// ([`crate::external_key`]), where the decapsulation runs inside the
+/// key handle's backend and the core performs the hybrid combiner.
+///
+/// # Errors
+///
+/// Returns [`KeyWrapError::Crypto`] when `ciphertext` is not exactly
+/// [`MLKEM768_CIPHERTEXT_LEN`] bytes or is malformed.
+pub(crate) fn decapsulate_pq(
+    identity: &HybridKeyPair,
+    ciphertext: &[u8],
+) -> Result<[u8; 32], KeyWrapError> {
+    if ciphertext.len() != MLKEM768_CIPHERTEXT_LEN {
+        return Err(KeyWrapError::Crypto(format!(
+            "ML-KEM-768 ciphertext must be {MLKEM768_CIPHERTEXT_LEN} bytes, got {}",
+            ciphertext.len()
+        )));
+    }
+    let mut ct_pq = [0u8; MLKEM768_CIPHERTEXT_LEN];
+    ct_pq.copy_from_slice(ciphertext);
     let ct = ml_kem_768::CipherText::try_from_bytes(ct_pq)
         .map_err(|e| KeyWrapError::Crypto(format!("ML-KEM-768 ciphertext: {e}")))?;
     let ss_pq = identity
@@ -366,14 +394,17 @@ pub fn hybrid_decaps(
         .try_decaps(&ct)
         .map_err(|e| KeyWrapError::Crypto(format!("ML-KEM-768 decapsulation: {e}")))?
         .into_bytes();
-    let ek_t = identity.x25519_public_key();
-    let ss_t = x25519_dalek::x25519(identity.x25519_secret, ct_t);
-    Ok(combiner(&ss_pq, &ss_t, &ct_t, &ek_t))
+    Ok(ss_pq)
 }
 
 /// `C2PRICombiner(ss_PQ, ss_T, ct_T, ek_T, label)` = SHA3-256 of
 /// `ss_PQ || ss_T || ct_T || ek_T || label` (`\.//^\`).
-fn combiner(ss_pq: &[u8; 32], ss_t: &[u8; 32], ct_t: &[u8; 32], ek_t: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn combiner(
+    ss_pq: &[u8; 32],
+    ss_t: &[u8; 32],
+    ct_t: &[u8; 32],
+    ek_t: &[u8; 32],
+) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(ss_pq);
     hasher.update(ss_t);
@@ -445,10 +476,26 @@ pub fn unwrap_key_hybrid(
     envelope: &HybridWrappedKey,
 ) -> Result<Vec<u8>, KeyWrapError> {
     let shared = hybrid_decaps(identity, &envelope.kem_ciphertext)?;
-    let (aead_key, aead_nonce) = derive_key_and_nonce_with_salt(KEYWRAP_V2_SALT, &shared);
+    open_with_shared_secret(&identity.public_key().to_bytes(), &shared, envelope)
+}
+
+/// Open a v2 hybrid envelope from an already-computed combined shared
+/// secret (`C2PRICombiner` output) and the recipient's hybrid
+/// encapsulation key.
+///
+/// Shared by [`unwrap_key_hybrid`] and the external-key path
+/// ([`crate::external_key::unwrap_key_hybrid_with_external_handle`]),
+/// where ML-KEM-768 decapsulation and the X25519 half run inside the
+/// key handle's backend.
+pub(crate) fn open_with_shared_secret(
+    recipient_ek: &[u8; HYBRID_ENCAPS_KEY_LEN],
+    shared: &[u8; 32],
+    envelope: &HybridWrappedKey,
+) -> Result<Vec<u8>, KeyWrapError> {
+    let (aead_key, aead_nonce) = derive_key_and_nonce_with_salt(KEYWRAP_V2_SALT, shared);
     let mut nonce = [0u8; AEAD_NONCE_LEN];
     nonce.copy_from_slice(&aead_nonce);
-    let aad = hybrid_aad(&identity.public_key().to_bytes(), &envelope.kem_ciphertext);
+    let aad = hybrid_aad(recipient_ek, &envelope.kem_ciphertext);
     crypto::open(
         AEAD_XCHACHA20_POLY1305,
         &aead_key,

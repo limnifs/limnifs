@@ -197,8 +197,21 @@ pub fn unwrap_key(
     let secret = StaticSecret::from(clamp_scalar_bytes(*recipient_secret));
     let ephem_pub = PublicKey::from(envelope.ephemeral_public);
     let shared = secret.diffie_hellman(&ephem_pub);
+    open_with_shared_secret(shared.as_bytes(), envelope)
+}
 
-    let (aead_key, aead_nonce) = derive_key_and_nonce(shared.as_bytes());
+/// Open a v1 envelope from an already-computed X25519 shared secret
+/// (`X25519(recipient_secret, envelope.ephemeral_public)`).
+///
+/// Shared by [`unwrap_key`] and the external-key path
+/// ([`crate::external_key::unwrap_key_with_external_handle`]), where
+/// the scalar multiplication runs inside the key handle's backend and
+/// only the per-envelope shared secret reaches core.
+pub(crate) fn open_with_shared_secret(
+    shared_secret: &[u8],
+    envelope: &WrappedKey,
+) -> Result<Vec<u8>, KeyWrapError> {
+    let (aead_key, aead_nonce) = derive_key_and_nonce(shared_secret);
 
     let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
     nonce_bytes.copy_from_slice(&aead_nonce);

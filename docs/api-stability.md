@@ -184,6 +184,28 @@ label `\.//^\` (`5C 2E 2F 2F 5E 5C`).
   `limnifs_core::vault_crypto`; no existing signature, type, or the
   default feature set changes.
 
+## External-key interface (#595)
+
+`limnifs_core::external_key` is a stable public extension point
+within 0.4.x (additive changes only). Callers that keep private keys
+non-exportable in platform key stores (Secure Enclave, CNG, TPM)
+implement the opaque `ExternalKeyHandle` trait — `algorithm()`,
+`public_key()`, optional `key_reference()`, and the per-operation
+outputs `x25519_diffie_hellman`, `ml_kem768_decapsulate`, and
+`sign_message` — and drive key wrap (`wrap_key_with_external_handle`,
+`unwrap_key_with_external_handle`, the hybrid `key-wrap-pq` variants,
+and the `vault_crypto` envelope helpers) and manifest signing
+(`sign_manifest_with_external_key`,
+`sign_manifest_to_limsig_with_external_key`) without raw secret bytes in
+the engine. `SoftwareKeyHandle` is the in-memory test/vector reference
+implementation (not hardware custody). Wire metadata is additive:
+version-3 `vault.key`/`.lkey` envelope records carry an algorithm id
+and optional key reference, and `.limsig` version 3 adds the key
+reference after the v2 layout — v1/v2 formats and readers are
+unchanged, and readers that predate version 3 fail closed on the
+version. No new dependencies and no default-build change. Semantics and
+custody/rotation guidance: [external-key-custody.md](external-key-custody.md).
+
 ## Deprecation window
 
 - Removing a public item requires first marking it `#[deprecated(since =
