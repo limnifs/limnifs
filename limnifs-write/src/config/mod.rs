@@ -293,6 +293,17 @@ pub struct Defaults {
     /// `solid_group_bytes > 0` for this to have any effect.
     #[serde(default)]
     pub seekable_solid_groups: bool,
+    /// Member order for solid-group packing (#565). `Traversal`
+    /// (default) packs in tree-walk order: directory neighbours
+    /// adjacent, everything else mixed at directory boundaries.
+    /// `Similarity` lays the members of each classifier class on a
+    /// content-similarity chain (`similarity.rs`) so same-kind content
+    /// shares a group's LZMA window. Writer-only: the order is a pure
+    /// function of the member set (images stay reproducible), and
+    /// every profile with `solid_group_bytes` emits different bytes.
+    /// Set `solid_group_bytes > 0` for this to have any effect.
+    #[serde(default)]
+    pub solid_group_ordering: SolidGroupOrdering,
     /// Maximum plaintext size (bytes) of a drop the writer may emit
     /// from a whole-file path (categorizer claims and the whole-file
     /// fallback). Files larger than the cap fall back to `FastCDC`
@@ -358,6 +369,16 @@ impl SeekablePolicy {
     pub fn emission_threshold(&self, threshold: usize) -> usize {
         threshold.max(self.frame_bytes)
     }
+}
+
+/// Member order for solid-group packing (#565).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub enum SolidGroupOrdering {
+    /// Tree-walk order: directory neighbours adjacent.
+    #[default]
+    Traversal,
+    /// Content-similarity chain per classifier class.
+    Similarity,
 }
 
 impl Defaults {
@@ -679,6 +700,7 @@ impl WriteConfig {
                 seekable_v2: false,
                 seekable_frame_bytes: None,
                 seekable_solid_groups: false,
+                solid_group_ordering: SolidGroupOrdering::Traversal,
                 max_drop_size: DEFAULT_MAX_DROP_SIZE,
                 inline_threshold: DEFAULT_INLINE_THRESHOLD,
             },

@@ -22,6 +22,9 @@ pub struct Options {
     pub solid_group_bytes: Option<u32>,
     /// Override the xz dictionary size in MiB (None = the profile's value).
     pub xz_dict_mb: Option<u32>,
+    /// Override `defaults.solid_group_ordering` (#565): `traversal` or
+    /// `similarity`.
+    pub solid_ordering: Option<String>,
 }
 
 /// Write the image and return its total bytes (manifest + slab
@@ -29,7 +32,7 @@ pub struct Options {
 ///
 /// # Errors
 ///
-/// Unknown profile, I/O failure, or a writer error.
+/// Unknown profile, unknown ordering, I/O failure, or a writer error.
 pub fn run(opts: &Options) -> Result<u64, String> {
     let mut cfg = limnifs_write::profile::select(&opts.profile)
         .ok_or_else(|| format!("unknown profile {}", opts.profile))?;
@@ -46,6 +49,13 @@ pub fn run(opts: &Options) -> Result<u64, String> {
     }
     if let Some(xz_dict_mb) = opts.xz_dict_mb {
         cfg.codec_tunables.xz.dict_size_mb = xz_dict_mb;
+    }
+    if let Some(ordering) = &opts.solid_ordering {
+        cfg.defaults.solid_group_ordering = match ordering.as_str() {
+            "traversal" => limnifs_write::config::SolidGroupOrdering::Traversal,
+            "similarity" => limnifs_write::config::SolidGroupOrdering::Similarity,
+            other => return Err(format!("unknown solid ordering {other}")),
+        };
     }
 
     let started = std::time::Instant::now();
@@ -70,13 +80,14 @@ pub fn run(opts: &Options) -> Result<u64, String> {
 
     let policy = cfg.defaults.seekable_policy();
     println!(
-        "framewrite: {} profile={} frame_bytes={} solid_groups={} seekable_drops={} v2={} -> image {total} B, {} drops, wall {:.1}s cpu {:.2}s -> {}",
+        "framewrite: {} profile={} frame_bytes={} solid_groups={} seekable_drops={} v2={} ordering={:?} -> image {total} B, {} drops, wall {:.1}s cpu {:.2}s -> {}",
         opts.source.display(),
         opts.profile,
         policy.frame_bytes,
         policy.solid_groups,
         policy.drops,
         policy.v2,
+        cfg.defaults.solid_group_ordering,
         artifact.drop_count,
         started.elapsed().as_secs_f64(),
         (after.user_secs + after.system_secs) - (before.user_secs + before.system_secs),

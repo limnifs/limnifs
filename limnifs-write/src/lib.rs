@@ -37,6 +37,8 @@ pub mod plan;
 pub mod progress;
 pub mod rw;
 pub mod slab_hints;
+/// Content-similarity member order for solid groups (#565).
+pub mod similarity;
 mod solid_budget;
 #[cfg(feature = "sparse-index")]
 pub mod sparse_index;
@@ -1641,6 +1643,7 @@ fn write_directory_streaming(
             &tunables,
             &tournament_spec,
             config.defaults.seekable_policy(),
+            config.defaults.solid_group_ordering,
         );
     } else {
         ctx.train_and_apply_dictionary(&config.dictionaries);
@@ -4268,6 +4271,13 @@ impl WriteContext {
     /// as a seekable container of `seekable.frame_bytes` frames — the
     /// decode unit drops from one group to one frame, at the ratio
     /// cost of per-frame independence. Off by default.
+    ///
+    /// #565: with `SolidGroupOrdering::Similarity` the members are
+    /// first laid out on a content-similarity chain per classifier
+    /// class (`similarity.rs`), so a group's members are same-kind
+    /// content instead of tree-walk neighbours. Group ids are
+    /// plaintext hashes and the chain is a pure function of the
+    /// member set, so the image stays reproducible.
     fn apply_solid_groups(
         &mut self,
         group_bytes: usize,
@@ -4277,6 +4287,7 @@ impl WriteContext {
         tunables: &limnifs_core::codec::CodecTunables,
         tournament: &TournamentSpec,
         seekable: SeekablePolicy,
+        ordering: crate::config::SolidGroupOrdering,
     ) {
         use rayon::prelude::*;
         use std::collections::HashMap;
@@ -4291,15 +4302,13 @@ impl WriteContext {
         let mut mapping: GroupMap = HashMap::new();
         let trace_solid = std::env::var_os("LIMNIFS_TRACE_SOLID").is_some();
         let mut t_phase = std::time::Instant::now();
+        let similarity_ordering = ordering == crate::config::SolidGroupOrdering::Similarity;
 
         // #380: build every group before compressing any. Group ids are
         // plaintext hashes, so the drop mapping and slice rewrites are
         // final up front — which lets the metadata blob compress on a
         // worker thread while the group pass below runs.
-        let mut groups: Vec<SolidGroup> = Vec::new();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut members: Vec<([u8; 32], u32, u32)> = Vec::new();
-        let mut first_idx = 0usize;
+        let mut pending: Vec<crate::similarity::Member> = Vec::new();
 
         for i in 0..self.drops.len() {
             let (deferred, drop_id, codec, plaintext_len) = {
@@ -4348,6 +4357,34 @@ impl WriteContext {
             {
                 continue;
             }
+            let text = similarity_ordering
+                && matches!(
+                    classifier.classify_solid(&plain),
+                    classifier::Class::Text
+                );
+            pending.push(crate::similarity::Member {
+                drop_index: i,
+                drop_id,
+                text,
+                plain,
+            });
+        }
+        if similarity_ordering {
+            pending = crate::similarity::order(pending);
+        }
+
+        let mut groups: Vec<SolidGroup> = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut members: Vec<([u8; 32], u32, u32)> = Vec::new();
+        let mut first_idx = 0usize;
+
+        for member in pending {
+            let crate::similarity::Member {
+                drop_index: i,
+                drop_id,
+                plain,
+                ..
+            } = member;
             // A group never exceeds `group_bytes`: a member that would
             // overflow it opens the next group instead of overshooting.
             // Group ids are plaintext hashes and members are whole, so
@@ -4365,6 +4402,10 @@ impl WriteContext {
             if buf.is_empty() {
                 first_idx = i;
             }
+            // The group's placeholder takes the lowest drop index among
+            // its members; the similarity chain does not visit indices
+            // in order.
+            first_idx = first_idx.min(i);
             let offset = u32::try_from(buf.len()).expect("solid group offset fits u32");
             let len = u32::try_from(plain.len()).expect("drop length fits u32");
             buf.extend_from_slice(&plain);
