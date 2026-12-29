@@ -20,6 +20,17 @@ default = []
 # Opt-in hybrid X25519 + ML-KEM-768 key-wrap vectors (#570). Enabled by
 # `--all-features` (the CI default) and explicit `--features key-wrap-pq`.
 key-wrap-pq = ["limnifs-core/key-wrap-pq"]
+# Opt-in external-key interface vectors (#595): opaque key handles over
+# software test implementations for X25519 / MLKEM768-X25519 key wrap
+# and Ed25519 / ML-DSA manifest signing, plus the v3 metadata formats.
+# Enabled by `--all-features` (the CI default) and explicit
+# `--features external-key`.
+external-key = [
+    "limnifs-core/key-wrap",
+    "limnifs-core/key-wrap-pq",
+    "limnifs-core/signing",
+    "limnifs-core/signing-mldsa",
+]
 
 [lints]
 workspace = true

@@ -22,7 +22,7 @@
 //! envelope file — no slab bytes are touched. Envelope functions
 //! require the `key-wrap` feature.
 //!
-//! ## Envelope versions (#570)
+//! ## Envelope versions (#570, #595)
 //!
 //! Both `<vault>/vault.key` (`LVKE`) and the per-drop `.lkey` files
 //! (`LDKE`) carry a version byte after the magic:
@@ -35,6 +35,16 @@
 //!   `hybrid_ek(1216) || kem_ct(1120) || len(4) || wrapped(48)`
 //!   (`2388` bytes), where `hybrid_ek = ek_PQ || ek_T` and
 //!   `kem_ct = ct_PQ || ct_T` (`MLKEM768-X25519`).
+//! * **Version 3** — external-key envelopes (#595): per recipient
+//!   `alg u8 | ref_len u16 LE | ref | public_key | transcript |
+//!   wrapped_len u32 LE | wrapped`, where `alg` is the external-key
+//!   algorithm id (`1` X25519, `2` MLKEM768-X25519), `ref` is an
+//!   optional non-secret backend key reference, and `transcript` is
+//!   the 32-byte X25519 ephemeral public key (alg 1) or the
+//!   1120-byte hybrid KEM ciphertext (alg 2). Version 3 may mix
+//!   algorithms across recipients; every record wraps the same master
+//!   key and is byte-compatible with the corresponding v1/v2
+//!   construction.
 //!
 //! Readers built without `key-wrap-pq` reject a version-2 file with
 //! [`CoreError::UnsupportedFeature`] naming the envelope version —
@@ -43,6 +53,14 @@
 //! versions ([`load_vault_key_with_hybrid_identity`],
 //! [`load_drop_keyring_with_hybrid_identity`]); the classic
 //! identities reject version 2 with the same version error.
+//!
+//! Version-3 files are written by [`write_vault_key_envelopes_external`]
+//! / [`write_drop_key_envelope_external`] and read with both the
+//! external-key entry points ([`load_vault_key_with_external_handle`],
+//! [`load_drop_keyring_with_external_handle`]) and the software
+//! identity loaders (an X25519 record unwraps with the matching raw
+//! secret; a hybrid record with the hybrid identity). Readers that
+//! predate #595 reject version 3 with the same clean version error.
 //!
 //! ## Per-drop key envelopes and cryptographic erasure (#498)
 //!
@@ -79,6 +97,10 @@ pub const ENVELOPE_VERSION_V1: u8 = 1;
 /// Envelope-file version byte for hybrid X25519 + ML-KEM-768 (v2)
 /// envelopes (`key-wrap-pq`).
 pub const ENVELOPE_VERSION_HYBRID: u8 = 2;
+/// Envelope-file version byte for external-key (v3) envelopes (#595):
+/// per-recipient algorithm id + optional key reference, mixing X25519
+/// and hybrid recipients in one file.
+pub const ENVELOPE_VERSION_EXTERNAL: u8 = 3;
 const ENVELOPE_VERSION: u8 = ENVELOPE_VERSION_V1;
 
 /// Magic for one drop's key-envelope file (`LDKE`).
@@ -389,11 +411,23 @@ enum VaultEnvelopes {
     X25519 {
         aead_id: u8,
         wrapped: Vec<crate::key_wrap::WrappedKey>,
+        /// Recipient public keys recorded in the file (parallel to
+        /// `wrapped`).
+        recipients: Vec<[u8; 32]>,
     },
     #[cfg(feature = "key-wrap-pq")]
     Hybrid {
         aead_id: u8,
         wrapped: Vec<crate::key_wrap_pq::HybridWrappedKey>,
+        /// Recipient hybrid encapsulation keys recorded in the file
+        /// (parallel to `wrapped`).
+        recipients: Vec<crate::key_wrap_pq::HybridPublicKey>,
+    },
+    /// Version-3 external-key envelopes: mixed algorithms, per-record
+    /// key reference metadata (#595).
+    External {
+        aead_id: u8,
+        records: Vec<crate::external_key::ExternalEnvelopeRecord>,
     },
 }
 
@@ -487,6 +521,46 @@ fn encode_envelopes_hybrid(
     Ok(out)
 }
 
+/// Serialize the v3 (external-key) key envelope file for `recipients`
+/// (`X25519` and/or `MLKEM768-X25519` records with optional key
+/// references; #595). Requires the `key-wrap` feature; hybrid records
+/// additionally require `key-wrap-pq`.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] if `recipients` is empty or a record cannot
+/// be encoded; [`CoreError::UnsupportedFeature`] for a hybrid recipient
+/// without `key-wrap-pq`.
+#[cfg(feature = "key-wrap")]
+fn encode_envelopes_external(
+    key: &VaultKey,
+    recipients: &[crate::external_key::ExternalKeyRecipient],
+) -> Result<Vec<u8>, CoreError> {
+    if recipients.is_empty() {
+        return Err(CoreError::Corrupt {
+            reason: "vault.key: at least one recipient is required".into(),
+        });
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(ENVELOPE_MAGIC);
+    out.push(ENVELOPE_VERSION_EXTERNAL);
+    out.push(key.aead_id);
+    out.extend_from_slice(
+        &u32::try_from(recipients.len())
+            .expect("recipient count fits u32")
+            .to_le_bytes(),
+    );
+    for recipient in recipients {
+        out.extend_from_slice(&crate::external_key::encode_external_record(
+            recipient,
+            &key.master,
+        )?);
+    }
+    let checksum = blake3::hash(&out);
+    out.extend_from_slice(checksum.as_bytes());
+    Ok(out)
+}
+
 /// Parse and validate the envelope file bytes (v1 X25519 and, with
 /// `key-wrap-pq`, v2 hybrid). Requires the `key-wrap` feature.
 ///
@@ -506,6 +580,7 @@ fn decode_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
         ENVELOPE_VERSION_V1 => decode_v1_envelopes(bytes),
         #[cfg(feature = "key-wrap-pq")]
         ENVELOPE_VERSION_HYBRID => decode_hybrid_envelopes(bytes),
+        ENVELOPE_VERSION_EXTERNAL => decode_external_envelopes(bytes),
         other => Err(CoreError::UnsupportedFeature {
             feature: format!("vault.key envelope version {other}"),
         }),
@@ -528,12 +603,16 @@ fn decode_v1_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
     let mut pos = HEADER;
     let mut wrapped =
         Vec::with_capacity(count.min(body_len.saturating_sub(HEADER) / (32 + 32 + 4)));
+    let mut recipients = Vec::with_capacity(wrapped.capacity());
     for _ in 0..count {
         if pos + 32 + 32 + 4 > body_len {
             return Err(CoreError::Corrupt {
                 reason: "vault.key: truncated envelope".into(),
             });
         }
+        let mut recipient = [0u8; 32];
+        recipient.copy_from_slice(&bytes[pos..pos + 32]);
+        recipients.push(recipient);
         pos += 32; // recipient public key (informational)
         let mut ephemeral_public = [0u8; 32];
         ephemeral_public.copy_from_slice(&bytes[pos..pos + 32]);
@@ -562,7 +641,11 @@ fn decode_v1_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
             reason: "vault.key: trailing bytes after envelopes".into(),
         });
     }
-    Ok(VaultEnvelopes::X25519 { aead_id, wrapped })
+    Ok(VaultEnvelopes::X25519 {
+        aead_id,
+        wrapped,
+        recipients,
+    })
 }
 
 /// Decode a version-2 (hybrid X25519 + ML-KEM-768) `vault.key` file.
@@ -581,6 +664,7 @@ fn decode_hybrid_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
     let mut pos = HEADER;
     let mut wrapped =
         Vec::with_capacity(count.min(body_len.saturating_sub(HEADER) / HYBRID_RECORD_PREFIX_LEN));
+    let mut recipients = Vec::with_capacity(wrapped.capacity());
     for _ in 0..count {
         if pos + HYBRID_RECORD_PREFIX_LEN > body_len {
             return Err(CoreError::Corrupt {
@@ -588,9 +672,13 @@ fn decode_hybrid_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
             });
         }
         let ek = &bytes[pos..pos + crate::key_wrap_pq::HYBRID_ENCAPS_KEY_LEN];
-        crate::key_wrap_pq::HybridPublicKey::from_bytes(ek).map_err(|e| CoreError::Corrupt {
-            reason: format!("vault.key: recipient key: {e}"),
-        })?;
+        let recipient =
+            crate::key_wrap_pq::HybridPublicKey::from_bytes(ek).map_err(|e| {
+                CoreError::Corrupt {
+                    reason: format!("vault.key: recipient key: {e}"),
+                }
+            })?;
+        recipients.push(recipient);
         pos += crate::key_wrap_pq::HYBRID_ENCAPS_KEY_LEN;
         let kem_ciphertext =
             bytes[pos..pos + crate::key_wrap_pq::HYBRID_KEM_CIPHERTEXT_LEN].to_vec();
@@ -619,7 +707,39 @@ fn decode_hybrid_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
             reason: "vault.key: trailing bytes after envelopes".into(),
         });
     }
-    Ok(VaultEnvelopes::Hybrid { aead_id, wrapped })
+    Ok(VaultEnvelopes::Hybrid {
+        aead_id,
+        wrapped,
+        recipients,
+    })
+}
+
+/// Decode a version-3 (external-key) `vault.key` file.
+#[cfg(feature = "key-wrap")]
+fn decode_external_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
+    const HEADER: usize = 4 + 1 + 1 + 4;
+    verify_envelope_checksum(bytes, "vault.key")?;
+    let aead_id = bytes[5];
+    let count = usize::try_from(u32::from_le_bytes(
+        bytes[6..10].try_into().expect("4 bytes"),
+    ))
+    .map_err(|_| CoreError::Corrupt {
+        reason: "vault.key: recipient count exceeds usize".into(),
+    })?;
+    let body_len = bytes.len() - 32;
+    let (records, pos) = crate::external_key::decode_external_records(
+        bytes,
+        HEADER,
+        body_len,
+        count,
+        "vault.key",
+    )?;
+    if pos != body_len {
+        return Err(CoreError::Corrupt {
+            reason: "vault.key: trailing bytes after envelopes".into(),
+        });
+    }
+    Ok(VaultEnvelopes::External { aead_id, records })
 }
 
 /// Write `<dir>/vault.key` wrapping `key` to `recipients` (raw X25519
@@ -662,12 +782,350 @@ pub fn write_vault_key_envelopes_hybrid(
     Ok(bytes.len())
 }
 
+/// Write `<dir>/vault.key` wrapping `key` to external-key `recipients`
+/// (envelope version 3: per-recipient algorithm id, optional key
+/// reference, `X25519` and/or `MLKEM768-X25519` records; #595). Atomic
+/// (temp file → rename). Requires the `key-wrap` feature; hybrid
+/// recipients additionally require `key-wrap-pq`.
+///
+/// # Errors
+///
+/// [`CoreError`] on empty recipients, key-wrap failure,
+/// [`CoreError::UnsupportedFeature`] for a hybrid recipient without
+/// `key-wrap-pq`, or I/O.
+#[cfg(feature = "key-wrap")]
+pub fn write_vault_key_envelopes_external(
+    dir: &Path,
+    key: &VaultKey,
+    recipients: &[crate::external_key::ExternalKeyRecipient],
+) -> Result<usize, CoreError> {
+    let bytes = encode_envelopes_external(key, recipients)?;
+    let tmp = dir.join(format!("{VAULT_KEY_FILE}.tmp"));
+    std::fs::write(&tmp, &bytes).map_err(key_io)?;
+    std::fs::rename(&tmp, dir.join(VAULT_KEY_FILE)).map_err(key_io)?;
+    Ok(bytes.len())
+}
+
+/// Recipient metadata of `<dir>/vault.key` for any envelope version:
+/// the algorithm, public key, and (for version-3 external-key
+/// envelopes) the recorded backend key reference. Versions 1 and 2
+/// carry no key reference (`None`). Requires the `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError`] for a missing/corrupt file, an unknown envelope
+/// version, or a hybrid (version 2) file in a build without
+/// `key-wrap-pq`.
+#[cfg(feature = "key-wrap")]
+pub fn vault_key_envelope_recipients(
+    dir: &Path,
+) -> Result<Vec<crate::external_key::ExternalKeyRecipient>, CoreError> {
+    use crate::external_key::{ExternalKeyAlgorithm, ExternalKeyRecipient};
+    let bytes = std::fs::read(dir.join(VAULT_KEY_FILE)).map_err(key_io)?;
+    match decode_envelopes(&bytes)? {
+        VaultEnvelopes::X25519 { recipients, .. } => Ok(recipients
+            .into_iter()
+            .map(|public_key| ExternalKeyRecipient {
+                algorithm: ExternalKeyAlgorithm::X25519,
+                public_key: public_key.to_vec(),
+                key_reference: None,
+            })
+            .collect()),
+        #[cfg(feature = "key-wrap-pq")]
+        VaultEnvelopes::Hybrid { recipients, .. } => Ok(recipients
+            .into_iter()
+            .map(|public_key| ExternalKeyRecipient {
+                algorithm: ExternalKeyAlgorithm::MlKem768X25519,
+                public_key: public_key.to_bytes().to_vec(),
+                key_reference: None,
+            })
+            .collect()),
+        VaultEnvelopes::External { records, .. } => {
+            Ok(records.iter().map(|record| record.recipient()).collect())
+        }
+    }
+}
+
+/// Build a [`VaultKey`] from an unwrapped master-key plaintext, or
+/// `None` when the plaintext is not 32 bytes.
+#[cfg(feature = "key-wrap")]
+fn vault_key_from_master(master: &[u8], aead_id: u8) -> Result<Option<VaultKey>, CoreError> {
+    if master.len() != 32 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(master);
+    VaultKey::from_master(bytes, aead_id).map(Some)
+}
+
+/// Unwrap the first version-3 X25519 record that authenticates with the
+/// raw X25519 `secret`.
+#[cfg(feature = "key-wrap")]
+fn unwrap_first_external_record_with_x25519_secret(
+    secret: &[u8; 32],
+    aead_id: u8,
+    records: &[crate::external_key::ExternalEnvelopeRecord],
+    label: &str,
+) -> Result<VaultKey, CoreError> {
+    for record in records {
+        let Some(envelope) = record.x25519_envelope() else {
+            continue;
+        };
+        if let Ok(master) = crate::key_wrap::unwrap_key(secret, &envelope) {
+            if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                return Ok(key);
+            }
+        }
+    }
+    Err(CoreError::Corrupt {
+        reason: format!("{label}: no envelope matches this identity"),
+    })
+}
+
+/// Unwrap the first version-3 record that authenticates with a hybrid
+/// (`MLKEM768-X25519`) identity: X25519 records through the identity's
+/// X25519 half, hybrid records through the hybrid KEM.
+#[cfg(feature = "key-wrap-pq")]
+fn unwrap_first_external_record_with_hybrid_identity(
+    identity: &crate::key_wrap_pq::HybridKeyPair,
+    aead_id: u8,
+    records: &[crate::external_key::ExternalEnvelopeRecord],
+    label: &str,
+) -> Result<VaultKey, CoreError> {
+    use crate::external_key::ExternalKeyAlgorithm;
+    let x25519_secret = identity.x25519_secret_bytes();
+    for record in records {
+        let master = match record.algorithm {
+            ExternalKeyAlgorithm::X25519 => record
+                .x25519_envelope()
+                .map(|envelope| crate::key_wrap::unwrap_key(&x25519_secret, &envelope)),
+            ExternalKeyAlgorithm::MlKem768X25519 => record
+                .hybrid_envelope()
+                .map(|envelope| crate::key_wrap_pq::unwrap_key_hybrid(identity, &envelope)),
+            _ => continue,
+        };
+        if let Some(Ok(master)) = master {
+            if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                return Ok(key);
+            }
+        }
+    }
+    Err(CoreError::Corrupt {
+        reason: format!("{label}: no envelope matches this identity"),
+    })
+}
+
+/// Map an [`crate::external_key::ExternalKeyError`] to [`CoreError`]
+/// for the envelope loaders.
+#[cfg(feature = "key-wrap")]
+fn external_error_to_core(err: crate::external_key::ExternalKeyError, label: &str) -> CoreError {
+    use crate::external_key::ExternalKeyError as E;
+    match err {
+        E::UnsupportedOperation {
+            algorithm,
+            operation,
+        } => CoreError::UnsupportedFeature {
+            feature: format!(
+                "{label}: {} external key does not support {operation}",
+                algorithm.name()
+            ),
+        },
+        E::FeatureRequired { feature, algorithm } => CoreError::UnsupportedFeature {
+            feature: format!(
+                "{label}: {} external key requires the `{feature}` feature",
+                algorithm.name()
+            ),
+        },
+        other => CoreError::Corrupt {
+            reason: format!("{label}: external key: {other}"),
+        },
+    }
+}
+
+/// Unwrap the first version-1 X25519 envelope that authenticates with
+/// an external key handle (an `X25519` handle or the X25519 half of an
+/// `MlKem768X25519` handle).
+#[cfg(feature = "key-wrap")]
+fn unwrap_first_envelope_with_external_handle(
+    handle: &dyn crate::external_key::ExternalKeyHandle,
+    aead_id: u8,
+    wrapped: &[crate::key_wrap::WrappedKey],
+    label: &str,
+) -> Result<VaultKey, CoreError> {
+    use crate::external_key::{ExternalKeyAlgorithm, ExternalKeyError};
+    if !matches!(
+        handle.algorithm(),
+        ExternalKeyAlgorithm::X25519 | ExternalKeyAlgorithm::MlKem768X25519
+    ) {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!(
+                "{label}: envelope version {ENVELOPE_VERSION_V1} requires an X25519 or MLKEM768-X25519 external key (got {})",
+                handle.algorithm().name()
+            ),
+        });
+    }
+    for envelope in wrapped {
+        match crate::external_key::unwrap_key_with_external_handle(handle, envelope) {
+            Ok(master) => {
+                if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                    return Ok(key);
+                }
+            }
+            Err(ExternalKeyError::Crypto(_)) => {}
+            Err(other) => return Err(external_error_to_core(other, label)),
+        }
+    }
+    Err(CoreError::Corrupt {
+        reason: format!("{label}: no envelope matches this external key"),
+    })
+}
+
+/// Unwrap the first version-2 hybrid envelope that authenticates with
+/// an external hybrid key handle.
+#[cfg(feature = "key-wrap-pq")]
+fn unwrap_first_hybrid_envelope_with_external_handle(
+    handle: &dyn crate::external_key::ExternalKeyHandle,
+    aead_id: u8,
+    wrapped: &[crate::key_wrap_pq::HybridWrappedKey],
+    label: &str,
+) -> Result<VaultKey, CoreError> {
+    use crate::external_key::{ExternalKeyAlgorithm, ExternalKeyError};
+    if handle.algorithm() != ExternalKeyAlgorithm::MlKem768X25519 {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!(
+                "{label}: envelope version {ENVELOPE_VERSION_HYBRID} requires an MLKEM768-X25519 external key (got {})",
+                handle.algorithm().name()
+            ),
+        });
+    }
+    for envelope in wrapped {
+        match crate::external_key::unwrap_key_hybrid_with_external_handle(handle, envelope) {
+            Ok(master) => {
+                if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                    return Ok(key);
+                }
+            }
+            Err(ExternalKeyError::Crypto(_)) => {}
+            Err(other) => return Err(external_error_to_core(other, label)),
+        }
+    }
+    Err(CoreError::Corrupt {
+        reason: format!("{label}: no envelope matches this external key"),
+    })
+}
+
+/// Unwrap the first version-3 external-key record whose recipient
+/// public key matches `handle` and that authenticates with it.
+#[cfg(feature = "key-wrap")]
+fn unwrap_first_external_record_with_handle(
+    handle: &dyn crate::external_key::ExternalKeyHandle,
+    aead_id: u8,
+    records: &[crate::external_key::ExternalEnvelopeRecord],
+    label: &str,
+) -> Result<VaultKey, CoreError> {
+    use crate::external_key::{ExternalKeyAlgorithm, ExternalKeyError};
+    let algorithm = handle.algorithm();
+    if !algorithm.is_key_wrap() {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!(
+                "{label}: external key algorithm {} is not a key-wrap algorithm",
+                algorithm.name()
+            ),
+        });
+    }
+    let public = handle
+        .public_key()
+        .map_err(|err| external_error_to_core(err, label))?;
+    let expected_len = algorithm.public_key_len();
+    if public.len() != expected_len {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "{label}: external key handle public key must be {expected_len} bytes, got {}",
+                public.len()
+            ),
+        });
+    }
+    // The X25519 public half: the X25519 key itself, or `ek_T` (the
+    // trailing 32 bytes) of a hybrid encapsulation key.
+    let x25519_half: [u8; 32] = match algorithm {
+        ExternalKeyAlgorithm::X25519 => public.as_slice().try_into().expect("validated length"),
+        _ => {
+            let mut half = [0u8; 32];
+            half.copy_from_slice(&public[expected_len - 32..]);
+            half
+        }
+    };
+    #[cfg(not(feature = "key-wrap-pq"))]
+    let mut saw_hybrid = false;
+    for record in records {
+        match record.algorithm {
+            ExternalKeyAlgorithm::X25519 => {
+                if record.public_key.as_slice() != x25519_half {
+                    continue;
+                }
+                let Some(envelope) = record.x25519_envelope() else {
+                    continue;
+                };
+                match crate::external_key::unwrap_key_with_external_handle(handle, &envelope) {
+                    Ok(master) => {
+                        if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                            return Ok(key);
+                        }
+                    }
+                    Err(ExternalKeyError::Crypto(_)) => {}
+                    Err(other) => return Err(external_error_to_core(other, label)),
+                }
+            }
+            ExternalKeyAlgorithm::MlKem768X25519 => {
+                #[cfg(feature = "key-wrap-pq")]
+                {
+                    if algorithm != ExternalKeyAlgorithm::MlKem768X25519
+                        || record.public_key != public
+                    {
+                        continue;
+                    }
+                    let Some(envelope) = record.hybrid_envelope() else {
+                        continue;
+                    };
+                    match crate::external_key::unwrap_key_hybrid_with_external_handle(
+                        handle, &envelope,
+                    ) {
+                        Ok(master) => {
+                            if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                                return Ok(key);
+                            }
+                        }
+                        Err(ExternalKeyError::Crypto(_)) => {}
+                        Err(other) => return Err(external_error_to_core(other, label)),
+                    }
+                }
+                #[cfg(not(feature = "key-wrap-pq"))]
+                {
+                    saw_hybrid = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(feature = "key-wrap-pq"))]
+    if saw_hybrid {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!(
+                "{label}: MLKEM768-X25519 external key envelope records require the `key-wrap-pq` feature"
+            ),
+        });
+    }
+    Err(CoreError::Corrupt {
+        reason: format!("{label}: no envelope matches this external key"),
+    })
+}
+
 /// Load `<dir>/vault.key` and unwrap the master key with a classic
-/// X25519 `identity`. Version-1 files are unwrapped as before; a
-/// version-2 (hybrid) file is rejected with a clean version error
-/// ([`CoreError::UnsupportedFeature`]) — unwrap it with
-/// [`load_vault_key_with_hybrid_identity`]. Requires the `key-wrap`
-/// feature.
+/// X25519 `identity`. Version-1 files and X25519 records of version-3
+/// files are unwrapped as before; a version-2 (hybrid) file is rejected
+/// with a clean version error ([`CoreError::UnsupportedFeature`]) —
+/// unwrap it with [`load_vault_key_with_hybrid_identity`]. Requires the
+/// `key-wrap` feature.
 ///
 /// # Errors
 ///
@@ -679,15 +1137,15 @@ pub fn load_vault_key_with_identity(
     identity: &crate::key_wrap::KeyPair,
 ) -> Result<VaultKey, CoreError> {
     let bytes = std::fs::read(dir.join(VAULT_KEY_FILE)).map_err(key_io)?;
+    let secret = identity.secret_bytes();
     match decode_envelopes(&bytes)? {
-        VaultEnvelopes::X25519 { aead_id, wrapped } => {
-            let secret = identity.secret_bytes();
+        VaultEnvelopes::X25519 {
+            aead_id, wrapped, ..
+        } => {
             for envelope in &wrapped {
                 if let Ok(master) = crate::key_wrap::unwrap_key(&secret, envelope) {
-                    if master.len() == 32 {
-                        let mut master_bytes = [0u8; 32];
-                        master_bytes.copy_from_slice(&master);
-                        return VaultKey::from_master(master_bytes, aead_id);
+                    if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                        return Ok(key);
                     }
                 }
             }
@@ -701,15 +1159,55 @@ pub fn load_vault_key_with_identity(
                 "vault.key envelope version {ENVELOPE_VERSION_HYBRID} (hybrid X25519 + ML-KEM-768; unwrap with a hybrid identity)"
             ),
         }),
+        VaultEnvelopes::External { aead_id, records } => {
+            unwrap_first_external_record_with_x25519_secret(&secret, aead_id, &records, "vault.key")
+        }
+    }
+}
+
+/// Load `<dir>/vault.key` and unwrap the master key with an external
+/// key handle (#595). Accepts every envelope version: version 1 through
+/// the handle's X25519 operation; version 2 through its hybrid
+/// operations (requires `key-wrap-pq`); version 3 by matching the
+/// record whose recipient public key equals the handle's public key
+/// and unwrapping it according to its algorithm. Requires the
+/// `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError`] for a missing/corrupt file, an unknown envelope
+/// version, an algorithm/feature mismatch, a backend failure, or no
+/// record matching the handle. A wrong key simply matches no record
+/// ([`CoreError::Corrupt`]).
+#[cfg(feature = "key-wrap")]
+pub fn load_vault_key_with_external_handle(
+    dir: &Path,
+    handle: &dyn crate::external_key::ExternalKeyHandle,
+) -> Result<VaultKey, CoreError> {
+    let bytes = std::fs::read(dir.join(VAULT_KEY_FILE)).map_err(key_io)?;
+    match decode_envelopes(&bytes)? {
+        VaultEnvelopes::X25519 {
+            aead_id, wrapped, ..
+        } => unwrap_first_envelope_with_external_handle(handle, aead_id, &wrapped, "vault.key"),
+        #[cfg(feature = "key-wrap-pq")]
+        VaultEnvelopes::Hybrid {
+            aead_id, wrapped, ..
+        } => unwrap_first_hybrid_envelope_with_external_handle(
+            handle, aead_id, &wrapped, "vault.key",
+        ),
+        VaultEnvelopes::External { aead_id, records } => {
+            unwrap_first_external_record_with_handle(handle, aead_id, &records, "vault.key")
+        }
     }
 }
 
 /// Load `<dir>/vault.key` and unwrap the master key with a hybrid
-/// (`MLKEM768-X25519`) `identity`. Accepts both envelope versions: a
-/// version-1 X25519 envelope addressed to the identity's X25519 half
-/// (`x25519_public_key`) unwraps through the classical DH, a
-/// version-2 envelope unwraps through the hybrid KEM. Requires the
-/// `key-wrap-pq` feature.
+/// (`MLKEM768-X25519`) `identity`. Accepts every envelope version: a
+/// version-1 X25519 envelope (or an X25519 record of a version-3
+/// file) addressed to the identity's X25519 half (`x25519_public_key`)
+/// unwraps through the classical DH; version-2 and version-3 hybrid
+/// records unwrap through the hybrid KEM. Requires the `key-wrap-pq`
+/// feature.
 ///
 /// # Errors
 ///
@@ -722,14 +1220,14 @@ pub fn load_vault_key_with_hybrid_identity(
 ) -> Result<VaultKey, CoreError> {
     let bytes = std::fs::read(dir.join(VAULT_KEY_FILE)).map_err(key_io)?;
     match decode_envelopes(&bytes)? {
-        VaultEnvelopes::X25519 { aead_id, wrapped } => {
+        VaultEnvelopes::X25519 {
+            aead_id, wrapped, ..
+        } => {
             let secret = identity.x25519_secret_bytes();
             for envelope in &wrapped {
                 if let Ok(master) = crate::key_wrap::unwrap_key(&secret, envelope) {
-                    if master.len() == 32 {
-                        let mut master_bytes = [0u8; 32];
-                        master_bytes.copy_from_slice(&master);
-                        return VaultKey::from_master(master_bytes, aead_id);
+                    if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                        return Ok(key);
                     }
                 }
             }
@@ -737,19 +1235,22 @@ pub fn load_vault_key_with_hybrid_identity(
                 reason: "vault.key: no envelope matches this identity".into(),
             })
         }
-        VaultEnvelopes::Hybrid { aead_id, wrapped } => {
+        VaultEnvelopes::Hybrid {
+            aead_id, wrapped, ..
+        } => {
             for envelope in &wrapped {
                 if let Ok(master) = crate::key_wrap_pq::unwrap_key_hybrid(identity, envelope) {
-                    if master.len() == 32 {
-                        let mut master_bytes = [0u8; 32];
-                        master_bytes.copy_from_slice(&master);
-                        return VaultKey::from_master(master_bytes, aead_id);
+                    if let Some(key) = vault_key_from_master(&master, aead_id)? {
+                        return Ok(key);
                     }
                 }
             }
             Err(CoreError::Corrupt {
                 reason: "vault.key: no envelope matches this identity".into(),
             })
+        }
+        VaultEnvelopes::External { aead_id, records } => {
+            unwrap_first_external_record_with_hybrid_identity(identity, aead_id, &records, "vault.key")
         }
     }
 }
@@ -789,6 +1290,27 @@ pub fn rewrap_vault_key_envelopes_hybrid(
 ) -> Result<usize, CoreError> {
     let key = load_vault_key_with_hybrid_identity(dir, identity)?;
     write_vault_key_envelopes_hybrid(dir, &key, new_recipients)
+}
+
+/// Rewrap the vault key envelopes to external-key `new_recipients`
+/// (envelope version 3) using `identity` to unwrap the current master
+/// key (any envelope version). Only `<dir>/vault.key` is rewritten — no
+/// slab bytes are read or touched. Per-drop `.lkey` envelopes are not
+/// rewrapped by this call (rotate those separately; see
+/// `docs/external-key-custody.md`). Requires the `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError`] on unwrap failure (wrong identity, backend failure) or
+/// I/O.
+#[cfg(feature = "key-wrap")]
+pub fn rewrap_vault_key_envelopes_external(
+    dir: &Path,
+    identity: &dyn crate::external_key::ExternalKeyHandle,
+    new_recipients: &[crate::external_key::ExternalKeyRecipient],
+) -> Result<usize, CoreError> {
+    let key = load_vault_key_with_external_handle(dir, identity)?;
+    write_vault_key_envelopes_external(dir, &key, new_recipients)
 }
 
 /// Serialized size of one per-drop key envelope file for `recipients`
@@ -905,6 +1427,49 @@ fn encode_drop_key_envelopes_hybrid(
     Ok(out)
 }
 
+/// Serialize the v3 (external-key) per-drop key envelope file: the drop
+/// id, sealing AEAD id, and the per-drop secret wrapped to external-key
+/// `recipients` (algorithm id + optional key reference per record;
+/// #595). Requires the `key-wrap` feature; hybrid recipients
+/// additionally require `key-wrap-pq`.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] on empty recipients or record encoding
+/// failure; [`CoreError::UnsupportedFeature`] for a hybrid recipient
+/// without `key-wrap-pq`.
+#[cfg(feature = "key-wrap")]
+fn encode_drop_key_envelopes_external(
+    drop_id: &[u8; 32],
+    key: &VaultKey,
+    recipients: &[crate::external_key::ExternalKeyRecipient],
+) -> Result<Vec<u8>, CoreError> {
+    if recipients.is_empty() {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: at least one recipient is required".into(),
+        });
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(DROP_ENVELOPE_MAGIC);
+    out.push(ENVELOPE_VERSION_EXTERNAL);
+    out.push(key.aead_id);
+    out.extend_from_slice(drop_id);
+    out.extend_from_slice(
+        &u32::try_from(recipients.len())
+            .expect("recipient count fits u32")
+            .to_le_bytes(),
+    );
+    for recipient in recipients {
+        out.extend_from_slice(&crate::external_key::encode_external_record(
+            recipient,
+            &key.master,
+        )?);
+    }
+    let checksum = blake3::hash(&out);
+    out.extend_from_slice(checksum.as_bytes());
+    Ok(out)
+}
+
 /// Parsed per-drop key envelope contents, by envelope version.
 #[cfg(feature = "key-wrap")]
 enum DropEnvelopes {
@@ -917,11 +1482,17 @@ enum DropEnvelopes {
         aead_id: u8,
         wrapped: Vec<crate::key_wrap_pq::HybridWrappedKey>,
     },
+    /// Version-3 external-key envelopes (#595).
+    External {
+        aead_id: u8,
+        records: Vec<crate::external_key::ExternalEnvelopeRecord>,
+    },
 }
 
 /// Parse a per-drop key envelope file, returning `(drop_id, parsed
-/// envelopes)`. Accepts version 1 (X25519) and, with `key-wrap-pq`,
-/// version 2 (hybrid). Requires the `key-wrap` feature.
+/// envelopes)`. Accepts version 1 (X25519), version 2 (hybrid, with
+/// `key-wrap-pq`), and version 3 (external-key records). Requires the
+/// `key-wrap` feature.
 ///
 /// # Errors
 ///
@@ -939,10 +1510,41 @@ fn decode_drop_key_envelopes(bytes: &[u8]) -> Result<([u8; 32], DropEnvelopes), 
         DROP_ENVELOPE_VERSION => decode_drop_key_envelopes_v1(bytes),
         #[cfg(feature = "key-wrap-pq")]
         ENVELOPE_VERSION_HYBRID => decode_drop_key_envelopes_hybrid(bytes),
+        ENVELOPE_VERSION_EXTERNAL => decode_drop_key_envelopes_external(bytes),
         other => Err(CoreError::UnsupportedFeature {
             feature: format!("drop key envelope version {other}"),
         }),
     }
+}
+
+/// Decode a version-3 (external-key) per-drop key envelope file.
+#[cfg(feature = "key-wrap")]
+fn decode_drop_key_envelopes_external(bytes: &[u8]) -> Result<([u8; 32], DropEnvelopes), CoreError> {
+    const HEADER: usize = 4 + 1 + 1 + 32 + 4;
+    verify_envelope_checksum(bytes, "drop key envelope")?;
+    let aead_id = bytes[5];
+    let mut drop_id = [0u8; 32];
+    drop_id.copy_from_slice(&bytes[6..38]);
+    let count = usize::try_from(u32::from_le_bytes(
+        bytes[38..42].try_into().expect("4 bytes"),
+    ))
+    .map_err(|_| CoreError::Corrupt {
+        reason: "drop key envelope: recipient count exceeds usize".into(),
+    })?;
+    let body_len = bytes.len() - 32;
+    let (records, pos) = crate::external_key::decode_external_records(
+        bytes,
+        HEADER,
+        body_len,
+        count,
+        "drop key envelope",
+    )?;
+    if pos != body_len {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: trailing bytes after envelopes".into(),
+        });
+    }
+    Ok((drop_id, DropEnvelopes::External { aead_id, records }))
 }
 
 /// Decode a version-1 (X25519) per-drop key envelope file.
@@ -1169,10 +1771,36 @@ pub fn write_drop_key_envelope_hybrid(
     Ok(bytes.len())
 }
 
+/// Write the version-3 external-key per-drop key envelope for `drop_id`
+/// into `<vault_dir>/drop-keys/...`, wrapping the drop's secret to
+/// external-key `recipients` (algorithm id + optional key reference
+/// per record; #595). Atomic (temp file → rename). Requires the
+/// `key-wrap` feature; hybrid recipients additionally require
+/// `key-wrap-pq`.
+///
+/// # Errors
+///
+/// [`CoreError`] on empty recipients, key-wrap failure,
+/// [`CoreError::UnsupportedFeature`] for a hybrid recipient without
+/// `key-wrap-pq`, or I/O.
+#[cfg(feature = "key-wrap")]
+pub fn write_drop_key_envelope_external(
+    vault_dir: &Path,
+    drop_id: &[u8; 32],
+    key: &VaultKey,
+    recipients: &[crate::external_key::ExternalKeyRecipient],
+) -> Result<usize, CoreError> {
+    let bytes = encode_drop_key_envelopes_external(drop_id, key, recipients)?;
+    write_envelope_file(&drop_key_path(vault_dir, drop_id), &bytes)?;
+    Ok(bytes.len())
+}
+
 /// Load one drop's key envelope and unwrap the drop secret with a
-/// classic X25519 `identity`. A version-2 (hybrid) file is rejected
-/// with a clean version error ([`CoreError::UnsupportedFeature`]).
-/// Requires the `key-wrap` feature.
+/// classic X25519 `identity`. Version-1 files and X25519 records of
+/// version-3 files unwrap as before; a version-2 (hybrid) file is
+/// rejected with a clean version error
+/// ([`CoreError::UnsupportedFeature`]). Requires the `key-wrap`
+/// feature.
 ///
 /// # Errors
 ///
@@ -1202,13 +1830,21 @@ pub fn load_drop_key_with_identity(
                 "drop key envelope version {ENVELOPE_VERSION_HYBRID} (hybrid X25519 + ML-KEM-768; load with a hybrid identity)"
             ),
         }),
+        DropEnvelopes::External { aead_id, records } => {
+            unwrap_first_external_record_with_x25519_secret(
+                &identity.secret_bytes(),
+                aead_id,
+                &records,
+                "drop key envelope",
+            )
+        }
     }
 }
 
 /// Load one drop's key envelope and unwrap the drop secret with a
-/// hybrid (`MLKEM768-X25519`) `identity`. Accepts both envelope
-/// versions (version 1 through the identity's X25519 half). Requires
-/// the `key-wrap-pq` feature.
+/// hybrid (`MLKEM768-X25519`) `identity`. Accepts all envelope
+/// versions (version 1 and version-3 X25519 records through the
+/// identity's X25519 half). Requires the `key-wrap-pq` feature.
 ///
 /// # Errors
 ///
@@ -1235,6 +1871,65 @@ pub fn load_drop_key_with_hybrid_identity(
         DropEnvelopes::Hybrid { aead_id, wrapped } => {
             unwrap_first_hybrid_envelope(identity, aead_id, &wrapped)
         }
+        DropEnvelopes::External { aead_id, records } => {
+            unwrap_first_external_record_with_hybrid_identity(
+                identity,
+                aead_id,
+                &records,
+                "drop key envelope",
+            )
+        }
+    }
+}
+
+/// Load one drop's key envelope and unwrap the drop secret with an
+/// external key handle (#595). Accepts every envelope version
+/// (version 1 and version-3 X25519 records through the handle's X25519
+/// operation; version 2 and version-3 hybrid records through its
+/// hybrid operations, requiring `key-wrap-pq`). Requires the
+/// `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError`] for a missing/corrupt file, an unknown envelope
+/// version, an algorithm/feature mismatch, a backend failure, a file
+/// whose embedded drop id differs from `drop_id`, or no record matching
+/// the handle.
+#[cfg(feature = "key-wrap")]
+pub fn load_drop_key_with_external_handle(
+    vault_dir: &Path,
+    drop_id: &[u8; 32],
+    handle: &dyn crate::external_key::ExternalKeyHandle,
+) -> Result<VaultKey, CoreError> {
+    let bytes = std::fs::read(drop_key_path(vault_dir, drop_id)).map_err(key_io)?;
+    let (embedded_drop, envelopes) = decode_drop_key_envelopes(&bytes)?;
+    if &embedded_drop != drop_id {
+        return Err(CoreError::Corrupt {
+            reason: "drop key envelope: embedded drop id does not match requested drop".into(),
+        });
+    }
+    match envelopes {
+        DropEnvelopes::X25519 { aead_id, wrapped } => unwrap_first_envelope_with_external_handle(
+            handle,
+            aead_id,
+            &wrapped,
+            "drop key envelope",
+        ),
+        #[cfg(feature = "key-wrap-pq")]
+        DropEnvelopes::Hybrid { aead_id, wrapped } => {
+            unwrap_first_hybrid_envelope_with_external_handle(
+                handle,
+                aead_id,
+                &wrapped,
+                "drop key envelope",
+            )
+        }
+        DropEnvelopes::External { aead_id, records } => unwrap_first_external_record_with_handle(
+            handle,
+            aead_id,
+            &records,
+            "drop key envelope",
+        ),
     }
 }
 
@@ -1287,8 +1982,9 @@ fn walk_drop_key_files(
 /// Load every per-drop key envelope under `<vault_dir>/drop-keys/` and
 /// unwrap each with a classic X25519 `identity`. A missing
 /// `drop-keys/` directory yields an empty ring (unsealed / master-key
-/// vault). A version-2 (hybrid) file is rejected with a clean version
-/// error. Requires the `key-wrap` feature.
+/// vault). Version-1 files and X25519 records of version-3 files
+/// unwrap as before; a version-2 (hybrid) file is rejected with a
+/// clean version error. Requires the `key-wrap` feature.
 ///
 /// # Errors
 ///
@@ -1300,6 +1996,7 @@ pub fn load_drop_keyring_with_identity(
     vault_dir: &Path,
     identity: &crate::key_wrap::KeyPair,
 ) -> Result<DropKeyring, CoreError> {
+    let secret = identity.secret_bytes();
     let mut ring = DropKeyring::new();
     walk_drop_key_files(vault_dir, |path, bytes| {
         let (drop_id, envelopes) = decode_drop_key_envelopes(bytes)?;
@@ -1316,6 +2013,14 @@ pub fn load_drop_keyring_with_identity(
                     ),
                 });
             }
+            DropEnvelopes::External { aead_id, records } => {
+                unwrap_first_external_record_with_x25519_secret(
+                    &secret,
+                    aead_id,
+                    &records,
+                    "drop key envelope",
+                )?
+            }
         };
         ring.insert(drop_id, key);
         Ok(())
@@ -1325,8 +2030,9 @@ pub fn load_drop_keyring_with_identity(
 
 /// Load every per-drop key envelope under `<vault_dir>/drop-keys/` and
 /// unwrap each with a hybrid (`MLKEM768-X25519`) `identity`. Accepts
-/// both envelope versions (version 1 through the identity's X25519
-/// half). Requires the `key-wrap-pq` feature.
+/// all envelope versions (version 1 and version-3 X25519 records
+/// through the identity's X25519 half). Requires the `key-wrap-pq`
+/// feature.
 ///
 /// # Errors
 ///
@@ -1349,6 +2055,67 @@ pub fn load_drop_keyring_with_hybrid_identity(
             }
             DropEnvelopes::Hybrid { aead_id, wrapped } => {
                 unwrap_first_hybrid_envelope(identity, aead_id, &wrapped)?
+            }
+            DropEnvelopes::External { aead_id, records } => {
+                unwrap_first_external_record_with_hybrid_identity(
+                    identity,
+                    aead_id,
+                    &records,
+                    "drop key envelope",
+                )?
+            }
+        };
+        ring.insert(drop_id, key);
+        Ok(())
+    })?;
+    Ok(ring)
+}
+
+/// Load every per-drop key envelope under `<vault_dir>/drop-keys/` and
+/// unwrap each with an external key handle (#595). Accepts every
+/// envelope version. A missing `drop-keys/` directory yields an empty
+/// ring. Requires the `key-wrap` feature.
+///
+/// # Errors
+///
+/// [`CoreError`] for any corrupt envelope file, an unknown envelope
+/// version, an algorithm/feature mismatch, a backend failure, a
+/// filename that does not match the embedded drop id, or a handle
+/// that cannot unwrap one of the envelopes.
+#[cfg(feature = "key-wrap")]
+pub fn load_drop_keyring_with_external_handle(
+    vault_dir: &Path,
+    handle: &dyn crate::external_key::ExternalKeyHandle,
+) -> Result<DropKeyring, CoreError> {
+    let mut ring = DropKeyring::new();
+    walk_drop_key_files(vault_dir, |path, bytes| {
+        let (drop_id, envelopes) = decode_drop_key_envelopes(bytes)?;
+        check_drop_key_file_name(path, &drop_id)?;
+        let key = match envelopes {
+            DropEnvelopes::X25519 { aead_id, wrapped } => {
+                unwrap_first_envelope_with_external_handle(
+                    handle,
+                    aead_id,
+                    &wrapped,
+                    "drop key envelope",
+                )?
+            }
+            #[cfg(feature = "key-wrap-pq")]
+            DropEnvelopes::Hybrid { aead_id, wrapped } => {
+                unwrap_first_hybrid_envelope_with_external_handle(
+                    handle,
+                    aead_id,
+                    &wrapped,
+                    "drop key envelope",
+                )?
+            }
+            DropEnvelopes::External { aead_id, records } => {
+                unwrap_first_external_record_with_handle(
+                    handle,
+                    aead_id,
+                    &records,
+                    "drop key envelope",
+                )?
             }
         };
         ring.insert(drop_id, key);
@@ -1634,27 +2401,27 @@ mod tests {
     #[cfg(feature = "key-wrap")]
     #[test]
     fn unknown_envelope_version_rejected() {
-        let dir = tempdir("ver3");
+        let dir = tempdir("ver9");
         let mut bytes = vec![0u8; 42];
         bytes[..4].copy_from_slice(b"LVKE");
-        bytes[4] = 3;
+        bytes[4] = 4;
         std::fs::write(dir.join(VAULT_KEY_FILE), &bytes).expect("write");
-        assert_eq!(vault_key_envelope_version(&dir).expect("version"), 3);
+        assert_eq!(vault_key_envelope_version(&dir).expect("version"), 4);
         let alice = keypair(0x11);
         match load_vault_key_with_identity(&dir, &alice) {
             Err(CoreError::UnsupportedFeature { feature }) => {
-                assert!(feature.contains("version 3"), "{feature}");
+                assert!(feature.contains("version 4"), "{feature}");
             }
-            other => panic!("expected UnsupportedFeature version 3, got {other:?}"),
+            other => panic!("expected UnsupportedFeature version 4, got {other:?}"),
         }
         #[cfg(feature = "key-wrap-pq")]
         {
             let alice_h = hybrid_keypair(0x11);
             match load_vault_key_with_hybrid_identity(&dir, &alice_h) {
                 Err(CoreError::UnsupportedFeature { feature }) => {
-                    assert!(feature.contains("version 3"), "{feature}");
+                    assert!(feature.contains("version 4"), "{feature}");
                 }
-                other => panic!("expected UnsupportedFeature version 3, got {other:?}"),
+                other => panic!("expected UnsupportedFeature version 4, got {other:?}"),
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1720,6 +2487,271 @@ mod tests {
         );
         let ring = load_drop_keyring_with_hybrid_identity(&dir, &alice).expect("ring");
         assert_eq!(ring.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "key-wrap")]
+    #[test]
+    fn external_envelopes_round_trip_with_metadata() {
+        use crate::external_key::{ExternalKeyRecipient, SoftwareKeyHandle};
+        let dir = tempdir("ext-v3");
+        let key = VaultKey::from_master([0x77; 32], AEAD_XCHACHA20_POLY1305).expect("key");
+        let alice =
+            SoftwareKeyHandle::from_x25519_secret([0x11; 32]).with_key_reference("se:x25519");
+        let bob = SoftwareKeyHandle::from_x25519_secret([0x22; 32]);
+        let mut recipients = vec![
+            ExternalKeyRecipient::from_handle(&alice).expect("alice recipient"),
+            ExternalKeyRecipient::from_handle(&bob).expect("bob recipient"),
+        ];
+        #[cfg(feature = "key-wrap-pq")]
+        let hybrid = SoftwareKeyHandle::from_mlkem768_x25519_seed([0x33; 32])
+            .expect("hybrid")
+            .with_key_reference("tpm:0x81000001");
+        #[cfg(feature = "key-wrap-pq")]
+        recipients.push(ExternalKeyRecipient::from_handle(&hybrid).expect("hybrid recipient"));
+
+        let size = write_vault_key_envelopes_external(&dir, &key, &recipients).expect("write");
+        assert_eq!(
+            vault_key_envelope_version(&dir).expect("version"),
+            ENVELOPE_VERSION_EXTERNAL
+        );
+        let raw = std::fs::read(dir.join(VAULT_KEY_FILE)).expect("raw");
+        assert_eq!(&raw[..5], b"LVKE\x03");
+        assert_eq!(raw.len(), size);
+        let listed = vault_key_envelope_recipients(&dir).expect("recipients");
+        assert_eq!(listed, recipients);
+        assert_eq!(listed[0].key_reference.as_deref(), Some("se:x25519"));
+        assert_eq!(listed[1].key_reference, None);
+
+        assert_eq!(
+            load_vault_key_with_external_handle(&dir, &alice).expect("alice"),
+            key
+        );
+        assert_eq!(
+            load_vault_key_with_external_handle(&dir, &bob).expect("bob"),
+            key
+        );
+        let carol = SoftwareKeyHandle::from_x25519_secret([0x44; 32]);
+        assert!(load_vault_key_with_external_handle(&dir, &carol).is_err());
+        #[cfg(feature = "signing")]
+        {
+            let signer = SoftwareKeyHandle::from_ed25519_seed([0x55; 32]);
+            assert!(load_vault_key_with_external_handle(&dir, &signer).is_err());
+        }
+        // Software identity loaders accept the v3 X25519 records.
+        let alice_sw = keypair(0x11);
+        assert_eq!(
+            load_vault_key_with_identity(&dir, &alice_sw).expect("sw alice"),
+            key
+        );
+        assert!(load_vault_key_with_identity(&dir, &keypair(0x44)).is_err());
+        #[cfg(feature = "key-wrap-pq")]
+        {
+            use crate::key_wrap_pq::HybridKeyPair;
+            let hybrid_sw = HybridKeyPair::from_seed(&[0x33; 32]).expect("hybrid sw");
+            assert_eq!(
+                load_vault_key_with_external_handle(&dir, &hybrid).expect("hybrid handle"),
+                key
+            );
+            assert_eq!(
+                load_vault_key_with_hybrid_identity(&dir, &hybrid_sw).expect("hybrid sw"),
+                key
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "key-wrap")]
+    #[test]
+    fn external_handle_loads_v1_and_v2_envelopes() {
+        use crate::external_key::SoftwareKeyHandle;
+        let dir = tempdir("ext-legacy");
+        let key = VaultKey::from_master([0x66; 32], AEAD_XCHACHA20_POLY1305).expect("key");
+        let alice = keypair(0x44);
+        write_vault_key_envelopes(&dir, &key, &[pubkey_bytes(&alice)]).expect("write v1");
+        let handle = SoftwareKeyHandle::from_x25519_secret([0x44; 32]);
+        assert_eq!(
+            load_vault_key_with_external_handle(&dir, &handle).expect("v1"),
+            key
+        );
+        let listed = vault_key_envelope_recipients(&dir).expect("list v1");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].public_key, pubkey_bytes(&alice).to_vec());
+        assert_eq!(listed[0].key_reference, None);
+
+        #[cfg(feature = "key-wrap-pq")]
+        {
+            use crate::external_key::ExternalKeyAlgorithm;
+            use crate::key_wrap_pq::HybridKeyPair;
+            let bob = HybridKeyPair::from_seed(&[0x55; 32]).expect("bob");
+            write_vault_key_envelopes_hybrid(&dir, &key, &[bob.public_key()])
+                .expect("write v2");
+            let hybrid_handle =
+                SoftwareKeyHandle::from_mlkem768_x25519_seed([0x55; 32]).expect("handle");
+            assert_eq!(
+                load_vault_key_with_external_handle(&dir, &hybrid_handle).expect("v2"),
+                key
+            );
+            // A classic handle cannot unwrap a v2 file.
+            assert!(load_vault_key_with_external_handle(&dir, &handle).is_err());
+            let listed = vault_key_envelope_recipients(&dir).expect("list v2");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].algorithm, ExternalKeyAlgorithm::MlKem768X25519);
+            assert_eq!(listed[0].key_reference, None);
+            // A v1 envelope addressed to the hybrid X25519 half opens
+            // through the same handle.
+            write_vault_key_envelopes(&dir, &key, &[bob.x25519_public_key()])
+                .expect("write v1 to hybrid half");
+            assert_eq!(
+                load_vault_key_with_external_handle(&dir, &hybrid_handle).expect("v1 hybrid"),
+                key
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "key-wrap")]
+    #[test]
+    fn external_drop_key_envelopes_round_trip() {
+        use crate::external_key::{ExternalKeyRecipient, SoftwareKeyHandle};
+        let dir = tempdir("ext-drop");
+        let key = VaultKey::from_master([0x88; 32], AEAD_XCHACHA20_POLY1305).expect("key");
+        let drop = drop_id(7);
+        let alice =
+            SoftwareKeyHandle::from_x25519_secret([0x51; 32]).with_key_reference("se:drop");
+        let mut recipients = vec![ExternalKeyRecipient::from_handle(&alice).expect("recipient")];
+        #[cfg(feature = "key-wrap-pq")]
+        {
+            let hybrid =
+                SoftwareKeyHandle::from_mlkem768_x25519_seed([0x52; 32]).expect("hybrid");
+            recipients.push(ExternalKeyRecipient::from_handle(&hybrid).expect("hybrid"));
+        }
+        let size = write_drop_key_envelope_external(&dir, &drop, &key, &recipients)
+            .expect("write drop");
+        let raw = std::fs::read(drop_key_path(&dir, &drop)).expect("raw");
+        assert_eq!(&raw[..5], b"LDKE\x03");
+        assert_eq!(raw.len(), size);
+        assert_eq!(
+            load_drop_key_with_external_handle(&dir, &drop, &alice).expect("alice"),
+            key
+        );
+        let ring = load_drop_keyring_with_external_handle(&dir, &alice).expect("ring");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.key_for(&drop), Some(&key));
+        // Software identity accepts the v3 X25519 record.
+        assert_eq!(
+            load_drop_key_with_identity(&dir, &drop, &keypair(0x51)).expect("sw"),
+            key
+        );
+        assert!(load_drop_key_with_external_handle(&dir, &drop_id(8), &alice).is_err());
+        #[cfg(feature = "key-wrap-pq")]
+        {
+            let hybrid_sw =
+                crate::key_wrap_pq::HybridKeyPair::from_seed(&[0x52; 32]).expect("hybrid sw");
+            assert_eq!(
+                load_drop_key_with_hybrid_identity(&dir, &drop, &hybrid_sw).expect("hybrid sw"),
+                key
+            );
+            let ring =
+                load_drop_keyring_with_hybrid_identity(&dir, &hybrid_sw).expect("hybrid ring");
+            assert_eq!(ring.key_for(&drop), Some(&key));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "key-wrap")]
+    #[test]
+    fn external_rewrap_rotates_recipients() {
+        use crate::external_key::{ExternalKeyRecipient, SoftwareKeyHandle};
+        let dir = tempdir("ext-rot");
+        let key = VaultKey::from_master([0x55; 32], AEAD_XCHACHA20_POLY1305).expect("key");
+        let alice = SoftwareKeyHandle::from_x25519_secret([0x44; 32]);
+        let bob = SoftwareKeyHandle::from_x25519_secret([0x56; 32]);
+        // Start from a legacy v1 file written for alice's raw public key.
+        write_vault_key_envelopes(&dir, &key, &[pubkey_bytes(&keypair(0x44))]).expect("v1");
+        let bob_recipient = ExternalKeyRecipient::from_handle(&bob).expect("bob recipient");
+        let size = rewrap_vault_key_envelopes_external(&dir, &alice, &[bob_recipient])
+            .expect("rewrap");
+        assert!(size < 4096, "rotation rewraps only the tiny envelope file");
+        assert_eq!(
+            vault_key_envelope_version(&dir).expect("version"),
+            ENVELOPE_VERSION_EXTERNAL
+        );
+        assert!(load_vault_key_with_external_handle(&dir, &alice).is_err());
+        assert_eq!(
+            load_vault_key_with_external_handle(&dir, &bob).expect("bob"),
+            key
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "key-wrap")]
+    #[test]
+    fn external_envelope_tamper_and_truncation_rejected() {
+        use crate::external_key::{ExternalKeyRecipient, SoftwareKeyHandle};
+        let dir = tempdir("ext-bad");
+        let key = VaultKey::from_master([0x99; 32], AEAD_XCHACHA20_POLY1305).expect("key");
+        let alice =
+            SoftwareKeyHandle::from_x25519_secret([0x61; 32]).with_key_reference("ref");
+        let recipient = ExternalKeyRecipient::from_handle(&alice).expect("recipient");
+        write_vault_key_envelopes_external(&dir, &key, std::slice::from_ref(&recipient))
+            .expect("write");
+        let path = dir.join(VAULT_KEY_FILE);
+        let original = std::fs::read(&path).expect("read");
+
+        let mut tampered = original.clone();
+        tampered[original.len() / 2] ^= 0x01;
+        std::fs::write(&path, &tampered).expect("write");
+        assert!(load_vault_key_with_external_handle(&dir, &alice).is_err());
+        assert!(vault_key_envelope_recipients(&dir).is_err());
+
+        std::fs::write(&path, &original[..original.len() - 1]).expect("write");
+        assert!(load_vault_key_with_external_handle(&dir, &alice).is_err());
+
+        std::fs::write(&path, &original).expect("write");
+        assert_eq!(
+            load_vault_key_with_external_handle(&dir, &alice).expect("alice"),
+            key
+        );
+
+        // Unknown algorithm id with a recomputed checksum fails closed.
+        let body_len = original.len() - 32;
+        let mut bad_alg = original[..body_len].to_vec();
+        bad_alg[10] = 0x7F;
+        let checksum = blake3::hash(&bad_alg);
+        bad_alg.extend_from_slice(checksum.as_bytes());
+        std::fs::write(&path, &bad_alg).expect("write");
+        assert!(load_vault_key_with_external_handle(&dir, &alice).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "key-wrap")]
+    #[test]
+    fn external_handle_backend_error_propagates() {
+        use crate::external_key::{
+            ExternalKeyAlgorithm, ExternalKeyError, ExternalKeyHandle, ExternalKeyRecipient,
+            SoftwareKeyHandle,
+        };
+        struct Locked;
+        impl ExternalKeyHandle for Locked {
+            fn algorithm(&self) -> ExternalKeyAlgorithm {
+                ExternalKeyAlgorithm::X25519
+            }
+            fn public_key(&self) -> Result<Vec<u8>, ExternalKeyError> {
+                Err(ExternalKeyError::Backend("key store locked".into()))
+            }
+        }
+        let dir = tempdir("ext-locked");
+        let key = VaultKey::from_master([0x12; 32], AEAD_XCHACHA20_POLY1305).expect("key");
+        let alice = SoftwareKeyHandle::from_x25519_secret([0x13; 32]);
+        let recipient = ExternalKeyRecipient::from_handle(&alice).expect("recipient");
+        write_vault_key_envelopes_external(&dir, &key, &[recipient]).expect("write");
+        match load_vault_key_with_external_handle(&dir, &Locked) {
+            Err(CoreError::Corrupt { reason }) => {
+                assert!(reason.contains("key store locked"), "{reason}");
+            }
+            other => panic!("expected backend failure, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
