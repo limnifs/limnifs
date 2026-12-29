@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://limnifs.org/schemas/deep-repair-v1.schema.json",
+  "title": "LimniFS deep verify + repair report (v1)",
+  "description": "JSON encoding of limnifs_core::deep_repair::DeepRepairReport (serde_json). Version 1; hashes and drop ids are lowercase hex strings.",
+  "$defs": {
+    "hex32": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "SlabIssue": {
+      "type": "object",
+      "required": [
+        "ordinal",
+        "slab_hash",
+        "problem",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ordinal": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "slab_hash": {
+          "$ref": "#/$defs/hex32"
+        },
+        "problem": {
+          "enum": [
+            "missing",
+            "truncated",
+            "corrupt",
+            "drop_corrupt"
+          ]
+        },
+        "status": {
+          "enum": [
+            "planned",
+            "repaired",
+            "unrepairable"
+          ]
+        },
+        "reconstructed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "failed_drops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hex32"
+          }
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "DeepRepairReport": {
+      "type": "object",
+      "required": [
+        "version",
+        "mode",
+        "read_only",
+        "slabs_total",
+        "slabs_ok",
+        "drops_verified",
+        "frames_verified",
+        "slabs_repaired",
+        "slabs_unrepairable",
+        "issues"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "mode": {
+          "enum": [
+            "full",
+            "sampled"
+          ]
+        },
+        "sample_seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sample_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "slabs_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "slabs_ok": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "drops_verified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "frames_verified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "slabs_repaired": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "slabs_unrepairable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SlabIssue"
+          }
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/DeepRepairReport"
+}
