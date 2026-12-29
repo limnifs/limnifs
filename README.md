@@ -62,8 +62,10 @@ cargo build --release
   --slab-uri-prefix <uri>` (plus `--manifest-only`), rewrite an existing
   local image's manifest with `limni export-manifest <image> --out m.lim
   --slab-uri-prefix <uri>`, or record them in the vault registry through
-  `commit_vault_snapshot_with_slab_uri_prefix`. See
-  [docs/read-api.md](docs/read-api.md).
+  `commit_vault_snapshot_with_slab_uri_prefix`. Custom transports
+  implement the `Locator` trait and register with `MultiLocator::register`
+  — see [docs/read-api.md](docs/read-api.md) and
+  [docs/custom-locators.md](docs/custom-locators.md).
 - **Lazy-pull TOC.** `limni toc <image> --out toc.json` emits a sidecar
   mapping every regular file to the exact compressed slab byte ranges
   a client needs (`limnifs_core::toc`): an HTTP locator fetches only

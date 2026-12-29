@@ -359,9 +359,14 @@ impl ImageReader {
     /// [`ImageReader::open_manifest_only_with_endpoints`] with a
     /// caller-supplied locator for `http://` / `https://` slab locators
     /// — the seam for `https://` behind a private CA
-    /// (`HttpLocator::with_root_store`, `http-tls` feature) or for a
-    /// custom transport. `s3:` / `ipfs:` locators still resolve through
-    /// `endpoints`.
+    /// (`HttpLocator::with_root_store`, `http-tls` feature) — and for
+    /// **custom transports**: any other slab-locator scheme whose
+    /// `supports_scheme` the supplied locator answers true (e.g. a
+    /// [`crate::fetch::MultiLocator`] over `gs://`, `az://`, `mem://`
+    /// backends) is routed to it, behind the same `RemoteFetchBudget`
+    /// and per-frame ranged-read path. `s3:` / `ipfs:` locators still
+    /// resolve through `endpoints`. The `Locator` trait and
+    /// `MultiLocator::register` are stable public extension points.
     ///
     /// # Errors
     ///
@@ -432,7 +437,8 @@ impl ImageReader {
 
     /// [`ImageReader::from_parts_manifest_only_with_endpoints`] with a
     /// caller-supplied locator for `http://` / `https://` slab locators
-    /// (see [`ImageReader::open_manifest_only_with_locator`]).
+    /// and any custom scheme the supplied locator supports (see
+    /// [`ImageReader::open_manifest_only_with_locator`]).
     ///
     /// # Errors
     ///
@@ -551,6 +557,13 @@ impl ImageReader {
                             ),
                         });
                     }
+                    // A custom scheme served by the caller-supplied
+                    // locator (a `MultiLocator` over custom transports,
+                    // #594): route by `supports_scheme`.
+                    Some(scheme) if http.supports_scheme(scheme) => {
+                        selected = Some((Arc::clone(&http), locator.uri.as_str()));
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -558,7 +571,7 @@ impl ImageReader {
                 let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
                 return Err(CoreError::Corrupt {
                     reason: format!(
-                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator ({}) among {uris:?}",
+                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator ({}) among {uris:?} (a custom scheme is served only when the caller-supplied locator's Locator::supports_scheme returns true)",
                         image_dir.display(),
                         supported_remote_schemes()
                     ),
