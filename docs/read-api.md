@@ -472,7 +472,11 @@ table into every slab store the source opens. `install_dictionaries`
 (&mut) and `with_dictionaries` (a pre-resolved table) are the lower-level
 seams. A dictionary-free source reading a dictionary-aided drop fails
 closed with `Corrupt` ("no dictionary_section provided"), never with
-plausible garbage.
+plausible garbage. Dictionary section version 3 (#557) adds warm-start
+prefix entries: `install_dictionaries` installs them as descriptors and
+the store resolves the source drop (decoded and `BLAKE3`-verified, the
+canonical prefix view derived) lazily on the first `dict_id` lookup,
+cached in a bounded working set.
 
 **Dictionaries are per snapshot.** `dict_id` is an image-scoped name (the
 training class id), so two snapshots of one vault can map the same

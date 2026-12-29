@@ -65,7 +65,7 @@ pub fn filter_then_compress_with_tunables<F: Filter>(
 }
 
 /// `[filtered_len: u32 LE][inner]`.
-fn frame_filtered(filtered_len: usize, inner: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+pub(crate) fn frame_filtered(filtered_len: usize, inner: Vec<u8>) -> Result<Vec<u8>, CoreError> {
     let filtered_len = u32::try_from(filtered_len).map_err(|_| CoreError::Corrupt {
         reason: "composite: filtered length exceeds u32".to_owned(),
     })?;

@@ -699,6 +699,11 @@ pub struct PagedSlabSet {
     slabs: Vec<PagedSlab>,
     drop_index: HashMap<[u8; 32], usize>,
     dictionaries: HashMap<u8, Vec<u8>>,
+    /// Version-3 warm-start prefix sources (`dict_id` → entry, #557),
+    /// resolved lazily on first lookup through this set's own
+    /// `plaintext_for` (the source drop is fetched through the same
+    /// paged readers, bounded by the fetch budget).
+    prefix_sources: HashMap<u8, crate::dictionary_section::PrefixSource>,
     hints: Option<crate::slab_hints::SlabHints>,
 }
 
@@ -730,6 +735,7 @@ impl PagedSlabSet {
             slabs,
             drop_index,
             dictionaries: HashMap::new(),
+            prefix_sources: HashMap::new(),
             hints: None,
         })
     }
@@ -765,6 +771,36 @@ impl PagedSlabSet {
         self.dictionaries = dictionaries;
     }
 
+    /// Install the version-3 warm-start prefix sources (`dict_id` →
+    /// entry, #557).
+    pub fn set_prefix_sources(
+        &mut self,
+        sources: HashMap<u8, crate::dictionary_section::PrefixSource>,
+    ) {
+        self.prefix_sources = sources;
+    }
+
+    /// Resolve a `dict_id` to its dictionary bytes (installed table)
+    /// or, for a version-3 warm-start prefix entry, the canonical
+    /// prefix view of the source drop's plaintext — fetched through
+    /// this set's paged readers and `BLAKE3`-verified. Failures return
+    /// `None` (the consumer's decode fails closed).
+    fn dict_bytes(&self, id: u8) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.dictionaries.get(&id) {
+            return Some(bytes.clone());
+        }
+        let entry = *self.prefix_sources.get(&id)?;
+        let _guard = crate::slab_store::PrefixDepthGuard::enter()?;
+        let plain = match self.plaintext_for(&entry.source_drop_id)? {
+            Ok(bytes) => bytes,
+            Err(_) => return None,
+        };
+        if crate::merkle::hash_section(&plain) != entry.source_drop_id {
+            return None;
+        }
+        crate::codec::derive_prefix(entry.codec_id, &plain)
+    }
+
     /// Number of registered dictionaries.
     #[must_use]
     pub fn dictionary_count(&self) -> usize {
@@ -784,7 +820,7 @@ impl PagedSlabSet {
     pub fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         let ordinal = *self.drop_index.get(drop_id)?;
         let slab = self.slabs.get(ordinal)?;
-        slab.plaintext_for_with_dict_lookup(drop_id, &|id| self.dictionaries.get(&id).cloned())
+        slab.plaintext_for_with_dict_lookup(drop_id, &|id| self.dict_bytes(id))
     }
 
     /// Whether `drop_id` is stored as a seekable (`LMSK`) container —

@@ -161,6 +161,41 @@ at 3 — so on a small-RAM machine the pass bounds itself without a knob.
   (`DEFAULT_DROP_MAX_PLAINTEXT_BYTES`) are still a config error, and
   `solid_group_bytes` defaults are unchanged.
 
+## Cross-group warm-start (`max-ratio`)
+
+Each solid group after the first also competes **warm-started** from the
+previous group's plaintext (#557): the group's xz stream is compressed
+with the previous group's canonical prefix view as its LZMA preset
+dictionary (liblzma `preset_dict` semantics: the dictionary history is
+carried into the stream, the first LZMA2 chunk resets the probability
+state), and the manifest's `dictionary_section` is emitted as **version
+3** — a prefix entry names the previous group drop as the *source*
+(`dict_id` on the consumer group drop, `codec_id` = the winning codec).
+
+- The prefix is **not stored**: the reader decodes the source group,
+  verifies `BLAKE3(plaintext) == drop_id` and re-derives the canonical
+  view (the plaintext for `xz`, the word-payload view for
+  `text-xform`/`xml-xform`, the shuffled stream for `shuffle+xz`).
+  Decoding a warm-started group decodes its source group first —
+  sequential extraction chains the groups; the derived view is cached
+  in a bounded working set (128 MiB) so each source is decoded once
+  per pass beyond the normal decode.
+- The warm candidate only wins when its stream is smaller than the
+  cold candidate (ties keep the cold stream), so a group never loses
+  compression; the cost is one extra xz pass per xz-family candidate
+  per group (see the `#557` scorecard section for the measured
+  create-CPU increase).
+- Seekable-group profiles (`max-ratio-seekable`, `archive`,
+  `max-ratio-blocks`) keep the **no-seed** mode
+  (`seekable_solid_groups`): frame independence and a seeded stream are
+  not combinable, and a SEEKABLE drop MUST NOT carry a `dict_id`.
+- Old images (dictionary section versions 1 and 2) are unchanged and
+  still read; the default profile does no solid grouping, so
+  `v1_freeze_pin` is untouched. `limni verify --deep`, `limni extract`,
+  `limni deepen` and vault reads (`VaultSlabSource`) all resolve
+  prefix entries. Spec: `bit-level/55-dictionary-section.md` (v3) and
+  `bit-level/59-cross-group-prefix.md` (limnifs/spec#52).
+
 ## Timestamp resolution
 
 ```bash
@@ -225,7 +260,7 @@ and the section carries no Merkle slot. `WriteConfig` carries no name
 | `balanced` (default) | all-round | The v0.1 defaults; 64 KiB average chunks |
 | `web` | serving preset for static-site / web-asset trees | `balanced` with a smaller decode unit: 32 KiB average chunks (4–128 KiB) and 64 KiB seekable frames (`seekable_frame_bytes = 65536`); ZSTD text / LZ4 binary, no trained dictionaries, fast-tier create CPU |
 | `max-ratio-fast` | near-max ratio at balanced-class speed | ZSTD quality 19 over 8 MiB solid-window groups (deterministic deferred compression) |
-| `max-ratio` | smallest output | `{xml-xform, shuffle+xz, zstd-19}` tournament — `shuffle+xz` (0x33: float32 byte-shuffle ahead of the tuned xz stream) competes for the weight bands the first codec cannot take below the short-circuit ratio — gpt2 83.34 → 77.45%, whisper-tiny 45.16 → 43.01%, resnet50 92.31 → 85.11%; text groups short-circuit before it — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2, run through `xml-xform` (#568: `text-xform`'s word transform — the block's frequent `[A-Za-z0-9_]` words as two-byte codes ahead of the same xz stream — plus frequent markup-shaped `<...>` tag tokens as three-byte codes in a separate dictionary; the encoder compresses the raw, word-only and word+tag payloads and keeps the smallest, so prose, word lists and binaries pay only a 13-byte header, the word-only payload is `text-xform`'s byte for byte, and markup-heavy input gains — enwik9 21.1822 → 21.1568%, silesia 49,343,335 → 49,340,307 B, php and python byte-identical — at the cost of a third xz pass when tag tokens are present), ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 64 MiB solid-window groups with a 64 MiB xz dictionary for text-class groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group — silesia 23.28%, python 20.17%, linux 9.92% on regular-file bytes; a cold random 8 KiB read decodes the group, 1.1 s CPU on python; peak RSS ≈ 1 GB per core, bound it with `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (see "Solid-group memory budget") or `RAYON_NUM_THREADS`; `solid_group_bytes` may not exceed the reader's 64 MiB drop ceiling), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
+| `max-ratio` | smallest output | cross-group warm-start (#557: each solid group after the first also competes warm-started from the previous group's plaintext via a dictionary-section v3 prefix entry; see "Cross-group warm-start"), `{xml-xform, shuffle+xz, zstd-19}` tournament — `shuffle+xz` (0x33: float32 byte-shuffle ahead of the tuned xz stream) competes for the weight bands the first codec cannot take below the short-circuit ratio — gpt2 83.34 → 77.45%, whisper-tiny 45.16 → 43.01%, resnet50 92.31 → 85.11%; text groups short-circuit before it — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2, run through `xml-xform` (#568: `text-xform`'s word transform — the block's frequent `[A-Za-z0-9_]` words as two-byte codes ahead of the same xz stream — plus frequent markup-shaped `<...>` tag tokens as three-byte codes in a separate dictionary; the encoder compresses the raw, word-only and word+tag payloads and keeps the smallest, so prose, word lists and binaries pay only a 13-byte header, the word-only payload is `text-xform`'s byte for byte, and markup-heavy input gains — enwik9 21.1822 → 21.1568%, silesia 49,343,335 → 49,340,307 B, php and python byte-identical — at the cost of a third xz pass when tag tokens are present), ≤40% ratio short-circuits the zstd pass (#380/#386/#440), all categorizers, 64 MiB solid-window groups with a 64 MiB xz dictionary for text-class groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group — silesia 23.28%, python 20.17%, linux 9.92% on regular-file bytes; a cold random 8 KiB read decodes the group, 1.1 s CPU on python; peak RSS ≈ 1 GB per core, bound it with `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (see "Solid-group memory budget") or `RAYON_NUM_THREADS`; `solid_group_bytes` may not exceed the reader's 64 MiB drop ceiling), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
 | `max-ratio-ultra` | ratio-tier maximum (opt-in, slow create) | `max-ratio` with the xz step at the `-9e` class (#569): preset 9 (chain depth 48 — the deepest omnizip's tuning table exposes), `nice_match` 273, `greedy_match_len` 64, `skip_insert_stride` 1 (every skipped position enters the match finder), lc 4, pb 0, 64 MiB dictionary. Same 64 MiB solid groups, transforms and format as `max-ratio`; only the encoder works harder, so decode cost and the memory budget are unchanged. The registered `zpaq`/`glza` codecs stay out of the tournament: `glza` is O(n²) and cannot take a 64 MiB group, and the phase-2 `zpaq` model measures worse than xz on source text |
 | `balanced-solid` | fast-tier solid compression (#559) | `max-ratio-fast` (ZSTD-19 over 8 MiB solid-window groups, FastCover dictionaries) with the metadata blob through `metadata-xform` at xz preset 1 (`max-ratio`'s metadata path at its lightest preset): on php the metadata sidecar drops from 3.90 MB (zstd q3) to ~3.0 MB for the same slab bytes — fast-tier create speed with a ratio between `max-ratio-fast` and `max-ratio` |
 | `max-ratio-blocks` | archive tier with block-indexed groups (#555) | `max-ratio` with `seekable_frame_bytes = 33554432` and `seekable_solid_groups = true`: each 64 MiB group is an LMSK container of two independently decodable 32 MiB frames (the frame footer is the block index) — a cold random read decodes one frame, extract decodes frames in parallel. On python: 20.5865% vs 20.3317% for `max-ratio` (+0.25 pp) with the cold random 8 KiB read at 0.41 s CPU vs 1.14 s; smaller frames trade more ratio for lower latency (16 MiB +0.49 pp / 0.28 s, 8 MiB +0.74 pp / 0.17 s, 4 MiB = `max-ratio-seekable` +1.01 pp / 0.06 s) |

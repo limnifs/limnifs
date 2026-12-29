@@ -1161,6 +1161,9 @@ fn load_base_dictionaries(
             let _ = limnifs_core::parse_metadata_reference(&mut cursor);
             let slab_index = parse_slab_index(&mut cursor).map_err(io_core)?;
             let store = SlabStore::load_mmap(base_image, &slab_index).map_err(io_core)?;
+            // Trained ZSTD dictionary entries only; a version-3
+            // warm-start prefix source is not an adoptable dictionary
+            // (`resolve_dictionary_entries` skips it).
             limnifs_core::dictionary_section::resolve_dictionary_entries(&section, &|id| {
                 store.plaintext_for(id)
             })
@@ -2223,6 +2226,93 @@ fn compress_chunk_one(
         Ok(c) if c.len() < chunk.len() => (codec_id, c.into()),
         _ => (limnifs_core::codec::CODEC_STORE, chunk.to_vec().into()),
     }
+}
+
+/// Outcome of encoding one solid group: the majority class, the
+/// winning codec id, the stored bytes, whether they are a seekable
+/// container, and whether the winning stream was warm-started from
+/// the previous group's plaintext (#557) — `warm` marks the group
+/// drop with a `dict_id` naming its version-3 prefix source.
+struct SolidGroupEncode {
+    class: classifier::Class,
+    codec_id: u8,
+    compressed: std::sync::Arc<[u8]>,
+    framed: bool,
+    warm: bool,
+}
+
+/// The solid-group tournament with optional warm-start (#557):
+/// `prefix_source` is the previous group's plaintext. Each codec in
+/// `tournament.codec_ids` is tried cold and — when it has an xz
+/// layer and a prefix source is given — also warm-started from that
+/// source's canonical prefix view (`limnifs_core::codec::compress_with_prefix`);
+/// the smaller stream wins, a tie keeping the cold stream. The
+/// short-circuit rule and the small-chunk / store preambles match
+/// [`compress_chunk_with_tournament`] with `Class::Text`, so with
+/// `prefix_source == None` the result equals it byte for byte.
+fn compress_group_with_tournament(
+    chunk: &[u8],
+    text_codec: u8,
+    tunables: &limnifs_core::codec::CodecTunables,
+    tournament: &TournamentSpec,
+    prefix_source: Option<&[u8]>,
+) -> (u8, std::sync::Arc<[u8]>, bool) {
+    if text_codec == limnifs_core::codec::CODEC_STORE {
+        return (
+            limnifs_core::codec::CODEC_STORE,
+            chunk.to_vec().into(),
+            false,
+        );
+    }
+    if chunk.len() < tournament.min_size {
+        let (codec_id, compressed) = compress_chunk_one(chunk, text_codec, tunables);
+        return (codec_id, compressed, false);
+    }
+
+    let mut best: Option<(u8, std::sync::Arc<[u8]>, bool)> = None;
+    for &codec_id in &tournament.codec_ids {
+        if codec_id == limnifs_core::codec::CODEC_STORE {
+            continue;
+        }
+        let cold = limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables)
+            .ok()
+            .filter(|c| c.len() < chunk.len());
+        let warm = match (
+            prefix_source,
+            limnifs_core::codec::supports_prefix(codec_id),
+        ) {
+            (Some(source), true) => {
+                limnifs_core::codec::compress_with_prefix(codec_id, chunk, tunables, source)
+                    .ok()
+                    .filter(|c| c.len() < chunk.len())
+            }
+            _ => None,
+        };
+        let chosen: Option<(Vec<u8>, bool)> = match (cold, warm) {
+            (Some(c), Some(w)) if w.len() < c.len() => Some((w, true)),
+            (Some(c), _) => Some((c, false)),
+            (None, Some(w)) => Some((w, true)),
+            (None, None) => None,
+        };
+        if let Some((bytes, warm_used)) = chosen {
+            let ratio_permille = (bytes.len() as u64 * 1000 / chunk.len() as u64) as u32;
+            if best.as_ref().is_none_or(|(_, b, _)| bytes.len() < b.len()) {
+                best = Some((codec_id, bytes.into(), warm_used));
+            }
+            if tournament.short_circuit_permille > 0
+                && ratio_permille <= tournament.short_circuit_permille
+            {
+                break;
+            }
+        }
+    }
+    best.unwrap_or_else(|| {
+        (
+            limnifs_core::codec::CODEC_STORE,
+            chunk.to_vec().into(),
+            false,
+        )
+    })
 }
 
 /// Class-aware chunk target for incompressible payloads (#451).
@@ -3609,6 +3699,12 @@ struct WriteContext {
     /// in the manifest's `dictionary_section` with one entry per
     /// class that accumulated enough samples.
     trained_dicts_by_class: HashMap<crate::classifier::Class, crate::dictionary::TrainedDictionary>,
+    /// Version-3 warm-start prefix dictionary entries (#557):
+    /// `(codec_id, dict_id, source_drop_id)`. Each names a group drop
+    /// whose xz stream was warm-started from the source drop's
+    /// canonical prefix view. Emitted as version-3 entries of the
+    /// `dictionary_section`; empty = no warm-start.
+    prefix_dictionaries: Vec<limnifs_core::dictionary_section::DictionaryRef>,
     /// Drop IDs known to exist in a base image (set when this write
     /// is producing a layer via `write_layer`). When a chunk's DropId
     /// is in this set, the writer skips compression and emits no slab
@@ -3716,6 +3812,7 @@ impl WriteContext {
             collect_dict_samples: false,
             dict_samples_by_class: HashMap::new(),
             trained_dicts_by_class: HashMap::new(),
+            prefix_dictionaries: Vec::new(),
             base_drop_index: None,
             base_root: None,
             pending_sink: None,
@@ -4393,12 +4490,17 @@ impl WriteContext {
         // Placeholder group drops: id + plaintext_len now, codec/bytes
         // filled by the compression pass below.
         let mut group_at: HashMap<usize, PendingDrop> = HashMap::new();
+        // Group ids in group order; `group_ids[gi - 1]` is the source
+        // drop id a warm-started group `gi` names in its v3 dictionary
+        // entry (#557).
+        let mut group_ids: Vec<[u8; 32]> = Vec::with_capacity(groups.len());
         for group in &groups {
             // Group ids hash the whole 32 MiB plaintext; spread each
             // BLAKE3 tree hash across the rayon pool (digest identical
             // to `hash_section`) instead of serialising ~1.3 GB of
             // single-core hashing before the compress pass starts.
             let group_id = hash_section_parallel(&group.buf);
+            group_ids.push(group_id);
             let plaintext_len = u32::try_from(group.buf.len()).expect("solid group fits u32");
             for (id, off, len) in &group.members {
                 mapping.insert(*id, (group_id, *off, *len));
@@ -4532,9 +4634,17 @@ impl WriteContext {
         // discarded. Pick the group codec on a frame-sized probe
         // (the tournament's rules applied to the first frame) and
         // encode only the frames — never the monolithic stream.
-        let results: Vec<(classifier::Class, u8, std::sync::Arc<[u8]>, bool)> = groups
+        // #557: warm-start — outside seekable-solid-group profiles,
+        // each group after the first also tries its xz-layer codecs
+        // with the previous group's plaintext as the LZMA preset
+        // dictionary. The consumer drop gets `dict_id` = group index
+        // + 1 (ids 0/1 stay with the trained ZSTD dictionaries) and a
+        // version-3 dictionary entry naming the source group drop.
+        let warm_enabled = !seekable.solid_groups;
+        let results: Vec<SolidGroupEncode> = groups
             .par_iter()
-            .map(|group| {
+            .enumerate()
+            .map(|(gi, group)| {
                 let _permit = gate.acquire();
                 let class = classifier.classify_solid_majority(&group.buf);
                 let group_tunables = if class == classifier::Class::Binary {
@@ -4573,7 +4683,13 @@ impl WriteContext {
                             )
                         };
                         if let Ok(container) = encoded {
-                            return (class, codec_id, container.into(), true);
+                            return SolidGroupEncode {
+                                class,
+                                codec_id,
+                                compressed: container.into(),
+                                framed: true,
+                                warm: false,
+                            };
                         }
                     }
                     // Probed codec is not seekable or the encode failed:
@@ -4582,32 +4698,52 @@ impl WriteContext {
                 // Drive the tournament unconditionally (Class::Text):
                 // the group's members are already known-compressible
                 // drops, so a class-based STORE short-circuit would
-                // discard the group.
-                let (codec_id, compressed) = compress_chunk_with_tournament(
+                // discard the group. Groups with a seedable slot
+                // (1..=253) compete cold and warm-started from the
+                // previous group's plaintext.
+                let prefix_source = if warm_enabled && gi > 0 && gi <= 253 {
+                    Some(groups[gi - 1].buf.as_slice())
+                } else {
+                    None
+                };
+                let (codec_id, compressed, warm) = compress_group_with_tournament(
                     &group.buf,
-                    classifier::Class::Text,
                     text_codec,
-                    binary_codec,
                     group_tunables,
                     tournament,
+                    prefix_source,
                 );
-                (class, codec_id, compressed, false)
+                SolidGroupEncode {
+                    class,
+                    codec_id,
+                    compressed,
+                    framed: false,
+                    warm,
+                }
             })
             .collect();
         if trace_solid {
             eprintln!("[trace] solid phase compress: {:?}", t_phase.elapsed());
             t_phase = std::time::Instant::now();
         }
-        for (group, (class, codec_id, compressed, framed)) in groups.iter_mut().zip(results) {
+        for (gi, (group, outcome)) in groups.iter_mut().zip(results).enumerate() {
+            let SolidGroupEncode {
+                class,
+                codec_id,
+                compressed,
+                framed,
+                warm,
+            } = outcome;
             if trace_solid {
                 eprintln!(
-                    "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={} framed={}",
+                    "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={} framed={} warm={}",
                     group.buf.len(),
                     group.members.len(),
                     class,
                     limnifs_core::codec::codec_name(codec_id).unwrap_or("?"),
                     compressed.len(),
-                    framed
+                    framed,
+                    warm
                 );
             }
             let idx = *group_pos
@@ -4621,6 +4757,17 @@ impl WriteContext {
             } else {
                 0
             };
+            if warm {
+                let dict_id =
+                    u8::try_from(gi + 1).expect("warm-started group index fits a dict id");
+                drop.dict_id = dict_id;
+                self.prefix_dictionaries
+                    .push(limnifs_core::dictionary_section::DictionaryRef {
+                        codec_id,
+                        class_id: dict_id,
+                        drop_id: group_ids[gi - 1],
+                    });
+            }
             group.buf = Vec::new();
             group.members = Vec::new();
         }
@@ -5192,15 +5339,18 @@ impl WriteContext {
         }
         let profile_desc_end = manifest.len();
 
-        // DictionarySection v2 (optional — emitted when dictionaries
-        // were trained during the post-parallel pass and paid for
-        // themselves). The dictionary bytes live as normal
-        // content-addressed drops (emitted by `emit_dictionary_drops`:
-        // DropId = BLAKE3(dict bytes), STORE, NO_DICT); this section
-        // is the index of `(codec_id, class_id, drop_id)` triples the
-        // drop records' `dict_id` field resolves through. One entry
-        // per class: text (id 0), binary (id 1).
-        if !self.trained_dicts_by_class.is_empty() {
+        // DictionarySection (optional — emitted when dictionaries were
+        // trained during the post-parallel pass and paid for
+        // themselves, or when solid groups were warm-started, #557).
+        // Trained dictionaries live as normal content-addressed drops
+        // (emitted by `emit_dictionary_drops`: DropId =
+        // BLAKE3(dict bytes), STORE, NO_DICT); warm-start entries name
+        // the source group drop whose plaintext's canonical prefix view
+        // is the consumer group's LZMA preset dictionary. Version 3 is
+        // used whenever a warm-start entry is present (same 34-byte
+        // entry layout, entry semantics by codec_id); a section with
+        // trained dictionaries only stays version 2.
+        if !self.trained_dicts_by_class.is_empty() || !self.prefix_dictionaries.is_empty() {
             // Deterministic emission order: `trained_dicts_by_class`
             // is a HashMap whose iteration order is per-instance
             // random, so identical writes could assemble different
@@ -5215,8 +5365,19 @@ impl WriteContext {
                     drop_id: hash_section(&d.content),
                 })
                 .collect();
+            dicts.extend(self.prefix_dictionaries.iter().cloned());
             dicts.sort_by_key(|d| (d.class_id, d.codec_id));
-            limnifs_core::dictionary_section::encode_dictionary_section_v2(&dicts, &mut manifest);
+            if self.prefix_dictionaries.is_empty() {
+                limnifs_core::dictionary_section::encode_dictionary_section_v2(
+                    &dicts,
+                    &mut manifest,
+                );
+            } else {
+                limnifs_core::dictionary_section::encode_dictionary_section_v3(
+                    &dicts,
+                    &mut manifest,
+                );
+            }
         }
 
         let dictionary_end = manifest.len();

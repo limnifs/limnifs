@@ -302,7 +302,28 @@ fn decode_words(payload: &[u8], expected: usize) -> Result<Vec<u8>, CoreError> {
 /// container header, whatever the content (prose and word lists lose
 /// ~3% to the word form; source code gains ~1%): no content
 /// heuristic, the compressor decides.
-fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, CoreError> {
+/// The canonical warm-start prefix view of `plaintext` (#557): the
+/// mode-0 word payload the container carries when a word dictionary
+/// exists, else the plaintext itself. Deterministic from the bytes
+/// alone, so the writer and the reader derive identical preset
+/// dictionaries from a source drop's plaintext.
+#[must_use]
+pub fn prefix_view(plaintext: &[u8]) -> Vec<u8> {
+    if plaintext.len() >= MIN_TRANSFORM_LEN {
+        let words = select_words(plaintext);
+        if !words.is_empty() {
+            let (_, payload) = encode_words(plaintext, &words);
+            return payload;
+        }
+    }
+    plaintext.to_vec()
+}
+
+fn encode_inner_with_view(
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    prefix_view: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
     let plaintext_len =
         u32::try_from(plaintext.len()).map_err(|_| corrupt("text-xform: input exceeds u32"))?;
     let words = if plaintext.len() >= MIN_TRANSFORM_LEN {
@@ -310,25 +331,41 @@ fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, C
     } else {
         Vec::new()
     };
-    let (mode, payload_len, compressed) = if words.is_empty() {
-        let compressed = crate::codec::compress_with_tunables(CODEC_XZ, plaintext, tunables)?;
+    let compress = |data: &[u8]| crate::codec::compress_with_tunables(CODEC_XZ, data, tunables);
+    // The cold winner's payload is kept for the warm-start retry: with a
+    // `prefix_view` it is re-compressed once with the preset dictionary
+    // and kept when smaller (one extra xz pass, not one per candidate).
+    let mut transformed: Option<Vec<u8>> = None;
+    let (mode, payload_len, mut compressed) = if words.is_empty() {
+        let compressed = compress(plaintext)?;
         (MODE_RAW, plaintext.len(), compressed)
     } else {
-        let (_, transformed) = encode_words(plaintext, &words);
-        if transformed.len() >= plaintext.len() {
-            let compressed = crate::codec::compress_with_tunables(CODEC_XZ, plaintext, tunables)?;
+        let (_, words_payload) = encode_words(plaintext, &words);
+        if words_payload.len() >= plaintext.len() {
+            let compressed = compress(plaintext)?;
             (MODE_RAW, plaintext.len(), compressed)
         } else {
-            let word_stream =
-                crate::codec::compress_with_tunables(CODEC_XZ, &transformed, tunables)?;
-            let raw_stream = crate::codec::compress_with_tunables(CODEC_XZ, plaintext, tunables)?;
+            let word_stream = compress(&words_payload)?;
+            let raw_stream = compress(plaintext)?;
             if word_stream.len() < raw_stream.len() {
-                (MODE_WORDS, transformed.len(), word_stream)
+                let payload_len = words_payload.len();
+                transformed = Some(words_payload);
+                (MODE_WORDS, payload_len, word_stream)
             } else {
                 (MODE_RAW, plaintext.len(), raw_stream)
             }
         }
     };
+    if let Some(view) = prefix_view {
+        let payload_for_warm: &[u8] = match mode {
+            MODE_WORDS => transformed.as_deref().unwrap_or(plaintext),
+            _ => plaintext,
+        };
+        let warm = crate::codec::xz::compress_with_prefix(payload_for_warm, tunables, view)?;
+        if warm.len() < compressed.len() {
+            compressed = warm;
+        }
+    }
     let payload_len =
         u32::try_from(payload_len).map_err(|_| corrupt("text-xform: payload exceeds u32"))?;
     let mut out = Vec::with_capacity(HEADER_LEN + compressed.len());
@@ -340,7 +377,15 @@ fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, C
     Ok(out)
 }
 
-fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, CoreError> {
+    encode_inner_with_view(plaintext, tunables, None)
+}
+
+fn decode_inner_with_view(
+    compressed: &[u8],
+    expected_len: u32,
+    prefix_view: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
     if compressed.len() < HEADER_LEN || &compressed[..4] != MAGIC {
         return Err(corrupt("text-xform: bad magic or truncated header"));
     }
@@ -375,7 +420,12 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
             "text-xform: payload_len {payload_len_us} out of range for expected {expected}"
         )));
     }
-    let payload = crate::codec::decompress(CODEC_XZ, &compressed[HEADER_LEN..], payload_len)?;
+    let payload = match prefix_view {
+        Some(view) => {
+            crate::codec::xz::decompress_with_prefix(&compressed[HEADER_LEN..], payload_len, view)?
+        }
+        None => crate::codec::decompress(CODEC_XZ, &compressed[HEADER_LEN..], payload_len)?,
+    };
     match mode {
         MODE_WORDS => decode_words(&payload, expected),
         MODE_RAW => {
@@ -389,6 +439,31 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
         }
         other => Err(corrupt(format!("text-xform: unknown mode {other}"))),
     }
+}
+
+fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    decode_inner_with_view(compressed, expected_len, None)
+}
+
+/// Encode `plaintext` as a `TXF1` container whose inner xz stream is
+/// warm-started from `prefix_view` (the source drop's [`prefix_view`]
+/// bytes).
+pub fn compress_with_prefix_view(
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    prefix_view: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    encode_inner_with_view(plaintext, tunables, Some(prefix_view))
+}
+
+/// Decode a `TXF1` container whose inner xz stream was warm-started
+/// from `prefix_view`.
+pub fn decompress_with_prefix_view(
+    compressed: &[u8],
+    expected_len: u32,
+    prefix_view: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    decode_inner_with_view(compressed, expected_len, Some(prefix_view))
 }
 
 /// Codec `0x32` — word-replacing text transform over the profile's xz stream.

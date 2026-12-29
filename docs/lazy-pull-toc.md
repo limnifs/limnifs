@@ -91,5 +91,6 @@ vs 524,288 B for a 5 KB file.
   `ManifestRoot` checks `toc.root` against it; every drop is then
   verified against its `DropId`, but the TOC itself is not Merkle-signed
   (like an eStargz TOC annotation).
-- **No encryption/dictionaries.** Sealed drops and dictionary-encoded
-  drops are out of scope for the TOC reader.
+- **No encryption/dictionaries.** Sealed drops, dictionary-encoded
+  drops and warm-start prefix drops (dictionary section v3) are out of
+  scope for the TOC reader.

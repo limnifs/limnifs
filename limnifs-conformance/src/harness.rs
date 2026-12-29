@@ -344,6 +344,15 @@ mod tests {
             if spec.drops.is_empty() {
                 continue;
             }
+            // Version-3 vectors (any prefix-capable codec entry) are
+            // covered by `dictionary_v3_vectors_parse_as_version_3`.
+            if spec
+                .drops
+                .iter()
+                .any(|d| d.codec_id != limnifs_core::codec::CODEC_ZSTD)
+            {
+                continue;
+            }
             let artifact = crate::builder::ManifestBuilder::new(vector.spec.clone()).build();
             let parsed = limnifs_core::verify::dictionary_section_from_manifest(&artifact.bytes)
                 .expect("manifest walk")
@@ -369,6 +378,109 @@ mod tests {
         assert!(
             checked >= 2,
             "expected at least two version-2 dictionary vectors, found {checked}"
+        );
+    }
+
+    #[test]
+    fn dictionary_v3_vectors_parse_as_version_3() {
+        let mut checked = 0usize;
+        for vector in all_vectors() {
+            let Some(spec) = &vector.spec.dictionary_section else {
+                continue;
+            };
+            if !spec
+                .drops
+                .iter()
+                .any(|d| d.codec_id != limnifs_core::codec::CODEC_ZSTD)
+            {
+                continue;
+            }
+            let artifact = crate::builder::ManifestBuilder::new(vector.spec.clone()).build();
+            let parsed = limnifs_core::verify::dictionary_section_from_manifest(&artifact.bytes)
+                .expect("manifest walk")
+                .expect("dictionary section present");
+            assert_eq!(parsed.len(), spec.drops.len(), "vector {}", vector.name);
+            assert!(parsed.has_prefix_sources(), "vector {}", vector.name);
+            // The builder emitted the version-3 tag (the bytes carry it).
+            let refs: Vec<limnifs_core::dictionary_section::DictionaryRef> = spec
+                .drops
+                .iter()
+                .map(|d| limnifs_core::dictionary_section::DictionaryRef {
+                    codec_id: d.codec_id,
+                    class_id: d.class_id,
+                    drop_id: d.drop_id,
+                })
+                .collect();
+            let mut encoded = Vec::new();
+            limnifs_core::dictionary_section::encode_dictionary_section_v3(&refs, &mut encoded);
+            assert!(
+                artifact
+                    .bytes
+                    .windows(encoded.len())
+                    .any(|w| w == encoded.as_slice()),
+                "vector {} carries the version-3 section",
+                vector.name
+            );
+            for (i, drop) in spec.drops.iter().enumerate() {
+                assert_eq!(
+                    parsed.entry(i),
+                    Some(
+                        limnifs_core::dictionary_section::DictionaryEntry::ByDropId {
+                            codec_id: drop.codec_id,
+                            class_id: drop.class_id,
+                            drop_id: &drop.drop_id,
+                        }
+                    ),
+                    "vector {} entry {i}",
+                    vector.name
+                );
+            }
+            let expected_prefixes = spec
+                .drops
+                .iter()
+                .filter(|d| d.codec_id != limnifs_core::codec::CODEC_ZSTD)
+                .count();
+            if expected_prefixes == spec.drops.len() {
+                // Prefix entries resolve without any dictionary drop.
+                let resolved =
+                    limnifs_core::dictionary_section::resolve_dictionary_section(&parsed, &|_| {
+                        None
+                    })
+                    .expect("v3 prefix entries resolve without drops");
+                assert_eq!(
+                    resolved.prefix_sources.len(),
+                    expected_prefixes,
+                    "vector {}",
+                    vector.name
+                );
+                assert_eq!(resolved.dictionaries.len(), 0, "vector {}", vector.name);
+                for p in &resolved.prefix_sources {
+                    let entry = spec
+                        .drops
+                        .iter()
+                        .find(|d| d.class_id == p.class_id && d.codec_id == p.codec_id)
+                        .expect("prefix source matches a spec drop");
+                    assert_eq!(p.source_drop_id, entry.drop_id);
+                }
+            } else {
+                // A ZSTD entry still resolves through its dictionary
+                // drop: with the drop absent the section fails closed.
+                let err =
+                    limnifs_core::dictionary_section::resolve_dictionary_section(&parsed, &|_| {
+                        None
+                    })
+                    .expect_err("missing ZSTD dictionary drop fails closed");
+                assert!(
+                    matches!(err, limnifs_core::CoreError::Corrupt { .. }),
+                    "vector {}: expected Corrupt, got {err:?}",
+                    vector.name
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 2,
+            "expected at least two version-3 dictionary vectors, found {checked}"
         );
     }
 

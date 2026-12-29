@@ -20,6 +20,7 @@
 //! one.
 
 use omnizip_filters::shuffle::ByteShuffle;
+use omnizip_filters::Filter;
 
 use crate::codec::composite;
 use crate::codec::{Codec, CodecTunables, CoreError, CODEC_SHUFFLE_XZ, CODEC_XZ};
@@ -47,6 +48,58 @@ impl Default for ShuffleXzCodec {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The canonical warm-start prefix view of `plaintext` (#557): the
+/// shuffled stream the codec's inner xz stream reads (the byte-shuffle
+/// output, its self-describing `[tag][item_size]` prefix included).
+/// Deterministic from the bytes alone.
+#[must_use]
+pub fn prefix_view(plaintext: &[u8]) -> Vec<u8> {
+    ByteShuffle::new(4).encode(plaintext)
+}
+
+/// Compress `plaintext` with the shuffled xz stream warm-started from
+/// `prefix_view` (the source drop's [`prefix_view`] bytes).
+pub fn compress_with_prefix_view(
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    prefix_view: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let filtered = ByteShuffle::new(4).encode(plaintext);
+    let inner = crate::codec::xz::compress_with_prefix(&filtered, tunables, prefix_view)?;
+    composite::frame_filtered(filtered.len(), inner)
+}
+
+/// Decode a `shuffle+xz` container whose inner xz stream was
+/// warm-started from `prefix_view`.
+pub fn decompress_with_prefix_view(
+    compressed: &[u8],
+    expected_len: u32,
+    prefix_view: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    if compressed.len() < 4 {
+        return Err(CoreError::Corrupt {
+            reason: "shuffle+xz: input too short for length prefix".into(),
+        });
+    }
+    let filtered_len =
+        u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]);
+    let filtered =
+        crate::codec::xz::decompress_with_prefix(&compressed[4..], filtered_len, prefix_view)?;
+    let plain = ByteShuffle::new(4).decode(&filtered);
+    let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
+        reason: format!("shuffle+xz: expected_len {expected_len} exceeds usize"),
+    })?;
+    if plain.len() != expected_us {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "shuffle+xz: decoded {} bytes, expected {expected_us}",
+                plain.len()
+            ),
+        });
+    }
+    Ok(plain)
 }
 
 impl Codec for ShuffleXzCodec {

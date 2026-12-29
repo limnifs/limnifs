@@ -265,17 +265,23 @@ pub(crate) fn decode_drop_bytes(
     if record.dict_id == crate::drop_record::NO_DICT {
         crate::codec::decompress(record.representation.codec, raw, record.plaintext_len)
     } else {
-        // Dictionary-compressed drop. Resolve the dict and use the
-        // dict-aware ZSTD decompress path.
+        // Dictionary-compressed drop: resolve the dictionary entry
+        // (trained ZSTD dictionary or warm-start prefix view) and use
+        // the codec's dictionary decode path.
         let Some(dict_bytes) = dict_lookup(record.dict_id) else {
             return Err(CoreError::Corrupt {
                 reason: format!(
-                    "drop references dict_id 0x{:02X} but no dictionary_section provided",
+                    "drop references dict_id 0x{:02X} but no dictionary_section provided or resolvable prefix source",
                     record.dict_id
                 ),
             });
         };
-        crate::codec::zstd_dict::decompress_with_dict(raw, record.plaintext_len, &dict_bytes)
+        crate::codec::decompress_with_dictionary(
+            record.representation.codec,
+            raw,
+            record.plaintext_len,
+            &dict_bytes,
+        )
     }
 }
 

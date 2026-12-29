@@ -501,6 +501,25 @@ fn decode_tokens(payload: &[u8], expected: usize, with_tags: bool) -> Result<Vec
     Ok(out)
 }
 
+/// The canonical warm-start prefix view of `plaintext` (#557): the
+/// mode-2 word-only payload the container carries when a word
+/// dictionary exists, else the plaintext itself. Deterministic from
+/// the bytes alone (no container state), so the writer and the reader
+/// derive identical preset dictionaries from a source drop's
+/// plaintext.
+#[must_use]
+pub fn prefix_view(plaintext: &[u8]) -> Vec<u8> {
+    if plaintext.len() >= MIN_TRANSFORM_LEN {
+        let words = select_words(plaintext);
+        if !words.is_empty() {
+            if let Ok((_, payload)) = encode_tokens(plaintext, &words, None) {
+                return payload;
+            }
+        }
+    }
+    plaintext.to_vec()
+}
+
 /// Encode `plaintext` as an `XMF1` container.
 ///
 /// Three candidates are compressed with the caller's tunables and the
@@ -510,7 +529,16 @@ fn decode_tokens(payload: &[u8], expected: usize, with_tags: bool) -> Result<Vec
 /// the earlier candidate, so an input with no markup tokens behaves
 /// exactly like `text-xform` and no input can come out larger than
 /// plain xz plus the 13-byte container header.
-fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, CoreError> {
+///
+/// With `prefix_view` set, the winning candidate's payload is
+/// re-compressed once with that LZMA preset dictionary
+/// ([`crate::codec::xz::compress_with_prefix`], #557) and kept when
+/// smaller — one extra xz pass, not one per candidate.
+fn encode_inner_with_view(
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    prefix_view: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
     let plaintext_len =
         u32::try_from(plaintext.len()).map_err(|_| corrupt("xml-xform: input exceeds u32"))?;
     let (words, tags) = if plaintext.len() >= MIN_TRANSFORM_LEN {
@@ -520,12 +548,16 @@ fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, C
     };
     let compress = |data: &[u8]| crate::codec::compress_with_tunables(CODEC_XZ, data, tunables);
     let mut best = (MODE_RAW, plaintext.len(), compress(plaintext)?);
+    // Winning candidate payloads, kept for the warm-start retry.
+    let mut words_payload: Option<Vec<u8>> = None;
+    let mut tags_payload: Option<Vec<u8>> = None;
     if !words.is_empty() {
         let (_, payload) = encode_tokens(plaintext, &words, None)?;
         if payload.len() < plaintext.len() {
             let compressed = compress(&payload)?;
             if compressed.len() < best.2.len() {
                 best = (MODE_WORDS, payload.len(), compressed);
+                words_payload = Some(payload);
             }
         }
     }
@@ -535,7 +567,19 @@ fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, C
             let compressed = compress(&payload)?;
             if compressed.len() < best.2.len() {
                 best = (MODE_TOKENS, payload.len(), compressed);
+                tags_payload = Some(payload);
             }
+        }
+    }
+    if let Some(view) = prefix_view {
+        let payload_for_warm: &[u8] = match best.0 {
+            MODE_WORDS => words_payload.as_deref().unwrap_or(plaintext),
+            MODE_TOKENS => tags_payload.as_deref().unwrap_or(plaintext),
+            _ => plaintext,
+        };
+        let warm = crate::codec::xz::compress_with_prefix(payload_for_warm, tunables, view)?;
+        if warm.len() < best.2.len() {
+            best.2 = warm;
         }
     }
     let (mode, payload_len, compressed) = best;
@@ -550,7 +594,15 @@ fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, C
     Ok(out)
 }
 
-fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, CoreError> {
+    encode_inner_with_view(plaintext, tunables, None)
+}
+
+fn decode_inner_with_view(
+    compressed: &[u8],
+    expected_len: u32,
+    prefix_view: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
     if compressed.len() < HEADER_LEN || &compressed[..4] != MAGIC {
         return Err(corrupt("xml-xform: bad magic or truncated header"));
     }
@@ -586,7 +638,12 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
             "xml-xform: payload_len {payload_len_us} out of range for expected {expected}"
         )));
     }
-    let payload = crate::codec::decompress(CODEC_XZ, &compressed[HEADER_LEN..], payload_len)?;
+    let payload = match prefix_view {
+        Some(view) => {
+            crate::codec::xz::decompress_with_prefix(&compressed[HEADER_LEN..], payload_len, view)?
+        }
+        None => crate::codec::decompress(CODEC_XZ, &compressed[HEADER_LEN..], payload_len)?,
+    };
     match mode {
         MODE_TOKENS => decode_tokens(&payload, expected, true),
         MODE_WORDS => decode_tokens(&payload, expected, false),
@@ -601,6 +658,31 @@ fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreErr
         }
         other => Err(corrupt(format!("xml-xform: unknown mode {other}"))),
     }
+}
+
+fn decode_inner(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    decode_inner_with_view(compressed, expected_len, None)
+}
+
+/// Encode `plaintext` as an `XMF1` container whose inner xz stream is
+/// warm-started from `prefix_view` (the source drop's
+/// [`prefix_view`] bytes; see [`crate::codec::compress_with_prefix`]).
+pub fn compress_with_prefix_view(
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    prefix_view: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    encode_inner_with_view(plaintext, tunables, Some(prefix_view))
+}
+
+/// Decode an `XMF1` container whose inner xz stream was warm-started
+/// from `prefix_view`.
+pub fn decompress_with_prefix_view(
+    compressed: &[u8],
+    expected_len: u32,
+    prefix_view: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    decode_inner_with_view(compressed, expected_len, Some(prefix_view))
 }
 
 /// Codec `0x34` — word + XML markup-token transform over the profile's

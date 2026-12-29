@@ -223,17 +223,26 @@ pub struct DictionaryDropSpec {
 /// Wire form version 1 (when `drops` is empty): `[version = 1][dict_count]`
 /// then per dictionary `codec_id`, `class_id`, `data_len` (u32 LE), `data`.
 ///
-/// Wire form version 2 (when `drops` is non-empty): `[version = 2][dict_count]`
-/// then per dictionary `codec_id`, `class_id`, `drop_id` (32 bytes) —
-/// no inline bytes. `dicts` and `drops` are mutually exclusive.
+/// Wire form version 2 (when `drops` is non-empty and every entry's
+/// `codec_id` is `0x02` ZSTD): `[version = 2][dict_count]` then per
+/// dictionary `codec_id`, `class_id`, `drop_id` (32 bytes) — no inline
+/// bytes.
+///
+/// Wire form version 3 (when `drops` holds a warm-start prefix entry —
+/// `codec_id` in `0x03`/`0x32`/`0x33`/`0x34`, #557): the same 34-byte
+/// entries; ZSTD entries are trained dictionaries, prefix entries name
+/// the source drop whose plaintext's canonical prefix view is the
+/// consumer's LZMA preset dictionary. `dicts` and `drops` are mutually
+/// exclusive.
 ///
 /// The section has **no Merkle slot** (v2 entries commit to their
-/// dictionary bytes transitively through the drop's `DropId`).
+/// dictionary bytes transitively through the drop's `DropId`; v3
+/// prefix entries commit to the source drop's `DropId` the same way).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DictionarySectionSpec {
-    /// Version-1 inline entries (empty for a version-2 section).
+    /// Version-1 inline entries (empty for a version-2/3 section).
     pub dicts: Vec<DictionarySpec>,
-    /// Version-2 content-addressed entries (empty for a version-1 section).
+    /// Version-2/3 content-addressed entries (empty for a version-1 section).
     pub drops: Vec<DictionaryDropSpec>,
 }
 
@@ -530,9 +539,19 @@ impl ManifestBuilder {
         if !section.drops.is_empty() {
             assert!(
                 section.dicts.is_empty(),
-                "a dictionary section is either v1 inline entries or v2 drop-id entries, not both"
+                "a dictionary section is either v1 inline entries or v2/v3 drop-id entries, not both"
             );
-            out.push(limnifs_core::dictionary_section::DICTIONARY_SECTION_VERSION_V2);
+            // Version 3 whenever a warm-start prefix entry is present
+            // (a non-ZSTD codec id, #557); ZSTD-only stays version 2.
+            let v3 = section
+                .drops
+                .iter()
+                .any(|d| d.codec_id != limnifs_core::codec::CODEC_ZSTD);
+            out.push(if v3 {
+                limnifs_core::dictionary_section::DICTIONARY_SECTION_VERSION_V3
+            } else {
+                limnifs_core::dictionary_section::DICTIONARY_SECTION_VERSION_V2
+            });
             out.push(u8::try_from(section.drops.len()).expect("dictionary count fits u8"));
             for entry in &section.drops {
                 out.push(entry.codec_id);
