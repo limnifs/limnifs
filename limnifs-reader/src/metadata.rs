@@ -44,7 +44,7 @@ pub enum Content {
     /// Regular file stored inline in the inode.
     Inline(Vec<u8>),
     /// Regular file content is the shared inline table entry at this
-    /// index; [`Metadata::parse`] resolves it to [`Content::Inline`].
+    /// index; `Metadata::parse` resolves it to [`Content::Inline`].
     SharedInline(u32),
     /// Regular file stored as a slice map over drops.
     Slices(Vec<SliceRef>),

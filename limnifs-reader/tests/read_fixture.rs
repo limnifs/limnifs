@@ -136,18 +136,31 @@ fn extract_all_writes_the_tree() {
     let reader = open_fixture();
     let dir = std::env::temp_dir().join(format!("limnifs-reader-extract-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let written = reader.extract_all(&dir).expect("extract");
-    assert!(written >= 6);
-    assert_eq!(
-        std::fs::read(dir.join("hello.txt")).expect("hello"),
-        b"hello limnifs reader\n"
-    );
-    assert_eq!(
-        std::fs::read(dir.join("data/blob.bin"))
-            .expect("blob")
-            .len(),
-        300 * 1024
-    );
+    #[cfg(unix)]
+    {
+        let written = reader.extract_all(&dir).expect("extract");
+        assert!(written >= 6);
+        assert_eq!(
+            std::fs::read(dir.join("hello.txt")).expect("hello"),
+            b"hello limnifs reader\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("data/blob.bin"))
+                .expect("blob")
+                .len(),
+            300 * 1024
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        // The fixture carries a symlink; symlink creation is unix-only,
+        // so extraction fails closed with Unsupported instead of
+        // silently dropping the entry.
+        let err = reader
+            .extract_all(&dir)
+            .expect_err("symlink extraction is unix-only");
+        assert!(err.to_string().contains("symlink extraction"), "{err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
     // Content enum is part of the public API.
     let _ = std::mem::size_of::<Content>();
