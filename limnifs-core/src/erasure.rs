@@ -376,26 +376,8 @@ fn encode_record_body(
     Ok(out)
 }
 
-/// Erase `path` in the snapshot manifest: destroy the key envelopes for
-/// every drop the path references and append a hash-chained audit
-/// record to `<vault_dir>/erasure.log`.
-///
-/// Idempotent: when a drop's envelope is already absent it is counted
-/// in `already_erased` (and a fresh audit record records the repeat).
-///
-/// # Errors
-///
-/// - [`CoreError::UnsupportedFeature`] if `vault_dir` has no
-///   `drop-keys/` directory (not a per-drop-key sealed vault).
-/// - [`CoreError`] from [`drops_for_path`] (bad path, inline file,
-///   malformed manifest) or from key removal / log I/O.
-pub fn erase_path(
-    vault_dir: &Path,
-    manifest: &[u8],
-    manifest_path: &Path,
-    path: &str,
-    timestamp_unix: u64,
-) -> Result<ErasureRecord, CoreError> {
+/// Validate that `vault_dir` is a per-drop-key sealed vault directory.
+fn ensure_per_drop_vault(vault_dir: &Path) -> Result<(), CoreError> {
     if !vault_dir.is_dir() {
         return Err(corrupt(format!(
             "erase: vault directory {} does not exist",
@@ -411,9 +393,21 @@ pub fn erase_path(
             ),
         });
     }
+    Ok(())
+}
 
-    let drops = drops_for_path(manifest, manifest_path, path)?;
-
+/// Destroy the key envelopes for `drops` and append one hash-chained
+/// audit record to `<vault_dir>/erasure.log` (record `path` = `path`).
+/// Returns the record and the ids whose envelope was actually removed.
+///
+/// Shared by [`erase_path`] and [`erase_drops`], so both paths produce
+/// identical log records.
+fn record_erasure(
+    vault_dir: &Path,
+    path: &str,
+    drops: &[[u8; 32]],
+    timestamp_unix: u64,
+) -> Result<(ErasureRecord, Vec<[u8; 32]>), CoreError> {
     // Validate the existing log chain BEFORE destroying any key.
     let log_path = vault_dir.join(ERASURE_LOG_FILE);
     let existing = match std::fs::read(&log_path) {
@@ -443,9 +437,13 @@ pub fn erase_path(
 
     let mut removed = 0u32;
     let mut already_erased = 0u32;
-    for drop_id in &drops {
+    let mut erased_ids: Vec<[u8; 32]> = Vec::new();
+    for drop_id in drops {
         match vault_crypto::remove_drop_key_envelope(vault_dir, drop_id)? {
-            Some(_) => removed += 1,
+            Some(_) => {
+                removed += 1;
+                erased_ids.push(*drop_id);
+            }
             None => already_erased += 1,
         }
     }
@@ -454,7 +452,7 @@ pub fn erase_path(
         &prev_hash,
         timestamp_unix,
         path,
-        &drops,
+        drops,
         removed,
         already_erased,
     )?;
@@ -478,14 +476,113 @@ pub fn erase_path(
     std::io::Write::write_all(&mut file, &out).map_err(erasure_io)?;
     file.sync_data().map_err(erasure_io)?;
 
-    Ok(ErasureRecord {
-        timestamp_unix,
-        path: path.to_string(),
-        drops,
-        removed,
+    Ok((
+        ErasureRecord {
+            timestamp_unix,
+            path: path.to_string(),
+            drops: drops.to_vec(),
+            removed,
+            already_erased,
+            prev_hash,
+            hash,
+        },
+        erased_ids,
+    ))
+}
+
+/// Erase `path` in the snapshot manifest: destroy the key envelopes for
+/// every drop the path references and append a hash-chained audit
+/// record to `<vault_dir>/erasure.log`.
+///
+/// Idempotent: when a drop's envelope is already absent it is counted
+/// in `already_erased` (and a fresh audit record records the repeat).
+///
+/// # Errors
+///
+/// - [`CoreError::UnsupportedFeature`] if `vault_dir` has no
+///   `drop-keys/` directory (not a per-drop-key sealed vault).
+/// - [`CoreError`] from [`drops_for_path`] (bad path, inline file,
+///   malformed manifest) or from key removal / log I/O.
+pub fn erase_path(
+    vault_dir: &Path,
+    manifest: &[u8],
+    manifest_path: &Path,
+    path: &str,
+    timestamp_unix: u64,
+) -> Result<ErasureRecord, CoreError> {
+    ensure_per_drop_vault(vault_dir)?;
+    let drops = drops_for_path(manifest, manifest_path, path)?;
+    let (record, _erased) = record_erasure(vault_dir, path, &drops, timestamp_unix)?;
+    Ok(record)
+}
+
+/// Report of an [`erase_drops`] call.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EraseDropsReport {
+    /// The audit record appended for this call.
+    pub record: ErasureRecord,
+    /// Drop ids whose key envelope existed and was removed by this call.
+    #[serde(with = "crate::serde_hex::hex_vec32")]
+    pub erased: Vec<[u8; 32]>,
+    /// Drop ids that had no key envelope (already erased, or never
+    /// sealed with a per-drop key).
+    #[serde(with = "crate::serde_hex::hex_vec32")]
+    pub already_erased: Vec<[u8; 32]>,
+}
+
+/// Erase explicit drop ids from a per-drop-key sealed vault
+/// (`limni erase --drops <ids>` in a product): destroy each drop's key
+/// envelope and append one hash-chained audit record.
+///
+/// Semantics:
+///
+/// - **The crypto-shred boundary is key destruction only** — matching
+///   [`erase_path`] (#498): the slab bytes stay in place as ciphertext
+///   no key can open; the vault index and snapshot manifests are
+///   untouched, and [`verify_erasure_log`] checks the chain plus that no
+///   recorded drop still has an envelope.
+/// - **Idempotent**: an id whose envelope is already absent is counted
+///   in `already_erased` (a fresh audit record still records the
+///   repeat), exactly like [`erase_path`].
+/// - **Unknown ids**: an id that was never sealed with a per-drop key
+///   (or is not a drop of this vault) is indistinguishable from an
+///   already-erased id without the vault index, so it follows the same
+///   path — counted in `already_erased` and recorded, never an error.
+///   Callers that need to reject ids not present in a snapshot resolve
+///   them from the snapshot's metadata first.
+/// - **Shared drops**: content-addressed drops share a single envelope
+///   (`<vault>/drop-keys/<hex[..2]>/<hex>.lkey`), so erasing a drop id
+///   destroys its key for every snapshot and file that references that
+///   id.
+/// - **Duplicates** in `drop_ids` are collapsed; the record lists the
+///   ids ascending.
+/// - The audit record carries an empty `path` (`""`): the erasure is by
+///   drop id, not by a snapshot path.
+///
+/// # Errors
+///
+/// Same as [`erase_path`] minus path resolution: bad vault directory,
+/// missing `drop-keys/`, a broken existing log chain, or key
+/// removal / log I/O failure.
+pub fn erase_drops(
+    vault_dir: &Path,
+    drop_ids: &[[u8; 32]],
+    timestamp_unix: u64,
+) -> Result<EraseDropsReport, CoreError> {
+    ensure_per_drop_vault(vault_dir)?;
+    let mut drops: Vec<[u8; 32]> = drop_ids.to_vec();
+    drops.sort_unstable();
+    drops.dedup();
+    let (record, erased) = record_erasure(vault_dir, "", &drops, timestamp_unix)?;
+    let already_erased = drops
+        .iter()
+        .filter(|id| !erased.contains(id))
+        .copied()
+        .collect();
+    Ok(EraseDropsReport {
+        record,
+        erased,
         already_erased,
-        prev_hash,
-        hash,
     })
 }
 
@@ -699,6 +796,19 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ErasureAuditReport>(&text).expect("deserialize report"),
             report
+        );
+
+        // erase_drops report (#593): hex drop ids, versioned record.
+        let erase_report = EraseDropsReport {
+            record: record.clone(),
+            erased: vec![[0x11; 32]],
+            already_erased: vec![[0x22; 32]],
+        };
+        let text = serde_json::to_string(&erase_report).expect("serialize erase report");
+        assert!(text.contains("\"erased\":[\"1111"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<EraseDropsReport>(&text).expect("deserialize erase report"),
+            erase_report
         );
     }
 }

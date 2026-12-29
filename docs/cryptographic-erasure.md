@@ -131,3 +131,33 @@ plain vaults have no `drop-keys/` directory and `limni erase` refuses
 them. `limni seal` / `limni open` (standalone file AEAD) are untouched.
 
 JSON: `ErasureRecord` and `ErasureAuditReport` derive `serde` (hex hashes and drop ids); schema [`docs/schemas/erasure-v1.schema.json`](schemas/erasure-v1.schema.json), vectors `limnifs-conformance/vectors/erasure-*.json`, overview [json-schemas.md](json-schemas.md).
+
+## Erasing by drop id — `erase_drops` (#593)
+
+Some callers know the drop ids they want destroyed rather than a
+snapshot path (e.g. a product's `erase --drops <ids>`). The same
+primitive is exposed as:
+
+```rust
+use limnifs_core::erasure::erase_drops;
+
+let report = erase_drops(vault_dir, &drop_ids, timestamp_unix)?;
+```
+
+`erase_drops(vault_dir, drop_ids, timestamp_unix) -> EraseDropsReport`
+shares the record-append path with `erase_path` (identical `.ec`-free
+hash-chained `erasure.log` records) and returns
+`EraseDropsReport { record, erased, already_erased }`, a serde document
+(hex ids). Semantics:
+
+- **Key destruction only** is the crypto-shred boundary (as in #498):
+  the envelopes are removed; slab bytes stay as ciphertext.
+- **Idempotent**: an id whose envelope is already absent is counted in
+  `already_erased`; the call still appends an audit record.
+- **Unknown ids** (never sealed / not a drop of this vault) are
+  indistinguishable from already-erased ids without the vault index and
+  follow the same path — counted in `already_erased`, never an error.
+- **Shared drops** share one envelope: erasing an id destroys its key
+  for every snapshot and file that references it.
+- Duplicate ids collapse; the record lists ids ascending and carries an
+  empty `path`.

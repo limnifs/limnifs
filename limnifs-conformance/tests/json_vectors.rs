@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use limnifs_core::anchor::{AnchorReport, AnchorStatus};
 use limnifs_core::deep_repair::{DeepRepairReport, RepairStatus};
-use limnifs_core::erasure::{ErasureAuditReport, ErasureRecord};
+use limnifs_core::erasure::{EraseDropsReport, ErasureAuditReport, ErasureRecord};
 use limnifs_core::por::{ChallengeSet, DropChallenge, FrameLayout, FrameResponse, PorVerdict};
 use limnifs_core::prove::{Predicate, Proof, VerifiedProof};
 use serde::de::DeserializeOwned;
@@ -63,6 +63,9 @@ fn erasure_and_anchor_vectors_round_trip() {
     let record: ErasureRecord = roundtrip("erasure-record.json");
     assert_eq!(record.drops.len(), 2);
     let _: ErasureAuditReport = roundtrip("erasure-audit.json");
+    let erased: EraseDropsReport = roundtrip("erase-drops-report.json");
+    assert_eq!(erased.erased, vec![[0x11; 32]]);
+    assert_eq!(erased.already_erased, vec![[0x22; 32]]);
     let report: AnchorReport = roundtrip("anchor-report.json");
     assert!(matches!(report.status, AnchorStatus::Verified { .. }));
     let pending: AnchorReport = roundtrip("anchor-report-pending.json");
