@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://limnifs.org/schemas/erasure-v1.schema.json",
+  "title": "LimniFS cryptographic-erasure documents (v1)",
+  "description": "JSON encodings of the limnifs-core::erasure types (serde_json). Version 1. Hashes and drop ids are lowercase hex strings.",
+  "$defs": {
+    "hex32": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ErasureRecord": {
+      "type": "object",
+      "required": [
+        "timestamp_unix",
+        "path",
+        "drops",
+        "removed",
+        "already_erased",
+        "prev_hash",
+        "hash"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "timestamp_unix": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "drops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hex32"
+          }
+        },
+        "removed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "already_erased": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "prev_hash": {
+          "$ref": "#/$defs/hex32"
+        },
+        "hash": {
+          "$ref": "#/$defs/hex32"
+        }
+      }
+    },
+    "ErasureAuditReport": {
+      "type": "object",
+      "required": [
+        "records",
+        "erased_drops",
+        "remaining_key_envelopes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "records": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "erased_drops": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remaining_key_envelopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hex32"
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ErasureRecord"
+    },
+    {
+      "$ref": "#/$defs/ErasureAuditReport"
+    }
+  ]
+}

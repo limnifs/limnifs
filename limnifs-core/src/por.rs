@@ -57,6 +57,7 @@
 use std::collections::HashSet;
 
 use limnifs_format::DropId;
+use serde::{Deserialize, Serialize};
 
 use crate::drop_record::DropRecord;
 use crate::error::CoreError;
@@ -74,17 +75,23 @@ pub type PorSeed = [u8; POR_SEED_LEN];
 /// Domain separator for deterministic challenge derivation.
 const CHALLENGE_DOMAIN: &[u8] = b"limnifs/por/v1/challenge";
 
+/// Version of the PoR JSON documents ([`ChallengeSet`]; #591).
+pub const POR_JSON_VERSION: u8 = 1;
+
 /// One frame's answer to a challenge: its index and plaintext bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// JSON (`serde_json`): `{"index": <u32>, "plaintext": "<hex>"}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FrameResponse {
     /// The challenged frame index.
     pub index: u32,
-    /// The frame's full uncompressed plaintext.
+    /// The frame's full uncompressed plaintext (hex in JSON).
+    #[serde(with = "crate::serde_hex::hex_bytes")]
     pub plaintext: Vec<u8>,
 }
 
 /// The LMSK v2 frame layout of a stored drop.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FrameLayout {
     /// Codec of the container's frames.
     pub codec: u8,
@@ -93,9 +100,13 @@ pub struct FrameLayout {
 }
 
 /// One drop's challenge in a file-level challenge set.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// JSON (`serde_json`): `{"drop_id": "<64 hex>", "frame_count": <u32>,
+/// "indices": [<u32>, ...]}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DropChallenge {
-    /// The challenged drop.
+    /// The challenged drop (hex in JSON).
+    #[serde(with = "crate::serde_hex::drop_id_hex")]
     pub drop_id: DropId,
     /// Number of frames in the drop's LMSK v2 container.
     pub frame_count: u32,
@@ -104,7 +115,10 @@ pub struct DropChallenge {
 }
 
 /// Outcome of verifying one drop's response.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// JSON (`serde_json`): `{"verified": <n>, "failed_frames": [...],
+/// "plaintext_bytes": <n>}`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PorVerdict {
     /// Frames whose plaintext matched the footer commitment and
     /// committed length.
@@ -113,6 +127,48 @@ pub struct PorVerdict {
     pub failed_frames: Vec<u32>,
     /// Plaintext bytes verified across the passing frames.
     pub plaintext_bytes: u64,
+}
+
+/// A verifier's multi-drop challenge document: the fresh seed plus one
+/// [`DropChallenge`] per challenged drop.
+///
+/// This is the versioned PoR challenge document (`POR_JSON_VERSION`);
+/// [`ChallengeSet::validate`] fails closed on an unknown version.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChallengeSet {
+    /// Document version ([`POR_JSON_VERSION`]).
+    pub version: u8,
+    /// The 32-byte challenge seed (hex in JSON).
+    #[serde(with = "crate::serde_hex::hex_array32")]
+    pub seed: PorSeed,
+    /// One challenge per challenged LMSK v2 drop, in request order.
+    pub drops: Vec<DropChallenge>,
+}
+
+impl ChallengeSet {
+    /// Build a challenge set around `seed` and its per-drop challenges.
+    #[must_use]
+    pub fn new(seed: PorSeed, drops: Vec<DropChallenge>) -> Self {
+        Self {
+            version: POR_JSON_VERSION,
+            seed,
+            drops,
+        }
+    }
+
+    /// Validate the document version; fails closed (`UnsupportedFeature`)
+    /// on any version other than [`POR_JSON_VERSION`].
+    ///
+    /// # Errors
+    /// [`CoreError::UnsupportedFeature`] for an unknown version.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.version != POR_JSON_VERSION {
+            return Err(CoreError::UnsupportedFeature {
+                feature: format!("por challenge set version {}", self.version),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl PorVerdict {
@@ -423,6 +479,26 @@ pub fn challenge_drops(
     Ok(out)
 }
 
+/// Derive a versioned [`ChallengeSet`] for `drop_ids` from `seed`.
+///
+/// The challenge-set document of the PoR protocol: the same derivation
+/// as [`challenge_drops`], wrapped with the seed and the document
+/// version.
+///
+/// # Errors
+///
+/// [`CoreError::Corrupt`] when a drop is absent from `store` or its
+/// container footer is malformed.
+pub fn challenge_set(
+    store: &SlabStore,
+    drop_ids: &[DropId],
+    seed: &PorSeed,
+    n: usize,
+) -> Result<ChallengeSet, CoreError> {
+    let drops = challenge_drops(store, drop_ids, seed, n)?;
+    Ok(ChallengeSet::new(*seed, drops))
+}
+
 /// Validate that a stored drop's window is a challengeable LMSK
 /// container and return the container bytes.
 fn seekable_container<'a>(
@@ -719,5 +795,68 @@ mod tests {
         assert_eq!(cb.len(), 1);
         assert_eq!(cb[0].frame_count, 4);
         assert_eq!(cb[0].indices, challenge(&id_b, 4, &seed, 2));
+    }
+
+    #[test]
+    fn json_round_trips_por_types() {
+        let drop_id = DropId::from_bytes([0xAB; 32]);
+        let challenge = DropChallenge {
+            drop_id,
+            frame_count: 12,
+            indices: vec![1, 5, 9],
+        };
+        let text = serde_json::to_string(&challenge).expect("serialize challenge");
+        assert!(text.contains("\"drop_id\":\"abababababab"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<DropChallenge>(&text).expect("deserialize challenge"),
+            challenge
+        );
+
+        let response = FrameResponse {
+            index: 5,
+            plaintext: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let text = serde_json::to_string(&response).expect("serialize response");
+        assert!(text.contains("\"plaintext\":\"deadbeef\""), "{text}");
+        assert_eq!(
+            serde_json::from_str::<FrameResponse>(&text).expect("deserialize response"),
+            response
+        );
+
+        let layout = FrameLayout {
+            codec: 2,
+            frame_count: 4,
+        };
+        let text = serde_json::to_string(&layout).expect("serialize layout");
+        assert_eq!(
+            serde_json::from_str::<FrameLayout>(&text).expect("deserialize layout"),
+            layout
+        );
+
+        let verdict = PorVerdict {
+            verified: 2,
+            failed_frames: vec![7],
+            plaintext_bytes: 524_288,
+        };
+        let text = serde_json::to_string(&verdict).expect("serialize verdict");
+        assert_eq!(
+            serde_json::from_str::<PorVerdict>(&text).expect("deserialize verdict"),
+            verdict
+        );
+
+        let set = ChallengeSet::new([0x11; 32], vec![challenge]);
+        set.validate().expect("current version validates");
+        let text = serde_json::to_string(&set).expect("serialize challenge set");
+        assert!(text.contains("\"version\":1"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<ChallengeSet>(&text).expect("deserialize challenge set"),
+            set
+        );
+        let mut future = set.clone();
+        future.version = 9;
+        assert!(matches!(
+            future.validate(),
+            Err(CoreError::UnsupportedFeature { .. })
+        ));
     }
 }

@@ -1,0 +1,600 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://limnifs.org/schemas/selective-disclosure-v1.schema.json",
+  "title": "LimniFS selective-disclosure proof documents (v1)",
+  "description": "JSON encodings of the limnifs-core::prove types (serde_json): Proof (membership / predicate), Predicate, VerifiedProof. Version 1; hashes and ids are lowercase hex.",
+  "$defs": {
+    "hex32": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hexbytes": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{2})*$"
+    },
+    "RecordSpan": {
+      "type": "object",
+      "required": [
+        "offset",
+        "len"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "len": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "ChunkProof": {
+      "type": "object",
+      "required": [
+        "offset",
+        "length",
+        "data",
+        "siblings"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "data": {
+          "$ref": "#/$defs/hexbytes"
+        },
+        "siblings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hex32"
+          }
+        }
+      }
+    },
+    "PathStep": {
+      "type": "object",
+      "required": [
+        "name",
+        "parent_inode",
+        "child_inode",
+        "dir_node_span",
+        "child_inode_span"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "parent_inode": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "child_inode": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dir_node_span": {
+          "$ref": "#/$defs/RecordSpan"
+        },
+        "child_inode_span": {
+          "$ref": "#/$defs/RecordSpan"
+        }
+      }
+    },
+    "SharedInlineWitness": {
+      "type": "object",
+      "required": [
+        "table_offset",
+        "entry_count",
+        "entry_spans"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "table_offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entry_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "entry_spans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecordSpan"
+          }
+        }
+      }
+    },
+    "PathWitness": {
+      "type": "object",
+      "required": [
+        "root_inode_span",
+        "steps"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "root_inode_span": {
+          "$ref": "#/$defs/RecordSpan"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PathStep"
+          }
+        },
+        "shared_inline": {
+          "$ref": "#/$defs/SharedInlineWitness"
+        }
+      }
+    },
+    "SliceStatement": {
+      "type": "object",
+      "required": [
+        "file_byte_start",
+        "file_byte_end",
+        "drop_id",
+        "drop_byte_start",
+        "drop_byte_len"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "file_byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "file_byte_end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "drop_id": {
+          "type": "string",
+          "description": "multihash text form b3:<base32>"
+        },
+        "drop_byte_start": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "drop_byte_len": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "ContentStatement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "size",
+            "digest"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "inline"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "digest": {
+              "$ref": "#/$defs/hex32"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "slices"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "slices"
+            },
+            "slices": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SliceStatement"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "InodeStatement": {
+      "type": "object",
+      "required": [
+        "number",
+        "mode",
+        "uid",
+        "gid",
+        "mtime_ns",
+        "ctime_ns",
+        "nlink",
+        "size",
+        "content"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "gid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "mtime_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ctime_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nlink": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "content": {
+          "$ref": "#/$defs/ContentStatement"
+        }
+      }
+    },
+    "SectionHashProof": {
+      "type": "object",
+      "required": [
+        "metadata",
+        "format_header",
+        "feature_flags",
+        "metadata_reference",
+        "slab_index",
+        "crypto_params",
+        "ec_params",
+        "dms_policy",
+        "delta_linkage",
+        "history"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/hex32"
+        },
+        "format_header": {
+          "$ref": "#/$defs/hex32"
+        },
+        "feature_flags": {
+          "$ref": "#/$defs/hex32"
+        },
+        "metadata_reference": {
+          "$ref": "#/$defs/hex32"
+        },
+        "slab_index": {
+          "$ref": "#/$defs/hex32"
+        },
+        "crypto_params": {
+          "$ref": "#/$defs/hex32"
+        },
+        "ec_params": {
+          "$ref": "#/$defs/hex32"
+        },
+        "dms_policy": {
+          "$ref": "#/$defs/hex32"
+        },
+        "delta_linkage": {
+          "$ref": "#/$defs/hex32"
+        },
+        "history": {
+          "$ref": "#/$defs/hex32"
+        }
+      }
+    },
+    "MembershipProof": {
+      "type": "object",
+      "required": [
+        "version",
+        "root",
+        "section_hashes",
+        "path",
+        "root_inode",
+        "inode",
+        "witness",
+        "metadata_blob_len",
+        "chunks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "root": {
+          "$ref": "#/$defs/hex32"
+        },
+        "section_hashes": {
+          "$ref": "#/$defs/SectionHashProof"
+        },
+        "path": {
+          "type": "string"
+        },
+        "root_inode": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inode": {
+          "$ref": "#/$defs/InodeStatement"
+        },
+        "witness": {
+          "$ref": "#/$defs/PathWitness"
+        },
+        "metadata_blob_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "chunks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChunkProof"
+          }
+        }
+      }
+    },
+    "Predicate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "max"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "size_le"
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "prefix"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "hash_prefix"
+            },
+            "prefix": {
+              "$ref": "#/$defs/hexbytes",
+              "description": "1..=32 bytes"
+            }
+          }
+        }
+      ]
+    },
+    "PredicateProof": {
+      "type": "object",
+      "required": [
+        "version",
+        "membership",
+        "predicates"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "membership": {
+          "$ref": "#/$defs/MembershipProof"
+        },
+        "predicates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Predicate"
+          }
+        },
+        "content_hash": {
+          "$ref": "#/$defs/hex32"
+        }
+      }
+    },
+    "Proof": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "properties": {
+                "proof_type": {
+                  "const": "membership"
+                }
+              },
+              "required": [
+                "proof_type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/MembershipProof"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "properties": {
+                "proof_type": {
+                  "const": "predicate"
+                }
+              },
+              "required": [
+                "proof_type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/PredicateProof"
+            }
+          ]
+        }
+      ]
+    },
+    "VerifiedMembership": {
+      "type": "object",
+      "required": [
+        "path",
+        "root",
+        "inode_number",
+        "size",
+        "content_digest",
+        "drop_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "root": {
+          "$ref": "#/$defs/hex32"
+        },
+        "inode_number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "content_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/hex32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "drop_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hex32"
+          }
+        }
+      }
+    },
+    "VerifiedPredicate": {
+      "type": "object",
+      "required": [
+        "membership",
+        "predicates",
+        "content_digest"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "membership": {
+          "$ref": "#/$defs/VerifiedMembership"
+        },
+        "predicates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Predicate"
+          }
+        },
+        "content_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/hex32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "VerifiedProof": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "properties": {
+                "proof_type": {
+                  "const": "membership"
+                }
+              },
+              "required": [
+                "proof_type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/VerifiedMembership"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "properties": {
+                "proof_type": {
+                  "const": "predicate"
+                }
+              },
+              "required": [
+                "proof_type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/VerifiedPredicate"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Proof"
+    },
+    {
+      "$ref": "#/$defs/Predicate"
+    },
+    {
+      "$ref": "#/$defs/VerifiedProof"
+    }
+  ]
+}

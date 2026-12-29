@@ -61,6 +61,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::CoreError;
 use crate::vault_crypto;
 
@@ -83,33 +85,40 @@ const GENESIS_HASH: [u8; 32] = [0u8; 32];
 const RECORD_PREFIX_LEN: usize = 32 + 8;
 
 /// One entry in `<vault>/erasure.log`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// JSON (`serde_json`): hashes and drop ids are lowercase hex strings
+/// (`drops`: array of 64-char hex strings).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ErasureRecord {
     /// Unix timestamp (seconds) supplied by the caller.
     pub timestamp_unix: u64,
     /// Slash-separated path inside the snapshot that was erased.
     pub path: String,
-    /// Drop ids whose key envelopes were destroyed.
+    /// Drop ids whose key envelopes were destroyed (hex in JSON).
+    #[serde(with = "crate::serde_hex::hex_vec32")]
     pub drops: Vec<[u8; 32]>,
     /// Number of key envelopes removed by this call.
     pub removed: u32,
     /// Number of drops whose key envelope was already absent.
     pub already_erased: u32,
-    /// Hash of the previous record (`[0; 32]` for the first).
+    /// Hash of the previous record (`[0; 32]` for the first; hex in JSON).
+    #[serde(with = "crate::serde_hex::hex_array32")]
     pub prev_hash: [u8; 32],
-    /// Hash of this record's body.
+    /// Hash of this record's body (hex in JSON).
+    #[serde(with = "crate::serde_hex::hex_array32")]
     pub hash: [u8; 32],
 }
 
 /// Result of verifying `<vault>/erasure.log`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ErasureAuditReport {
     /// Number of records in the log.
     pub records: usize,
     /// Number of unique drop ids recorded as erased.
     pub erased_drops: usize,
     /// Recorded erased drops that still have a key envelope in the
-    /// vault (should always be empty for a clean erasure).
+    /// vault (should always be empty for a clean erasure; hex in JSON).
+    #[serde(with = "crate::serde_hex::hex_vec32")]
     pub remaining_key_envelopes: Vec<[u8; 32]>,
 }
 
@@ -661,5 +670,35 @@ mod tests {
         let report = verify_erasure_log(&vault).expect("verify clean");
         assert!(report.is_clean());
         let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn json_round_trips_erasure_types() {
+        let record = ErasureRecord {
+            timestamp_unix: 1_700_000_000,
+            path: "/secret.txt".into(),
+            drops: vec![[1u8; 32], [2u8; 32]],
+            removed: 2,
+            already_erased: 1,
+            prev_hash: [0u8; 32],
+            hash: [9u8; 32],
+        };
+        let text = serde_json::to_string(&record).expect("serialize record");
+        assert!(text.contains("\"prev_hash\":\"0000"), "{text}");
+        assert!(text.contains("\"hash\":\"0909"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<ErasureRecord>(&text).expect("deserialize record"),
+            record
+        );
+        let report = ErasureAuditReport {
+            records: 3,
+            erased_drops: 5,
+            remaining_key_envelopes: vec![[0xEE; 32]],
+        };
+        let text = serde_json::to_string(&report).expect("serialize report");
+        assert_eq!(
+            serde_json::from_str::<ErasureAuditReport>(&text).expect("deserialize report"),
+            report
+        );
     }
 }

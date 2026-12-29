@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://limnifs.org/schemas/anchor-report-v1.schema.json",
+  "title": "LimniFS storage-anchor verification report (v1)",
+  "description": "JSON encoding of limnifs-core::anchor::AnchorReport (serde_json). The anchor proof itself uses the limnifs-anchor-v1 format (docs/anchoring.md).",
+  "$defs": {
+    "hex32": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "AnchorStatus": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "const": "pending"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "merkle_root"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "const": "path_verified"
+            },
+            "merkle_root": {
+              "$ref": "#/$defs/hex32"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "merkle_root",
+            "block_height",
+            "block_time"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "const": "verified"
+            },
+            "merkle_root": {
+              "$ref": "#/$defs/hex32"
+            },
+            "block_height": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "block_time": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          }
+        }
+      ]
+    },
+    "AnchorReport": {
+      "type": "object",
+      "required": [
+        "digest",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/hex32"
+        },
+        "status": {
+          "$ref": "#/$defs/AnchorStatus"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/AnchorReport"
+}

@@ -173,3 +173,5 @@ byte order), `time` (u32 LE), `bits` (u32 LE), `nonce` (u32 LE).
   obtain a real commitment, get the ops path + block height from an
   external timestamping authority and write them with `limni anchor
   --ops ... --block-height ...` (and `--header ...`).
+
+JSON: the verification report `AnchorReport` / `AnchorStatus` derives `serde`; schema [`docs/schemas/anchor-report-v1.schema.json`](schemas/anchor-report-v1.schema.json), vectors `limnifs-conformance/vectors/anchor-report*.json`, overview [json-schemas.md](json-schemas.md).

@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://limnifs.org/schemas/por-v1.schema.json",
+  "title": "LimniFS proof-of-replication documents (v1)",
+  "description": "JSON encodings of the limnifs-core::por types (serde_json). Version 1. Bytes, hashes and ids are lowercase hex strings.",
+  "$defs": {
+    "hex32": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hexbytes": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{2})*$"
+    },
+    "DropChallenge": {
+      "type": "object",
+      "required": [
+        "drop_id",
+        "frame_count",
+        "indices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "drop_id": {
+          "$ref": "#/$defs/hex32",
+          "description": "challenged drop id (BLAKE3 plaintext)"
+        },
+        "frame_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "frames in the drop's LMSK v2 container"
+        },
+        "indices": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "challenged frame indices, ascending and unique"
+        }
+      }
+    },
+    "FrameResponse": {
+      "type": "object",
+      "required": [
+        "index",
+        "plaintext"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "plaintext": {
+          "$ref": "#/$defs/hexbytes",
+          "description": "the frame's full uncompressed plaintext"
+        }
+      }
+    },
+    "FrameLayout": {
+      "type": "object",
+      "required": [
+        "codec",
+        "frame_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "codec": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "frame_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "PorVerdict": {
+      "type": "object",
+      "required": [
+        "verified",
+        "failed_frames",
+        "plaintext_bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "verified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed_frames": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "plaintext_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ChallengeSet": {
+      "type": "object",
+      "required": [
+        "version",
+        "seed",
+        "drops"
+      ],
+      "additionalProperties": false,
+      "description": "A verifier's versioned multi-drop challenge document (limnifs-core::por::ChallengeSet). Unknown versions fail closed (ChallengeSet::validate).",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "seed": {
+          "$ref": "#/$defs/hex32",
+          "description": "32-byte challenge seed"
+        },
+        "drops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DropChallenge"
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ChallengeSet"
+    },
+    {
+      "$ref": "#/$defs/DropChallenge"
+    },
+    {
+      "$ref": "#/$defs/FrameResponse"
+    },
+    {
+      "$ref": "#/$defs/FrameLayout"
+    },
+    {
+      "$ref": "#/$defs/PorVerdict"
+    }
+  ]
+}
