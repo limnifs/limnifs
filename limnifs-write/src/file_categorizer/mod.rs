@@ -34,6 +34,7 @@ pub mod executable;
 pub mod fits;
 pub mod ml_model;
 pub mod pcm_audio;
+pub mod raw_image;
 pub mod registry;
 
 pub use registry::FileCategorizerRegistry;
@@ -57,6 +58,8 @@ pub fn default_registry() -> &'static FileCategorizerRegistry {
             .register(Box::new(csv_text::CsvTextCategorizer))
             .register(Box::new(ml_model::MlModelCategorizer))
             .register(Box::new(executable::ExecutableCategorizer))
+            // Precomp transforms for whole PNG/JPEG files (#562).
+            .register(Box::new(raw_image::RawImageCategorizer))
     })
 }
 

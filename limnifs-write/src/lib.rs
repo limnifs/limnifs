@@ -1989,7 +1989,9 @@ fn should_try_specialized_codec(
         limnifs_core::codec::CODEC_RICEPP
         | limnifs_core::codec::CODEC_CSV_XFORM
         | limnifs_core::codec::CODEC_NUM_XFORM
-        | limnifs_core::codec::CODEC_ML_XFORM => true,
+        | limnifs_core::codec::CODEC_ML_XFORM
+        | limnifs_core::codec::CODEC_PRECOMP_DEFLATE
+        | limnifs_core::codec::CODEC_PRECOMP_JPEG => true,
         limnifs_core::codec::CODEC_PCM_XFORM => pcm_xform_eager || general_ratio > 0.15,
         _ => general_ratio > 0.15,
     }
@@ -2285,6 +2287,16 @@ pub(crate) fn compress_chunk_with_tournament(
     };
 
     if preferred == limnifs_core::codec::CODEC_STORE {
+        // #562: the container transforms (`precomp-deflate`,
+        // `precomp-jpeg`) are the one codec family that can rescue
+        // bytes the classifier routes to STORE (incompressible
+        // archive payloads, compressed/PNG/JPEG media): they see
+        // through the container and hand the ratio codec the
+        // decoded payload. Try the ones the profile's tournament
+        // names, keep the smallest, else fall through to STORE.
+        if let Some((codec_id, compressed)) = try_precomp_transforms(chunk, tunables, tournament) {
+            return (codec_id, compressed);
+        }
         return (limnifs_core::codec::CODEC_STORE, chunk.to_vec().into());
     }
     if class == Class::Binary && tournament.skip_for_binary {
@@ -2319,6 +2331,41 @@ pub(crate) fn compress_chunk_with_tournament(
     }
 
     best.unwrap_or_else(|| (limnifs_core::codec::CODEC_STORE, chunk.to_vec().into()))
+}
+
+/// The container-transform codecs that may rescue a STORE-class
+/// chunk (#562).
+fn is_precomp_codec(codec_id: u8) -> bool {
+    matches!(
+        codec_id,
+        limnifs_core::codec::CODEC_PRECOMP_DEFLATE | limnifs_core::codec::CODEC_PRECOMP_JPEG
+    )
+}
+
+/// Try the container transforms named in the tournament for a chunk
+/// whose class codec is STORE (#562). Each transform rejects input it
+/// cannot rebuild byte-exactly, so a non-matching chunk costs one
+/// signature scan and falls back to the caller's STORE.
+fn try_precomp_transforms(
+    chunk: &[u8],
+    tunables: &limnifs_core::codec::CodecTunables,
+    tournament: &TournamentSpec,
+) -> Option<(u8, std::sync::Arc<[u8]>)> {
+    if chunk.len() < 64 {
+        return None;
+    }
+    let mut best: Option<(u8, std::sync::Arc<[u8]>)> = None;
+    for &codec_id in &tournament.codec_ids {
+        if !is_precomp_codec(codec_id) {
+            continue;
+        }
+        if let Ok(c) = limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables) {
+            if c.len() < chunk.len() && best.as_ref().is_none_or(|(_, b)| c.len() < b.len()) {
+                best = Some((codec_id, c.into()));
+            }
+        }
+    }
+    best
 }
 
 /// Compress `chunk` with a single codec, falling back to STORE if
@@ -4640,6 +4687,14 @@ impl WriteContext {
                     || drop.plaintext_len == 0
                     || (!deferred
                         && (drop.codec == limnifs_core::codec::CODEC_STORE
+                            // #562: container-transform drops already
+                            // decoded their containers; regrouping them
+                            // into a mixed solid window would hide the
+                            // per-container choice (a JPEG drop and a
+                            // PNG drop need different transforms), so
+                            // they stay standalone like specialist
+                            // categorizer claims.
+                            || is_precomp_codec(drop.codec)
                             || !tournament.codec_ids.contains(&drop.codec)))
                 {
                     continue;

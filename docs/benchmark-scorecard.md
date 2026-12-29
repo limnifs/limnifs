@@ -4251,3 +4251,90 @@ blob yields the same `DropId` in two images, compaction keeps the
 dictionary drop (the carried v3 entry references it), vault prune
 counts it live (`add_snapshot_with_dictionaries`), writes are
 reproducible, and a non-paying dictionary is rejected byte-identically.
+
+## precomp transforms — deflate-stream recompression and baseline JPEG — 2026-12-29 (#562)
+
+Two container-level transforms join the `max-ratio` tournament:
+`precomp-deflate` (codec `0x36`, `PCD1`) decodes RFC 1951 deflate
+streams inside ZIP/JAR entries, GZIP members and PNG `IDAT` chunks to
+raw bytes plus a columnar token-decision stream (block headers
+verbatim; literal runs, one-byte length codes and distances in
+separate regions) ahead of the profile's xz stream, and rebuilds each
+original stream byte-for-byte on decode; `precomp-jpeg` (codec `0x37`,
+`PCJ1`) decodes baseline sequential JPEG scans to quantized DCT
+coefficient planes (per component, per zigzag band, sparse nonzero
+runs) and re-emits the entropy-coded scan bit-exactly. Both transforms
+re-encode their own description and require it to equal the original
+bytes before accepting a stream, so every non-winning input keeps its
+general-codec encoding. A `raw-image` categorizer claims whole PNG and
+JPEG files; `precomp-*` drops stay standalone rather than folding into
+mixed solid groups.
+
+| | |
+|---|---|
+| Harness | codec-level: `compress_with_tunables` with `max-ratio`'s tunables (xz preset 5, nice 64, lc 4, pb 0, greedy 64, stride 2, 64 MiB dict) vs plain `xz` under the same tunables; whole-image check with `write_directory_with_config` (`max-ratio`) |
+| Machine | macOS 14, arm64 (Apple Silicon, shared dev machine) |
+
+### Mozilla JARs (silesia `mozilla`, `chrome/*.jar`)
+
+| jar (input B) | xz | precomp-deflate | Δ vs xz |
+|---|---:|---:|---:|
+| US.jar (22,892) | 17,204 | 13,421 | **−22.0%** |
+| pippki.jar (92,213) | 83,628 | 68,801 | **−17.7%** |
+| classic.jar (291,073) | 214,740 | 178,441 | **−16.9%** |
+| modern.jar (550,643) | 453,000 | 397,065 | **−12.4%** |
+| forms.jar (21,390) | 18,848 | 16,641 | **−11.7%** |
+| inspector.jar (191,085) | 155,156 | 145,181 | **−6.4%** |
+| remaining 13 jars | — | — | −2.6% to −56.8% (loses; general codec kept) |
+
+- **Why some jars lose**: the transform stores the exact parse (literal
+  runs, length codes, distances) at ~2.6 raw bytes per deflate match.
+  xz compresses that metadata to about what deflate's own Huffman
+  coding spent on the same tokens (chatzilla.jar: raw payload xz
+  68.3 KB + token metadata xz 69.0 KB vs the 97.7 KB deflate stream),
+  so the transform only wins when LZMA compresses the decoded bytes
+  much better than deflate did — many small streams with cross-stream
+  redundancy (the winning jars). Across the whole mozilla corpus the
+  token metadata is ~1.6 MB xz against a ~1.6 MB raw-payload gain, so
+  the two cancel.
+
+### Silesia `mozilla` in the `max-ratio` image
+
+| | image (manifest + slab) |
+|---|---:|
+| baseline `max-ratio` image (same host) | 13,474,778 B |
+| this change | 13,474,766 B (−12 B) |
+
+The mozilla file lands in one 51 MiB solid group; `xml-xform` wins the
+group (and short-circuits before the precomp codecs are reached), and
+standalone the whole-file transform would lose ~1% against plain xz
+(13.85 MB vs 13.71 MB) because of the metadata cost above. **The
+acceptance target (mozilla ≥ 2% relative) is not met.**
+
+### Baseline JPEG photo set (9 scaled desktop photos, baseline 4:2:0)
+
+| | result |
+|---|---|
+| vs plain xz (same tunables) | 3 of 9 win: photo_8 **−11.6%**, photo_5 **−7.1%**, photo_3 −2.0%; the other 6 lose 1.6–21.9% and the writer keeps the general codec (`zstd-19`/Brotli whole-file baseline) |
+| vs the original JPEG file | on the entries it wins, precomp output is 1.7–19.3% smaller than the untouched JPEG |
+| progressive JPEGs | rejected (`no baseline JPEG found`); fall back to opaque bytes |
+
+- **Why photo JPEGs win less than the lepton class**: the coefficient
+  planes are plain zigzag-varint / nonzero-run streams ahead of xz;
+  without a context-modelled arithmetic coder (lepton / JPEG XL) the
+  wins are modest (≤ 11.6%) and only on some images. **The PNG/JPEG
+  −10–20% acceptance band is only partly reached** (JPEG up to −11.6%
+  on winning photos; PNG `IDAT` streams round-trip byte-exact but did
+  not beat the general codec on the tested PNGs).
+
+### What remains
+
+- The token metadata is the limiting factor for deflate: exact-precomp
+  gains need either a byte-exact re-encoder for the common zlib /
+  Java Deflater encoders (recompress-and-verify — the classic precomp
+  method) or a parse predictor that stores only deviations; neither is
+  implemented.
+- PNG `IDAT` streams are parsed and rebuilt byte-exactly (including
+  streams split across consecutive chunks) but the sampled PNGs did
+  not beat the general codec, and the intermediate-payload bound (4×
+  plaintext + 1 MiB) rejects high-expansion PNGs by design.
