@@ -30,10 +30,27 @@
 //! ## Wire details
 //!
 //! - Method: `GET`
-//! - Headers: `Host`, `Connection: close`, optional `Range: bytes=...`
+//! - Headers: `Host`, `Connection: keep-alive`, optional `Range: bytes=...`
 //! - Body: full bytes (200 OK) or requested range (206 Partial Content)
 //! - Errors: 4xx / 5xx mapped to [`LocatorError::Status`]
 //! - 404 → [`LocatorError::NotFound`]
+//!
+//! ## Persistent connections (#611)
+//!
+//! Each locator keeps a bounded idle pool of established HTTP/1.1
+//! connections, keyed by `(scheme, host, port)`, and reuses them across
+//! `fetch` / `fetch_range` calls. The response `Content-Length` and
+//! `Connection` headers decide whether a connection goes back to the
+//! pool: `Connection: close`, HTTP/1.0 without `keep-alive`, and
+//! length-less bodies (read to EOF) end the connection. A pooled
+//! connection the server closed while idle fails the exchange and the
+//! request falls back to one fresh connection, so reuse is transparent.
+//!
+//! Under `http-tls` the rustls `ClientConfig` is built once per locator
+//! and shared by every connection, with an in-memory client session
+//! store ([`TLS_SESSION_CACHE_SIZE`] entries): a reconnection after a
+//! close or pool eviction resumes the TLS session (ticket / session id)
+//! instead of paying a full handshake.
 //!
 //! See [`HttpLocator`] and task `08-http-range-streaming.md`.
 
@@ -41,20 +58,29 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::fetch::{Locator, LocatorError};
 
 #[cfg(feature = "http-tls")]
 use rustls::pki_types::ServerName;
-#[cfg(feature = "http-tls")]
-use std::sync::Arc;
 
 /// Default connect/read/write timeout for HTTP requests (covers the
 /// TLS handshake too: the timeouts live on the socket underneath the
 /// TLS stream). Overridable per locator with
 /// [`HttpLocator::with_timeout`].
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum number of idle keep-alive connections retained per locator.
+/// Past this bound the oldest idle connection is dropped (closed).
+const MAX_IDLE_CONNECTIONS: usize = 8;
+
+/// TLS sessions remembered per locator for session resumption
+/// (server names whose TLS 1.3 tickets / TLS 1.2 session ids stay in
+/// the in-memory client session store).
+#[cfg(feature = "http-tls")]
+const TLS_SESSION_CACHE_SIZE: usize = 32;
 
 /// A locator that fetches bytes over HTTP/1.1.
 ///
@@ -64,7 +90,10 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// `http://` URIs need only the `http` feature. `https://` URIs
 /// additionally need the `http-tls` feature (rustls + webpki-roots);
 /// without it they fail closed with [`LocatorError::UnsupportedScheme`].
-#[derive(Debug, Clone)]
+///
+/// Clones share the idle connection pool and (under `http-tls`) the
+/// TLS client configuration and its session store.
+#[derive(Clone)]
 pub struct HttpLocator {
     agent: String,
     /// Connect / read / write timeout for every request (default 30 s).
@@ -73,6 +102,22 @@ pub struct HttpLocator {
     /// or extended through the `http-tls` constructors below.
     #[cfg(feature = "http-tls")]
     roots: Arc<rustls::RootCertStore>,
+    /// The locator's shared rustls client configuration, built lazily
+    /// on the first `https://` connection. Keeping one config per
+    /// locator is what lets its in-memory session store persist across
+    /// reconnects (TLS session resumption, #611).
+    #[cfg(feature = "http-tls")]
+    tls_config: Arc<Mutex<Option<Arc<rustls::ClientConfig>>>>,
+    /// Bounded idle keep-alive connection pool (#611).
+    pool: Arc<Mutex<ConnectionPool>>,
+}
+
+impl std::fmt::Debug for HttpLocator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpLocator")
+            .field("agent", &self.agent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpLocator {
@@ -93,6 +138,9 @@ impl HttpLocator {
             timeout: HTTP_TIMEOUT,
             #[cfg(feature = "http-tls")]
             roots: default_root_store(),
+            #[cfg(feature = "http-tls")]
+            tls_config: Arc::new(Mutex::new(None)),
+            pool: Arc::new(Mutex::new(ConnectionPool::default())),
         }
     }
 
@@ -110,9 +158,9 @@ impl HttpLocator {
     /// X.509 certificates (typically a private CA) — for `https://`
     /// URIs; the webpki roots are not consulted.
     ///
-    /// One request per range read still performs a full TLS handshake;
-    /// the trust decision is the standard webpki chain validation
-    /// against this store.
+    /// The trust decision is the standard webpki chain validation
+    /// against this store; connections are pooled and TLS sessions
+    /// resume exactly as on the default-root locator.
     ///
     /// # Errors
     ///
@@ -138,21 +186,44 @@ impl HttpLocator {
     #[cfg(feature = "http-tls")]
     pub fn with_extra_trust_anchors(mut self, certs: Vec<Vec<u8>>) -> Result<Self, LocatorError> {
         add_trust_anchors(Arc::make_mut(&mut self.roots), &certs)?;
+        // The cached client configuration (if a connection was already
+        // made) was built for the old anchors: reset it so the next
+        // TLS connection is built against the extended store.
+        self.tls_config = Arc::new(Mutex::new(None));
         Ok(self)
     }
 
-    /// The trust anchors `https://` requests validate against (an
-    /// empty placeholder without `http-tls`, where `https://` never
-    /// reaches the transport).
-    fn roots(&self) -> RootStoreRef {
-        #[cfg(feature = "http-tls")]
-        {
-            RootStoreRef::Tls(Arc::clone(&self.roots))
+    /// The locator's shared rustls client configuration, built once
+    /// from `roots` and reused by every `https://` connection so the
+    /// in-memory session store persists across reconnects.
+    #[cfg(feature = "http-tls")]
+    fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, LocatorError> {
+        let mut slot = self
+            .tls_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(config) = slot.as_ref() {
+            return Ok(Arc::clone(config));
         }
-        #[cfg(not(feature = "http-tls"))]
-        {
-            RootStoreRef::Plain
-        }
+        let config = tls_client_config(Arc::clone(&self.roots))?;
+        *slot = Some(Arc::clone(&config));
+        Ok(config)
+    }
+
+    /// Pop an idle keep-alive connection for `key`, if any.
+    fn take_idle(&self, key: &ConnectionKey) -> Option<PooledConnection> {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(key)
+    }
+
+    /// Return a reusable connection to the idle pool (bounded).
+    fn put_idle(&self, conn: PooledConnection) {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(conn);
     }
 }
 
@@ -164,8 +235,7 @@ impl Default for HttpLocator {
 
 impl Locator for HttpLocator {
     fn fetch(&self, uri: &str) -> Result<Vec<u8>, LocatorError> {
-        let response =
-            HttpRequest::new(uri, self.agent.clone(), self.timeout)?.send(self.roots())?;
+        let response = HttpRequest::new(uri, self.agent.clone(), self.timeout)?.send(self)?;
         response.into_body(uri)
     }
 
@@ -179,7 +249,7 @@ impl Locator for HttpLocator {
         let range = format!("bytes={offset}-{end}");
         let response = HttpRequest::new(uri, self.agent.clone(), self.timeout)?
             .with_range(range)
-            .send(self.roots())?;
+            .send(self)?;
         // 206 Partial Content is expected for a range request; a
         // server that ignores Range (returning 200) is also tolerated
         // — we slice in memory to honour the caller's contract.
@@ -220,14 +290,43 @@ impl Locator for HttpLocator {
     }
 }
 
-/// The trust anchors a request validates `https://` against.
-enum RootStoreRef {
-    /// No TLS build: `https://` was already rejected at URI parsing.
-    #[cfg(not(feature = "http-tls"))]
-    Plain,
-    /// The locator's trust anchors (`http-tls`).
-    #[cfg(feature = "http-tls")]
-    Tls(Arc<rustls::RootCertStore>),
+/// The authority a pooled connection is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConnectionKey {
+    scheme: Scheme,
+    host: String,
+    port: u16,
+}
+
+/// One established HTTP/1.1 connection: the authority it belongs to
+/// plus the buffered transport. The `BufReader` stays with the
+/// connection across pooled requests so any read-ahead buffered for
+/// the previous response is not lost.
+struct PooledConnection {
+    key: ConnectionKey,
+    reader: BufReader<Transport>,
+}
+
+/// Bounded idle keep-alive connection pool, one per locator (shared by
+/// its clones). Idle connections are kept in return order; `take`
+/// pops the most recently returned connection for the authority.
+#[derive(Default)]
+struct ConnectionPool {
+    idle: Vec<PooledConnection>,
+}
+
+impl ConnectionPool {
+    fn take(&mut self, key: &ConnectionKey) -> Option<PooledConnection> {
+        let pos = self.idle.iter().rposition(|conn| &conn.key == key)?;
+        Some(self.idle.remove(pos))
+    }
+
+    fn put(&mut self, conn: PooledConnection) {
+        self.idle.push(conn);
+        while self.idle.len() > MAX_IDLE_CONNECTIONS {
+            self.idle.remove(0);
+        }
+    }
 }
 
 /// The connected transport: plain TCP or TLS over TCP. Both are
@@ -305,18 +404,57 @@ impl HttpRequest {
         self
     }
 
-    /// Connect (plain or TLS), serialise, send, read response.
-    fn send(self, roots: RootStoreRef) -> Result<RawResponse, LocatorError> {
-        let mut transport = self.connect(roots)?;
-        self.write_request(&mut transport)?;
-        read_response(&mut transport)
+    /// The authority a connection for this request is pooled under.
+    fn connection_key(&self) -> ConnectionKey {
+        ConnectionKey {
+            scheme: self.scheme,
+            host: self.host.clone(),
+            port: self.port,
+        }
+    }
+
+    /// Send the request over an idle pooled connection for the same
+    /// authority when one is available, otherwise over a fresh
+    /// connection. Reusing a connection the server closed while idle
+    /// fails the exchange; that falls back to one fresh connection
+    /// (a `GET` range request is idempotent).
+    fn send(self, locator: &HttpLocator) -> Result<RawResponse, LocatorError> {
+        let key = self.connection_key();
+        if let Some(mut conn) = locator.take_idle(&key) {
+            match self.exchange(&mut conn) {
+                Ok((response, reusable)) => {
+                    if reusable {
+                        locator.put_idle(conn);
+                    }
+                    return Ok(response);
+                }
+                // The server closed (or reset) the pooled connection:
+                // drop it and retry once on a fresh connection.
+                Err(_) => {}
+            }
+        }
+        let mut conn = self.connect(locator)?;
+        let (response, reusable) = self.exchange(&mut conn)?;
+        if reusable {
+            locator.put_idle(conn);
+        }
+        Ok(response)
+    }
+
+    /// Serialise + send the request on `conn` and read its response.
+    /// The boolean is whether `conn` may be reused afterwards
+    /// (persistent HTTP/1.1, not `Connection: close`, body length known).
+    fn exchange(&self, conn: &mut PooledConnection) -> Result<(RawResponse, bool), LocatorError> {
+        self.write_request(conn.reader.get_mut())?;
+        read_response(&mut conn.reader)
     }
 
     /// Open the TCP connection (timeouts included) and wrap it in TLS
     /// for `https://`. The rustls handshake itself runs lazily inside
     /// the first write/read on the returned stream, under the same
-    /// socket timeouts.
-    fn connect(&self, roots: RootStoreRef) -> Result<Transport, LocatorError> {
+    /// socket timeouts. The TLS client configuration is the locator's
+    /// shared one, so its session store survives across connections.
+    fn connect(&self, locator: &HttpLocator) -> Result<PooledConnection, LocatorError> {
         let target = format!("{}:{}", self.host, self.port);
         let stream = TcpStream::connect_timeout(
             &target
@@ -329,15 +467,26 @@ impl HttpRequest {
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
 
-        match (self.scheme, roots) {
-            (Scheme::Http, _) => Ok(Transport::Plain(stream)),
-            #[cfg(feature = "http-tls")]
-            (Scheme::Https, RootStoreRef::Tls(roots)) => tls_connect(stream, &self.host, &roots),
-            #[cfg(not(feature = "http-tls"))]
-            (Scheme::Https, _) => Err(LocatorError::UnsupportedScheme {
-                scheme: "https".into(),
-            }),
-        }
+        let transport = match self.scheme {
+            Scheme::Http => Transport::Plain(stream),
+            Scheme::Https => {
+                #[cfg(feature = "http-tls")]
+                {
+                    tls_connect(stream, &self.host, &locator.tls_config()?)?
+                }
+                #[cfg(not(feature = "http-tls"))]
+                {
+                    let _ = stream;
+                    return Err(LocatorError::UnsupportedScheme {
+                        scheme: "https".into(),
+                    });
+                }
+            }
+        };
+        Ok(PooledConnection {
+            key: self.connection_key(),
+            reader: BufReader::new(transport),
+        })
     }
 
     fn write_request(&self, transport: &mut impl Write) -> Result<(), LocatorError> {
@@ -348,7 +497,7 @@ impl HttpRequest {
             .unwrap_or_default();
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\n\
-             Connection: close\r\nAccept: */*\r\n{range_header}\r\n",
+             Connection: keep-alive\r\nAccept: */*\r\n{range_header}\r\n",
             path = self.path,
             host = self.host,
             agent = self.agent,
@@ -444,36 +593,38 @@ fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 /// Build the TLS client configuration for `roots`.
 ///
-/// Built per connection rather than cached on the locator: the cost is
-/// negligible next to the handshake it precedes, and it keeps the
-/// constructors infallible (the fallible provider/version negotiation
-/// surfaces as a request error instead of a constructor panic).
+/// Built once per locator (lazily, cached on [`HttpLocator`]) and
+/// shared by every connection, with an in-memory client session store
+/// so reconnects resume the TLS session (#611). The fallible
+/// provider/version negotiation surfaces as a request error instead of
+/// a constructor panic.
 #[cfg(feature = "http-tls")]
 fn tls_client_config(
     roots: Arc<rustls::RootCertStore>,
-) -> Result<rustls::ClientConfig, LocatorError> {
-    Ok(rustls::ClientConfig::builder_with_provider(tls_provider())
+) -> Result<Arc<rustls::ClientConfig>, LocatorError> {
+    let mut config = rustls::ClientConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
         .with_root_certificates(roots)
-        .with_no_client_auth())
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::in_memory_sessions(TLS_SESSION_CACHE_SIZE);
+    Ok(Arc::new(config))
 }
 
 /// Wrap a connected TCP stream in a TLS client session for `host`
-/// (SNI + certificate name validation both use it).
+/// (SNI + certificate name validation both use it), driven by the
+/// locator's shared [`rustls::ClientConfig`].
 #[cfg(feature = "http-tls")]
 fn tls_connect(
     stream: TcpStream,
     host: &str,
-    roots: &Arc<rustls::RootCertStore>,
+    config: &Arc<rustls::ClientConfig>,
 ) -> Result<Transport, LocatorError> {
     let server_name =
         ServerName::try_from(host.to_owned()).map_err(|_| LocatorError::InvalidUri {
             reason: format!("https URI host {host:?} is not a valid TLS server name"),
         })?;
-    let conn =
-        rustls::ClientConnection::new(Arc::new(tls_client_config(Arc::clone(roots))?), server_name)
-            .map_err(tls_error)?;
+    let conn = rustls::ClientConnection::new(Arc::clone(config), server_name).map_err(tls_error)?;
     Ok(Transport::Tls(rustls::StreamOwned::new(conn, stream)))
 }
 
@@ -495,21 +646,33 @@ fn scheme_of(uri: &str) -> &str {
     }
 }
 
-/// Read and parse the HTTP/1.1 response from any byte stream. Body is
-/// read until EOF (`Connection: close`) unless `Content-Length` or
-/// chunked transfer encoding says where it ends.
+/// Read and parse one HTTP/1.1 response from a buffered connection.
+/// Body is read until EOF unless `Content-Length` or chunked transfer
+/// encoding says where it ends.
+///
+/// Returns the response plus whether the connection is reusable for a
+/// follow-up request: HTTP/1.1 (or HTTP/1.0 with `Connection:
+/// keep-alive`), no `Connection: close` token, and a length-delimited
+/// body (`Content-Length` or chunked — an EOF-terminated body has
+/// already consumed the connection).
 ///
 /// Over TLS a server that closes without a `close_notify` alert makes
 /// the EOF-terminated case an `UnexpectedEof` error — servers that
 /// answer with `Content-Length` (or chunked) are unaffected.
-fn read_response(stream: &mut impl Read) -> Result<RawResponse, LocatorError> {
-    let mut reader = BufReader::new(stream);
+fn read_response(reader: &mut impl BufRead) -> Result<(RawResponse, bool), LocatorError> {
     let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
+    if reader.read_line(&mut status_line)? == 0 {
+        return Err(LocatorError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed before a response status line",
+        )));
+    }
     let status = parse_status_line(&status_line)?;
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
     loop {
         let mut header = String::new();
         let bytes_read = reader.read_line(&mut header)?;
@@ -532,11 +695,20 @@ fn read_response(stream: &mut impl Read) -> Result<RawResponse, LocatorError> {
             content_length = value.parse::<usize>().ok();
         } else if name_lower == "transfer-encoding" && value.eq_ignore_ascii_case("chunked") {
             chunked = true;
+        } else if name_lower == "connection" {
+            for token in value.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    connection_keep_alive = true;
+                }
+            }
         }
     }
 
     let body = if chunked {
-        read_chunked(&mut reader)?
+        read_chunked(reader)?
     } else if let Some(n) = content_length {
         let mut buf = vec![0u8; n];
         reader.read_exact(&mut buf)?;
@@ -547,7 +719,16 @@ fn read_response(stream: &mut impl Read) -> Result<RawResponse, LocatorError> {
         buf
     };
 
-    Ok(RawResponse { status, body })
+    let length_delimited = chunked || content_length.is_some();
+    let keep_alive =
+        length_delimited && !connection_close && (status.http11 || connection_keep_alive);
+    Ok((
+        RawResponse {
+            status: status.code,
+            body,
+        },
+        keep_alive,
+    ))
 }
 
 fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, LocatorError> {
@@ -588,20 +769,39 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, LocatorError> {
     }
 }
 
-fn parse_status_line(line: &str) -> Result<u16, LocatorError> {
+/// Parsed status line: the numeric status code and whether the
+/// response announced HTTP/1.1 (where persistent connections are the
+/// default).
+struct StatusLine {
+    code: u16,
+    http11: bool,
+}
+
+fn parse_status_line(line: &str) -> Result<StatusLine, LocatorError> {
     let trimmed = line.trim();
-    let parts: Vec<&str> = trimmed.splitn(3, ' ').collect();
-    if parts.len() < 2 {
+    let mut parts = trimmed.splitn(3, ' ');
+    let version = parts.next().unwrap_or("");
+    let Some(code_str) = parts.next() else {
+        return Err(LocatorError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("malformed status line: {trimmed:?}"),
+        )));
+    };
+    if version.is_empty() || code_str.is_empty() {
         return Err(LocatorError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("malformed status line: {trimmed:?}"),
         )));
     }
-    parts[1].parse::<u16>().map_err(|_| {
+    let code = code_str.parse::<u16>().map_err(|_| {
         LocatorError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("non-numeric status: {:?}", parts[1]),
+            format!("non-numeric status: {code_str:?}"),
         ))
+    })?;
+    Ok(StatusLine {
+        code,
+        http11: version.eq_ignore_ascii_case("HTTP/1.1"),
     })
 }
 
@@ -654,14 +854,18 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     /// Serve exactly one HTTP/1.1 request on `stream`. Honours `Range`
     /// requests; supports Content-Length and chunked encoding (to
-    /// exercise both). Transport-agnostic — the plain and the TLS test
-    /// servers both call it. A read/write error (e.g. a client that
-    /// aborted the TLS handshake) ends the exchange quietly instead of
-    /// panicking the server thread.
-    fn serve_one(stream: &mut (impl Read + Write), body: &[u8], chunked: bool) {
+    /// exercise both). `close` adds a `Connection: close` response
+    /// header (the caller closes the socket after serving).
+    /// Transport-agnostic — the plain and the TLS test servers both
+    /// call it. A read/write error (e.g. a client that aborted the TLS
+    /// handshake) ends the exchange quietly instead of panicking the
+    /// server thread.
+    fn serve_one(stream: &mut (impl Read + Write), body: &[u8], chunked: bool, close: bool) {
         let mut reader = BufReader::new(stream);
         let mut range: Option<(u64, u64)> = None;
         loop {
@@ -684,12 +888,17 @@ mod tests {
                 }
             }
         }
+        let connection = if close { "Connection: close\r\n" } else { "" };
         let stream = reader.get_mut();
         if let Some((start, end)) = range {
             let start_us = usize::try_from(start).unwrap_or(usize::MAX);
             if start_us > body.len() {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n{connection}\r\n"
+                    )
+                    .as_bytes(),
+                );
                 return;
             }
             let end_plus_one = end
@@ -699,14 +908,17 @@ mod tests {
             let chunk = &body[start_us..e];
             let header = format!(
                 "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n\
-                 Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\n\r\n",
+                 Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\n{connection}\r\n",
                 total = body.len(),
                 len = chunk.len(),
             );
             let _ = stream.write_all(header.as_bytes());
             let _ = stream.write_all(chunk);
         } else if chunked {
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Transfer-Encoding: chunked\r\n{connection}\r\n"
+            );
             let _ = stream.write_all(header.as_bytes());
             let line = format!("{:x}\r\n", body.len());
             let _ = stream.write_all(line.as_bytes());
@@ -714,7 +926,8 @@ mod tests {
             let _ = stream.write_all(b"\r\n0\r\n\r\n");
         } else {
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Length: {}\r\n{connection}\r\n",
                 body.len(),
             );
             let _ = stream.write_all(header.as_bytes());
@@ -753,7 +966,7 @@ mod tests {
             let Ok((mut sock, _)) = self.listener.accept() else {
                 return;
             };
-            serve_one(&mut sock, &self.body, self.chunked);
+            serve_one(&mut sock, &self.body, self.chunked, true);
         }
     }
 
@@ -815,9 +1028,346 @@ mod tests {
                 return;
             };
             let mut stream = rustls::StreamOwned::new(conn, sock);
-            serve_one(&mut stream, &self.body, false);
+            serve_one(&mut stream, &self.body, false, true);
             stream.conn.send_close_notify();
             let _ = stream.flush();
+        }
+
+        /// Accept `count` sequential TLS connections, serve one
+        /// request on each (`Connection: close` so the client opens a
+        /// fresh connection per request), and record the server-side
+        /// handshake kind (`Full` vs `Resumed`) of each connection.
+        fn serve_connections(
+            &self,
+            count: usize,
+            kinds: &std::sync::Mutex<Vec<Option<rustls::HandshakeKind>>>,
+        ) {
+            for _ in 0..count {
+                let Ok((sock, _)) = self.listener.accept() else {
+                    return;
+                };
+                let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&self.config)) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(conn, sock);
+                serve_one(&mut stream, &self.body, false, true);
+                let kind = stream.conn.handshake_kind();
+                kinds.lock().expect("handshake kinds").push(kind);
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        }
+    }
+
+    /// How the keep-alive test server treats each connection.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ConnBehavior {
+        /// HTTP/1.1 with Content-Length, no `Connection` header, and
+        /// the socket stays open for the next request.
+        KeepAlive,
+        /// Answer with `Connection: close` and close the socket.
+        CloseWithHeader,
+        /// HTTP/1.1 + Content-Length, no `Connection` header (so the
+        /// client pools the connection) but close the socket anyway.
+        CloseSilently,
+        /// Ignore `Range` and answer 200 with the full body, keep-alive.
+        FullBodyKeepAlive,
+    }
+
+    /// A multi-request plain HTTP/1.1 test server that counts accepted
+    /// TCP connections and served requests. Connections are handled
+    /// one at a time on the accept thread (tests are sequential on
+    /// one connection at a time).
+    struct TestHttpServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        accepts: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestHttpServer {
+        fn start(body: Vec<u8>, behavior: ConnBehavior) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let thread_stop = Arc::clone(&stop);
+            let thread_accepts = Arc::clone(&accepts);
+            let thread_requests = Arc::clone(&requests);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            thread_accepts.fetch_add(1, Ordering::AcqRel);
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                            serve_keep_alive_client(stream, &body, behavior, &thread_requests);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                accepts,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn addr(&self) -> SocketAddr {
+            self.addr
+        }
+
+        fn accepts(&self) -> usize {
+            self.accepts.load(Ordering::Acquire)
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for TestHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Serve requests on one accepted plain-TCP socket until the
+    /// behavior or the client closes it.
+    fn serve_keep_alive_client(
+        mut stream: TcpStream,
+        body: &[u8],
+        behavior: ConnBehavior,
+        requests: &AtomicUsize,
+    ) {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        loop {
+            let mut request_line = String::new();
+            match reader.read_line(&mut request_line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let mut range: Option<(u64, u64)> = None;
+            let mut client_close = false;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some(value) = trimmed.strip_prefix("Range:") {
+                    if let Some(rest) = value.trim().strip_prefix("bytes=") {
+                        if let Some((s, e)) = rest.split_once('-') {
+                            let start = s.parse::<u64>().unwrap_or(0);
+                            let end = e.parse::<u64>().unwrap_or(u64::MAX);
+                            range = Some((start, end));
+                        }
+                    }
+                } else if let Some(value) = trimmed.strip_prefix("Connection:") {
+                    if value.trim().eq_ignore_ascii_case("close") {
+                        client_close = true;
+                    }
+                }
+            }
+            requests.fetch_add(1, Ordering::AcqRel);
+            let close_header = behavior == ConnBehavior::CloseWithHeader;
+            let connection = if close_header {
+                "Connection: close\r\n"
+            } else {
+                ""
+            };
+            let effective_range = if behavior == ConnBehavior::FullBodyKeepAlive {
+                None
+            } else {
+                range
+            };
+            if let Some((start, end)) = effective_range {
+                if start >= body.len() as u64 {
+                    let head = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n{connection}\r\n"
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                } else {
+                    let s = usize::try_from(start).unwrap_or(body.len()).min(body.len());
+                    let e_excl = end
+                        .saturating_add(1)
+                        .min(body.len() as u64)
+                        .max(start)
+                        .min(body.len() as u64);
+                    let e = usize::try_from(e_excl).unwrap_or(body.len()).max(s);
+                    let chunk = &body[s..e];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n\
+                         Content-Range: bytes {s}-{}/{total}\r\nContent-Length: {len}\r\n{connection}\r\n",
+                        e.saturating_sub(1),
+                        total = body.len(),
+                        len = chunk.len(),
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(chunk);
+                }
+            } else {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                     Content-Length: {}\r\n{connection}\r\n",
+                    body.len(),
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+            let _ = stream.flush();
+            if close_header || client_close {
+                return;
+            }
+            if matches!(behavior, ConnBehavior::CloseSilently) {
+                return;
+            }
+        }
+    }
+
+    fn keep_alive_payload() -> Vec<u8> {
+        (0..=255u8).cycle().take(64 * 1024).collect()
+    }
+
+    #[test]
+    fn range_fetches_reuse_one_keep_alive_connection() {
+        let payload = keep_alive_payload();
+        let server = TestHttpServer::start(payload.clone(), ConnBehavior::KeepAlive);
+        let uri = format!("http://{}/slab.bin", server.addr());
+        let locator = HttpLocator::new();
+        let probes: [(u64, u64); 4] = [(0, 16), (100, 32), (1000, 4096), (65_528, 8)];
+        for (offset, length) in probes {
+            let data = locator
+                .fetch_range(&uri, offset, length)
+                .expect("fetch_range over keep-alive");
+            let start = usize::try_from(offset).expect("offset fits usize");
+            let end =
+                (start + usize::try_from(length).expect("length fits usize")).min(payload.len());
+            assert_eq!(data, &payload[start..end], "offset={offset} len={length}");
+        }
+        assert_eq!(
+            server.accepts(),
+            1,
+            "all range fetches must share one TCP connection"
+        );
+        assert_eq!(server.requests(), probes.len());
+        drop(locator);
+    }
+
+    #[test]
+    fn full_fetches_reuse_one_keep_alive_connection() {
+        let payload = keep_alive_payload();
+        let server = TestHttpServer::start(payload.clone(), ConnBehavior::KeepAlive);
+        let uri = format!("http://{}/slab.bin", server.addr());
+        let locator = HttpLocator::new();
+        for _ in 0..3 {
+            let data = locator.fetch(&uri).expect("fetch over keep-alive");
+            assert_eq!(data, payload);
+        }
+        assert_eq!(
+            server.accepts(),
+            1,
+            "full fetches must share one connection"
+        );
+        assert_eq!(server.requests(), 3);
+        drop(locator);
+    }
+
+    /// Two sequential fetches against a server that closes the
+    /// connection after every response (either politely with
+    /// `Connection: close` or silently) still return the right bytes,
+    /// and each opens a fresh connection.
+    #[test]
+    fn server_closing_after_each_response_reconnects_transparently() {
+        let payload = keep_alive_payload();
+        for behavior in [ConnBehavior::CloseWithHeader, ConnBehavior::CloseSilently] {
+            let server = TestHttpServer::start(payload.clone(), behavior);
+            let uri = format!("http://{}/slab.bin", server.addr());
+            let locator = HttpLocator::new();
+            for (offset, length) in [(0u64, 16u64), (4096, 64), (60_000, 32)] {
+                let data = locator
+                    .fetch_range(&uri, offset, length)
+                    .expect("fetch_range across reconnects");
+                let start = usize::try_from(offset).expect("offset fits usize");
+                let end = (start + usize::try_from(length).expect("length fits usize"))
+                    .min(payload.len());
+                assert_eq!(data, &payload[start..end]);
+            }
+            assert_eq!(server.requests(), 3);
+            assert_eq!(
+                server.accepts(),
+                3,
+                "every response closed the connection → one fresh connection per request"
+            );
+            drop(locator);
+        }
+    }
+
+    #[test]
+    fn keep_alive_200_fallback_serves_ranges_from_full_body() {
+        let payload = keep_alive_payload();
+        let server = TestHttpServer::start(payload.clone(), ConnBehavior::FullBodyKeepAlive);
+        let uri = format!("http://{}/slab.bin", server.addr());
+        let locator = HttpLocator::new();
+        let first = locator.fetch_range(&uri, 10, 20).expect("200 fallback");
+        assert_eq!(first, &payload[10..30]);
+        let second = locator.fetch_range(&uri, 500, 100).expect("200 fallback");
+        assert_eq!(second, &payload[500..600]);
+        assert_eq!(
+            server.accepts(),
+            1,
+            "200 fallback must reuse the connection"
+        );
+        assert_eq!(server.requests(), 2);
+        drop(locator);
+    }
+
+    /// A response whose `Content-Length` promises more bytes than the
+    /// server delivers is rejected (short-read rejection preserved).
+    #[test]
+    fn truncated_content_length_body_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ =
+                sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 100\r\n\r\n01234");
+        });
+        let locator = HttpLocator::new();
+        let uri = format!("http://{addr}/slab.bin");
+        let err = locator
+            .fetch_range(&uri, 0, 100)
+            .expect_err("truncated body must be rejected");
+        handle.join().unwrap();
+        match err {
+            LocatorError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+            other => panic!("expected Io UnexpectedEof, got {other:?}"),
         }
     }
 
@@ -1138,6 +1688,47 @@ mod tests {
             assert!(locator.supports_scheme("http"));
             assert!(locator.supports_scheme("https"));
             assert!(!locator.supports_scheme("s3"));
+        }
+
+        /// Reconnecting after a server-closed connection resumes the
+        /// TLS session: the locator's shared `ClientConfig` keeps its
+        /// in-memory session store populated by the first handshake,
+        /// and the server reports the follow-up handshakes as resumed.
+        #[test]
+        fn https_reconnects_resume_the_tls_session() {
+            let payload = b"0123456789ABCDEFGHIJ".to_vec();
+            let (root, config) = self_signed_server();
+            let server = MiniTls::bind(payload.clone(), config);
+            let addr = server.local_addr();
+            let uri = format!("https://{addr}/slab.bin");
+            let kinds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kinds_thread = std::sync::Arc::clone(&kinds);
+            let handle = std::thread::spawn(move || server.serve_connections(3, &kinds_thread));
+
+            let locator = HttpLocator::with_root_store(vec![root]).expect("root store");
+            for i in 0..3u64 {
+                let data = locator
+                    .fetch_range(&uri, i * 4, 4)
+                    .expect("https fetch_range across reconnects");
+                let start = usize::try_from(i * 4).expect("offset fits usize");
+                assert_eq!(data, &payload[start..start + 4]);
+            }
+            handle.join().unwrap();
+
+            let kinds = kinds.lock().expect("handshake kinds");
+            assert_eq!(kinds.len(), 3, "three fetches opened three connections");
+            assert_eq!(
+                kinds[0],
+                Some(rustls::HandshakeKind::Full),
+                "the first handshake must be full"
+            );
+            for (i, kind) in kinds.iter().enumerate().skip(1) {
+                assert_eq!(
+                    *kind,
+                    Some(rustls::HandshakeKind::Resumed),
+                    "connection {i} must resume the session from the first handshake"
+                );
+            }
         }
     }
 }

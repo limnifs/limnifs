@@ -45,6 +45,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use crate::drop_record::DropRecord;
+use crate::inode::{ContentHandle, Inode};
 use crate::paged_slab::{PagedSlab, PagedSlabSet};
 use crate::slab_store::SlabStore;
 use crate::CoreError;
@@ -157,6 +158,50 @@ impl WindowReader<'_> {
             }
         }
     }
+
+    /// Best-effort [`WindowReader::read_at`] for speculative prefetch
+    /// (#611): returns `Ok(None)` when a remote page fetch is refused
+    /// by the fetch budget.
+    fn try_read_at<'s>(&'s self, off: u64, len: usize) -> Result<Option<Cow<'s, [u8]>>, CoreError> {
+        match self {
+            Self::Slice(raw) => {
+                let start = usize::try_from(off).map_err(|_| CoreError::Corrupt {
+                    reason: format!("window offset {off} exceeds usize"),
+                })?;
+                let end = start.checked_add(len).ok_or_else(|| CoreError::Corrupt {
+                    reason: format!("window read offset {off} + length {len} overflows usize"),
+                })?;
+                raw.get(start..end)
+                    .map(|slice| Some(Cow::Borrowed(slice)))
+                    .ok_or_else(|| CoreError::Corrupt {
+                        reason: format!(
+                            "window read [{off}, {end}) outside window length {}",
+                            raw.len()
+                        ),
+                    })
+            }
+            Self::Remote {
+                slab,
+                base,
+                len: total,
+            } => {
+                let end = off
+                    .checked_add(len as u64)
+                    .ok_or_else(|| CoreError::Corrupt {
+                        reason: format!("window read offset {off} + length {len} overflows u64"),
+                    })?;
+                if end > *total {
+                    return Err(CoreError::Corrupt {
+                        reason: format!("window read [{off}, {end}) outside window length {total}"),
+                    });
+                }
+                let abs = base.checked_add(off).ok_or_else(|| CoreError::Corrupt {
+                    reason: format!("window read offset {base} + {off} overflows u64"),
+                })?;
+                slab.try_read_at(abs, len).map(|opt| opt.map(Cow::Owned))
+            }
+        }
+    }
 }
 
 /// Parse the seekable footer of a ranged (remote) window: read the
@@ -199,6 +244,54 @@ fn parse_remote_window_footer(
         });
     }
     crate::seekable::parse_footer_suffix(total, footer_bytes.as_ref())
+}
+
+/// Best-effort [`parse_remote_window_footer`] for speculative
+/// prefetch (#611): the two footer reads go through the soft-budget
+/// window reader. `Ok(None)` means the fetch budget refused one of
+/// them (the budget is left untouched for that read).
+fn try_parse_remote_window_footer(
+    window: &WindowReader<'_>,
+) -> Result<Option<crate::seekable::SeekFooter>, CoreError> {
+    const TAIL_LEN: usize = 10;
+    let total = window.len();
+    if total < 18 {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: length {total} too small for one frame entry + footer"
+            ),
+        });
+    }
+    let tail_bytes = match window.try_read_at(total - 10, TAIL_LEN)? {
+        Some(bytes) => bytes,
+        None => return Ok(None),
+    };
+    if tail_bytes.len() != TAIL_LEN {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: footer tail truncated ({} of {TAIL_LEN} bytes)",
+                tail_bytes.len()
+            ),
+        });
+    }
+    let tail = crate::seekable::parse_footer_tail(tail_bytes.as_ref())?;
+    let footer_len = crate::seekable::footer_len_from_tail(total, &tail)?;
+    let footer_len_us = usize::try_from(footer_len).map_err(|_| CoreError::Corrupt {
+        reason: format!("seekable container: footer length {footer_len} exceeds usize"),
+    })?;
+    let footer_bytes = match window.try_read_at(total - footer_len, footer_len_us)? {
+        Some(bytes) => bytes,
+        None => return Ok(None),
+    };
+    if footer_bytes.len() != footer_len_us {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "seekable container: footer truncated ({} of {footer_len_us} bytes)",
+                footer_bytes.len()
+            ),
+        });
+    }
+    crate::seekable::parse_footer_suffix(total, footer_bytes.as_ref()).map(Some)
 }
 
 impl InnerStore {
@@ -317,6 +410,11 @@ pub struct CachedSlabStore {
     /// everything), but 256 KiB frames fit a working set: repeat
     /// windows become refcount bumps instead of re-decodes.
     frames: Mutex<SieveCache>,
+    /// Bounded readahead: maximum number of upcoming remote frames
+    /// (seekable drops) or drops (non-seekable drops) to prefetch after
+    /// a file read. `0` (the default) disables prefetch; set from
+    /// [`crate::read::ReadConfig::remote_prefetch_frames`].
+    remote_prefetch_frames: usize,
 }
 
 /// SIEVE cache (USENIX ATC '24): FIFO order + per-entry visited bit.
@@ -433,6 +531,19 @@ impl SieveCache {
         self.entries.len()
     }
 
+    /// Whether `key` is currently resident, without counting a hit or
+    /// touching the SIEVE visited bit (used by readahead prefetch to
+    /// skip already-cached units).
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Whether an entry of `size` bytes could be stored without
+    /// immediately bypassing the byte budget.
+    fn can_fit(&self, size: usize) -> bool {
+        size <= self.byte_budget
+    }
+
     fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits,
@@ -530,7 +641,16 @@ impl CachedSlabStore {
             cache: Mutex::new(SieveCache::new(entry_capacity, byte_budget)),
             frames: Mutex::new(SieveCache::new(frame_entries, frame_byte_budget)),
             footers: Mutex::new(std::collections::HashMap::new()),
+            remote_prefetch_frames: 0,
         }
+    }
+
+    /// Enable bounded readahead prefetch (#611): after each file read
+    /// served by a remote locator, prefetch up to `frames` upcoming
+    /// frames (or non-seekable drops) of the same file into the
+    /// frame/drop caches. `0` disables prefetch.
+    pub fn set_remote_prefetch_frames(&mut self, frames: usize) {
+        self.remote_prefetch_frames = frames;
     }
 
     /// Wrap `inner` with a cache of the given capacity (in entries)
@@ -984,6 +1104,265 @@ impl CachedSlabStore {
     pub fn drop_count(&self) -> usize {
         self.inner.drop_count()
     }
+
+    /// Bounded readahead prefetch (#611): after a file read of `inode`
+    /// served `[offset, offset + served)`, best-effort prefetch up to
+    /// `remote_prefetch_frames` upcoming frames (seekable `LMSK` drops)
+    /// or drops (non-seekable drops) of the same file into the
+    /// frame/drop caches, when the drop is served by a remote locator.
+    ///
+    /// Only bytes covered by the file's own slices are ever fetched:
+    /// frames are restricted to those intersecting the slice's drop
+    /// range. Every prefetched byte is charged against the shared
+    /// [`crate::paged_slab::FetchBudget`] through soft reads — when the
+    /// next fetch would exceed it, prefetch stops and the budget is
+    /// left untouched. Prefetch failures are dropped silently; the
+    /// foreground read has already completed before this runs.
+    pub(crate) fn prefetch_after_read(&self, inode: &Inode, offset: u64, served: usize) {
+        if self.remote_prefetch_frames == 0 || served == 0 {
+            return;
+        }
+        let ContentHandle::SliceMap(slices) = &inode.content_handle else {
+            return;
+        };
+        let remote = match &self.inner {
+            InnerStore::Remote(set) => set,
+            InnerStore::Mixed { remote, .. } => remote,
+            InnerStore::Local(_) => return,
+        };
+        let local = match &self.inner {
+            InnerStore::Mixed { local, .. } => Some(local),
+            _ => None,
+        };
+        let Ok(served_u64) = u64::try_from(served) else {
+            return;
+        };
+        let Some(last_byte) = offset.checked_add(served_u64 - 1) else {
+            return;
+        };
+        let Some(start_slice) = slices
+            .iter()
+            .position(|s| s.file_byte_start <= last_byte && last_byte < s.file_byte_end)
+        else {
+            return;
+        };
+        let mut budget = self.remote_prefetch_frames;
+        for (index, slice) in slices.iter().enumerate().skip(start_slice) {
+            if budget == 0 {
+                break;
+            }
+            let is_current = index == start_slice;
+            let drop_key = slice.drop_id.as_bytes();
+            // Mixed store: a drop with a local sidecar is served
+            // locally — never prefetch it over the network.
+            if local.is_some_and(|store| store.raw_window(drop_key).is_some()) {
+                continue;
+            }
+            let Some(Ok(location)) = remote.window_location(drop_key) else {
+                continue;
+            };
+            let slice_start = u64::from(slice.drop_byte_start);
+            let slice_end = slice_start.saturating_add(u64::from(slice.drop_byte_len));
+            if slice_end <= slice_start {
+                continue;
+            }
+            let seekable = location.record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
+                && location.record.representation.aead == 0;
+            if seekable {
+                let window = WindowReader::Remote {
+                    slab: location.slab,
+                    base: location.start,
+                    len: location.len,
+                };
+                let footer = match self.try_window_footer(drop_key, &window) {
+                    Ok(Some(footer)) => footer,
+                    // Budget refused a footer read (or the footer is
+                    // unreadable): stop prefetch silently.
+                    Ok(None) | Err(_) => return,
+                };
+                let total = footer.total_uncomp();
+                if slice_start >= total {
+                    continue;
+                }
+                let slice_end_clamped = slice_end.min(total);
+                let end_frame = footer.frame_containing(slice_end_clamped - 1);
+                let first_frame = if is_current {
+                    // Next frame after the one holding the last byte
+                    // the foreground read consumed.
+                    let delta = last_byte
+                        .saturating_sub(slice.file_byte_start)
+                        .min(u64::from(slice.drop_byte_len).saturating_sub(1));
+                    footer.frame_containing(slice_start.saturating_add(delta)) + 1
+                } else {
+                    footer.frame_containing(slice_start)
+                };
+                for i in first_frame..=end_frame {
+                    if budget == 0 {
+                        break;
+                    }
+                    let frame_start = footer.uncomp_offset(i);
+                    let frame_end = frame_start.saturating_add(u64::from(footer.uncomp_lens[i]));
+                    if frame_end <= slice_start || frame_start >= slice_end {
+                        continue;
+                    }
+                    budget -= 1;
+                    match self.prefetch_frame(drop_key, &window, location.record, &footer, i) {
+                        Ok(PrefetchOutcome::Done) => {}
+                        Ok(PrefetchOutcome::BudgetSkipped) => return,
+                        Err(_) => break,
+                    }
+                }
+            } else if !is_current {
+                // Non-seekable drop: one prefetch unit per slice's
+                // drop. The current slice's drop was already
+                // materialized by the foreground read, and a partial
+                // slice of a shared drop (solid-group sub-range) is
+                // left alone so prefetch never reads a whole drop for
+                // bytes that are not this file's.
+                let covers_whole_drop = slice.drop_byte_start == 0
+                    && u64::from(slice.drop_byte_len) == u64::from(location.record.plaintext_len);
+                if !covers_whole_drop {
+                    continue;
+                }
+                budget -= 1;
+                let plaintext_len =
+                    usize::try_from(location.record.plaintext_len).unwrap_or(usize::MAX);
+                {
+                    let cache = self.cache.lock().expect("cache mutex poisoned");
+                    if !cache.can_fit(plaintext_len) {
+                        // A drop larger than the cache's whole byte
+                        // budget would bypass the cache: prefetching
+                        // it cannot serve a later read.
+                        continue;
+                    }
+                }
+                match self.prefetch_drop(drop_key, remote) {
+                    Ok(PrefetchOutcome::Done) => {}
+                    Ok(PrefetchOutcome::BudgetSkipped) => return,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    /// [`Self::window_footer`] for speculative prefetch: parses the
+    /// footer through soft-budget reads, returning `Ok(None)` when the
+    /// budget refuses a needed fetch.
+    fn try_window_footer(
+        &self,
+        drop_id: &[u8; 32],
+        window: &WindowReader<'_>,
+    ) -> Result<Option<std::sync::Arc<crate::seekable::SeekFooter>>, CoreError> {
+        {
+            let footers = self.footers.lock().expect("footer cache poisoned");
+            if let Some(hit) = footers.get(drop_id) {
+                return Ok(Some(std::sync::Arc::clone(hit)));
+            }
+        }
+        let parsed = match window {
+            WindowReader::Slice(raw) => std::sync::Arc::new(crate::seekable::parse_footer(raw)?),
+            WindowReader::Remote { .. } => match try_parse_remote_window_footer(window)? {
+                Some(footer) => std::sync::Arc::new(footer),
+                None => return Ok(None),
+            },
+        };
+        let mut footers = self.footers.lock().expect("footer cache poisoned");
+        if footers.len() >= 4096 {
+            footers.clear();
+        }
+        footers.insert(*drop_id, std::sync::Arc::clone(&parsed));
+        Ok(Some(parsed))
+    }
+
+    /// Prefetch frame `index` of a remote seekable drop into the frame
+    /// cache: soft-read the compressed frame, decode it, verify its
+    /// v2 frame commitment, and cache the decoded bytes.
+    fn prefetch_frame(
+        &self,
+        drop_id: &[u8; 32],
+        window: &WindowReader<'_>,
+        record: &DropRecord,
+        footer: &crate::seekable::SeekFooter,
+        index: usize,
+    ) -> Result<PrefetchOutcome, CoreError> {
+        let Ok(index_u32) = u32::try_from(index) else {
+            return Ok(PrefetchOutcome::Done);
+        };
+        let key = crate::seekable::frame_key(drop_id, index_u32);
+        let uncomp_len = footer.uncomp_lens[index];
+        {
+            let frames = self.frames.lock().expect("frame cache poisoned");
+            if frames.contains(&key) {
+                return Ok(PrefetchOutcome::Done);
+            }
+            if !frames.can_fit(usize::try_from(uncomp_len).unwrap_or(usize::MAX)) {
+                // A frame larger than the cache's whole byte budget
+                // would bypass the cache: prefetching it cannot serve
+                // a later read.
+                return Ok(PrefetchOutcome::Done);
+            }
+        }
+        let comp_pos = footer.compressed_offset_of(index);
+        let comp_len = footer.comp_lens[index] as usize;
+        let frame_bytes =
+            match window.try_read_at(u64::try_from(comp_pos).unwrap_or(u64::MAX), comp_len)? {
+                Some(bytes) => bytes,
+                None => return Ok(PrefetchOutcome::BudgetSkipped),
+            };
+        if frame_bytes.len() != comp_len {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "seekable frame {index} truncated: {} of {comp_len} bytes",
+                    frame_bytes.len()
+                ),
+            });
+        }
+        crate::seekable::count_frame_decode();
+        let decoded_vec = crate::codec::decompress(
+            record.representation.codec,
+            frame_bytes.as_ref(),
+            uncomp_len,
+        )?;
+        footer.verify_frame_plaintext(index, &decoded_vec)?;
+        let decoded: std::sync::Arc<[u8]> = decoded_vec.into();
+        let mut frames = self.frames.lock().expect("frame cache poisoned");
+        frames.insert(key, decoded);
+        Ok(PrefetchOutcome::Done)
+    }
+
+    /// Prefetch a non-seekable remote drop into the drop cache through
+    /// a soft-budget window read and decode.
+    fn prefetch_drop(
+        &self,
+        drop_id: &[u8; 32],
+        remote: &PagedSlabSet,
+    ) -> Result<PrefetchOutcome, CoreError> {
+        {
+            let cache = self.cache.lock().expect("cache mutex poisoned");
+            if cache.contains(drop_id) {
+                return Ok(PrefetchOutcome::Done);
+            }
+        }
+        let Some(result) = remote.try_plaintext_for(drop_id) else {
+            return Ok(PrefetchOutcome::Done);
+        };
+        let Some(bytes) = result? else {
+            return Ok(PrefetchOutcome::BudgetSkipped);
+        };
+        let shared: std::sync::Arc<[u8]> = bytes.into();
+        let mut cache = self.cache.lock().expect("cache mutex poisoned");
+        cache.insert(*drop_id, shared);
+        Ok(PrefetchOutcome::Done)
+    }
+}
+
+/// Outcome of one best-effort readahead prefetch attempt (#611).
+enum PrefetchOutcome {
+    /// Completed: fetched and cached, already cached, or skipped as
+    /// uncacheable.
+    Done,
+    /// The fetch budget refused a needed read: stop prefetching.
+    BudgetSkipped,
 }
 
 impl crate::slab_source::SlabSource for CachedSlabStore {
@@ -1178,6 +1557,157 @@ mod tests {
             (stats.misses, stats.hits),
             (1, 1),
             "second call must hit the cache, not decode again"
+        );
+    }
+
+    /// A recording positioned reader over owned bytes.
+    struct RecordingReader {
+        bytes: Vec<u8>,
+        reads: std::sync::Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl crate::paged_slab::PositionedReader for RecordingReader {
+        fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
+            self.reads.lock().expect("reads").push((offset, len));
+            let start = usize::try_from(offset)
+                .unwrap_or(self.bytes.len())
+                .min(self.bytes.len());
+            let end = start.saturating_add(len).min(self.bytes.len());
+            Ok(self.bytes[start..end].to_vec())
+        }
+    }
+
+    /// Build a one-drop slab holding `plaintext` as a seekable LZ4
+    /// container with `frame_bytes`-byte frames.
+    fn seekable_slab(
+        plaintext: &[u8],
+        frame_bytes: usize,
+    ) -> (Vec<u8>, crate::seekable::SeekFooter) {
+        let drop_id = [0x5Au8; 32];
+        let container = crate::seekable::encode_seekable_with_frame_size(
+            crate::codec::CODEC_LZ4,
+            plaintext,
+            &crate::codec::CodecTunables::default(),
+            frame_bytes,
+        )
+        .expect("encode seekable");
+        let footer = crate::seekable::parse_seek_footer(&container).expect("footer");
+        let total_len = 56 + 50 + container.len();
+        let mut slab = Vec::with_capacity(total_len);
+        slab.extend_from_slice(b"LIM1");
+        slab.extend_from_slice(&1u16.to_le_bytes());
+        slab.extend_from_slice(&0u64.to_le_bytes());
+        slab.extend_from_slice(&drop_id);
+        slab.extend_from_slice(&(total_len as u64).to_le_bytes());
+        slab.push(0x00);
+        slab.push(0x00);
+        slab.extend_from_slice(&drop_id);
+        slab.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
+        slab.push(crate::codec::CODEC_LZ4);
+        slab.push(0x00);
+        slab.push(0x00);
+        slab.push(0x00);
+        slab.extend_from_slice(&0u32.to_le_bytes());
+        slab.extend_from_slice(&(container.len() as u32).to_le_bytes());
+        slab.push(crate::drop_record::NO_DICT);
+        slab.push(crate::seekable::DROP_FLAG_SEEKABLE);
+        slab.extend_from_slice(&container);
+        (slab, footer)
+    }
+
+    /// Readahead prefetch must never decode (or fetch) frames outside
+    /// the file's own slice ranges.
+    #[test]
+    fn prefetch_stays_within_the_files_slice_range() {
+        const FRAME: usize = 256 * 1024;
+        // Four incompressible 256 KiB frames.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut plaintext = Vec::with_capacity(4 * FRAME);
+        while plaintext.len() < 4 * FRAME {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            plaintext.extend_from_slice(&state.to_le_bytes());
+        }
+        plaintext.truncate(4 * FRAME);
+        let (slab, footer) = seekable_slab(&plaintext, FRAME);
+        assert!(
+            footer.frame_count() >= 4,
+            "need at least four frames, got {}",
+            footer.frame_count()
+        );
+
+        let drop_id = [0x5Au8; 32];
+        let recording = std::sync::Arc::new(RecordingReader {
+            bytes: slab,
+            reads: std::sync::Mutex::new(Vec::new()),
+        });
+        let budget = std::sync::Arc::new(crate::paged_slab::FetchBudget::new(64 << 20, 64 << 20));
+        let bounded = std::sync::Arc::new(crate::paged_slab::BoundedPositionedReader::new(
+            std::sync::Arc::clone(&recording)
+                as std::sync::Arc<dyn crate::paged_slab::PositionedReader>,
+            budget,
+        ));
+        let set = crate::paged_slab::PagedSlabSet::open(vec![bounded]).expect("open set");
+        let mut store = CachedSlabStore::with_remote_frame_budget(
+            set,
+            1024,
+            DEFAULT_CACHE_BYTES,
+            DEFAULT_FRAME_CACHE_BYTES,
+        );
+        store.set_remote_prefetch_frames(8);
+
+        // The file's slice covers only frames 0 and 1 of the 4-frame
+        // drop; frames 2 and 3 lie beyond this file's bounds.
+        let inode = Inode {
+            number: 1,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            nlink: 1,
+            atime_ns: None,
+            xattrs: Vec::new(),
+            content_handle: ContentHandle::SliceMap(vec![crate::inode::SliceRef {
+                file_byte_start: 0,
+                file_byte_end: (2 * FRAME) as u64,
+                drop_id: limnifs_format::DropId::from_bytes(drop_id),
+                drop_byte_start: 0,
+                drop_byte_len: (2 * FRAME) as u32,
+            }]),
+        };
+
+        // Simulate the foreground read ending at the end of frame 0:
+        // prefetch may decode frame 1, but must not touch frames 2+.
+        store.prefetch_after_read(&inode, 0, FRAME);
+
+        {
+            let reads = recording.reads.lock().expect("reads");
+            assert!(!reads.is_empty(), "prefetch must fetch frame 1 bytes");
+            let window_base = 56 + 50;
+            let frame1_end = window_base + footer.compressed_offset_of(2);
+            assert!(
+                reads.iter().any(|&(off, len)| {
+                    off < frame1_end as u64 && off + len as u64 > window_base as u64
+                }),
+                "prefetch must read inside the frame 1 region"
+            );
+        }
+
+        let frames = store.frames.lock().expect("frame cache");
+        let key = |i: u32| crate::seekable::frame_key(&drop_id, i);
+        assert!(
+            frames.contains(&key(1)),
+            "frame 1 (inside the file's slice) must be prefetched"
+        );
+        assert!(
+            !frames.contains(&key(2)),
+            "frame 2 (outside the file's slice) must not be prefetched"
+        );
+        assert!(
+            !frames.contains(&key(3)),
+            "frame 3 (outside the file's slice) must not be prefetched"
         );
     }
 }

@@ -70,6 +70,15 @@ pub struct ReadConfig {
     /// [`crate::slab_cache::DEFAULT_FRAME_CACHE_BYTES`]). Repeat
     /// windows on large seekable drops become refcount bumps.
     pub frame_cache_bytes: usize,
+    /// Bounded readahead for remote (manifest-only) reads (#611):
+    /// after each file read served by a remote locator, prefetch up to
+    /// this many upcoming frames (seekable `LMSK` drops) or drops
+    /// (non-seekable drops) of the same file into the drop/frame
+    /// caches, within the file's own slices. `0` (default) disables
+    /// prefetch. Every prefetched byte is charged against the open's
+    /// [`RemoteFetchBudget`]; a prefetch that would exceed it is
+    /// skipped without failing the read.
+    pub remote_prefetch_frames: usize,
 }
 
 impl Default for ReadConfig {
@@ -79,6 +88,7 @@ impl Default for ReadConfig {
             cache_entries: crate::slab_cache::DEFAULT_CACHE_CAPACITY,
             parallel_decode: false,
             frame_cache_bytes: crate::slab_cache::DEFAULT_FRAME_CACHE_BYTES,
+            remote_prefetch_frames: 0,
         }
     }
 }
@@ -87,8 +97,8 @@ impl Default for ReadConfig {
 /// DoS guard an untrusted manifest is read under. Passed to
 /// [`ImageReader::open_manifest_only`] /
 /// [`ImageReader::from_parts_manifest_only`] instead of living on
-/// [`ReadConfig`] (local-reader configuration stays unchanged and
-/// exhaustively constructible).
+/// [`ReadConfig`] (local-reader configuration keeps no remote-budget
+/// fields and stays exhaustively constructible).
 ///
 /// The struct is `#[non_exhaustive]`: build it with
 /// [`RemoteFetchBudget::default`], [`RemoteFetchBudget::new`], or a
@@ -690,7 +700,7 @@ impl ImageReader {
                 set.set_prefix_sources(prefixes);
             }
         }
-        let store = match (local_store, remote_set) {
+        let mut store = match (local_store, remote_set) {
             (Some(local), None) => CachedSlabStore::with_frame_budget(
                 local,
                 config.cache_entries,
@@ -717,6 +727,7 @@ impl ImageReader {
                 config.frame_cache_bytes,
             ),
         };
+        store.set_remote_prefetch_frames(config.remote_prefetch_frames);
 
         let root_inode_number = blob.root_inode_number().ok_or_else(|| CoreError::Corrupt {
             reason: "no unique root directory inode".into(),
@@ -952,7 +963,14 @@ impl<'a> FileReader<'a> {
     /// [`CoreError`] when a covering drop is missing or fails to
     /// decode.
     pub fn read_at_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
-        read_window_into(self.inode, Some(self.store), offset, buf)
+        let filled = read_window_into(self.inode, Some(self.store), offset, buf)?;
+        if filled > 0 {
+            // Bounded readahead (#611): a no-op unless the store serves
+            // remote slabs and `ReadConfig::remote_prefetch_frames` is
+            // non-zero. Best-effort; never fails the foreground read.
+            self.store.prefetch_after_read(self.inode, offset, filled);
+        }
+        Ok(filled)
     }
 }
 

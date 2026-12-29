@@ -143,6 +143,11 @@ impl SlabServer {
     fn served_bytes(&self) -> u64 {
         self.served_bytes.load(Ordering::Acquire)
     }
+
+    fn reset_counters(&self) {
+        self.served_bytes.store(0, Ordering::Release);
+        self.requests.store(0, Ordering::Release);
+    }
 }
 
 impl Drop for SlabServer {
@@ -506,13 +511,28 @@ fn build_fixture_serving(
     remote_locator: impl Fn(&SlabServer, &str) -> String,
     start: impl FnOnce(HashMap<String, Vec<u8>>) -> SlabServer,
 ) -> Fixture {
-    let files = source_files();
+    build_fixture_from(
+        source_files(),
+        &write_config(),
+        key_prefix,
+        remote_locator,
+        start,
+    )
+}
+
+fn build_fixture_from(
+    files: Vec<SourceFile>,
+    write_config: &limnifs_write::WriteConfig,
+    key_prefix: &str,
+    remote_locator: impl Fn(&SlabServer, &str) -> String,
+    start: impl FnOnce(HashMap<String, Vec<u8>>) -> SlabServer,
+) -> Fixture {
     let src = tempfile::tempdir().expect("src tempdir");
     for file in &files {
         std::fs::write(src.path().join(file.name), &file.bytes).expect("write source");
     }
-    let artifact = limnifs_write::write_directory_with_config(src.path(), &write_config())
-        .expect("write image");
+    let artifact =
+        limnifs_write::write_directory_with_config(src.path(), write_config).expect("write image");
     assert!(!artifact.slabs.is_empty(), "fixture must produce slabs");
 
     let mut has_seekable_drop = false;
@@ -744,6 +764,245 @@ fn remote_lifetime_budget_fails_closed() {
         Err(other) => panic!("expected Corrupt, got {other:?}"),
         Ok(n) => panic!("expected lifetime budget failure, read {n} bytes"),
     }
+}
+
+// -------------------- remote readahead prefetch (#611) --------------------
+
+/// Deterministic payload that zstd compresses to roughly half its size
+/// (each 32-byte random block is emitted twice): the chunked 3 MiB
+/// file becomes seekable drops whose frames span several 256 KiB slab
+/// pages, so readahead necessarily crosses page boundaries.
+fn half_redundant(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut out = Vec::with_capacity(len + 64);
+    while out.len() < len {
+        let mut block = [0u8; 32];
+        for word in block.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            word.copy_from_slice(&state.to_le_bytes());
+        }
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&block);
+    }
+    out.truncate(len);
+    out
+}
+
+fn prefetch_write_config() -> limnifs_write::WriteConfig {
+    let mut cfg = limnifs_write::WriteConfig::default_v0_1();
+    cfg.dictionaries.enabled = false;
+    // ZSTD only: the default tournament would also run Brotli, which
+    // is needlessly slow in a debug test build on this payload.
+    cfg.defaults.text_codec = "zstd".into();
+    cfg.defaults.binary_codec = "zstd".into();
+    cfg.tournament.codecs = vec!["zstd".into()];
+    // ~800 KiB chunks: each is a seekable drop of several 256 KiB
+    // frames, and the file spans several chunks.
+    cfg.chunking.min_chunk_size = 600 * 1024;
+    cfg.chunking.avg_chunk_size = 800 * 1024;
+    cfg.chunking.max_chunk_size = 1024 * 1024;
+    cfg
+}
+
+fn build_prefetch_fixture() -> Fixture {
+    let files = vec![SourceFile {
+        name: "big.bin",
+        bytes: half_redundant(3 * 1024 * 1024),
+    }];
+    build_fixture_from(
+        files,
+        &prefetch_write_config(),
+        "",
+        SlabServer::url,
+        SlabServer::start,
+    )
+}
+
+fn read_sequential(file: &limnifs_core::read::FileReader<'_>, window: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; window];
+    let mut pos = 0u64;
+    loop {
+        let n = file.read_at(pos, &mut buf).expect("read_at");
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        pos += n as u64;
+    }
+    out
+}
+
+#[test]
+fn remote_prefetch_reads_ahead_matches_source_and_repeats_zero() {
+    let fx = build_prefetch_fixture();
+    let file_bytes = fx.files[0].bytes.clone();
+    assert_eq!(
+        fx.slabs.len(),
+        1,
+        "prefetch fixture must pack into one slab"
+    );
+    let view = limnifs_core::parse_slab(&fx.slabs[0]).expect("slab parses");
+    let record = view
+        .drop_records()
+        .iter()
+        .find(|r| r.flags & limnifs_core::seekable::DROP_FLAG_SEEKABLE != 0)
+        .expect("prefetch fixture must hold a seekable drop");
+    let two_frames =
+        2 * u64::try_from(limnifs_core::seekable::SEEKABLE_FRAME_SIZE).unwrap_or(u64::MAX);
+    assert!(
+        u64::from(record.plaintext_len) > two_frames,
+        "the file must span several seekable frames (plaintext_len {})",
+        record.plaintext_len
+    );
+
+    // Baseline: prefetch off. One 8 KiB window read.
+    fx.server.reset_counters();
+    let off = ImageReader::open_manifest_only(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open prefetch off");
+    let file_off = off.file("/big.bin").expect("file");
+    let mut head = vec![0u8; 8192];
+    let n = file_off.read_at(0, &mut head).expect("head read off");
+    assert_eq!(n, head.len());
+    assert_eq!(head, &file_bytes[..8192]);
+    let baseline_requests = fx.server.requests();
+    let baseline_bytes = fx.server.served_bytes();
+    drop(off);
+
+    // Prefetch on: the same read pulls upcoming frames ahead of demand.
+    fx.server.reset_counters();
+    let config = ReadConfig {
+        remote_prefetch_frames: 8,
+        ..ReadConfig::default()
+    };
+    let on =
+        ImageReader::open_manifest_only(&fx.manifest_path, config, RemoteFetchBudget::default())
+            .expect("open prefetch on");
+    let file_on = on.file("/big.bin").expect("file");
+    let mut head_on = vec![0u8; 8192];
+    let n = file_on.read_at(0, &mut head_on).expect("head read on");
+    assert_eq!(n, head_on.len());
+    assert_eq!(
+        head_on, head,
+        "prefetch must not change the foreground bytes"
+    );
+    assert!(
+        fx.server.requests() > baseline_requests,
+        "prefetch must issue extra range requests ahead of demand ({} vs {})",
+        fx.server.requests(),
+        baseline_requests
+    );
+    assert!(
+        fx.server.served_bytes() > baseline_bytes,
+        "prefetch must fetch extra bytes ahead of demand ({} vs {})",
+        fx.server.served_bytes(),
+        baseline_bytes
+    );
+
+    // Cached results serve a repeat read of the same window: 0 fetches.
+    let before_repeat = fx.server.requests();
+    let mut repeat = vec![0u8; 8192];
+    let n = file_on.read_at(0, &mut repeat).expect("repeat read");
+    assert_eq!(n, repeat.len());
+    assert_eq!(repeat, head_on);
+    assert_eq!(
+        fx.server.requests(),
+        before_repeat,
+        "a repeat read served from cache must fetch 0 bytes"
+    );
+
+    // Sequential read of the whole file: byte-identical to the source,
+    // and identical to the prefetch-off reader's output.
+    let whole_on = read_sequential(&file_on, 64 * 1024);
+    assert_eq!(whole_on, file_bytes);
+    drop(on);
+
+    let off2 = ImageReader::open_manifest_only(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open prefetch off again");
+    let file_off2 = off2.file("/big.bin").expect("file");
+    let whole_off = read_sequential(&file_off2, 64 * 1024);
+    assert_eq!(whole_off, whole_on);
+}
+
+#[test]
+fn remote_prefetch_respects_a_tight_fetch_budget() {
+    let fx = build_prefetch_fixture();
+    let file_bytes = fx.files[0].bytes.clone();
+
+    // Measure what opening + the first 8 KiB window actually costs.
+    // The fixture's single slab is larger than a page and the test
+    // server clamps ranges at the slab length exactly as the paged
+    // reader does, so served bytes equal the budget charge.
+    fx.server.reset_counters();
+    let baseline = ImageReader::open_manifest_only(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+    )
+    .expect("open baseline");
+    let open_bytes = fx.server.served_bytes();
+    let open_requests = fx.server.requests();
+    let file = baseline.file("/big.bin").expect("file");
+    let mut head = vec![0u8; 8192];
+    assert_eq!(
+        file.read_at(0, &mut head).expect("baseline read"),
+        head.len()
+    );
+    let foreground_bytes = fx.server.served_bytes() - open_bytes;
+    let foreground_requests = fx.server.requests() - open_requests;
+    assert!(
+        foreground_bytes > 0,
+        "fixture must fetch frame/footer bytes for the foreground read"
+    );
+    drop(baseline);
+
+    // Tight budget: exactly enough for open + the foreground window,
+    // nothing left for readahead.
+    let tight = RemoteFetchBudget::new(
+        limnifs_core::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
+        open_bytes + foreground_bytes,
+    );
+    fx.server.reset_counters();
+    let config = ReadConfig {
+        remote_prefetch_frames: 8,
+        ..ReadConfig::default()
+    };
+    let reader = ImageReader::open_manifest_only(&fx.manifest_path, config, tight.clone())
+        .expect("open within tight budget");
+    assert_eq!(fx.server.served_bytes(), open_bytes);
+    let file = reader.file("/big.bin").expect("file");
+    let mut got = vec![0u8; 8192];
+    let n = file
+        .read_at(0, &mut got)
+        .expect("within-budget read must not fail because prefetch was skipped");
+    assert_eq!(n, got.len());
+    assert_eq!(got, &file_bytes[..8192]);
+    assert_eq!(
+        fx.server.served_bytes(),
+        open_bytes + foreground_bytes,
+        "prefetch must be skipped when it would exceed the budget (no over-budget fetch)"
+    );
+    assert_eq!(
+        fx.server.requests(),
+        open_requests + foreground_requests,
+        "a budget-skipped prefetch must not reach the server"
+    );
+    assert!(
+        fx.server.served_bytes() <= tight.max_total_bytes,
+        "served {} bytes, exceeding the lifetime budget {}",
+        fx.server.served_bytes(),
+        tight.max_total_bytes
+    );
 }
 
 /// An `https://` slab locator without the `http-tls` feature fails
