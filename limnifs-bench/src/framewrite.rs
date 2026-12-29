@@ -22,6 +22,9 @@ pub struct Options {
     pub solid_group_bytes: Option<u32>,
     /// Override the xz dictionary size in MiB (None = the profile's value).
     pub xz_dict_mb: Option<u32>,
+    /// Shared corpus dictionary blob (#564): a file whose bytes seed
+    /// every text-class solid group's warm-start candidate.
+    pub corpus_dictionary: Option<PathBuf>,
 }
 
 /// Write the image and return its total bytes (manifest + slab
@@ -47,11 +50,23 @@ pub fn run(opts: &Options) -> Result<u64, String> {
     if let Some(xz_dict_mb) = opts.xz_dict_mb {
         cfg.codec_tunables.xz.dict_size_mb = xz_dict_mb;
     }
+    let corpus_dictionary = match &opts.corpus_dictionary {
+        Some(path) => Some(
+            std::fs::read(path)
+                .map_err(|e| format!("corpus dictionary {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
 
     let started = std::time::Instant::now();
     let before = crate::resource::ResourceSnapshot::now();
-    let artifact = limnifs_write::write_directory_with_config(&opts.source, &cfg)
-        .map_err(|e| format!("{e:?}"))?;
+    let artifact = limnifs_write::write_directory_with_config_and_profile_and_corpus_dictionary(
+        &opts.source,
+        &cfg,
+        None,
+        corpus_dictionary.as_deref(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let after = crate::resource::ResourceSnapshot::now();
 
     if let Some(parent) = opts.out.parent() {

@@ -196,6 +196,62 @@ state), and the manifest's `dictionary_section` is emitted as **version
   prefix entries. Spec: `bit-level/55-dictionary-section.md` (v3) and
   `bit-level/59-cross-group-prefix.md` (limnifs/spec#52).
 
+## Shared corpus dictionary (`max-ratio`)
+
+```bash
+limni limn SRC out.lim --profile max-ratio --corpus-dictionary dict.bin
+```
+
+A reusable, content-addressed text dictionary shared across a family of
+images (#564): the same blob can seed any number of `max-ratio` builds.
+
+- **What it seeds.** Every text-class solid group (`Text`/`Code`/
+  `Sparse` majority) competes warm-started from the dictionary, beside
+  the previous-group seed of #557. Two independent candidates are
+  tried: each tournament codec that has an xz layer compresses its
+  winning payload with the dictionary's canonical prefix view
+  (`xml-xform`/`text-xform` → the dictionary's word-payload view,
+  `shuffle+xz` → the shuffled stream), and the raw `xz` codec (0x03)
+  compresses the plaintext with the dictionary bytes themselves (the
+  view `derive_prefix(CODEC_XZ, dict)` defines) — which is what covers
+  payloads the word transform left in raw mode, and any dictionary
+  whose word list does not coincide with the group's. The candidates
+  never change the baseline tournament's short-circuit choices: a
+  group keeps its cold or previous-group stream unless a
+  dictionary-seeded stream is strictly smaller.
+- **Stored only when it pays.** The dictionary is emitted only when the
+  aggregate saving over the seeded groups' baseline streams exceeds the
+  bytes it adds: the dictionary drop itself (a normal content-addressed
+  drop, `DropId = BLAKE3(dictionary bytes)`, stored in its tournament
+  representation — compressed — with `dict_id = NO_DICT` so it decodes
+  standalone) plus one 34-byte version-3 prefix entry per seeded group
+  (and the section header when it is the only dictionary content).
+  Otherwise every group reverts to its baseline stream and the image is
+  **byte-identical** to a write without a dictionary — supplying a
+  dictionary can never make the image larger.
+- **Content-addressed and shared.** Every image that accepted the same
+  dictionary blob names the same `DropId`; readers resolve it through
+  the image's own slabs, verify `BLAKE3(plaintext) == drop_id` and
+  derive the same canonical prefix view before decoding the seeded
+  groups (`limni verify --deep`, `limni extract`, `limni deepen` and
+  vault reads all work). Compaction and vault prune count a kept
+  image's version-3 prefix-source drops as referenced (#536 rules).
+- **Limits.** The blob must fit the reader's default drop ceiling
+  (`64 MiB`, `DEFAULT_DROP_MAX_PLAINTEXT_BYTES`) — it is stored as one
+  drop; a larger blob is rejected with an invalid-input error.
+  Seekable-group profiles (`max-ratio-seekable`, `archive`,
+  `max-ratio-blocks`) ignore the dictionary (a SEEKABLE drop must not
+  carry a `dict_id`), and profiles without solid groups have no groups
+  to seed. `limni limn --from-tar` rejects the flag (the tar stream
+  path has no solid groups).
+- **Library entry point:**
+  `limnifs_write::write_directory_with_config_and_profile_and_corpus_dictionary(root, &config, profile_name, Some(&dictionary))`.
+- **Measured headroom.** On the `php` corpus the supplied dictionaries
+  did not pay for themselves — see the scorecard's "Shared corpus
+  dictionary — 2026-12-29 (#564)" section for the numbers (the
+  dictionary's stored bytes dwarf the per-group saving the preset
+  dictionary recovers on a 3.7–8.4% image).
+
 ## Timestamp resolution
 
 ```bash

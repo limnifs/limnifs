@@ -1418,6 +1418,58 @@ pub fn write_directory_with_config_and_profile(
     config: &WriteConfig,
     profile_name: Option<&str>,
 ) -> Result<WriteArtifact, WriteError> {
+    write_directory_with_config_and_profile_and_corpus_dictionary(root, config, profile_name, None)
+}
+
+/// Like [`write_directory_with_config_and_profile`], plus an optional
+/// shared corpus dictionary (#564).
+///
+/// `corpus_dictionary` is a reusable text blob (typically multi-MB)
+/// shared across a family of images. The writer tries it as an
+/// independent LZMA preset-dictionary warm start for every text-class
+/// solid group (`solid_group_bytes > 0` profiles), beside the
+/// previous-group seed of #557; it never changes the baseline
+/// tournament's choices. When one or more groups prefer a
+/// dictionary-seeded stream and the aggregate saving exceeds the
+/// dictionary's stored bytes, the dictionary is emitted as a normal
+/// content-addressed drop (`DropId = BLAKE3(dictionary bytes)`,
+/// compressed with the tournament, `dict_id = NO_DICT` so it decodes
+/// standalone) and the manifest's dictionary section (version 3)
+/// gains one prefix entry per seeded group naming it as the source.
+/// When the dictionary does not pay for itself the write keeps the
+/// baseline streams and is byte-identical to a write with
+/// `corpus_dictionary == None`.
+///
+/// The dictionary must be at most the reader's default drop ceiling
+/// (`64 MiB`, `DEFAULT_DROP_MAX_PLAINTEXT_BYTES`) because it is stored
+/// as one drop; a larger blob is rejected with an invalid-input error.
+/// Seekable-group profiles (`seekable_solid_groups`) and non-solid
+/// profiles ignore the dictionary (a SEEKABLE drop must not carry a
+/// `dict_id`, and there are no groups to seed).
+///
+/// # Errors
+///
+/// Same as [`write_directory_with_config_and_profile`], plus an
+/// invalid-input [`WriteError::Io`] for an oversized dictionary.
+pub fn write_directory_with_config_and_profile_and_corpus_dictionary(
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+    corpus_dictionary: Option<&[u8]>,
+) -> Result<WriteArtifact, WriteError> {
+    let ceiling = limnifs_core::drop_record::DEFAULT_DROP_MAX_PLAINTEXT_BYTES;
+    if let Some(dict) = corpus_dictionary {
+        if u64::try_from(dict.len()).unwrap_or(u64::MAX) > ceiling {
+            return Err(WriteError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "corpus dictionary ({} bytes) exceeds the reader's default drop \
+                     ceiling ({ceiling}); the dictionary is stored as one drop",
+                    dict.len()
+                ),
+            )));
+        }
+    }
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
     ctx.categorizers_disabled = config.categorizers.is_empty();
@@ -1428,6 +1480,7 @@ pub fn write_directory_with_config_and_profile(
     ctx.ec = config.ec;
     ctx.dms = config.dms.clone();
     ctx.profile_name = profile_name.map(str::to_owned);
+    ctx.corpus_dictionary = corpus_dictionary.map(<[u8]>::to_vec);
 
     write_directory_streaming(&mut ctx, root, config)?;
     Ok(ctx.assemble())
@@ -2235,46 +2288,95 @@ fn compress_chunk_one(
 
 /// Outcome of encoding one solid group: the majority class, the
 /// winning codec id, the stored bytes, whether they are a seekable
-/// container, and whether the winning stream was warm-started from
-/// the previous group's plaintext (#557) — `warm` marks the group
-/// drop with a `dict_id` naming its version-3 prefix source.
+/// container, and which shared prefix seeded the winning stream —
+/// `WarmStart::Previous` (#557, previous group) or
+/// `WarmStart::Dictionary` (#564, shared corpus dictionary) — which
+/// marks the group drop with a `dict_id` naming its version-3 prefix
+/// source. `fallback` carries the baseline (no-dictionary) stream when
+/// the corpus-dictionary candidate won, for the pay-for-itself gate.
 struct SolidGroupEncode {
     class: classifier::Class,
     codec_id: u8,
     compressed: std::sync::Arc<[u8]>,
     framed: bool,
-    warm: bool,
+    warm: WarmStart,
+    fallback: Option<Box<GroupFallback>>,
 }
 
-/// The solid-group tournament with optional warm-start (#557):
-/// `prefix_source` is the previous group's plaintext. Each codec in
-/// `tournament.codec_ids` is tried cold and — when it has an xz
-/// layer and a prefix source is given — also warm-started from that
-/// source's canonical prefix view (`limnifs_core::codec::compress_with_prefix`);
-/// the smaller stream wins, a tie keeping the cold stream. The
-/// short-circuit rule and the small-chunk / store preambles match
-/// [`compress_chunk_with_tournament`] with `Class::Text`, so with
-/// `prefix_source == None` the result equals it byte for byte.
+/// Which shared prefix a warm-start stream was seeded from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmStart {
+    /// Cold encode (no preset dictionary).
+    None,
+    /// The previous solid group's plaintext (#557).
+    Previous,
+    /// The shared corpus dictionary (#564).
+    Dictionary,
+}
+
+/// The best stream without the corpus-dictionary candidate
+/// ([`WarmStart::Dictionary`]), retained only when that candidate won
+/// a group. The pay-for-itself gate (#564) either keeps the
+/// dictionary candidate or restores this baseline stream byte-for-byte
+/// — the baseline tournament's choices are never perturbed by the
+/// dictionary, so a rejected dictionary leaves the image identical to
+/// a write without one.
+struct GroupFallback {
+    codec_id: u8,
+    compressed: std::sync::Arc<[u8]>,
+    warm: WarmStart,
+}
+
+/// The solid-group tournament with optional warm-start (#557) and the
+/// shared corpus dictionary candidate (#564):
+/// `prefix_source` is the previous group's plaintext, `dict_prefix` the
+/// corpus dictionary. Each codec in `tournament.codec_ids` is tried
+/// cold and — when it has an xz layer and a source is given — also
+/// warm-started from that source's canonical prefix view
+/// (`limnifs_core::codec::compress_with_prefix`); the smaller stream
+/// wins, a tie keeping the cold stream. The short-circuit rule and the
+/// small-chunk / store preambles match [`compress_chunk_with_tournament`]
+/// with `Class::Text`, so with both sources `None` the result equals
+/// it byte for byte.
+///
+/// The corpus-dictionary candidate (#564) is evaluated **independently**
+/// of the baseline (cold + previous-group) tournament: it does not
+/// take part in the short-circuit decisions, so the baseline best is
+/// exactly what a write without a dictionary would pick. When the
+/// dictionary candidate is strictly smaller than the baseline best the
+/// return value is `(codec, bytes, WarmStart::Dictionary, Some(baseline))`
+/// — the baseline is kept as the gate's fallback; otherwise
+/// `(codec, bytes, warm, None)`.
 fn compress_group_with_tournament(
     chunk: &[u8],
     text_codec: u8,
     tunables: &limnifs_core::codec::CodecTunables,
     tournament: &TournamentSpec,
     prefix_source: Option<&[u8]>,
-) -> (u8, std::sync::Arc<[u8]>, bool) {
+    dict_prefix: Option<&[u8]>,
+) -> (
+    u8,
+    std::sync::Arc<[u8]>,
+    WarmStart,
+    Option<Box<GroupFallback>>,
+) {
     if text_codec == limnifs_core::codec::CODEC_STORE {
         return (
             limnifs_core::codec::CODEC_STORE,
             chunk.to_vec().into(),
-            false,
+            WarmStart::None,
+            None,
         );
     }
     if chunk.len() < tournament.min_size {
         let (codec_id, compressed) = compress_chunk_one(chunk, text_codec, tunables);
-        return (codec_id, compressed, false);
+        return (codec_id, compressed, WarmStart::None, None);
     }
 
-    let mut best: Option<(u8, std::sync::Arc<[u8]>, bool)> = None;
+    let mut best: Option<(u8, std::sync::Arc<[u8]>, WarmStart)> = None;
+    // Best corpus-dictionary candidate, evaluated beside the baseline
+    // and never feeding the baseline's short-circuit.
+    let mut best_dict: Option<(u8, std::sync::Arc<[u8]>)> = None;
     for &codec_id in &tournament.codec_ids {
         if codec_id == limnifs_core::codec::CODEC_STORE {
             continue;
@@ -2293,16 +2395,27 @@ fn compress_group_with_tournament(
             }
             _ => None,
         };
-        let chosen: Option<(Vec<u8>, bool)> = match (cold, warm) {
-            (Some(c), Some(w)) if w.len() < c.len() => Some((w, true)),
-            (Some(c), _) => Some((c, false)),
-            (None, Some(w)) => Some((w, true)),
+        if let (Some(dict), true) = (dict_prefix, limnifs_core::codec::supports_prefix(codec_id)) {
+            if let Some(c) =
+                limnifs_core::codec::compress_with_prefix(codec_id, chunk, tunables, dict)
+                    .ok()
+                    .filter(|c| c.len() < chunk.len())
+            {
+                if best_dict.as_ref().is_none_or(|(_, b)| c.len() < b.len()) {
+                    best_dict = Some((codec_id, c.into()));
+                }
+            }
+        }
+        let chosen: Option<(Vec<u8>, WarmStart)> = match (cold, warm) {
+            (Some(c), Some(w)) if w.len() < c.len() => Some((w, WarmStart::Previous)),
+            (Some(c), _) => Some((c, WarmStart::None)),
+            (None, Some(w)) => Some((w, WarmStart::Previous)),
             (None, None) => None,
         };
-        if let Some((bytes, warm_used)) = chosen {
+        if let Some((bytes, warm_from)) = chosen {
             let ratio_permille = (bytes.len() as u64 * 1000 / chunk.len() as u64) as u32;
             if best.as_ref().is_none_or(|(_, b, _)| bytes.len() < b.len()) {
-                best = Some((codec_id, bytes.into(), warm_used));
+                best = Some((codec_id, bytes.into(), warm_from));
             }
             if tournament.short_circuit_permille > 0
                 && ratio_permille <= tournament.short_circuit_permille
@@ -2311,13 +2424,61 @@ fn compress_group_with_tournament(
             }
         }
     }
-    best.unwrap_or_else(|| {
+    // #564: a plain-text corpus dictionary's natural match space is
+    // the raw xz stream (`derive_prefix(CODEC_XZ, dict)` is the
+    // dictionary bytes themselves). The transform codecs warm-compress
+    // their winning *token payload* against the dictionary's
+    // word-payload view, which aligns only when the two word
+    // dictionaries coincide; the raw xz candidate covers raw-mode
+    // payloads (where the transform falls back to plaintext) and the
+    // cases where the transform view does not match. It is evaluated
+    // beside the baseline like the other dictionary candidates and
+    // never feeds the baseline tournament. Skipped when the
+    // tournament's own codec list already includes `xz` (the loop
+    // above evaluated it).
+    if let Some(dict) = dict_prefix {
+        if !tournament
+            .codec_ids
+            .contains(&limnifs_core::codec::CODEC_XZ)
+        {
+            if let Some(c) = limnifs_core::codec::compress_with_prefix(
+                limnifs_core::codec::CODEC_XZ,
+                chunk,
+                tunables,
+                dict,
+            )
+            .ok()
+            .filter(|c| c.len() < chunk.len())
+            {
+                if best_dict.as_ref().is_none_or(|(_, b)| c.len() < b.len()) {
+                    best_dict = Some((limnifs_core::codec::CODEC_XZ, c.into()));
+                }
+            }
+        }
+    }
+    let (codec_id, compressed, warm) = best.unwrap_or_else(|| {
         (
             limnifs_core::codec::CODEC_STORE,
             chunk.to_vec().into(),
-            false,
+            WarmStart::None,
         )
-    })
+    });
+    if let Some((dict_codec, dict_bytes)) = best_dict {
+        if dict_bytes.len() < compressed.len() {
+            let fallback = Box::new(GroupFallback {
+                codec_id,
+                compressed,
+                warm,
+            });
+            return (
+                dict_codec,
+                dict_bytes,
+                WarmStart::Dictionary,
+                Some(fallback),
+            );
+        }
+    }
+    (codec_id, compressed, warm, None)
 }
 
 /// Class-aware chunk target for incompressible payloads (#451).
@@ -3705,11 +3866,21 @@ struct WriteContext {
     /// class that accumulated enough samples.
     trained_dicts_by_class: HashMap<crate::classifier::Class, crate::dictionary::TrainedDictionary>,
     /// Version-3 warm-start prefix dictionary entries (#557):
-    /// `(codec_id, dict_id, source_drop_id)`. Each names a group drop
-    /// whose xz stream was warm-started from the source drop's
-    /// canonical prefix view. Emitted as version-3 entries of the
+    /// `(codec_id, dict_id, source_drop_id)`. Each names a drop whose
+    /// plaintext's canonical prefix view seeds the consumer group —
+    /// the previous group (#557) or the shared corpus dictionary
+    /// (#564). Emitted as version-3 entries of the
     /// `dictionary_section`; empty = no warm-start.
     prefix_dictionaries: Vec<limnifs_core::dictionary_section::DictionaryRef>,
+    /// Shared corpus dictionary (#564): reusable text bytes supplied
+    /// by the caller through
+    /// [`write_directory_with_config_and_profile_and_corpus_dictionary`].
+    /// Solid groups with a text-class majority compete warm-started
+    /// from it (an independent candidate beside #557's previous-group
+    /// seed); the bytes are stored as a normal content-addressed drop
+    /// only when the aggregate saving pays for them. `None` = no
+    /// dictionary seeding, output identical to #557.
+    corpus_dictionary: Option<Vec<u8>>,
     /// Drop IDs known to exist in a base image (set when this write
     /// is producing a layer via `write_layer`). When a chunk's DropId
     /// is in this set, the writer skips compression and emits no slab
@@ -3818,6 +3989,7 @@ impl WriteContext {
             dict_samples_by_class: HashMap::new(),
             trained_dicts_by_class: HashMap::new(),
             prefix_dictionaries: Vec::new(),
+            corpus_dictionary: None,
             base_drop_index: None,
             base_root: None,
             pending_sink: None,
@@ -4646,6 +4818,17 @@ impl WriteContext {
         // + 1 (ids 0/1 stay with the trained ZSTD dictionaries) and a
         // version-3 dictionary entry naming the source group drop.
         let warm_enabled = !seekable.solid_groups;
+        // #564: the shared corpus dictionary (a caller-supplied blob,
+        // see `write_directory_with_config_and_profile_and_corpus_dictionary`)
+        // is an independent warm-start candidate for text-class
+        // groups. Seekable-group profiles never carry `dict_id`s, so
+        // they consume the dictionary without using it.
+        let corpus_dict = if warm_enabled {
+            self.corpus_dictionary.take()
+        } else {
+            None
+        };
+        let corpus_seed: Option<&[u8]> = corpus_dict.as_deref().filter(|d| !d.is_empty());
         let results: Vec<SolidGroupEncode> = groups
             .par_iter()
             .enumerate()
@@ -4693,7 +4876,8 @@ impl WriteContext {
                                 codec_id,
                                 compressed: container.into(),
                                 framed: true,
-                                warm: false,
+                                warm: WarmStart::None,
+                                fallback: None,
                             };
                         }
                     }
@@ -4705,18 +4889,34 @@ impl WriteContext {
                 // drops, so a class-based STORE short-circuit would
                 // discard the group. Groups with a seedable slot
                 // (1..=253) compete cold and warm-started from the
-                // previous group's plaintext.
+                // previous group's plaintext. Text-class groups
+                // (Text/Code/Sparse) also compete warm-started from
+                // the shared corpus dictionary (#564); a text
+                // dictionary is no useful history for weight-class
+                // binary groups.
                 let prefix_source = if warm_enabled && gi > 0 && gi <= 253 {
                     Some(groups[gi - 1].buf.as_slice())
                 } else {
                     None
                 };
-                let (codec_id, compressed, warm) = compress_group_with_tournament(
+                let dict_prefix = if gi <= 253
+                    && matches!(
+                        class,
+                        classifier::Class::Text
+                            | classifier::Class::Code
+                            | classifier::Class::Sparse
+                    ) {
+                    corpus_seed
+                } else {
+                    None
+                };
+                let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
                     &group.buf,
                     text_codec,
                     group_tunables,
                     tournament,
                     prefix_source,
+                    dict_prefix,
                 );
                 SolidGroupEncode {
                     class,
@@ -4724,12 +4924,95 @@ impl WriteContext {
                     compressed,
                     framed: false,
                     warm,
+                    fallback,
                 }
             })
             .collect();
         if trace_solid {
             eprintln!("[trace] solid phase compress: {:?}", t_phase.elapsed());
             t_phase = std::time::Instant::now();
+        }
+        // #564: pay-for-itself gate for the shared corpus dictionary.
+        // Groups whose corpus-dictionary candidate won carry their
+        // baseline stream in `fallback`. The dictionary is emitted only
+        // when the aggregate saving over those baselines exceeds the
+        // bytes it adds to the image — the dictionary drop (compressed
+        // with the tournament, 50-byte drop record) plus one 34-byte
+        // version-3 prefix entry per seeded group (and the 2-byte
+        // section header when it is the only dictionary content).
+        // Otherwise every group reverts to its baseline stream and the
+        // image is byte-identical to a write without the dictionary.
+        let mut results = results;
+        let mut corpus_drop: Option<PendingDrop> = None;
+        let mut dict_drop_id: Option<[u8; 32]> = None;
+        if let Some(dict) = corpus_seed {
+            let mut seeded_groups = 0usize;
+            let mut total_saving = 0usize;
+            for out in &results {
+                if out.warm == WarmStart::Dictionary {
+                    if let Some(fb) = &out.fallback {
+                        seeded_groups += 1;
+                        total_saving = total_saving.saturating_add(
+                            fb.compressed.len().saturating_sub(out.compressed.len()),
+                        );
+                    }
+                }
+            }
+            if seeded_groups > 0 {
+                let dict_hash = hash_section(dict);
+                let dict_known = self.drop_index.contains(&dict_hash);
+                let (dict_codec, dict_compressed, _, _) = compress_group_with_tournament(
+                    dict, text_codec, tunables, tournament, None, None,
+                );
+                let section_entry = 34 * seeded_groups
+                    + if self.prefix_dictionaries.is_empty() {
+                        2
+                    } else {
+                        0
+                    };
+                let overhead = if dict_known {
+                    section_entry
+                } else {
+                    dict_compressed.len() + 50 + section_entry
+                };
+                let accepted = total_saving > overhead;
+                if trace_solid {
+                    eprintln!(
+                        "[trace] corpus dictionary: seeded_groups={seeded_groups} total_saving={total_saving} dict_stored={} overhead={overhead} accepted={accepted}",
+                        dict_compressed.len()
+                    );
+                }
+                if accepted {
+                    dict_drop_id = Some(dict_hash);
+                    if !dict_known {
+                        corpus_drop = Some(PendingDrop {
+                            id: dict_hash,
+                            plaintext_len: u32::try_from(dict.len()).unwrap_or(u32::MAX),
+                            compressed: dict_compressed,
+                            codec: dict_codec,
+                            dict_id: limnifs_core::drop_record::NO_DICT,
+                            plaintext: None,
+                            flags: 0,
+                            aead: 0,
+                        });
+                    }
+                } else {
+                    for out in &mut results {
+                        if out.warm == WarmStart::Dictionary {
+                            if let Some(fb) = out.fallback.take() {
+                                out.codec_id = fb.codec_id;
+                                out.compressed = fb.compressed;
+                                out.warm = fb.warm;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(drop) = corpus_drop {
+            if self.drop_index.insert(drop.id) {
+                self.drops.push(drop);
+            }
         }
         for (gi, (group, outcome)) in groups.iter_mut().zip(results).enumerate() {
             let SolidGroupEncode {
@@ -4738,10 +5021,11 @@ impl WriteContext {
                 compressed,
                 framed,
                 warm,
+                fallback: _,
             } = outcome;
             if trace_solid {
                 eprintln!(
-                    "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={} framed={} warm={}",
+                    "[trace] solid group: plaintext={} members={} class={:?} codec={} compressed={} framed={} warm={:?}",
                     group.buf.len(),
                     group.members.len(),
                     class,
@@ -4762,15 +5046,21 @@ impl WriteContext {
             } else {
                 0
             };
-            if warm {
+            if warm != WarmStart::None {
                 let dict_id =
                     u8::try_from(gi + 1).expect("warm-started group index fits a dict id");
+                let source_drop_id = match warm {
+                    WarmStart::Previous => group_ids[gi - 1],
+                    WarmStart::Dictionary => dict_drop_id
+                        .expect("dictionary drop id set when a dictionary seed survives"),
+                    WarmStart::None => unreachable!("guarded by warm != None"),
+                };
                 drop.dict_id = dict_id;
                 self.prefix_dictionaries
                     .push(limnifs_core::dictionary_section::DictionaryRef {
                         codec_id,
                         class_id: dict_id,
-                        drop_id: group_ids[gi - 1],
+                        drop_id: source_drop_id,
                     });
             }
             group.buf = Vec::new();

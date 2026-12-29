@@ -275,6 +275,14 @@ enum Command {
         /// human text.
         #[arg(long, requires = "dry_run")]
         json: bool,
+        /// Shared corpus dictionary blob for solid-group profiles
+        /// (#564): a reusable multi-MB text dictionary whose bytes
+        /// compete as the LZMA preset dictionary for every text-class
+        /// solid group (max-ratio family). Stored as a content-addressed
+        /// drop only when its aggregate saving pays for it. Directory
+        /// sources only; non-solid profiles ignore it.
+        #[arg(long, value_name = "PATH")]
+        corpus_dictionary: Option<PathBuf>,
     },
     /// List the contents of a directory inside a `.lim` image.
     ///
@@ -992,6 +1000,7 @@ fn run() -> Result<(), CliError> {
             manifest_only,
             dry_run,
             json,
+            corpus_dictionary,
         } => {
             if dry_run {
                 return limn_dry_run(
@@ -1012,6 +1021,12 @@ fn run() -> Result<(), CliError> {
                     });
                 }
             };
+            let corpus_dictionary_bytes = match corpus_dictionary {
+                Some(path) => Some(
+                    std::fs::read(&path).map_err(|source| CliError::ReadFailed { path, source })?,
+                ),
+                None => None,
+            };
             let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if verbose {
                 limnifs_write::progress::set_sink(std::sync::Arc::new(RateLimitedReporter::new(
@@ -1028,6 +1043,7 @@ fn run() -> Result<(), CliError> {
                 ec,
                 slab_uri_prefix,
                 manifest_only,
+                corpus_dictionary_bytes.as_deref(),
             );
             if verbose {
                 limnifs_write::progress::clear_sink();
@@ -2559,6 +2575,7 @@ fn limn_with_profile(
     ec: Option<limnifs_write::EcConfig>,
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
+    corpus_dictionary: Option<&[u8]>,
 ) -> Result<(), CliError> {
     let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
     // Resolve config from profile or use default.
@@ -2591,10 +2608,11 @@ fn limn_with_profile(
         config.codec_tunables.brotli.quality
     );
 
-    let artifact = limnifs_write::write_directory_with_config_and_profile(
+    let artifact = limnifs_write::write_directory_with_config_and_profile_and_corpus_dictionary(
         source,
         &config,
         recorded_profile(&profile),
+        corpus_dictionary,
     )
     .map_err(|source| CliError::WriteFailed { source })?;
     let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
@@ -2665,6 +2683,7 @@ fn limn_dispatch_source(
     ec: Option<limnifs_write::EcConfig>,
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
+    corpus_dictionary: Option<&[u8]>,
 ) -> Result<(), CliError> {
     let usage = "usage: limni limn <SOURCE> <OUTPUT> | limni limn --from-tar <TAR> <OUTPUT>";
     match paths.as_slice() {
@@ -2684,6 +2703,7 @@ fn limn_dispatch_source(
                 ec,
                 slab_uri_prefix,
                 manifest_only,
+                corpus_dictionary,
             )
         }
         [output] => {
@@ -2692,6 +2712,13 @@ fn limn_dispatch_source(
                     reason: usage.to_owned(),
                 });
             };
+            if corpus_dictionary.is_some() {
+                return Err(CliError::Unsupported {
+                    reason: "--corpus-dictionary applies to directory sources only \
+                             (the tar stream path has no solid groups)"
+                        .to_owned(),
+                });
+            }
             limn_from_tar(
                 tar_path,
                 output,
@@ -8434,6 +8461,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .expect("limn with sign-key");
         assert!(image.with_file_name("app.lim.limsig").exists());
@@ -8496,6 +8524,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .expect("limn with mldsa sign-key");
         let limsig = image.with_file_name("app.lim.limsig");
@@ -9457,6 +9486,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .expect("pack");
 
@@ -9540,6 +9570,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .expect("pack");
 

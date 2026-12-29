@@ -99,6 +99,10 @@ enum Command {
         /// Override the xz dictionary size in MiB.
         #[arg(long)]
         xz_dict_mb: Option<u32>,
+        /// Shared corpus dictionary blob (#564): file whose bytes
+        /// seed every text-class solid group's warm-start candidate.
+        #[arg(long)]
+        corpus_dictionary: Option<PathBuf>,
     },
     /// BCJ vs plain-LZ4 over real ELF64 x86-64 binaries
     /// (informational; `--dir` defaults to /usr/bin).
@@ -242,6 +246,7 @@ fn main() {
             solid_groups,
             solid_group_bytes,
             xz_dict_mb,
+            corpus_dictionary,
         } => {
             let opts = framewrite::Options {
                 source,
@@ -251,6 +256,7 @@ fn main() {
                 solid_groups,
                 solid_group_bytes,
                 xz_dict_mb,
+                corpus_dictionary,
             };
             if let Err(e) = framewrite::run(&opts) {
                 eprintln!("framewrite: FAILED: {e}");
