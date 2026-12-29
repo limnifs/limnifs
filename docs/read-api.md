@@ -29,7 +29,7 @@ corrupt slabs fail at `open`, never mid-read.
 | `ImageReader::from_parts(bytes, dir, config)` | Open from in-memory manifest bytes plus the sidecar directory. |
 | `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://`, `s3://`, and `ipfs://` locators (`http` feature; `https://` with `http-tls`). See [Manifest-only mode](#manifest-only-mode-network-first). |
 | `ImageReader::open_manifest_only_with_endpoints(path, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints (`RemoteLocatorEndpoints`). |
-| `ImageReader::open_manifest_only_with_locator(path, config, budget, endpoints, locator)` / `from_parts_manifest_only_with_locator(bytes, dir, config, budget, endpoints, locator)` | The same with a caller-supplied locator for `http://` / `https://` slab locators — the seam for `https://` behind a private CA (`HttpLocator::with_root_store`) or a custom transport. See [TLS](#tls-https-locators-http-tls-feature). |
+| `ImageReader::open_manifest_only_with_locator(path, config, budget, endpoints, locator)` / `from_parts_manifest_only_with_locator(bytes, dir, config, budget, endpoints, locator)` | The same with a caller-supplied locator for `http://` / `https://` slab locators and **any custom scheme its `Locator::supports_scheme` answers true for** — the seam for `https://` behind a private CA (`HttpLocator::with_root_store`) or a third-party transport (`MultiLocator::register`). See [TLS](#tls-https-locators-http-tls-feature) and [Custom transports](custom-locators.md). |
 | `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
 | `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
 | `WriteArtifact::with_slab_uri_prefix(prefix)` | Append a remote slab locator `<prefix>/<sidecar-name>` to every slab-index entry (keeps the local `file:` locator) and recompute the `ManifestRoot`. |
@@ -203,6 +203,16 @@ How it works:
    `CachedSlabStore` paths used for local images. The remote store
    supplies `plaintext_for`, `drop_is_seekable`, and `window_location`
    through the paged reader; nothing above the store changes.
+
+**Custom transports.** A third-party `Locator` for a custom URI scheme
+(`gs:`, `az:`, `mem://`, ...) registers through `MultiLocator::register`
+and is passed as the caller-supplied locator to
+`open_manifest_only_with_locator`; the same fetch budget, per-frame
+ranged reads, and paged-slab machinery apply. Structured error
+classification (`RemoteErrorClass`, `classify_remote_error`) is the
+stable way to map remote failures to alert kinds. The extension point
+contract, a worked example, and the error-class table live in
+[docs/custom-locators.md](custom-locators.md).
 
 ### s3: / ipfs: endpoints
 

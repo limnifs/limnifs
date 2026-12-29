@@ -233,8 +233,11 @@ impl WriteArtifact {
     /// keep using the sidecar.
     ///
     /// `prefix` is `<scheme>:<location>` (e.g. `http://host/slabs`,
-    /// `s3://bucket/slabs`, `ipfs://cid/prefix`); a trailing `/` is
-    /// normalized away. The slab-index section is hashed into the
+    /// `s3://bucket/slabs`, `ipfs://cid/prefix`); **any RFC 3986
+    /// scheme is accepted**, including custom transport schemes
+    /// (`gs://`, `mem://`, ...) served by a caller-supplied
+    /// [`limnifs_core::fetch::Locator`] at read time. A trailing `/`
+    /// is normalized away. The slab-index section is hashed into the
     /// `ManifestRoot`, so the manifest bytes and `merkle_root` are
     /// rewritten together. Idempotent for a repeated prefix.
     ///
@@ -259,7 +262,9 @@ impl WriteArtifact {
 /// `file:` locator stays first, the remote locator is appended (no-op
 /// when it is already present), and the `ManifestRoot` is recomputed
 /// from the rewritten bytes through the same `verify::manifest_root`
-/// walk the writer uses.
+/// walk the writer uses. `prefix` may use any RFC 3986 scheme
+/// (custom transport schemes included — see
+/// `WriteArtifact::with_slab_uri_prefix`).
 ///
 /// # Errors
 ///

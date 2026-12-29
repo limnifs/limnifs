@@ -221,8 +221,116 @@ impl Locator for MultiLocator {
         })
     }
 
+    fn fetch_range(&self, uri: &str, offset: u64, length: u64) -> Result<Vec<u8>, LocatorError> {
+        let scheme = scheme_of(uri);
+        for locator in &self.locators {
+            if locator.supports_scheme(scheme) {
+                return locator.fetch_range(uri, offset, length);
+            }
+        }
+        Err(LocatorError::UnsupportedScheme {
+            scheme: scheme.to_owned(),
+        })
+    }
+
     fn scheme(&self) -> &'static str {
         "multi"
+    }
+
+    /// A `MultiLocator` supports every scheme any registered locator
+    /// supports — so it can be handed to
+    /// [`crate::read::ImageReader::open_manifest_only_with_locator`]
+    /// as the caller-supplied locator for custom transports (#594).
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.locators.iter().any(|l| l.supports_scheme(scheme))
+    }
+}
+
+/// Coarse class of a remote-read failure (#594), so callers can map
+/// failures to their own alert kinds without string matching.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RemoteErrorClass {
+    /// The remote could not be reached (transport I/O error, HTTP 5xx,
+    /// 408 / 429).
+    Unavailable,
+    /// The resource does not exist (HTTP 404 / 410, `LocatorError::NotFound`).
+    NotFound,
+    /// The response or the transferred data are invalid (other HTTP
+    /// statuses, decode / integrity failures).
+    Corrupt,
+    /// A fetch-budget check (`RemoteFetchBudget` per-request ceiling or
+    /// lifetime total) rejected the read before the transport was
+    /// touched.
+    BudgetExhausted,
+    /// A malformed locator URI or a scheme no locator supports.
+    Unsupported,
+}
+
+impl RemoteErrorClass {
+    /// Stable lowercase name (`"unavailable"`, `"not_found"`,
+    /// `"corrupt"`, `"budget_exhausted"`, `"unsupported"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::NotFound => "not_found",
+            Self::Corrupt => "corrupt",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Classify a [`LocatorError`] returned by a [`Locator`] transport.
+#[must_use]
+pub fn classify_locator_error(error: &LocatorError) -> RemoteErrorClass {
+    match error {
+        LocatorError::NotFound => RemoteErrorClass::NotFound,
+        LocatorError::UnsupportedScheme { .. } | LocatorError::InvalidUri { .. } => {
+            RemoteErrorClass::Unsupported
+        }
+        LocatorError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            RemoteErrorClass::NotFound
+        }
+        LocatorError::Io(_) => RemoteErrorClass::Unavailable,
+        LocatorError::Status { code, .. } => match *code {
+            404 | 410 => RemoteErrorClass::NotFound,
+            408 | 429 | 500..=599 => RemoteErrorClass::Unavailable,
+            _ => RemoteErrorClass::Corrupt,
+        },
+    }
+}
+
+/// Classify a [`CoreError`] raised by a remote read path
+/// (manifest-only opens, [`LocatorPositionedReader`],
+/// [`crate::paged_slab::BoundedPositionedReader`], paged slabs, remote
+/// LMSK frame reads) into a [`RemoteErrorClass`].
+///
+/// The classification is the engine's contract: callers match on the
+/// returned class instead of inspecting error strings.
+#[must_use]
+pub fn classify_remote_error(error: &CoreError) -> RemoteErrorClass {
+    match error {
+        CoreError::UnsupportedFeature { .. } => RemoteErrorClass::Unsupported,
+        CoreError::TooShort { .. } | CoreError::BadMagic { .. } => RemoteErrorClass::Corrupt,
+        CoreError::Corrupt { reason } => {
+            if reason.contains("exceeds per-fetch budget")
+                || reason.contains("exceeds lifetime budget")
+                || reason.contains("[budget_exhausted]")
+            {
+                RemoteErrorClass::BudgetExhausted
+            } else if reason.contains("[unavailable]") {
+                RemoteErrorClass::Unavailable
+            } else if reason.contains("[not_found]") {
+                RemoteErrorClass::NotFound
+            } else if reason.contains("[unsupported]")
+                || reason.contains("no supported remote locator")
+            {
+                RemoteErrorClass::Unsupported
+            } else {
+                RemoteErrorClass::Corrupt
+            }
+        }
     }
 }
 
@@ -257,7 +365,11 @@ impl crate::paged_slab::PositionedReader for LocatorPositionedReader {
         self.locator
             .fetch_range(&self.uri, offset, length)
             .map_err(|e| CoreError::Corrupt {
-                reason: format!("range fetch {}: {e}", self.uri),
+                reason: format!(
+                    "range fetch {} [{}]: {e}",
+                    self.uri,
+                    classify_locator_error(&e).as_str()
+                ),
             })
     }
 }
@@ -458,5 +570,141 @@ mod tests {
         let path = std::path::Path::new("/tmp/manifest.lim");
         let locator = FileLocator::for_manifest(path);
         assert_eq!(locator.base_dir, std::path::Path::new("/tmp"));
+    }
+
+    #[test]
+    fn multi_locator_supports_scheme_and_fetch_range_delegates() {
+        let mut multi = MultiLocator::new();
+        multi.register(Box::new(CountingLocator {
+            data: b"0123456789".to_vec(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        }));
+        assert!(multi.supports_scheme("https"));
+        assert!(!multi.supports_scheme("mem"));
+        let slice = multi
+            .fetch_range("https://host/x", 2, 4)
+            .expect("range through MultiLocator");
+        assert_eq!(slice, b"2345");
+        match multi.fetch_range("mem://x/y", 0, 1) {
+            Err(LocatorError::UnsupportedScheme { scheme }) => assert_eq!(scheme, "mem"),
+            other => panic!("expected UnsupportedScheme, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_locator_error_maps_every_variant() {
+        use RemoteErrorClass::{Corrupt, NotFound, Unavailable, Unsupported};
+        assert_eq!(classify_locator_error(&LocatorError::NotFound), NotFound);
+        assert_eq!(
+            classify_locator_error(&LocatorError::UnsupportedScheme { scheme: "x".into() }),
+            Unsupported
+        );
+        assert_eq!(
+            classify_locator_error(&LocatorError::InvalidUri {
+                reason: "bad".into()
+            }),
+            Unsupported
+        );
+        assert_eq!(
+            classify_locator_error(&LocatorError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing"
+            ))),
+            NotFound
+        );
+        assert_eq!(
+            classify_locator_error(&LocatorError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "down"
+            ))),
+            Unavailable
+        );
+        for code in [404u16, 410] {
+            assert_eq!(
+                classify_locator_error(&LocatorError::Status {
+                    code,
+                    body: String::new()
+                }),
+                NotFound
+            );
+        }
+        for code in [408u16, 429, 500, 503, 599] {
+            assert_eq!(
+                classify_locator_error(&LocatorError::Status {
+                    code,
+                    body: String::new()
+                }),
+                Unavailable
+            );
+        }
+        for code in [400u16, 403, 418] {
+            assert_eq!(
+                classify_locator_error(&LocatorError::Status {
+                    code,
+                    body: String::new()
+                }),
+                Corrupt
+            );
+        }
+    }
+
+    #[test]
+    fn classify_remote_error_maps_documented_reasons() {
+        use RemoteErrorClass::{BudgetExhausted, Corrupt, NotFound, Unavailable, Unsupported};
+        let corrupt = |reason: &str| CoreError::Corrupt {
+            reason: reason.to_owned(),
+        };
+        assert_eq!(
+            classify_remote_error(&corrupt(
+                "remote fetch of 10 bytes at offset 0 exceeds per-fetch budget 5"
+            )),
+            BudgetExhausted
+        );
+        assert_eq!(
+            classify_remote_error(&corrupt(
+                "remote fetch of 10 bytes at offset 0 exceeds lifetime budget 5"
+            )),
+            BudgetExhausted
+        );
+        assert_eq!(
+            classify_remote_error(&corrupt(
+                "range fetch mem://x [not_found]: resource not found"
+            )),
+            NotFound
+        );
+        assert_eq!(
+            classify_remote_error(&corrupt(
+                "range fetch mem://x [unavailable]: I/O error: down"
+            )),
+            Unavailable
+        );
+        assert_eq!(
+            classify_remote_error(&corrupt(
+                "range fetch mem://x [unsupported]: unsupported locator scheme: mem"
+            )),
+            Unsupported
+        );
+        assert_eq!(
+            classify_remote_error(&corrupt(
+                "range fetch mem://x [corrupt]: HTTP 403: forbidden"
+            )),
+            Corrupt
+        );
+        assert_eq!(
+            classify_remote_error(&corrupt(
+                "slab_index entry 0: no local sidecar in /tmp and no supported remote locator (http://, s3://, ipfs://) among [\"mem://x\"]"
+            )),
+            Unsupported
+        );
+        assert_eq!(
+            classify_remote_error(&corrupt("unrelated corrupt reason")),
+            Corrupt
+        );
+        assert_eq!(
+            classify_remote_error(&CoreError::UnsupportedFeature {
+                feature: "https TLS".into()
+            }),
+            Unsupported
+        );
     }
 }
