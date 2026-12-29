@@ -297,6 +297,66 @@ impl InnerStore {
             Self::Mixed { local, remote } => local.drop_count() + remote.drop_count(),
         }
     }
+
+    fn drop_ids(&self) -> Vec<[u8; 32]> {
+        match self {
+            Self::Local(store) => store.drop_index_keys().copied().collect(),
+            Self::Remote(set) => remote_drop_ids(set),
+            Self::Mixed { local, remote } => {
+                let mut ids: Vec<[u8; 32]> = store_drop_ids(local);
+                ids.extend(remote_drop_ids(remote));
+                ids
+            }
+        }
+    }
+
+    fn contains(&self, drop_id: &[u8; 32]) -> bool {
+        match self {
+            Self::Local(store) => store.contains(drop_id),
+            Self::Remote(set) => set.contains(drop_id),
+            Self::Mixed { local, remote } => local.contains(drop_id) || remote.contains(drop_id),
+        }
+    }
+
+    fn set_dictionaries(&mut self, dictionaries: HashMap<u8, Vec<u8>>) {
+        match self {
+            Self::Local(store) => store.set_dictionaries(dictionaries),
+            Self::Remote(set) => set.set_dictionaries(dictionaries),
+            Self::Mixed { local, remote } => {
+                local.set_dictionaries(dictionaries.clone());
+                remote.set_dictionaries(dictionaries);
+            }
+        }
+    }
+
+    fn set_prefix_sources(
+        &mut self,
+        sources: HashMap<u8, crate::dictionary_section::PrefixSource>,
+    ) {
+        match self {
+            Self::Local(store) => store.set_prefix_sources(sources),
+            Self::Remote(set) => set.set_prefix_sources(sources),
+            Self::Mixed { local, remote } => {
+                local.set_prefix_sources(sources.clone());
+                remote.set_prefix_sources(sources);
+            }
+        }
+    }
+}
+
+fn store_drop_ids(store: &SlabStore) -> Vec<[u8; 32]> {
+    store.drop_index_keys().copied().collect()
+}
+
+fn remote_drop_ids(set: &PagedSlabSet) -> Vec<[u8; 32]> {
+    (0..set.slab_count())
+        .filter_map(|ordinal| set.slab(ordinal))
+        .flat_map(|slab| {
+            slab.drop_records()
+                .iter()
+                .map(|record| *record.drop_id.as_bytes())
+        })
+        .collect()
 }
 
 /// Bounded LRU cache wrapping a slab backend (local [`SlabStore`], or a
@@ -984,6 +1044,73 @@ impl CachedSlabStore {
     pub fn drop_count(&self) -> usize {
         self.inner.drop_count()
     }
+
+    /// Every drop id held by the backing store (local slabs, remote
+    /// paged slabs, or both), sorted and deduplicated.
+    #[must_use]
+    pub fn drop_ids(&self) -> Vec<[u8; 32]> {
+        let mut ids = self.inner.drop_ids();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Whether the backing store has a record for `drop_id`.
+    #[must_use]
+    pub fn contains(&self, drop_id: &[u8; 32]) -> bool {
+        self.inner.contains(drop_id)
+    }
+
+    /// Install the dictionary table (`class_id` → dictionary bytes)
+    /// into every backing half.
+    pub fn set_dictionaries(&mut self, dictionaries: HashMap<u8, Vec<u8>>) {
+        self.inner.set_dictionaries(dictionaries);
+    }
+
+    /// Install version-3 warm-start prefix sources into every backing
+    /// half.
+    pub fn set_prefix_sources(
+        &mut self,
+        sources: HashMap<u8, crate::dictionary_section::PrefixSource>,
+    ) {
+        self.inner.set_prefix_sources(sources);
+    }
+
+    /// Resolve `section`'s dictionary entries through this store and
+    /// install the dictionary table and version-3 prefix sources.
+    ///
+    /// Version-2/3 dictionary drops are decoded through the backing
+    /// store (local or remote) and verified against their `DropId`;
+    /// version-1 inline entries install unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Corrupt`] when a referenced dictionary drop is
+    /// missing, cannot be decoded, or fails its `DropId` verification;
+    /// [`CoreError::UnsupportedFeature`] for an unknown version-3
+    /// codec.
+    pub fn install_dictionaries(
+        &mut self,
+        section: &crate::dictionary_section::ParsedDictionarySection,
+    ) -> Result<(), CoreError> {
+        let resolved =
+            crate::dictionary_section::resolve_dictionary_section(section, &|drop_id| {
+                self.plaintext_for(drop_id)
+            })?;
+        let map: HashMap<u8, Vec<u8>> = resolved
+            .dictionaries
+            .into_iter()
+            .map(|d| (d.class_id, d.data))
+            .collect();
+        let prefixes: HashMap<u8, crate::dictionary_section::PrefixSource> = resolved
+            .prefix_sources
+            .into_iter()
+            .map(|p| (p.class_id, p))
+            .collect();
+        self.set_dictionaries(map);
+        self.set_prefix_sources(prefixes);
+        Ok(())
+    }
 }
 
 impl crate::slab_source::SlabSource for CachedSlabStore {
@@ -1048,6 +1175,101 @@ mod tests {
 
     fn arc(bytes: &[u8]) -> std::sync::Arc<[u8]> {
         std::sync::Arc::from(bytes.to_vec())
+    }
+
+    /// A minimal one-drop slab store: 8 KiB of 0xCD, LZ4-compressed,
+    /// with the slab header + one drop record built by hand (the cache
+    /// lives inside limnifs-core, so tests cannot call limnifs-write).
+    fn tiny_slab_store() -> (SlabStore, [u8; 32], Vec<u8>) {
+        let plaintext = vec![0xCDu8; 8192];
+        let drop_id = crate::merkle::hash_section(&plaintext);
+        let compressed = crate::codec::compress(crate::codec::CODEC_LZ4, &plaintext).expect("lz4");
+
+        // Build a minimal slab: header + drop record + window.
+        let mut slab_bytes = Vec::new();
+        slab_bytes.extend_from_slice(b"LIM1");
+        slab_bytes.extend_from_slice(&1u16.to_le_bytes()); // format version
+                                                           // SlabId: ordinal 0, content hash = drop_id (any 32 bytes).
+        slab_bytes.extend_from_slice(&[0u8; 8]); // ordinal u64 LE = 0
+        slab_bytes.extend_from_slice(&drop_id);
+        let total_len: u64 = 56 + 50 + compressed.len() as u64; // header + drop record + window
+        slab_bytes.extend_from_slice(&total_len.to_le_bytes());
+        slab_bytes.push(0x00); // ec_descriptor
+        slab_bytes.push(0x00); // crypto_hint
+                               // Drop record (49 bytes): drop_id + plaintext_len(u32) +
+                               // codec(u8) + aead(u8) + ec(u8) + swi(u8) + offset(u32) +
+                               // len(u32) + dict_id(u8).
+        slab_bytes.extend_from_slice(&drop_id);
+        slab_bytes.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
+        slab_bytes.push(crate::codec::CODEC_LZ4);
+        slab_bytes.push(0x00);
+        slab_bytes.push(0x00);
+        slab_bytes.push(0x00);
+        slab_bytes.extend_from_slice(&0u32.to_le_bytes()); // offset
+        slab_bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        slab_bytes.push(crate::drop_record::NO_DICT);
+        slab_bytes.push(0x00); // flags
+                               // Window.
+        slab_bytes.extend_from_slice(&compressed);
+
+        let store = SlabStore::from_bytes(vec![slab_bytes]).expect("slab parses");
+        (store, drop_id, plaintext)
+    }
+
+    #[test]
+    fn cached_slab_store_enumerates_and_contains_drops() {
+        let (store, drop_id, _plaintext) = tiny_slab_store();
+        let cached = CachedSlabStore::with_default_capacity(store);
+        assert_eq!(cached.drop_ids(), vec![drop_id]);
+        assert!(cached.contains(&drop_id));
+        assert!(!cached.contains(&[0xAB; 32]));
+    }
+
+    #[test]
+    fn cached_slab_store_installs_dictionary_sections() {
+        use crate::dictionary_section::{
+            Dictionary, DictionaryRef, DictionarySection, ParsedDictionarySection,
+        };
+        let (store, drop_id, _plaintext) = tiny_slab_store();
+        let mut cached = CachedSlabStore::with_default_capacity(store);
+
+        // Version 1: inline bytes install unchanged.
+        let inline = ParsedDictionarySection::Inline(DictionarySection {
+            version: 1,
+            dicts: vec![Dictionary {
+                codec_id: crate::codec::CODEC_ZSTD,
+                class_id: 2,
+                data: vec![0x42; 64],
+            }],
+        });
+        cached
+            .install_dictionaries(&inline)
+            .expect("inline dictionaries install");
+
+        // Version 2: the dictionary drop resolves through the store
+        // and is verified against its DropId.
+        let by_drop = ParsedDictionarySection::ByDropId(vec![DictionaryRef {
+            codec_id: crate::codec::CODEC_ZSTD,
+            class_id: 2,
+            drop_id,
+        }]);
+        cached
+            .install_dictionaries(&by_drop)
+            .expect("drop-referenced dictionary resolves");
+
+        // A missing dictionary drop fails closed.
+        let missing = ParsedDictionarySection::ByDropId(vec![DictionaryRef {
+            codec_id: crate::codec::CODEC_ZSTD,
+            class_id: 2,
+            drop_id: [0xAB; 32],
+        }]);
+        let err = cached
+            .install_dictionaries(&missing)
+            .expect_err("missing dictionary drop must fail");
+        assert!(
+            err.to_string().contains("not present in any slab"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1118,42 +1340,8 @@ mod tests {
     #[test]
     fn cached_slab_store_round_trips_against_slab_store() {
         // Build a tiny image so we have a real SlabStore with at
-        // least one drop. Inline-threshold is 4 KiB so 8 KiB triggers
-        // slab-backed storage. The cache lives inside limnifs-core,
-        // so we can't call into limnifs-write here — instead build
-        // the slab bytes directly.
-        let plaintext = vec![0xCDu8; 8192];
-        let drop_id = crate::merkle::hash_section(&plaintext);
-        let compressed = crate::codec::compress(crate::codec::CODEC_LZ4, &plaintext).expect("lz4");
-
-        // Build a minimal slab: header + drop record + window.
-        let mut slab_bytes = Vec::new();
-        slab_bytes.extend_from_slice(b"LIM1");
-        slab_bytes.extend_from_slice(&1u16.to_le_bytes()); // format version
-                                                           // SlabId: ordinal 0, content hash = drop_id (any 32 bytes).
-        slab_bytes.extend_from_slice(&[0u8; 8]); // ordinal u64 LE = 0
-        slab_bytes.extend_from_slice(&drop_id);
-        let total_len: u64 = 56 + 50 + compressed.len() as u64; // header + drop record + window
-        slab_bytes.extend_from_slice(&total_len.to_le_bytes());
-        slab_bytes.push(0x00); // ec_descriptor
-        slab_bytes.push(0x00); // crypto_hint
-                               // Drop record (49 bytes): drop_id + plaintext_len(u32) +
-                               // codec(u8) + aead(u8) + ec(u8) + swi(u8) + offset(u32) +
-                               // len(u32) + dict_id(u8).
-        slab_bytes.extend_from_slice(&drop_id);
-        slab_bytes.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
-        slab_bytes.push(crate::codec::CODEC_LZ4);
-        slab_bytes.push(0x00);
-        slab_bytes.push(0x00);
-        slab_bytes.push(0x00);
-        slab_bytes.extend_from_slice(&0u32.to_le_bytes()); // offset
-        slab_bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-        slab_bytes.push(crate::drop_record::NO_DICT);
-        slab_bytes.push(0x00); // flags
-                               // Window.
-        slab_bytes.extend_from_slice(&compressed);
-
-        let store = SlabStore::from_bytes(vec![slab_bytes]).expect("slab parses");
+        // least one drop.
+        let (store, drop_id, plaintext) = tiny_slab_store();
         let cached = CachedSlabStore::with_default_capacity(store);
 
         // First call: cache miss.

@@ -141,6 +141,37 @@ impl HttpLocator {
         Ok(self)
     }
 
+    /// Create an HTTP locator that trusts **only** the certificates in
+    /// the PEM bundle `pem` (typically a private CA chain) for
+    /// `https://` URIs; the webpki roots are not consulted.
+    ///
+    /// Every `CERTIFICATE` block in the bundle is decoded to DER; other
+    /// PEM block types are skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`LocatorError::Io`] if the bundle has no `CERTIFICATE` block,
+    /// a block is malformed, or a certificate cannot be parsed as a
+    /// trust anchor.
+    #[cfg(feature = "http-tls")]
+    pub fn with_root_store_pem(pem: &str) -> Result<Self, LocatorError> {
+        Self::with_root_store(parse_pem_certificates(pem)?)
+    }
+
+    /// Add the certificates in the PEM bundle `pem` on top of the
+    /// default webpki roots, so both public and private servers
+    /// validate.
+    ///
+    /// # Errors
+    ///
+    /// [`LocatorError::Io`] if the bundle has no `CERTIFICATE` block,
+    /// a block is malformed, or a certificate cannot be parsed as a
+    /// trust anchor.
+    #[cfg(feature = "http-tls")]
+    pub fn with_extra_trust_anchors_pem(self, pem: &str) -> Result<Self, LocatorError> {
+        self.with_extra_trust_anchors(parse_pem_certificates(pem)?)
+    }
+
     /// The trust anchors `https://` requests validate against (an
     /// empty placeholder without `http-tls`, where `https://` never
     /// reaches the transport).
@@ -415,6 +446,94 @@ fn default_root_store() -> Arc<rustls::RootCertStore> {
     let mut store = rustls::RootCertStore::empty();
     store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Arc::new(store)
+}
+
+/// Decode every `CERTIFICATE` block of a PEM bundle to DER bytes.
+///
+/// Other PEM block types (e.g. `PRIVATE KEY`) are skipped and
+/// whitespace inside a base64 body is ignored.
+///
+/// # Errors
+///
+/// [`LocatorError::Io`] (`InvalidData`) when the bundle has no
+/// `CERTIFICATE` block, a block is unterminated or its END label does
+/// not match its BEGIN label, or a base64 body contains a non-base64
+/// character.
+#[cfg(feature = "http-tls")]
+pub fn parse_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>, LocatorError> {
+    let err = |what: String| {
+        LocatorError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("PEM: {what}"),
+        ))
+    };
+    let mut out = Vec::new();
+    let mut lines = pem.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        let Some(label) = trimmed
+            .strip_prefix("-----BEGIN ")
+            .and_then(|rest| rest.strip_suffix("-----"))
+        else {
+            continue;
+        };
+        let mut body = String::new();
+        let mut closed = false;
+        for inner in lines.by_ref() {
+            let inner = inner.trim();
+            if let Some(end) = inner
+                .strip_prefix("-----END ")
+                .and_then(|rest| rest.strip_suffix("-----"))
+            {
+                if end != label {
+                    return Err(err(format!(
+                        "END label {end:?} does not match BEGIN label {label:?}"
+                    )));
+                }
+                closed = true;
+                break;
+            }
+            body.push_str(inner);
+        }
+        if !closed {
+            return Err(err(format!("unterminated {label} block")));
+        }
+        if label != "CERTIFICATE" {
+            continue;
+        }
+        out.push(decode_base64(&body).map_err(|what| err(format!("{label} block: {what}")))?);
+    }
+    if out.is_empty() {
+        return Err(err("no CERTIFICATE block found".to_owned()));
+    }
+    Ok(out)
+}
+
+/// Decode a standard base64 body (padding optional, whitespace already
+/// stripped) to bytes.
+#[cfg(feature = "http-tls")]
+fn decode_base64(body: &str) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in body.chars() {
+        let v = match c {
+            'A'..='Z' => u32::from(c) - 65,
+            'a'..='z' => u32::from(c) - 71,
+            '0'..='9' => u32::from(c) + 4,
+            '+' => 62,
+            '/' => 63,
+            '=' => break,
+            _ => return Err("invalid base64 character"),
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// Add DER-encoded certificates to a root store.
@@ -768,8 +887,44 @@ mod tests {
         config: Arc<rustls::ServerConfig>,
     }
 
+    /// PEM-encode DER bytes as one `CERTIFICATE` block (rcgen's `pem`
+    /// feature is off, so tests encode the base64 themselves).
     #[cfg(feature = "http-tls")]
-    fn self_signed_server() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    fn pem_of_der(der: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in der.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            b64.push(TABLE[(n >> 18) as usize & 63] as char);
+            b64.push(TABLE[(n >> 12) as usize & 63] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(line).unwrap_or(""));
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+        out
+    }
+
+    #[cfg(feature = "http-tls")]
+    fn self_signed_server_bundle() -> (Vec<u8>, String, Arc<rustls::ServerConfig>) {
         let mut params =
             rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("cert params");
         params
@@ -781,13 +936,21 @@ mod tests {
         let cert = params.self_signed(&key_pair).expect("self-signed cert");
         let key = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der())
             .expect("PKCS#8 key");
+        let der = cert.der().to_vec();
+        let pem = pem_of_der(&der);
         let config = rustls::ServerConfig::builder_with_provider(tls_provider())
             .with_safe_default_protocol_versions()
             .expect("default protocol versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key)
             .expect("server config");
-        (cert.der().to_vec(), Arc::new(config))
+        (der, pem, Arc::new(config))
+    }
+
+    #[cfg(feature = "http-tls")]
+    fn self_signed_server() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+        let (der, _pem, config) = self_signed_server_bundle();
+        (der, config)
     }
 
     #[cfg(feature = "http-tls")]
@@ -1138,6 +1301,94 @@ mod tests {
             assert!(locator.supports_scheme("http"));
             assert!(locator.supports_scheme("https"));
             assert!(!locator.supports_scheme("s3"));
+        }
+
+        #[test]
+        fn parse_pem_certificates_decodes_certificate_blocks() {
+            let (der, pem, _config) = self_signed_server_bundle();
+            assert_eq!(
+                parse_pem_certificates(&pem).expect("single"),
+                vec![der.clone()]
+            );
+
+            // A bundle with comments, multiple certs, and a non-cert
+            // block: certificates are decoded, other blocks skipped.
+            let bundle = format!(
+                "# private CA\n{pem}\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n{pem}"
+            );
+            assert_eq!(
+                parse_pem_certificates(&bundle).expect("bundle"),
+                vec![der.clone(), der]
+            );
+        }
+
+        #[test]
+        fn parse_pem_certificates_rejects_malformed_bundles() {
+            for (pem, needle) in [
+                ("not a pem bundle", "no CERTIFICATE block"),
+                (
+                    "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                    "no CERTIFICATE block",
+                ),
+                (
+                    "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+                    "invalid base64",
+                ),
+                (
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n",
+                    "unterminated CERTIFICATE block",
+                ),
+                (
+                    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                    "does not match BEGIN label",
+                ),
+            ] {
+                let err = parse_pem_certificates(pem).expect_err(&format!("must reject {pem:?}"));
+                let msg = err.to_string();
+                assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+            }
+        }
+
+        #[test]
+        fn https_fetch_with_pem_trust_anchors() {
+            let payload = b"tls from pem".to_vec();
+            let (_der, pem, config) = self_signed_server_bundle();
+            let server = MiniTls::bind(payload, config);
+            let addr = server.local_addr();
+            let uri = format!("https://{addr}/slab.bin");
+
+            // Extra anchors on top of webpki: a private CA validates.
+            let handle = std::thread::spawn(move || server.serve_fully());
+            let locator = HttpLocator::new()
+                .with_extra_trust_anchors_pem(&pem)
+                .expect("pem anchors");
+            let data = locator.fetch(&uri).expect("https fetch");
+            handle.join().unwrap();
+            assert_eq!(data, b"tls from pem");
+
+            // Replacing the whole store also works with the same PEM.
+            let (_der, pem, config) = self_signed_server_bundle();
+            let server = MiniTls::bind(b"roots only".to_vec(), config);
+            let uri = format!("https://{}/slab.bin", server.local_addr());
+            let handle = std::thread::spawn(move || server.serve_fully());
+            let locator = HttpLocator::with_root_store_pem(&pem).expect("root store pem");
+            let data = locator.fetch(&uri).expect("https fetch");
+            handle.join().unwrap();
+            assert_eq!(data, b"roots only");
+        }
+
+        #[test]
+        fn pem_constructors_reject_garbage() {
+            match HttpLocator::with_root_store_pem("garbage") {
+                Err(LocatorError::Io(e)) => assert!(e.to_string().contains("PEM:"), "{e}"),
+                other => panic!("expected Io error, got {other:?}"),
+            }
+            match HttpLocator::new().with_extra_trust_anchors_pem(
+                "-----BEGIN CERTIFICATE-----\nAAAAAAAA\n-----END CERTIFICATE-----\n",
+            ) {
+                Err(LocatorError::Io(_)) => {}
+                other => panic!("expected an anchor parse error, got {other:?}"),
+            }
         }
     }
 }

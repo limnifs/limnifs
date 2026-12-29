@@ -32,6 +32,9 @@ corrupt slabs fail at `open`, never mid-read.
 | `ImageReader::open_manifest_only_with_locator(path, config, budget, endpoints, locator)` / `from_parts_manifest_only_with_locator(bytes, dir, config, budget, endpoints, locator)` | The same with a caller-supplied locator for `http://` / `https://` slab locators and **any custom scheme its `Locator::supports_scheme` answers true for** — the seam for `https://` behind a private CA (`HttpLocator::with_root_store`) or a third-party transport (`MultiLocator::register`). See [TLS](#tls-https-locators-http-tls-feature) and [Custom transports](custom-locators.md). |
 | `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
 | `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
+| `open_manifest_only_store_with_locator(manifest, dir, config, budget, endpoints, locator)` | The slab-source seam behind the manifest-only opens: builds the `CachedSlabStore` without installing dictionaries; takes a shared `Arc<FetchBudget>` so one lifetime byte cap can cover several stores (the CLI's layer + `--base` chains). |
+| `CachedSlabStore::install_dictionaries(section)` | Resolve a manifest's dictionary section through the store (local or remote) and install the table + v3 prefix sources. |
+| `reader.drop_ids()` / `reader.contains_drop(id)` | Enumerate the stored drop ids (sorted, deduplicated) and test membership — the `verify --deep --remote` surface. |
 | `WriteArtifact::with_slab_uri_prefix(prefix)` | Append a remote slab locator `<prefix>/<sidecar-name>` to every slab-index entry (keeps the local `file:` locator) and recompute the `ManifestRoot`. |
 | `limnifs_write::rewrite_with_slab_uri_prefix(manifest, prefix)` | The same rewrite as a free function over existing manifest bytes — returns `(bytes, ManifestRoot)`; the engine behind `limni export-manifest`. |
 | `limnifs_write::commit_vault_snapshot_with_slab_uri_prefix(vault, root, prev_manifest, config, prefix)` | `commit_vault_snapshot` that records `<prefix>/<sidecar-name>` in each newly registered slab's vault record (`VaultSlabRecord::locators`) and returns the thin manifest for the updated vault root. |
@@ -305,7 +308,10 @@ Trust anchors:
 |---|---|
 | `HttpLocator::new()` / `default()` | The webpki root bundle only (public CAs). |
 | `HttpLocator::with_root_store(certs)` | **Only** the given DER certificates — a private CA, no public roots. |
+| `HttpLocator::with_root_store_pem(pem)` | The same from a PEM bundle (every `CERTIFICATE` block decoded to DER). |
 | `HttpLocator::with_extra_trust_anchors(self, certs)` | The webpki roots **plus** the given DER certificates (images split between a public CDN and an internal host). |
+| `HttpLocator::with_extra_trust_anchors_pem(self, pem)` | The same from a PEM bundle; the CLI's `--ca-cert <PEM>` flag. |
+| `parse_pem_certificates(pem)` | Decode every `CERTIFICATE` block of a PEM bundle to DER (the parser behind the constructors above). |
 
 Manifest-only open uses `HttpLocator::new()`; to read over a private
 CA, pass your own locator:
@@ -389,6 +395,50 @@ limni limn --slab-uri-prefix http://host/slabs --manifest-only SRC image.lim
 one is emitted). Slab-hints (spec §5.11) are placement advice and are
 not a locator mechanism — the slab-index locator list is reused.
 
+### Reading a manifest-only image from the CLI (`--remote`)
+
+The read commands accept a shared remote flag set (`ls`, `stat`, `tree`,
+`diff`, `cat`, `cat-multi`, `extract`, `verify --deep`):
+
+```sh
+# cat / extract / deepest verification against the manifest's locators
+limni cat image.lim /big.bin --remote
+limni extract image.lim out/ --remote
+limni verify image.lim --deep --remote
+```
+
+- **`--remote`** resolves each slab through the manifest-only path
+  (`ImageReader::open_manifest_only*` / the shared store builder): an
+  existing local sidecar still wins per slab, otherwise the first
+  supported remote locator is fetched on demand. Without it the read
+  commands require local slab sidecars, exactly as before. `ls`, `stat`,
+  `tree`, and `diff` read only the manifest (a manifest-only image
+  already works without the flag); they accept the flag set for
+  uniformity. `cat`, `cat-multi`, and `extract` also honour `--base`:
+  every base image resolves its own manifest-only locators, and the
+  invocation's lifetime fetch budget is shared across the whole chain.
+- **Fetch budgets** map onto `RemoteFetchBudget`: `--max-fetch-bytes
+  <BYTES>` (per range request, default 64 MiB) and `--max-total-bytes
+  <BYTES>` (lifetime cap per invocation, default 1 GiB). Over-budget
+  requests fail closed before network I/O with an error naming the
+  budget (`exceeds per-fetch budget N` / `exceeds lifetime budget N`).
+- **Endpoint overrides** map onto `RemoteLocatorEndpoints`:
+  `--s3-endpoint <URL>` for `s3://` locators and `--ipfs-gateway <URL>`
+  for `ipfs://` locators.
+- **`--ca-cert <PEM>`** (requires `http-tls`) adds a PEM CA bundle to the
+  webpki roots for `https://` slab locators
+  (`HttpLocator::with_extra_trust_anchors_pem`). The `s3:`/`ipfs:`
+  locators still use the default webpki roots.
+- **`verify --deep --remote`** enumerates the remote slabs' drops
+  (`ImageReader::drop_ids`), checks every metadata-referenced drop is
+  present, and fetches + hashes each drop under the budget. `--repair`
+  is refused with `--remote`: it rewrites local slab sidecars in place.
+- **Feature gating.** The flags compile into every build; default builds
+  stay air-gapped. `limni --remote` in a build without the `http` feature
+  fails with "built without the `http` feature", and `--ca-cert` without
+  `http-tls` with the matching `http-tls` message. Budget and endpoint
+  flags require `--remote` (clap-enforced).
+
 **Exporting an existing local image — `limni export-manifest`.** No
 re-pack needed: rewrite the manifest of an image you already have and
 serve its existing slab sidecars from `<prefix>`:
@@ -471,7 +521,9 @@ with any `PositionedReader`.
   locator); a remote-first vault reader is not part of this API.
 - **`limni verify` and `limni inspect` work on the manifest alone**;
   `limni verify --deep` needs slab bytes and reports the remote
-  requirement cleanly instead of failing inside slab loading.
+  requirement cleanly instead of failing inside slab loading, unless
+  `--remote` is given (then it hashes every drop through the remote
+  slab path under the fetch budget).
 - **No server-response cap.** `max_fetch_bytes` bounds the
   *requested* range; the HTTP/1.1 client still trusts the server's
   `Content-Length` for the response body, so point manifest-only reads

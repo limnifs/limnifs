@@ -193,6 +193,40 @@ fn verify_deep_reports_the_remote_requirement_cleanly() {
         stderr.contains("plain `limni verify` works on the manifest alone"),
         "deep verify should point at the manifest-alone check: {stderr}"
     );
+    assert!(
+        stderr.contains("--remote"),
+        "deep verify should point at --remote as the network-first path: {stderr}"
+    );
+}
+
+#[test]
+fn verify_deep_remote_selects_the_remote_path_only_with_remote() {
+    let (_dir, image) = manifest_only_image("deep-remote");
+    let img = image.to_str().expect("utf8 path");
+
+    let deep = std::process::Command::new(limni())
+        .args(["verify", img, "--deep", "--remote"])
+        .output()
+        .expect("spawn verify --deep --remote");
+    assert!(
+        !deep.status.success(),
+        "verify --deep --remote must not claim success against an unserved locator"
+    );
+    let stderr = String::from_utf8_lossy(&deep.stderr);
+    assert!(
+        !stderr.contains("verify --deep needs the slab bytes"),
+        "the local-sidecar refusal must not fire when --remote is given: {stderr}"
+    );
+    #[cfg(not(feature = "http"))]
+    assert!(
+        stderr.contains("built without the `http` feature"),
+        "a build without http should name the missing feature: {stderr}"
+    );
+    #[cfg(feature = "http")]
+    assert!(
+        !stderr.contains("built without the `http` feature"),
+        "an http build should attempt the remote slabs: {stderr}"
+    );
 }
 
 #[test]
