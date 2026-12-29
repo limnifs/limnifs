@@ -118,7 +118,7 @@ fn ed25519_external_handle_and_limsig_v3_vector() {
     assert_eq!(signed.scheme, SignScheme::Ed25519);
     assert_eq!(signed.public_key, handle.public_key().expect("pk"));
     assert_eq!(
-        signed.signature.to_vec(),
+        signed.signature.clone(),
         hex_decode(concat!(
             "7022413f09ea1183cc470dcbdd90d2f9bbe07add9f97340119d3cdfd7a771cdb",
             "ed0c16bdb2d43dbceedd07d59f098863ab28edf1d846d9894c7d76e7d42e570f"

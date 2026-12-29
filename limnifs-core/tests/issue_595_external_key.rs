@@ -158,9 +158,9 @@ fn opaque_handle_wraps_and_unwraps_the_master_key() {
 fn opaque_handle_signs_manifest_verified_by_existing_verifier() {
     let seed = [0x22u8; 32];
     let root = [0x5Au8; 32];
-    let signer = HiddenBytesHandle::ed25519(seed, Some("mock:enclave-slot-1"));
+    let enclave = HiddenBytesHandle::ed25519(seed, Some("mock:enclave-slot-1"));
 
-    let signed = sign_manifest_with_external_key(&signer, &root).expect("sign");
+    let signed = sign_manifest_with_external_key(&enclave, &root).expect("sign");
     // Byte-identical to the software signer over the same hidden bytes.
     let software = sign(&SigningKeyPair::from_bytes(seed), &root).expect("software sign");
     assert_eq!(signed.public_key, software.public_key);
@@ -170,7 +170,7 @@ fn opaque_handle_signs_manifest_verified_by_existing_verifier() {
     verify(&software).expect("verify bundle");
 
     // v3 sidecar carries the key reference and still verifies.
-    let limsig = sign_manifest_to_limsig_with_external_key(&signer, &root).expect("limsig");
+    let limsig = sign_manifest_to_limsig_with_external_key(&enclave, &root).expect("limsig");
     assert_eq!(limsig[4], LIMSIG_VERSION_V3);
     let (decoded, reference) = decode_limsig_with_key_reference(&limsig).expect("decode limsig v3");
     assert_eq!(decoded, signed);
@@ -359,9 +359,9 @@ fn handle_failure_modes_fail_closed() {
     ));
 
     // A signing handle cannot wrap/unwrap; a wrapping handle cannot sign.
-    let signer = HiddenBytesHandle::ed25519([0x55; 32], None);
+    let signing_handle = HiddenBytesHandle::ed25519([0x55; 32], None);
     assert!(matches!(
-        wrap_key_with_external_handle(&signer, &[0u8; 32]),
+        wrap_key_with_external_handle(&signing_handle, &[0u8; 32]),
         Err(ExternalKeyError::UnsupportedOperation { .. })
     ));
     let wrapper = HiddenBytesHandle::x25519([0x66; 32], None);
@@ -372,7 +372,7 @@ fn handle_failure_modes_fail_closed() {
 
     // Tampered manifest roots and oversized key references fail closed.
     let root = [0x42u8; 32];
-    let signed = sign_manifest_with_external_key(&signer, &root).expect("sign");
+    let signed = sign_manifest_with_external_key(&signing_handle, &root).expect("sign");
     let mut tampered = signed.clone();
     tampered.manifest_root[0] ^= 0x01;
     assert!(verify_manifest_signature(&tampered).is_err());
