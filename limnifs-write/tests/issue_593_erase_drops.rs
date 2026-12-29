@@ -118,8 +118,8 @@ fn sealed_vault(name: &str) -> Fixture {
     let (blob, root) = parse_blob(&snap.thin_manifest);
     let secret_drops = drops_of(&blob, root, "secret.bin");
     let public_drops = drops_of(&blob, root, "public.bin");
-    assert!(!secret_drops.is_empty());
-    assert!(!public_drops.is_empty());
+    assert_ne!(secret_drops, [] as [[u8; 32]; 0]);
+    assert_ne!(public_drops, [] as [[u8; 32]; 0]);
     Fixture {
         vault_dir,
         vault,
@@ -152,7 +152,7 @@ fn erase_drops_destroys_named_drops_and_keeps_others_readable() {
     assert_eq!(report.record.timestamp_unix, ts);
     assert_eq!(report.record.prev_hash, [0u8; 32]);
     assert_eq!(report.erased, sorted);
-    assert!(report.already_erased.is_empty());
+    assert_eq!(report.already_erased, [] as [[u8; 32]; 0]);
 
     // Envelopes destroyed for the named drops only; slabs untouched.
     for id in &f.secret_drops {
@@ -201,7 +201,7 @@ fn erase_drops_is_idempotent_and_handles_unknown_and_duplicate_ids() {
     // An unknown drop id is not an error: counted as already erased.
     let unknown = [0xEEu8; 32];
     let unk = erase_drops(&f.vault_dir, &[unknown], ts + 2).expect("unknown id");
-    assert!(unk.erased.is_empty());
+    assert_eq!(unk.erased, [] as [[u8; 32]; 0]);
     assert_eq!(unk.already_erased, vec![unknown]);
     assert_eq!(unk.record.already_erased, 1);
 
