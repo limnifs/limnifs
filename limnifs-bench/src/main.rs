@@ -18,6 +18,8 @@ mod createperf;
 mod datasets;
 mod extractperf;
 mod framewrite;
+#[cfg(feature = "key-wrap-pq")]
+mod keywrap_bench;
 mod metrics;
 mod readbench;
 mod readcompare;
@@ -165,6 +167,14 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         profile: Option<Vec<String>>,
     },
+    /// Wrap/unwrap timing for the v1 X25519 and v2 hybrid X25519 +
+    /// ML-KEM-768 recipient key wraps (#570). Informational; requires
+    /// the `key-wrap-pq` feature.
+    Keywrap {
+        /// Measured operations per row.
+        #[arg(long, default_value_t = 500)]
+        iters: usize,
+    },
 }
 
 fn main() {
@@ -188,6 +198,19 @@ fn main() {
                     );
                 }
                 None => eprintln!("bcj-bench: nothing to measure"),
+            }
+        }
+        Command::Keywrap { iters } => {
+            #[cfg(feature = "key-wrap-pq")]
+            keywrap_bench::run(iters);
+            #[cfg(not(feature = "key-wrap-pq"))]
+            {
+                let _ = iters;
+                eprintln!(
+                    "keywrap bench requires the `key-wrap-pq` feature: \
+                     cargo run --release -p limnifs-bench --features key-wrap-pq -- keywrap"
+                );
+                std::process::exit(1);
             }
         }
         Command::Spikes => {

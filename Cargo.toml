@@ -59,12 +59,25 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 clap = { version = "4.6.10", features = ["derive", "string"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["rand_core"] }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65", "ml-dsa-87"] }
+# FIPS 203 ML-KEM-768 for the opt-in `key-wrap-pq` hybrid envelopes
+# (#570). Pure Rust, `#![deny(unsafe_code)]`, MSRV 1.85, MIT OR
+# Apache-2.0 — the IntegrityChain sibling of `fips204` above. The
+# RustCrypto `ml-kem` crate is not usable at the 1.85 floor: its 1.85
+# release (0.3.3) pulls `module-lattice`/`hybrid-array` and so
+# `ctutils`, whose only 1.85 release (0.4.2) is RUSTSEC-2026-0385 and
+# whose fixed releases need rustc 1.87 (#542). `default-rng` stays
+# off: callers pass caller-owned CSPRNG entropy.
+fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768"] }
 getrandom = "0.4"
 hkdf = { version = "0.12.4", default-features = false }
 memmap2 = "0.9.12"
 xattr = "1.7.0"
 rayon = "1.12.0"
 sha2 = { version = "0.10.9", default-features = false }
+# SHA-3 / SHAKE-256 for the `key-wrap-pq` hybrid KEM combiner and seed
+# expansion (`MLKEM768-X25519`, draft-irtf-cfrg-concrete-hybrid-kems).
+# Same digest 0.10 line as `sha2`; no `ctutils`.
+sha3 = { version = "0.10.9", default-features = false }
 toml = "1.2"
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "getrandom"] }
 

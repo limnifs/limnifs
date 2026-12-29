@@ -12,7 +12,10 @@ name = "limni"
 path = "src/main.rs"
 
 [dependencies]
-limnifs-core = { workspace = true, features = ["signing"] }
+# `signing`: manifest signing commands; `key-wrap`: the default-build
+# X25519 vault envelope commands (`limni wrap` / `limni rotate`);
+# hybrid envelopes stay opt-in behind the `key-wrap-pq` feature (#570).
+limnifs-core = { workspace = true, features = ["signing", "key-wrap"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 limnifs-write.workspace = true
@@ -42,6 +45,9 @@ tar = ["dep:tar", "dep:memmap2", "dep:sha2", "dep:omnizip-libdeflate"]
 xattr = ["limnifs-write/xattr", "dep:xattr"]
 sparse-index = ["limnifs-write/sparse-index"]
 signing-mldsa = ["limnifs-core/signing-mldsa"]
+# Hybrid X25519 + ML-KEM-768 vault key envelopes (`wrap --pq` /
+# `rotate --pq`, envelope version 2) — #570.
+key-wrap-pq = ["limnifs-write/key-wrap-pq", "limnifs-core/key-wrap-pq"]
 # TLS for network-first `https://` slab locators (rustls + aws-lc-rs;
 # see limnifs-core `http-tls`).
 http-tls = ["limnifs-core/http-tls"]

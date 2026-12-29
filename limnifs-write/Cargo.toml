@@ -32,6 +32,8 @@ xattr = ["dep:xattr"]
 # Opt-in: HPKE key-envelope helpers for vault-level encryption
 # (limnifs-core/key-wrap) — #369.
 key-wrap = ["limnifs-core/key-wrap"]
+# Opt-in: hybrid X25519 + ML-KEM-768 (FIPS 203) envelopes — #570.
+key-wrap-pq = ["key-wrap", "limnifs-core/key-wrap-pq"]
 
 [lints]
 workspace = true

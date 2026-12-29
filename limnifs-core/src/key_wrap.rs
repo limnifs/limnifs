@@ -215,7 +215,19 @@ pub fn unwrap_key(
 /// Derive AEAD key (32 bytes) and nonce (24 bytes) from the ECDH
 /// shared secret via HKDF-SHA256.
 fn derive_key_and_nonce(shared_secret: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let hk = Hkdf::<Sha256>::new(Some(KEYWRAP_SALT), shared_secret);
+    derive_key_and_nonce_with_salt(KEYWRAP_SALT, shared_secret)
+}
+
+/// Derive AEAD key (32 bytes) and nonce (24 bytes) from `shared_secret`
+/// with a caller-supplied HKDF salt. Shared by the v1 X25519 envelope
+/// (`limnifs-keywrap-v1`) and the v2 hybrid envelope
+/// ([`crate::key_wrap_pq`], `limnifs-keywrap-v2`), so both versions
+/// derive key and nonce identically once their KEM secret is fixed.
+pub(crate) fn derive_key_and_nonce_with_salt(
+    salt: &[u8],
+    shared_secret: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let hk = Hkdf::<Sha256>::new(Some(salt), shared_secret);
     let mut aead_key = vec![0u8; AEAD_KEY_LEN];
     let mut aead_nonce = vec![0u8; AEAD_NONCE_LEN];
     hk.expand(KEY_INFO, &mut aead_key)

@@ -23,5 +23,11 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2.workspace = true
 
+[features]
+default = []
+# Wrap/unwrap timing for the v1 X25519 and v2 hybrid X25519 +
+# ML-KEM-768 recipient key wraps (#570): `-- keywrap`.
+key-wrap-pq = ["limnifs-core/key-wrap", "limnifs-core/key-wrap-pq"]
+
 [lints]
 workspace = true
