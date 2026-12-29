@@ -9555,6 +9555,27 @@ mod tests {
         export_erofs(&image, &out2).expect("export again");
         assert_eq!(std::fs::read(&out2).expect("read"), bytes);
 
+        // verify_erofs round-trips the exported image against the manifest's
+        // source tree (metadata blob + slab chain).
+        let manifest_bytes = std::fs::read(&image).expect("read manifest");
+        let map_err = |source: CoreError| CliError::FormatFailed {
+            path: image.clone(),
+            source,
+        };
+        let (blob, root_inode_number, slab_index, dict_section) =
+            load_image(&manifest_bytes, &image, map_err).expect("load image");
+        let chain =
+            load_slab_chain(&image, &slab_index, dict_section.as_ref(), &[]).expect("slab chain");
+        let store = chain
+            .as_ref()
+            .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
+        let listing = limnifs_write::erofs::verify_erofs(&bytes, &blob, root_inode_number, store)
+            .expect("verify erofs against manifest");
+        assert!(
+            listing.entries.iter().any(|e| e.path == "sub/nested.bin"),
+            "verified listing includes the nested file"
+        );
+
         // fsck.erofs, when installed, accepts the image.
         if let Ok(status) = std::process::Command::new("fsck.erofs").arg(&out).status() {
             assert!(status.success(), "fsck.erofs rejected the exported image");
