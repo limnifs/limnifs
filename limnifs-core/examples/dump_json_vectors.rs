@@ -16,7 +16,7 @@ use limnifs_core::anchor::{AnchorReport, AnchorStatus};
 use limnifs_core::deep_repair::{
     DeepRepairReport, RepairStatus, SlabIssue, SlabProblem, DEEP_REPAIR_JSON_VERSION,
 };
-use limnifs_core::erasure::{ErasureAuditReport, ErasureRecord};
+use limnifs_core::erasure::{EraseDropsReport, ErasureAuditReport, ErasureRecord};
 use limnifs_core::por::{
     challenge_set, frame_layout, respond, verify_response, DropChallenge, FrameResponse, PorVerdict,
 };
@@ -190,6 +190,12 @@ fn main() {
         hash: [0x33; 32],
     };
     write_json(&out, "erasure-record.json", &record);
+    let erase_drops_report = EraseDropsReport {
+        record: record.clone(),
+        erased: vec![[0x11; 32]],
+        already_erased: vec![[0x22; 32]],
+    };
+    write_json(&out, "erase-drops-report.json", &erase_drops_report);
     let audit = ErasureAuditReport {
         records: 1,
         erased_drops: 2,
