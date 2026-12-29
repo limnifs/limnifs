@@ -4338,3 +4338,63 @@ acceptance target (mozilla ≥ 2% relative) is not met.**
   streams split across consecutive chunks) but the sampled PNGs did
   not beat the general codec, and the intermediate-payload bound (4×
   plaintext + 1 MiB) rejects high-expansion PNGs by design.
+
+
+## precomp-jpeg v2 — context-modelled arithmetic coding for baseline JPEG DCT coefficients — 2026-12-30 (#615)
+
+`precomp-jpeg` (codec `0x37`) replaces the `PCJ1` zigzag-varint coefficient
+planes on encode with a `PCJ2` payload carrying a context-modelled binary
+arithmetic stream (lepton-class, clean-room, integer-only). `PCJ1` payloads
+still decode byte-exactly; progressive and non-baseline JPEGs still fall
+back to opaque bytes through the writer's general codecs.
+
+### Model and payload
+
+- Deterministic integer 32-bit range coder (12-bit fixed-point adaptive
+  probabilities, fast-then-settling shift schedule); encoder and decoder
+  share one context traversal (`precomp_jpeg_arith.rs`).
+- Per component, blocks are visited in spatial grid raster order: MED DC
+  prediction with residual-activity contexts; AC nonzero count first
+  (6-bit binary tree conditioned on left/above nonzero counts), then per
+  zigzag position zero/nonzero flags (zigzag band, remaining nonzero
+  budget, left/above magnitude classes, previous-nonzero), sign
+  (left/above signs) and unary-exponent + mantissa magnitudes (band ×
+  neighbour magnitude classes).
+- `PCJ2` payload: candidate table + skeleton (xz-compressed only when
+  that shrinks it) + per candidate restart pad records and the arithmetic
+  stream. The encoder verifies the stream decodes to the exact
+  coefficients and keeps the smaller of the raw payload and the whole
+  payload through xz (raw won on every photo); the existing bit-exact
+  entropy re-encode gate is unchanged.
+
+| | |
+|---|---|
+| Harness | codec-level: `compress_with_tunables` with `max-ratio`'s tunables (xz preset 5, nice 64, lc 4, pb 0, greedy 64, stride 2, 64 MiB dict) vs plain `xz` under the same tunables |
+| Machine | macOS 14, arm64 (Apple Silicon, shared dev machine) |
+
+### Baseline JPEG photo set (9 scaled desktop photos, baseline 4:2:0)
+
+| photo (input B) | xz | PCJ2 | Δ vs xz | Δ vs original JPEG |
+|---|---:|---:|---:|---:|
+| photo_0.jpg (131,969) | 129,792 | 115,102 | −11.32% | −12.78% |
+| photo_1.jpg (83,992) | 77,004 | 61,055 | −20.71% | −27.31% |
+| photo_2.jpg (201,139) | 202,052 | 172,671 | −14.54% | −14.15% |
+| photo_3.jpg (311,152) | 312,196 | 266,385 | −14.67% | −14.39% |
+| photo_4.jpg (118,458) | 117,132 | 90,705 | −22.56% | −23.43% |
+| photo_5.jpg (60,351) | 52,452 | 34,894 | −33.47% | −42.18% |
+| photo_6.jpg (171,649) | 171,368 | 144,806 | −15.50% | −15.64% |
+| photo_7.jpg (95,646) | 92,416 | 71,045 | −23.12% | −25.72% |
+| photo_8.jpg (68,094) | 64,128 | 43,537 | −32.11% | −36.06% |
+| **total (1,242,450)** | **1,218,540** | **1,000,200** | **−17.92%** | **−19.50%** |
+
+- **9 of 9 photos beat plain xz**; per-photo mean Δ vs xz **−20.89%**
+  (aggregate −17.92%), per-photo mean Δ vs the original JPEG **−23.52%**
+  (aggregate −19.50%). **The ≥ 7/9 win and ≥ 10% average-gain acceptance
+  targets are met.**
+- Release-build encode time on the photo set: 48–153 ms per photo (plain
+  xz 18–75 ms); decode 9–49 ms per photo (wall-clock on a shared dev
+  machine, so it moves with host load). `PCJ2` raw mode was chosen on all
+  9 photos (the xz-over-payload candidate never won).
+- Progressive JPEGs: unchanged (`no baseline JPEG found`), fall back to
+  opaque bytes. `PCJ1` payload decode compatibility and byte-exact
+  round-trips are covered by unit tests.
