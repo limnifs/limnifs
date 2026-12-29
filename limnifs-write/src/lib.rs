@@ -5046,15 +5046,16 @@ impl WriteContext {
             } else {
                 0
             };
-            if warm != WarmStart::None {
+            let source_drop_id = match warm {
+                WarmStart::Previous => Some(group_ids[gi - 1]),
+                WarmStart::Dictionary => Some(
+                    dict_drop_id.expect("dictionary drop id set when a dictionary seed survives"),
+                ),
+                WarmStart::None => None,
+            };
+            if let Some(source_drop_id) = source_drop_id {
                 let dict_id =
                     u8::try_from(gi + 1).expect("warm-started group index fits a dict id");
-                let source_drop_id = match warm {
-                    WarmStart::Previous => group_ids[gi - 1],
-                    WarmStart::Dictionary => dict_drop_id
-                        .expect("dictionary drop id set when a dictionary seed survives"),
-                    WarmStart::None => unreachable!("guarded by warm != None"),
-                };
                 drop.dict_id = dict_id;
                 self.prefix_dictionaries
                     .push(limnifs_core::dictionary_section::DictionaryRef {
