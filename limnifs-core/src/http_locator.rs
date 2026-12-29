@@ -50,8 +50,10 @@ use rustls::pki_types::ServerName;
 #[cfg(feature = "http-tls")]
 use std::sync::Arc;
 
-/// Connect/read timeout for HTTP requests (covers the TLS handshake
-/// too: the timeouts live on the socket underneath the TLS stream).
+/// Default connect/read/write timeout for HTTP requests (covers the
+/// TLS handshake too: the timeouts live on the socket underneath the
+/// TLS stream). Overridable per locator with
+/// [`HttpLocator::with_timeout`].
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A locator that fetches bytes over HTTP/1.1.
@@ -65,6 +67,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct HttpLocator {
     agent: String,
+    /// Connect / read / write timeout for every request (default 30 s).
+    timeout: Duration,
     /// Trust anchors for `https://` — webpki-roots by default, replaced
     /// or extended through the `http-tls` constructors below.
     #[cfg(feature = "http-tls")]
@@ -86,9 +90,20 @@ impl HttpLocator {
     pub fn with_agent(agent: impl Into<String>) -> Self {
         Self {
             agent: agent.into(),
+            timeout: HTTP_TIMEOUT,
             #[cfg(feature = "http-tls")]
             roots: default_root_store(),
         }
+    }
+
+    /// Override the connect / read / write socket timeout for every
+    /// request (default 30 s, covering the TLS handshake too). A short
+    /// timeout lets a manifest-only read advance to the next mirror
+    /// quickly when a primary is unresponsive (#612).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Create an HTTP locator that trusts **only** `certs` — DER-encoded
@@ -149,7 +164,8 @@ impl Default for HttpLocator {
 
 impl Locator for HttpLocator {
     fn fetch(&self, uri: &str) -> Result<Vec<u8>, LocatorError> {
-        let response = HttpRequest::new(uri, self.agent.clone())?.send(self.roots())?;
+        let response =
+            HttpRequest::new(uri, self.agent.clone(), self.timeout)?.send(self.roots())?;
         response.into_body(uri)
     }
 
@@ -161,7 +177,7 @@ impl Locator for HttpLocator {
             })?
             .saturating_sub(1);
         let range = format!("bytes={offset}-{end}");
-        let response = HttpRequest::new(uri, self.agent.clone())?
+        let response = HttpRequest::new(uri, self.agent.clone(), self.timeout)?
             .with_range(range)
             .send(self.roots())?;
         // 206 Partial Content is expected for a range request; a
@@ -259,11 +275,12 @@ struct HttpRequest {
     scheme: Scheme,
     range: Option<String>,
     agent: String,
+    timeout: Duration,
 }
 
 impl HttpRequest {
     /// Parse `uri` into a request.
-    fn new(uri: &str, agent: String) -> Result<Self, LocatorError> {
+    fn new(uri: &str, agent: String, timeout: Duration) -> Result<Self, LocatorError> {
         let (scheme, host, port, path) = parse_http_url(uri)?;
         if scheme == Scheme::Https && !cfg!(feature = "http-tls") {
             // Fail closed before any socket is opened: without the
@@ -279,6 +296,7 @@ impl HttpRequest {
             scheme,
             range: None,
             agent,
+            timeout,
         })
     }
 
@@ -306,10 +324,10 @@ impl HttpRequest {
                 .ok_or_else(|| LocatorError::InvalidUri {
                     reason: format!("cannot resolve host:port {target}"),
                 })?,
-            HTTP_TIMEOUT,
+            self.timeout,
         )?;
-        stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
-        stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
 
         match (self.scheme, roots) {
             (Scheme::Http, _) => Ok(Transport::Plain(stream)),

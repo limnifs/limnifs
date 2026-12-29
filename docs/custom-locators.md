@@ -19,8 +19,9 @@ budgeted, ranged by frame, verified, and classified on failure.
 | `limnifs_core::locator` | Manifest slab-locator URI parsing. **Any RFC 3986 scheme** is accepted (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`, e.g. `gs:`, `az:`, `mem://`, `limni-p2p:`) — there is no reserved-scheme list, so a manifest can carry custom-scheme locators from any writer. |
 | `ImageReader::open_manifest_only_with_locator` / `from_parts_manifest_only_with_locator` | Manifest-only opens that take a caller-supplied `Arc<dyn Locator>`. The supplied locator serves `http://`, `https://` (when `supports_scheme("https")`), **and every custom scheme its `supports_scheme` answers true for**. (`s3:`/`ipfs:` shorthands still resolve through `RemoteLocatorEndpoints`.) |
 | `limnifs_core::fetch::LocatorPositionedReader` | `PositionedReader` glue over a `Locator` + URI: every `read_at` routes to `Locator::fetch_range`. |
+| `limnifs_core::fetch::{FailoverPositionedReader, FailoverTarget}` | Ordered multi-locator failover (#612): composes one `PositionedReader` per locator URI (`FailoverTarget::new(uri, reader)`), retries transient failures, and advances to the next locator. Manifest-only opens use it for every remote read; it is reusable directly over any `PositionedReader`s. |
 | `limnifs_core::paged_slab::{PagedSlabSet, PagedSlab, PagedBytes, PositionedReader}` | The paged-slab layer. `PagedSlabSet` implements `limnifs_core::slab_source::SlabSource`, so `verify::verify_drops` / `verify_drop` run directly over a custom locator. |
-| `limnifs_core::read::RemoteFetchBudget` | Per-request ceiling (`max_fetch_bytes`) + lifetime byte budget (`max_total_bytes`) for every remote slab read on the manifest-only path. |
+| `limnifs_core::read::RemoteFetchBudget` | Per-request ceiling (`max_fetch_bytes`), lifetime byte budget (`max_total_bytes`) and per-locator attempt bound (`max_attempts_per_locator`, default 2) for every remote slab read on the manifest-only path. |
 | `limnifs_core::fetch::{RemoteErrorClass, classify_locator_error, classify_remote_error}` | Structured error classification (below). |
 | `limnifs_write::{WriteArtifact::with_slab_uri_prefix, rewrite_with_slab_uri_prefix, commit_vault_snapshot_with_slab_uri_prefix}` | Writer-side remote locator emission. The prefix is `<scheme>:<location>` validated against RFC 3986 only — custom schemes are accepted (e.g. `mem://vault/slabs`, `gs://bucket/slabs`). |
 
@@ -108,6 +109,7 @@ manifest's custom scheme.
   budget **before the locator is called**.
 - **Per-frame ranged reads** work through any custom locator: every
   slab read goes `PagedBytes` (256 KiB pages, coalesced runs) →
+  `FailoverPositionedReader::read_at` → `BoundedPositionedReader` →
   `LocatorPositionedReader::read_at` → `Locator::fetch_range`. For
   seekable (`LMSK`) drops the covering frame's compressed range is
   computed from the footer, so a cold window fetches the footer page
@@ -119,6 +121,41 @@ manifest's custom scheme.
   `SlabSource`, including a `PagedSlabSet` built from
   `LocatorPositionedReader`s over a custom locator — this is how drop
   content is verified without mounting.
+
+## Failover and retry (#612)
+
+A slab entry may list several locators (mirrors, local + remote,
+several schemes). The manifest-only open tries every supported remote
+locator on the entry in manifest order — local sidecar first, then
+`http://` / `https://` / `s3://` / `ipfs://` — and any custom scheme
+the caller-supplied locator answers true for — through
+`FailoverPositionedReader`. Every ranged read (the record-table parse
+at open, drop payload pages, and seekable `LMSK` per-frame fetches)
+uses the same failover resolution, and once a locator has served a
+read, later reads start there (a dead primary is not re-hit per page).
+
+| Outcome | Class | Failover behaviour |
+|---|---|---|
+| timeout, connection reset, truncated response, HTTP 408/429/5xx, transport I/O error | `Unavailable` | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts (default 2), then the next locator is tried |
+| HTTP 404/410, missing object | `NotFound` | **not on this mirror**: next locator immediately (no retry) |
+| `RemoteFetchBudget` per-request or lifetime refusal | `BudgetExhausted` | returned immediately — failover never routes around the budget |
+| other HTTP statuses (e.g. 403), over-delivering source, invalid response data | `Corrupt` | returned immediately — reported, never masked |
+| malformed URI, unsupported scheme, missing `http-tls` | `Unsupported` | returned immediately — deterministic, never retried |
+
+The attempt bound is `RemoteFetchBudget::max_attempts_per_locator`
+(`1` = try each locator once, `0` is treated as `1`). Budget
+accounting is per attempt: each target is its own
+`BoundedPositionedReader` over the single shared `FetchBudget`, so
+bytes requested from failed or redundant attempts count toward
+`max_total_bytes`, and a refusal mid-failover stops it. Content
+integrity is verified above the transport (drop decode / `BLAKE3`),
+so a corrupt payload is reported rather than masked by trying the next
+mirror. When every locator fails, the `CoreError::Corrupt` reason names
+each tried locator with its attempt count and embeds the last error, so
+`classify_remote_error` reports the last failure's class. Without the
+`http-tls` feature an `https://` locator is skipped when another
+supported locator is present and fails closed with
+`UnsupportedFeature` when none is.
 
 ## Error classification
 
@@ -144,7 +181,10 @@ Two classifiers:
   Transport failures ride `CoreError::Corrupt` with a `[class]` token in
   the message (`range fetch <uri> [not_found]: ...`); the classifier
   reads that token, the budget messages, and `UnsupportedFeature` /
-  `TooShort` / `BadMagic`, and defaults to `Corrupt`.
+  `TooShort` / `BadMagic`, and defaults to `Corrupt`. An exhausted
+  failover read (every locator failed) produces a `Corrupt` reason that
+  names the tried locators and embeds the last error, so the classifier
+  reports the last failure's class.
 
 ## Writer-side emission
 

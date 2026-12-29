@@ -108,16 +108,33 @@ pub struct RemoteFetchBudget {
     /// [`crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES`]). Once
     /// exhausted, further remote reads fail closed.
     pub max_total_bytes: u64,
+    /// Maximum fetch attempts per locator for one remote range read
+    /// before failover moves to the next locator (#612). `1` tries
+    /// each locator once; the default `2`
+    /// ([`crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR`])
+    /// retries a *transient* failure (`RemoteErrorClass::Unavailable`:
+    /// timeouts, connection resets, truncated responses, HTTP
+    /// 408/429/5xx) once on the same locator. `NotFound` advances to
+    /// the next locator immediately; budget refusals, corrupt
+    /// responses and unsupported schemes are never retried. Values
+    /// below `1` are treated as `1`. The retry knob lives here (not on
+    /// [`ReadConfig`]) because this struct is `#[non_exhaustive]` and
+    /// `ReadConfig` stays exhaustively constructible.
+    pub max_attempts_per_locator: usize,
 }
 
 impl RemoteFetchBudget {
     /// A budget with an explicit per-request ceiling (bytes) and
-    /// lifetime cap (bytes).
+    /// lifetime cap (bytes). The per-locator attempt bound takes its
+    /// default
+    /// ([`crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR`]);
+    /// set it on a `mut` default to override.
     #[must_use]
     pub const fn new(max_fetch_bytes: usize, max_total_bytes: u64) -> Self {
         Self {
             max_fetch_bytes,
             max_total_bytes,
+            max_attempts_per_locator: crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR,
         }
     }
 }
@@ -127,6 +144,7 @@ impl Default for RemoteFetchBudget {
         Self {
             max_fetch_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
             max_total_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
+            max_attempts_per_locator: crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR,
         }
     }
 }
@@ -297,17 +315,37 @@ impl ImageReader {
     /// both enforced before any network I/O.
     ///
     /// For each slab, an existing local sidecar named by a `file:`
-    /// locator wins; otherwise the first supported remote locator is
-    /// used: `http://` ([`crate::http_locator::HttpLocator`]),
-    /// `s3://` ([`crate::s3_locator::S3Locator`]), or `ipfs://`
-    /// ([`crate::ipfs_locator::IpfsLocator`]). The `s3:`/`ipfs:`
-    /// endpoints default to the public `https://` endpoints and can be
-    /// overridden with
-    /// [`ImageReader::open_manifest_only_with_endpoints`]. `https://`
-    /// locators need the `http-tls` feature (rustls over the webpki
-    /// root store); without it they fail closed with
-    /// [`CoreError::UnsupportedFeature`], as do unsupported schemes.
-    /// To trust a private CA for `https://`, open through
+    /// locator wins; otherwise every supported remote locator on the
+    /// entry is a failover candidate, tried in manifest order
+    /// ([`crate::fetch::FailoverPositionedReader`]): `http://`
+    /// ([`crate::http_locator::HttpLocator`]), `https://` with the
+    /// `http-tls` feature, `s3://` ([`crate::s3_locator::S3Locator`]),
+    /// `ipfs://` ([`crate::ipfs_locator::IpfsLocator`]), and any custom
+    /// scheme the caller-supplied locator supports. A transient
+    /// transport failure (`RemoteErrorClass::Unavailable`: timeout,
+    /// connection reset, truncated response, HTTP 408/429/5xx) is
+    /// retried on the same locator up to
+    /// [`RemoteFetchBudget::max_attempts_per_locator`] total attempts
+    /// (default `2`, one retry), then the next locator is tried;
+    /// not-found on one mirror (`NotFound`) advances immediately.
+    /// Budget refusals (`BudgetExhausted`), corrupt responses and
+    /// unsupported schemes stop failover and are reported as-is —
+    /// never masked — and content-integrity failures (drop decode /
+    /// `BLAKE3` verification) are likewise never retried. A slab
+    /// reader starts later reads at the locator that last served one.
+    /// Failed and redundant attempts are charged to the shared
+    /// [`RemoteFetchBudget`], and when every candidate fails the error
+    /// names each tried locator and the last error.
+    ///
+    /// The `s3:`/`ipfs:` endpoints default to the public `https://`
+    /// endpoints and can be overridden with
+    /// [`ImageReader::open_manifest_only_with_endpoints`]. Without the
+    /// `http-tls` feature `https://` locators are skipped when another
+    /// supported locator is present, and fail closed with
+    /// [`CoreError::UnsupportedFeature`] when none is; unsupported
+    /// schemes fail closed with [`CoreError::Corrupt`] when no
+    /// supported locator remains. To trust a private CA for `https://`,
+    /// open through
     /// [`ImageReader::open_manifest_only_with_locator`] with an
     /// `HttpLocator` built by `with_root_store` /
     /// `with_extra_trust_anchors`.
@@ -316,7 +354,9 @@ impl ImageReader {
     ///
     /// Same as [`ImageReader::open`], plus [`CoreError::Corrupt`] when
     /// a slab has neither a local sidecar nor a supported remote
-    /// locator or when remote fetches exceed the passed budgets, and
+    /// locator, when every candidate locator fails (the reason lists
+    /// the tried locators and the last error), or when remote fetches
+    /// exceed the passed budgets, and
     /// [`CoreError::UnsupportedFeature`] for an `https://` slab
     /// locator without the `http-tls` feature.
     #[cfg(feature = "http")]
@@ -453,7 +493,9 @@ impl ImageReader {
         endpoints: &RemoteLocatorEndpoints,
         http: std::sync::Arc<dyn crate::fetch::Locator>,
     ) -> Result<Self, CoreError> {
-        use crate::fetch::{Locator, LocatorPositionedReader};
+        use crate::fetch::{
+            FailoverPositionedReader, FailoverTarget, Locator, LocatorPositionedReader,
+        };
         use crate::paged_slab::{
             BoundedPositionedReader, FetchBudget, PagedSlabSet, PositionedReader,
         };
@@ -500,6 +542,7 @@ impl ImageReader {
             Some(gateway) => crate::ipfs_locator::IpfsLocator::with_gateway(gateway),
             None => crate::ipfs_locator::IpfsLocator::new(),
         });
+        let max_attempts = budget.max_attempts_per_locator.max(1);
         let budget = Arc::new(FetchBudget::new(
             budget.max_fetch_bytes,
             budget.max_total_bytes,
@@ -525,49 +568,56 @@ impl ImageReader {
             if loaded_local {
                 continue;
             }
-            // 2. Otherwise the first supported remote locator becomes a
-            //    range-read positioned reader behind the fetch budget.
+            // 2. Otherwise every supported remote locator on the entry
+            //    becomes a failover target, in manifest order, each a
+            //    range-read positioned reader behind the shared fetch
+            //    budget (#612). On a read, a transient transport error
+            //    is retried once on the same locator and then advances
+            //    to the next target; not-found advances immediately;
+            //    budget refusals, corrupt responses and unsupported
+            //    schemes stop failover and are reported as-is (the
+            //    policy table lives on
+            //    `crate::fetch::FailoverPositionedReader`).
             //    `https://` goes to the http(s) locator when it accepts
             //    TLS (`http-tls` feature, or a caller-supplied TLS
-            //    locator); otherwise it fails closed by name.
-            let mut selected: Option<(Arc<dyn Locator>, &str)> = None;
+            //    locator); otherwise it is skipped here and named in
+            //    the error only when no supported locator remains.
+            let mut selected: Vec<(Arc<dyn Locator>, &str)> = Vec::new();
+            let mut https_without_tls: Option<&str> = None;
             for locator in &entry.locators {
                 match locator.scheme() {
                     Some("http") => {
-                        selected = Some((Arc::clone(&http), locator.uri.as_str()));
-                        break;
+                        selected.push((Arc::clone(&http), locator.uri.as_str()));
                     }
                     Some("https") if http.supports_scheme("https") => {
-                        selected = Some((Arc::clone(&http), locator.uri.as_str()));
-                        break;
+                        selected.push((Arc::clone(&http), locator.uri.as_str()));
                     }
                     Some("s3") => {
-                        selected = Some((Arc::clone(&s3), locator.uri.as_str()));
-                        break;
+                        selected.push((Arc::clone(&s3), locator.uri.as_str()));
                     }
                     Some("ipfs") => {
-                        selected = Some((Arc::clone(&ipfs), locator.uri.as_str()));
-                        break;
+                        selected.push((Arc::clone(&ipfs), locator.uri.as_str()));
                     }
                     Some("https") => {
-                        return Err(CoreError::UnsupportedFeature {
-                            feature: format!(
-                                "slab_index entry {ordinal}: https locator {:?} — TLS needs the http-tls feature (rustls + webpki-roots, private CAs via HttpLocator::with_root_store); otherwise use an http:// URL (e.g. a TLS-terminating proxy)",
-                                locator.uri
-                            ),
-                        });
+                        https_without_tls.get_or_insert(locator.uri.as_str());
                     }
                     // A custom scheme served by the caller-supplied
                     // locator (a `MultiLocator` over custom transports,
                     // #594): route by `supports_scheme`.
                     Some(scheme) if http.supports_scheme(scheme) => {
-                        selected = Some((Arc::clone(&http), locator.uri.as_str()));
-                        break;
+                        selected.push((Arc::clone(&http), locator.uri.as_str()));
                     }
                     _ => {}
                 }
             }
-            let Some((locator, uri)) = selected else {
+            if selected.is_empty() {
+                if let Some(uri) = https_without_tls {
+                    return Err(CoreError::UnsupportedFeature {
+                        feature: format!(
+                            "slab_index entry {ordinal}: https locator {uri:?} — TLS needs the http-tls feature (rustls + webpki-roots, private CAs via HttpLocator::with_root_store); otherwise use an http:// URL (e.g. a TLS-terminating proxy)"
+                        ),
+                    });
+                }
                 let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
                 return Err(CoreError::Corrupt {
                     reason: format!(
@@ -576,12 +626,21 @@ impl ImageReader {
                         supported_remote_schemes()
                     ),
                 });
-            };
-            let positioned: Arc<dyn PositionedReader> =
-                Arc::new(LocatorPositionedReader::new(locator, uri));
-            remote_readers.push(Arc::new(BoundedPositionedReader::new(
-                positioned,
-                Arc::clone(&budget),
+            }
+            let targets: Vec<FailoverTarget> = selected
+                .into_iter()
+                .map(|(locator, uri)| {
+                    let positioned: Arc<dyn PositionedReader> =
+                        Arc::new(LocatorPositionedReader::new(locator, uri));
+                    let bounded: Arc<dyn PositionedReader> = Arc::new(
+                        BoundedPositionedReader::new(positioned, Arc::clone(&budget)),
+                    );
+                    FailoverTarget::new(uri, bounded)
+                })
+                .collect();
+            remote_readers.push(Arc::new(FailoverPositionedReader::new(
+                targets,
+                max_attempts,
             )));
         }
 
@@ -1093,6 +1152,8 @@ mod tests {
         assert_send_sync_unpin::<crate::paged_slab::BoundedPositionedReader>();
         assert_send_sync_unpin::<crate::paged_slab::FetchBudget>();
         assert_send_sync_unpin::<crate::fetch::LocatorPositionedReader>();
+        assert_send_sync_unpin::<crate::fetch::FailoverTarget>();
+        assert_send_sync_unpin::<crate::fetch::FailoverPositionedReader>();
 
         assert_unwind_safe::<ReadConfig>();
         assert_unwind_safe::<ImageReader>();
