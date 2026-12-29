@@ -5476,15 +5476,31 @@ impl WriteContext {
         ctx.dict_samples_by_class.clear();
     }
 
+    /// Start an assemble-phase timer. `Instant::now` panics on
+    /// `wasm32-unknown-unknown` (the clock is unimplemented there), so
+    /// wasm builds compile every timer to `None` and the trace calls
+    /// become no-ops — the in-memory wasm creator (#616) runs this
+    /// path at runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn trace_timer() -> Option<std::time::Instant> {
+        Some(std::time::Instant::now())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn trace_timer() -> Option<std::time::Instant> {
+        None
+    }
+
     /// Env-gated phase timer for assemble profiling (TODO.perf/16).
-    fn trace_phase(label: &str, start: std::time::Instant) {
-        if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
-            eprintln!("[assemble] {label}: {:?}", start.elapsed());
+    fn trace_phase(label: &str, start: Option<std::time::Instant>) {
+        if let Some(start) = start {
+            if std::env::var_os("LIMNIFS_TRACE_ASSEMBLE").is_some() {
+                eprintln!("[assemble] {label}: {:?}", start.elapsed());
+            }
         }
     }
 
     fn assemble(mut self) -> WriteArtifact {
-        let t_assemble = std::time::Instant::now();
         let inode_count = self.inodes.len();
         let dir_count = self.dir_count;
         let drop_count = self.drops.len();
@@ -5494,7 +5510,7 @@ impl WriteContext {
         // MAX_SLAB_TOTAL_BYTES so the reader's 64 MiB ceiling is never
         // exceeded. A single drop larger than the budget gets its own
         // slab (we cannot split a drop).
-        let t = std::time::Instant::now();
+        let t = Self::trace_timer();
         let ec_descriptor: u8 = if self.ec.is_some() { 0x01 } else { 0x00 };
         let slabs = pack_slabs(&self.drops, ec_descriptor);
         Self::trace_phase("pack_slabs", t);
@@ -5541,7 +5557,7 @@ impl WriteContext {
         // Build the shared inline table: deduplicate inline data that
         // appears in more than one inode. For N files with identical
         // small content, store once and reference by index.
-        let t = std::time::Instant::now();
+        let t = Self::trace_timer();
         if self.emit_shared_inline {
             self.build_shared_inline_table();
         }
@@ -5555,7 +5571,7 @@ impl WriteContext {
         let (metadata_blob, compressed_blob) = match self.precomputed_metadata.take() {
             Some(pair) => pair,
             None => {
-                let t = std::time::Instant::now();
+                let t = Self::trace_timer();
                 let blob = self.encode_metadata_blob();
                 Self::trace_phase("metadata_encode", t);
                 // Compress the metadata blob at the profile's declared
@@ -5565,7 +5581,7 @@ impl WriteContext {
                 // numbers, repeated modes, natural-language file
                 // names); a ratio profile asks for q11 and gets it, a
                 // speed profile asks for q1 and gets it.
-                let t = std::time::Instant::now();
+                let t = Self::trace_timer();
                 let (codec, tunables) = self.metadata_compression_params(blob.len());
                 let compressed =
                     limnifs_core::codec::compress_with_tunables(codec, &blob, &tunables)

@@ -216,6 +216,17 @@ impl<'a> StreamWriter<'a> {
         ctx.collect_dict_samples = config.dictionaries.enabled;
         ctx.inline_threshold = config.defaults.inline_threshold as usize;
         ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
+        // Honor the profile's metadata codec/quality, exactly like the
+        // directory writer (`write_directory_with_config*`). Leaving
+        // the `WriteContext` defaults in place silently wrote Brotli
+        // metadata for every stream image regardless of config — and
+        // Brotli's encoder reads `Instant::now`, which panics on
+        // `wasm32-unknown-unknown`, so the in-memory wasm creator
+        // (#616) could not run without this wiring.
+        ctx.metadata_codec = config
+            .metadata_codec_id()
+            .map_err(|e| WriteError::Io(std::io::Error::other(format!("metadata codec: {e}"))))?;
+        ctx.metadata_tunables = config.metadata_tunables();
         ctx.profile_name = profile_name.map(str::to_owned);
         ctx.emit_shared_inline = config.defaults.shared_inline;
         // Same opt-in sections every other writer path honors from the

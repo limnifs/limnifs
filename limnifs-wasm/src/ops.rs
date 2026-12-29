@@ -109,6 +109,34 @@ pub fn unpack_slabs(packed: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         .collect())
 }
 
+/// Pack slab buffers into the length-prefixed bundle shape
+/// `[u32 LE count]([u32 LE len][slab bytes])*` — the inverse of
+/// [`unpack_slab_slices`], and the shape `openPacked` and every op
+/// accept.
+///
+/// # Panics
+///
+/// Panics if the slab count or a slab's length exceeds `u32::MAX`
+/// (writer-produced slabs are capped far below that).
+#[must_use]
+pub fn pack_slab_slices(slabs: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(
+        &u32::try_from(slabs.len())
+            .expect("slab count fits u32")
+            .to_le_bytes(),
+    );
+    for slab in slabs {
+        out.extend_from_slice(
+            &u32::try_from(slab.len())
+                .expect("slab length fits u32")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(slab);
+    }
+    out
+}
+
 /// Manifest essentials the ops read (inline metadata only, like
 /// [`ImageReader::from_memory`]).
 struct ManifestInfo {
