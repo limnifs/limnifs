@@ -25,9 +25,10 @@ when that feature is enabled. The canonical rendering of the surface is
 the RustDoc build (`cargo doc --workspace --no-deps --all-features`).
 
 Feature-gated public items are public API under their feature:
-`limnifs-core`'s `http`, `key-wrap`, and `signing`; `limnifs-write`'s
-`sparse-index`, `xattr`, and `key-wrap`. The semver check runs with
-`--all-features`, so every gated signature is covered.
+`limnifs-core`'s `http`, `key-wrap`, `key-wrap-pq`, and `signing`;
+`limnifs-write`'s `sparse-index`, `xattr`, `key-wrap`, and
+`key-wrap-pq`. The semver check runs with `--all-features`, so every
+gated signature is covered.
 
 Not public API (no compatibility guarantee):
 
@@ -96,6 +97,92 @@ Not breaking: adding public items, modules, methods, trait impls, or
 deprecation attribute; documentation, internal refactors, and
 performance changes; wire-format changes that stay inside the v1 policy
 (default writer bytes unchanged, new behaviour opt-in).
+
+## Key-wrap envelope versions and negotiation (#570)
+
+Vault key envelopes live in the vault directory — `<vault>/vault.key`
+(magic `LVKE`, the master-key envelopes) and the per-drop
+`<vault>/drop-keys/.../<hex>.lkey` files (magic `LDKE`) — not inside
+`.lim` images, so the manifest wire format and `v1_freeze_pin` are
+untouched. Both files carry a version byte immediately after the magic:
+
+| Version | Feature | Key wrap construction | Per-recipient record |
+|---|---|---|---|
+| 1 | `key-wrap` | X25519 ECDH, HKDF-SHA256 salt `limnifs-keywrap-v1`, XChaCha20-Poly1305 | `pubkey(32) \|\| ephemeral(32) \|\| len(4) \|\| wrapped(48)` = 116 B |
+| 2 | `key-wrap-pq` | `MLKEM768-X25519` hybrid KEM, HKDF-SHA256 salt `limnifs-keywrap-v2`, XChaCha20-Poly1305 | `hybrid_ek(1216) \|\| kem_ct(1120) \|\| len(4) \|\| wrapped(48)` = 2388 B |
+
+### Hybrid KEM: `MLKEM768-X25519`
+
+Version 2 wraps with the concrete hybrid KEM `MLKEM768-X25519` of
+`draft-irtf-cfrg-concrete-hybrid-kems-04` §4.2 (the CG framework of
+`draft-irtf-cfrg-hybrid-kems-07` §5.5, identical to X-Wing), the same
+construction `draft-ietf-hpke-pq-05` registers for HPKE as KEM id
+`0x647a`. Components: ML-KEM-768 (FIPS 203, via the pure-Rust
+`fips203` crate — `#![deny(unsafe_code)]`, MSRV 1.85, MIT OR
+Apache-2.0, no C dependencies) and X25519; PRG SHAKE256, KDF SHA3-256,
+label `\.//^\` (`5C 2E 2F 2F 5E 5C`).
+
+- **Key derivation** from a 32-byte seed `s`:
+  `seed_full = SHAKE256(s, 96)`; `seed_PQ = seed_full[0..64]` (the
+  FIPS 203 `(d, z)` passed to `ML-KEM.KeyGen_internal`) and
+  `seed_T = seed_full[64..96]` (X25519 scalar). Encapsulation key
+  `ek = ek_PQ || ek_T` (1216 bytes); decapsulation key `dk = s`.
+  A hybrid keypair never reuses key material with a v1 X25519 keypair.
+- **Encapsulation** with 64-byte randomness `m || sk_E`:
+  `(ss_PQ, ct_PQ) = ML-KEM-768.Encaps(ek_PQ)`;
+  `ct_T = X25519(sk_E, 9)`; `ss_T = X25519(sk_E, ek_T)`;
+  `ct = ct_PQ || ct_T` (1120 bytes);
+  `ss = SHA3-256(ss_PQ || ss_T || ct_T || ek_T || label)` — the
+  framework's `C2PRICombiner`, binding both shared secrets and the
+  classical transcript. The result stays secret if **either** ML-KEM-768
+  or X25519 is secure (the ML-KEM side relies on the C2PRI property,
+  as in X-Wing). Decapsulation mirrors it:
+  `ss_PQ = ML-KEM-768.Decaps(dk_PQ, ct_PQ)`,
+  `ss_T = X25519(dk_T, ct_T)`, same combiner.
+- **Key wrap**: `prk = HKDF-Extract("limnifs-keywrap-v2", ss)`;
+  `aead_key = HKDF-Expand(prk, "key", 32)`;
+  `aead_nonce = HKDF-Expand(prk, "nonce", 24)`;
+  `wrapped = XChaCha20-Poly1305.seal(aead_key, aead_nonce, key,
+  aad = "limnifs-keywrap-v2" || recipient_ek(1216) || kem_ct(1120))`.
+  The AEAD associated data binds the full recipient key and KEM
+  ciphertext on top of the combiner.
+- **Conformance vectors**:
+  `limnifs-conformance/tests/key_wrap_pq_vectors.rs` (feature
+  `key-wrap-pq`) pins official Appendix B.2 vectors (seed → `ek`,
+  ciphertext, shared secret) plus a deterministic full key-wrap
+  ciphertext from an independent implementation.
+
+### Version negotiation
+
+- Readers switch on the envelope version byte and fail closed on
+  unknown versions with `CoreError::UnsupportedFeature` naming the
+  version (`vault.key envelope version N` / `drop key envelope version
+  N`). The check runs before checksum or envelope parsing.
+- **Version 1 files stay readable by every reader**, old and new: the
+  v1 layout and writer output are unchanged.
+- **A reader built without `key-wrap-pq` rejects a version-2 file with
+  a clean version error** (`UnsupportedFeature`, "vault.key envelope
+  version 2"), never a silent failure. With `key-wrap-pq` enabled,
+  `load_vault_key_with_hybrid_identity` and
+  `load_drop_keyring_with_hybrid_identity` (plus the single-drop
+  `load_drop_key_with_hybrid_identity`) accept **both** versions — a
+  version-1 envelope addressed to the hybrid identity's X25519 half
+  unwraps through the classical DH. The classic `load_*_with_identity`
+  entry points remain version-1-only and return the same version-2
+  `UnsupportedFeature` for a hybrid file.
+- A file is uniform: version 1 holds X25519 recipients only, version 2
+  holds hybrid recipients only.
+- `limni wrap` / `limni rotate` write version 1 by default and version
+  2 with `--pq` (requires the `key-wrap-pq` feature). `rotate` picks
+  the unwrapping identity format from the file's existing version — a
+  64-hex X25519 secret for a v1 file, the 64-hex hybrid seed for a v2
+  file — so a v1 vault is upgraded to hybrid envelopes by one
+  `limni rotate --pq --recipient <hybrid-key>`.
+- All additions are additive under the pre-1.0 policy: new
+  `key-wrap-pq` features on `limnifs-core`, `limnifs-write`, and
+  `limni`; new `pub` items in `limnifs_core::key_wrap_pq` and
+  `limnifs_core::vault_crypto`; no existing signature, type, or the
+  default feature set changes.
 
 ## Deprecation window
 

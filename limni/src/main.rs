@@ -688,6 +688,56 @@ enum Command {
         /// 64-character hex key (32 bytes).
         key: String,
     },
+    /// Wrap a vault master key into `<vault>/vault.key` envelopes for
+    /// recipients (age-style). Writes envelope version 1 (X25519) by
+    /// default; `--pq` writes version 2 hybrid X25519 + ML-KEM-768
+    /// envelopes (`MLKEM768-X25519`) and requires the `key-wrap-pq`
+    /// feature.
+    Wrap {
+        /// Vault directory that will hold `vault.key` (created if
+        /// missing).
+        vault: PathBuf,
+        /// 64-character hex vault master key (32 bytes), e.g. from
+        /// `limni keygen`.
+        #[arg(long)]
+        key: String,
+        /// Recipient public key, repeatable. Default: 64-hex X25519
+        /// public key. With `--pq`: 2432-hex `MLKEM768-X25519` public
+        /// key (`ek_PQ || ek_T`, 1216 bytes).
+        #[arg(long = "recipient", required = true)]
+        recipients: Vec<String>,
+        /// Post-quantum hybrid envelopes (version 2: X25519 +
+        /// ML-KEM-768). Requires the `key-wrap-pq` feature.
+        #[arg(long)]
+        pq: bool,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-wrap the vault master key in `<vault>/vault.key` to new
+    /// recipients with an existing identity (envelope-only rotation: no
+    /// slab bytes are touched). The identity is a 64-hex X25519 secret
+    /// when the current `vault.key` is version 1, or the 64-hex hybrid
+    /// seed when it is version 2; `--pq` writes version 2 hybrid
+    /// envelopes (requires the `key-wrap-pq` feature).
+    Rotate {
+        /// Vault directory holding `vault.key`.
+        vault: PathBuf,
+        /// 64-character hex identity secret (X25519 secret for a v1
+        /// envelope file, hybrid seed for a v2 file).
+        #[arg(long)]
+        identity: String,
+        /// Recipient public key, repeatable (64-hex X25519, or
+        /// 2432-hex hybrid with `--pq`).
+        #[arg(long = "recipient", required = true)]
+        recipients: Vec<String>,
+        /// Write post-quantum hybrid envelopes (version 2).
+        #[arg(long)]
+        pq: bool,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Cryptographically erase a file from a per-drop-key sealed vault:
     /// destroy the per-drop key envelopes that decrypt its drops,
     /// leaving the ciphertext unrecoverable, and append a verifiable
@@ -1233,6 +1283,20 @@ fn run() -> Result<(), CliError> {
         } => anchor_verify_cmd(&image, &proof, header.as_deref()),
         Command::Seal { input, output, key } => seal_cmd(&input, &output, &key),
         Command::Open { input, output, key } => open_cmd(&input, &output, &key),
+        Command::Wrap {
+            vault,
+            key,
+            recipients,
+            pq,
+            json,
+        } => wrap_cmd(&vault, &key, &recipients, pq, json),
+        Command::Rotate {
+            vault,
+            identity,
+            recipients,
+            pq,
+            json,
+        } => rotate_cmd(&vault, &identity, &recipients, pq, json),
         Command::Erase {
             target,
             path,
@@ -7837,6 +7901,206 @@ fn open_cmd(input: &Path, output: &Path, key_hex: &str) -> Result<(), CliError> 
         plaintext.len()
     );
     Ok(())
+}
+
+/// Parse a 64-hex-character, 32-byte value (a vault key, identity
+/// secret, or v1 X25519 recipient public key).
+fn parse_hex_32(hex: &str, flag: &str) -> Result<[u8; 32], CliError> {
+    let bytes = decode_hex_str(hex.trim()).ok_or_else(|| CliError::Unsupported {
+        reason: format!("{flag} must be hex"),
+    })?;
+    let got = bytes.len();
+    bytes.try_into().map_err(|_| CliError::Unsupported {
+        reason: format!("{flag} must be 32 bytes (64 hex chars), got {got} bytes"),
+    })
+}
+
+fn parse_v1_recipients(recipients: &[String]) -> Result<Vec<[u8; 32]>, CliError> {
+    recipients
+        .iter()
+        .map(|r| parse_hex_32(r, "--recipient"))
+        .collect()
+}
+
+fn vault_key_core_error(vault: &Path, source: CoreError) -> CliError {
+    CliError::FormatFailed {
+        path: vault.join(limnifs_core::vault_crypto::VAULT_KEY_FILE),
+        source,
+    }
+}
+
+#[cfg(not(feature = "key-wrap-pq"))]
+fn pq_feature_error() -> CliError {
+    CliError::Unsupported {
+        reason: "hybrid key wrap requires a limni build with the `key-wrap-pq` feature".to_owned(),
+    }
+}
+
+/// Write version-2 hybrid envelopes to `<vault>/vault.key` (feature
+/// `key-wrap-pq`).
+#[cfg(feature = "key-wrap-pq")]
+fn write_vault_envelopes_pq(
+    vault: &Path,
+    key: &limnifs_core::vault_crypto::VaultKey,
+    recipients: &[String],
+) -> Result<usize, CliError> {
+    let mut parsed = Vec::with_capacity(recipients.len());
+    for recipient in recipients {
+        let bytes = decode_hex_str(recipient.trim()).ok_or_else(|| CliError::Unsupported {
+            reason: "--recipient must be hex".to_owned(),
+        })?;
+        let public =
+            limnifs_core::key_wrap_pq::HybridPublicKey::from_bytes(&bytes).map_err(|e| {
+                CliError::Unsupported {
+                    reason: format!("--recipient: {e}"),
+                }
+            })?;
+        parsed.push(public);
+    }
+    limnifs_core::vault_crypto::write_vault_key_envelopes_hybrid(vault, key, &parsed)
+        .map_err(|source| vault_key_core_error(vault, source))
+}
+
+#[cfg(not(feature = "key-wrap-pq"))]
+fn write_vault_envelopes_pq(
+    _vault: &Path,
+    _key: &limnifs_core::vault_crypto::VaultKey,
+    _recipients: &[String],
+) -> Result<usize, CliError> {
+    Err(pq_feature_error())
+}
+
+/// Unwrap a version-2 hybrid `vault.key` with a hybrid identity seed.
+#[cfg(feature = "key-wrap-pq")]
+fn load_vault_key_hybrid_cmd(
+    vault: &Path,
+    identity: &[u8; 32],
+) -> Result<limnifs_core::vault_crypto::VaultKey, CliError> {
+    let keypair = limnifs_core::key_wrap_pq::HybridKeyPair::from_seed(identity).map_err(|e| {
+        CliError::Unsupported {
+            reason: format!("--identity: {e}"),
+        }
+    })?;
+    limnifs_core::vault_crypto::load_vault_key_with_hybrid_identity(vault, &keypair)
+        .map_err(|source| vault_key_core_error(vault, source))
+}
+
+#[cfg(not(feature = "key-wrap-pq"))]
+fn load_vault_key_hybrid_cmd(
+    _vault: &Path,
+    _identity: &[u8; 32],
+) -> Result<limnifs_core::vault_crypto::VaultKey, CliError> {
+    Err(pq_feature_error())
+}
+
+fn report_wrap(
+    vault: &Path,
+    version: u8,
+    recipients: usize,
+    bytes: usize,
+    json: bool,
+) -> Result<(), CliError> {
+    let envelope = vault.join(limnifs_core::vault_crypto::VAULT_KEY_FILE);
+    let scheme = if version == limnifs_core::vault_crypto::ENVELOPE_VERSION_HYBRID {
+        "hybrid X25519 + ML-KEM-768"
+    } else {
+        "X25519"
+    };
+    if json {
+        let doc = serde_json::json!({
+            "vault": vault.display().to_string(),
+            "envelope": envelope.display().to_string(),
+            "version": version,
+            "scheme": scheme,
+            "recipients": recipients,
+            "bytes": bytes,
+        });
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Unsupported {
+            reason: format!("wrap: JSON serialization failed: {e}"),
+        })?;
+        println!("{text}");
+    } else {
+        println!(
+            "{}: wrote {} bytes (envelope version {version}, {scheme}, {recipients} recipient(s))",
+            envelope.display(),
+            bytes
+        );
+    }
+    Ok(())
+}
+
+/// `limni wrap`: wrap a vault master key into `<vault>/vault.key`
+/// envelopes for recipients.
+fn wrap_cmd(
+    vault: &Path,
+    key_hex: &str,
+    recipients: &[String],
+    pq: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    let key_bytes = parse_hex_32(key_hex, "--key")?;
+    let key = limnifs_core::vault_crypto::VaultKey::from_master(
+        key_bytes,
+        limnifs_core::aead::AEAD_XCHACHA20_POLY1305,
+    )
+    .map_err(|source| vault_key_core_error(vault, source))?;
+    std::fs::create_dir_all(vault).map_err(|source| CliError::ReadFailed {
+        path: vault.to_path_buf(),
+        source,
+    })?;
+    let (bytes, version) = if pq {
+        (
+            write_vault_envelopes_pq(vault, &key, recipients)?,
+            limnifs_core::vault_crypto::ENVELOPE_VERSION_HYBRID,
+        )
+    } else {
+        let parsed = parse_v1_recipients(recipients)?;
+        let bytes = limnifs_core::vault_crypto::write_vault_key_envelopes(vault, &key, &parsed)
+            .map_err(|source| vault_key_core_error(vault, source))?;
+        (bytes, limnifs_core::vault_crypto::ENVELOPE_VERSION_V1)
+    };
+    report_wrap(vault, version, recipients.len(), bytes, json)
+}
+
+/// `limni rotate`: re-wrap the vault master key in `<vault>/vault.key`
+/// to new recipients with an existing identity.
+fn rotate_cmd(
+    vault: &Path,
+    identity_hex: &str,
+    recipients: &[String],
+    pq: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    let identity = parse_hex_32(identity_hex, "--identity")?;
+    let version = limnifs_core::vault_crypto::vault_key_envelope_version(vault)
+        .map_err(|source| vault_key_core_error(vault, source))?;
+    let key = match version {
+        limnifs_core::vault_crypto::ENVELOPE_VERSION_V1 => {
+            let classic = limnifs_core::key_wrap::KeyPair::from_secret_bytes(identity);
+            limnifs_core::vault_crypto::load_vault_key_with_identity(vault, &classic)
+                .map_err(|source| vault_key_core_error(vault, source))?
+        }
+        limnifs_core::vault_crypto::ENVELOPE_VERSION_HYBRID => {
+            load_vault_key_hybrid_cmd(vault, &identity)?
+        }
+        other => {
+            return Err(CliError::Unsupported {
+                reason: format!("vault.key envelope version {other} is not supported"),
+            });
+        }
+    };
+    let (bytes, out_version) = if pq {
+        (
+            write_vault_envelopes_pq(vault, &key, recipients)?,
+            limnifs_core::vault_crypto::ENVELOPE_VERSION_HYBRID,
+        )
+    } else {
+        let parsed = parse_v1_recipients(recipients)?;
+        let bytes = limnifs_core::vault_crypto::write_vault_key_envelopes(vault, &key, &parsed)
+            .map_err(|source| vault_key_core_error(vault, source))?;
+        (bytes, limnifs_core::vault_crypto::ENVELOPE_VERSION_V1)
+    };
+    report_wrap(vault, out_version, recipients.len(), bytes, json)
 }
 
 fn resolve_erase_targets(

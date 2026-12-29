@@ -72,6 +72,8 @@ pub mod inode;
 pub mod ipfs_locator;
 #[cfg(feature = "key-wrap")]
 pub mod key_wrap;
+#[cfg(feature = "key-wrap-pq")]
+pub mod key_wrap_pq;
 pub mod live_tree;
 pub mod locator;
 pub mod merkle;

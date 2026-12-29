@@ -42,6 +42,80 @@ snapshot and keep their existing envelopes. Per-drop sealing disables
 seekable containers, exactly like vault-level sealing (a sealed container
 cannot be frame-served).
 
+## Post-quantum hybrid envelopes (version 2, #570)
+
+A key envelope alone is classical-ECDH confidentiality: an adversary
+recording `<vault>/vault.key` or an `.lkey` file today can unwrap it
+once a cryptographically relevant quantum computer exists ("harvest
+now, decrypt later"). The opt-in `key-wrap-pq` feature adds **envelope
+version 2**, which wraps to an `MLKEM768-X25519` hybrid recipient
+(X25519 **and** ML-KEM-768, FIPS 203) in one envelope. It applies to
+both `vault.key` (`LVKE`) and the per-drop `.lkey` files (`LDKE`); the
+version byte sits right after the magic (`1` = X25519-only, `2` =
+hybrid).
+
+**Hybrid KEM combiner.** Version 2 implements the concrete hybrid KEM
+`MLKEM768-X25519` of `draft-irtf-cfrg-concrete-hybrid-kems-04` §4.2
+(the CG framework of `draft-irtf-cfrg-hybrid-kems-07` §5.5, identical
+to X-Wing; HPKE KEM id `0x647a` in `draft-ietf-hpke-pq-05`):
+
+```text
+seed_full = SHAKE256(seed, 96)                 # seed_PQ(64) || seed_T(32)
+(ek_PQ, dk_PQ) = ML-KEM-768.KeyGen_internal(seed_PQ)
+ek_T = X25519(seed_T, 9);  ek = ek_PQ || ek_T  # 1216 B
+```
+
+Encapsulation draws a fresh ML-KEM `m` and an X25519 ephemeral scalar
+`sk_E` (`ct_T = X25519(sk_E, 9)`, `ss_T = X25519(sk_E, ek_T)`,
+`(ss_PQ, ct_PQ) = ML-KEM-768.Encaps(ek_PQ)`, `ct = ct_PQ || ct_T`,
+1120 B) and combines:
+
+```text
+ss = SHA3-256(ss_PQ || ss_T || ct_T || ek_T || "\.//^\")   # C2PRICombiner
+```
+
+The combiner binds both shared secrets and the classical transcript,
+so the secret stays secure if **either** ML-KEM-768 or X25519 is
+secure (the ML-KEM leg relies on its ciphertext second-preimage
+resistance, as in X-Wing). The hybrid secret then feeds the existing
+wrap shape under a separate HKDF salt
+(`prk = HKDF-Extract("limnifs-keywrap-v2", ss)`, `key`/`nonce`
+expansions as in version 1) with `XChaCha20-Poly1305` over
+`aad = "limnifs-keywrap-v2" || recipient_ek || kem_ct`. The pure-Rust
+`fips203` crate (ML-KEM-768, `#![deny(unsafe_code)]`, MSRV 1.85) and
+SHA-3 primitives are behind the opt-in feature; default builds stay
+C-free and air-gapped. The combiner and version negotiation are
+specified in [api-stability.md](api-stability.md#key-wrap-envelope-versions-and-negotiation-570).
+
+**Version negotiation.** A reader built without `key-wrap-pq` — any
+pre-0.4.7 reader — rejects a version-2 file cleanly with
+`CoreError::UnsupportedFeature` naming the envelope version (the
+version check runs before the checksum or envelope parse), never a
+silent failure. Version-1 files remain readable by every reader. With
+`key-wrap-pq` the new entry points
+(`load_vault_key_with_hybrid_identity`,
+`load_drop_keyring_with_hybrid_identity`,
+`load_drop_key_with_hybrid_identity`) accept **both** versions — a v1
+envelope addressed to the hybrid identity's X25519 half unwraps through
+the classical half — while the classic `load_*_with_identity` entry
+points stay v1-only. `limni wrap --pq` / `limni rotate --pq` write
+version 2, and `limni rotate --pq` upgrades an existing v1
+`vault.key` (its identity is the old 64-hex X25519 secret) to hybrid
+recipients in one step. A hybrid keypair is derived from a 32-byte
+seed and must never be reused with the non-hybrid X25519 keypair (the
+X25519 scalar is SHAKE256-expanded, not the raw seed).
+
+**Costs and measurements.** The hybrid record is 2388 B per recipient
+(`hybrid_ek 1216 + kem_ct 1120 + len 4 + wrapped 48`) against 116 B
+for v1; rotation is still envelope-only (< 8 KiB for two recipients)
+and touches no slab bytes. `limnifs-bench keywrap` (release, arm64,
+`--features key-wrap-pq`, 300 iterations, mean µs/op): v1 X25519 wrap
+106.7 / unwrap 71.8; v2 keygen 88.9, wrap 165.1, unwrap 124.5. Erasure
+semantics are unchanged: destroying one `.lkey` file (version 1 or 2)
+destroys that drop's only secret. The threat-model limits above apply
+equally to hybrid envelopes — backups, replicas, and any copied hybrid
+seed still decrypt, so re-encrypt when keys may have leaked.
+
 ## Erasing a file
 
 ```sh

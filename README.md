@@ -283,6 +283,7 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |
 | `xattr` | capture/restore extended attributes | unix filesystems |
 | `key-wrap` | HPKE X25519 key wrap | yes |
+| `key-wrap-pq` | Post-quantum hybrid key wrap: X25519 + ML-KEM-768 (FIPS 203) envelopes, version 2 (`limni wrap` / `rotate --pq`) | yes |
 | `signing` | Ed25519 manifest signing | yes |
 | `signing-mldsa` | ML-DSA-65 / ML-DSA-87 post-quantum manifest signing (FIPS 204) | yes |
 

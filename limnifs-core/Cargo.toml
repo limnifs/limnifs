@@ -14,7 +14,9 @@ aes-gcm.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek = { workspace = true, optional = true }
+fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
+getrandom.workspace = true
 hkdf = { workspace = true, optional = true }
 omnizip-blosc = "0.21.136"
 # Held at 0.21.117: 0.21.136 changes the encoder output (the v1 default-output
@@ -74,6 +76,7 @@ webpki-roots = { version = "1.0.12", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha3 = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -114,6 +117,9 @@ http = []
 # default set.
 http-tls = ["http", "dep:rustls", "dep:aws-lc-rs", "dep:webpki-roots"]
 key-wrap = ["dep:hkdf", "dep:x25519-dalek"]
+# Hybrid X25519 + ML-KEM-768 (FIPS 203) recipient key wrap (#570):
+# envelope version 2. Pure Rust, opt-in, no C dependencies.
+key-wrap-pq = ["key-wrap", "dep:fips203", "dep:sha3"]
 signing = ["dep:ed25519-dalek"]
 signing-mldsa = ["signing", "dep:fips204"]
 

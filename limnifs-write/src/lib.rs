@@ -707,6 +707,13 @@ enum VaultSeal<'a> {
         vault_dir: &'a Path,
         recipients: &'a [[u8; 32]],
     },
+    /// Hybrid per-drop key envelopes (#570): same as [`Self::PerDrop`]
+    /// with envelope version 2 (`X25519` + `ML-KEM-768`).
+    #[cfg(feature = "key-wrap-pq")]
+    PerDropHybrid {
+        vault_dir: &'a Path,
+        recipients: &'a [limnifs_core::key_wrap_pq::HybridPublicKey],
+    },
 }
 
 /// Write a directory against a [`limnifs_core::drop_registry::DropRegistry`]:
@@ -934,6 +941,49 @@ pub fn commit_vault_snapshot_with_drop_keys(
         &sealed_cfg,
         None,
         Some(VaultSeal::PerDrop {
+            vault_dir: &vault_dir,
+            recipients,
+        }),
+        None,
+    )
+}
+
+/// [`commit_vault_snapshot`] with **hybrid per-drop key envelopes**
+/// (#570): the per-drop counterpart of
+/// [`commit_vault_snapshot_with_drop_keys`] for `MLKEM768-X25519`
+/// recipients. Every brand-new local drop gets its own fresh 32-byte
+/// secret wrapped into a version-2 `.lkey` envelope
+/// (`limnifs_core::vault_crypto::write_drop_key_envelope_hybrid`);
+/// reading requires [`limnifs_core::vault_crypto::load_drop_keyring_with_hybrid_identity`].
+/// Requires the `key-wrap-pq` feature.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on empty recipients, CSPRNG/key-wrap
+/// failures, or filesystem/WAL/format errors.
+#[cfg(feature = "key-wrap-pq")]
+pub fn commit_vault_snapshot_with_hybrid_drop_keys(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+    recipients: &[limnifs_core::key_wrap_pq::HybridPublicKey],
+) -> Result<VaultSnapshot, WriteError> {
+    if recipients.is_empty() {
+        return Err(WriteError::Io(std::io::Error::other(
+            "commit_vault_snapshot_with_hybrid_drop_keys: at least one recipient is required",
+        )));
+    }
+    let mut sealed_cfg = config.clone();
+    sealed_cfg.defaults.seekable_drops = false;
+    let vault_dir = vault.dir().to_path_buf();
+    commit_vault_snapshot_inner(
+        vault,
+        root,
+        prev_manifest,
+        &sealed_cfg,
+        None,
+        Some(VaultSeal::PerDropHybrid {
             vault_dir: &vault_dir,
             recipients,
         }),
@@ -5326,6 +5376,23 @@ impl WriteContext {
                     })
                     .map_err(io_core)?;
                     limnifs_core::vault_crypto::write_drop_key_envelope(
+                        vault_dir, &drop.id, &key, recipients,
+                    )
+                    .map_err(io_core)?;
+                    key
+                }
+                #[cfg(feature = "key-wrap-pq")]
+                VaultSeal::PerDropHybrid {
+                    vault_dir,
+                    recipients,
+                } => {
+                    let key = limnifs_core::vault_crypto::VaultKey::generate(|out: &mut [u8]| {
+                        getrandom::fill(out).map_err(|e| limnifs_core::CoreError::Corrupt {
+                            reason: format!("per-drop key CSPRNG: {e}"),
+                        })
+                    })
+                    .map_err(io_core)?;
+                    limnifs_core::vault_crypto::write_drop_key_envelope_hybrid(
                         vault_dir, &drop.id, &key, recipients,
                     )
                     .map_err(io_core)?;
