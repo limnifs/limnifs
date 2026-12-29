@@ -58,6 +58,69 @@ struct ParsedSlab {
     solid_window_start: usize,
 }
 
+/// Cap on cached warm-start prefix views (bytes). A prefix view is a
+/// whole source drop's canonical view (tens of MiB for a solid group),
+/// so the cache is a small working set; crossing the cap clears it.
+const PREFIX_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum depth of a warm-start prefix chain (v3 entry → source drop
+/// → its own v3 entry → ...). Rejects cyclic or pathological chains:
+/// going deeper fails the lookup closed like a missing dictionary.
+const MAX_PREFIX_CHAIN: usize = 64;
+
+thread_local! {
+    static PREFIX_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII depth guard for warm-start prefix resolution.
+pub(crate) struct PrefixDepthGuard;
+
+impl PrefixDepthGuard {
+    pub(crate) fn enter() -> Option<Self> {
+        PREFIX_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur >= MAX_PREFIX_CHAIN {
+                None
+            } else {
+                d.set(cur + 1);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for PrefixDepthGuard {
+    fn drop(&mut self) {
+        PREFIX_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+#[derive(Debug, Default)]
+struct PrefixCache {
+    entries: HashMap<u8, std::sync::Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+/// Resolves a version-3 warm-start prefix entry to its source drop's
+/// plaintext. Attached to sandboxed single-slab stores (the vault's
+/// per-slab stores) whose source drop may live in a different slab.
+#[derive(Clone)]
+pub struct PrefixResolver(
+    pub std::sync::Arc<dyn Fn(u8) -> Option<Result<Vec<u8>, CoreError>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for PrefixResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrefixResolver")
+    }
+}
+
+// The resolver closure only reads cloned state (slab metadata, key
+// material) and returns owned bytes, so a panic elsewhere leaves it
+// usable — keep the reader auto traits the semver pin test checks.
+impl std::panic::UnwindSafe for PrefixResolver {}
+impl std::panic::RefUnwindSafe for PrefixResolver {}
+
 /// All slabs for one image, with a `DropId → slab_ordinal` index for
 /// O(1) lookup. Slab ordinals match the order of the manifest's
 /// `slab_index` entries.
@@ -77,6 +140,15 @@ pub struct SlabStore {
     /// `DropRecord::dict_id != NO_DICT` consult this map at
     /// decompression time.
     dictionaries: HashMap<u8, Vec<u8>>,
+    /// Version-3 warm-start prefix sources (`dict_id` → entry, #557):
+    /// the consumer drop's codec and the source drop whose plaintext's
+    /// canonical prefix view is its LZMA preset dictionary. Resolved
+    /// lazily on the first `dict_id` lookup.
+    prefix_sources: HashMap<u8, crate::dictionary_section::PrefixSource>,
+    /// Resolved warm-start prefix views, keyed by `dict_id`.
+    prefix_cache: std::sync::Mutex<PrefixCache>,
+    /// External prefix-source resolver (per-slab vault stores).
+    prefix_resolver: Option<PrefixResolver>,
     /// Slab-hints entries (spec §5.11), when the caller parsed them
     /// from the manifest. Backs `storage_class()`; advisory only.
     hints: Option<crate::slab_hints::SlabHints>,
@@ -200,12 +272,17 @@ fn decode_drop(
         let Some(dict_bytes) = dict_lookup(record.dict_id) else {
             return Err(CoreError::Corrupt {
                 reason: format!(
-                    "drop references dict_id 0x{:02X} but no dictionary_section provided",
+                    "drop references dict_id 0x{:02X} but no dictionary_section provided or resolvable prefix source",
                     record.dict_id
                 ),
             });
         };
-        crate::codec::zstd_dict::decompress_with_dict(raw, record.plaintext_len, &dict_bytes)
+        crate::codec::decompress_with_dictionary(
+            record.representation.codec,
+            raw,
+            record.plaintext_len,
+            &dict_bytes,
+        )
     }
 }
 
@@ -267,6 +344,9 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            prefix_sources: HashMap::new(),
+            prefix_cache: std::sync::Mutex::new(PrefixCache::default()),
+            prefix_resolver: None,
             hints: None,
             vault_key: None,
 
@@ -389,6 +469,9 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            prefix_sources: HashMap::new(),
+            prefix_cache: std::sync::Mutex::new(PrefixCache::default()),
+            prefix_resolver: None,
             hints: None,
             vault_key: None,
 
@@ -413,6 +496,9 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            prefix_sources: HashMap::new(),
+            prefix_cache: std::sync::Mutex::new(PrefixCache::default()),
+            prefix_resolver: None,
             hints: None,
             vault_key: None,
 
@@ -439,6 +525,9 @@ impl SlabStore {
             parsed,
             drop_index,
             dictionaries: HashMap::new(),
+            prefix_sources: HashMap::new(),
+            prefix_cache: std::sync::Mutex::new(PrefixCache::default()),
+            prefix_resolver: None,
             hints: None,
             vault_key: None,
 
@@ -510,7 +599,7 @@ impl SlabStore {
         Some(decode_drop(
             record,
             raw,
-            &|id| self.dictionaries.get(&id).cloned(),
+            &|id| self.dict_bytes(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,
@@ -599,7 +688,7 @@ impl SlabStore {
         let plaintext = decode_drop(
             record,
             raw,
-            &|id| self.dictionaries.get(&id).cloned(),
+            &|id| self.dict_bytes(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,
@@ -760,7 +849,7 @@ impl SlabStore {
         let plaintext = decode_drop(
             record,
             raw,
-            &|id| self.dictionaries.get(&id).cloned(),
+            &|id| self.dict_bytes(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,
@@ -818,6 +907,74 @@ impl SlabStore {
         self.dictionaries = dictionaries;
     }
 
+    /// Install the version-3 warm-start prefix sources (`dict_id` →
+    /// entry, #557). A drop whose `dict_id` names a source is decoded
+    /// with the LZMA preset dictionary derived from the source drop's
+    /// plaintext on first use ([`SlabStore::dict_bytes`]).
+    pub fn set_prefix_sources(
+        &mut self,
+        sources: HashMap<u8, crate::dictionary_section::PrefixSource>,
+    ) {
+        self.prefix_sources = sources;
+    }
+
+    /// Attach an external resolver that maps a prefix `dict_id` to its
+    /// source drop's plaintext. Used by per-slab stores (vault) whose
+    /// source drop may live in another slab store.
+    pub fn set_prefix_resolver(&mut self, resolver: PrefixResolver) {
+        self.prefix_resolver = Some(resolver);
+    }
+
+    /// Resolve a `dict_id` to the bytes a dict-aided drop decodes
+    /// with: the installed dictionary bytes when present (v1/v2/v3
+    /// ZSTD entries), else the version-3 warm-start prefix view
+    /// derived from the source drop's plaintext — the source drop is
+    /// decoded (through this store, or the attached resolver), its
+    /// `BLAKE3` checked against the entry's `source_drop_id`, and the
+    /// codec's canonical prefix view derived (#557). Views are cached
+    /// up to [`PREFIX_CACHE_MAX_BYTES`]. Any failure (missing source,
+    /// decode error, hash mismatch, chain deeper than
+    /// [`MAX_PREFIX_CHAIN`]) returns `None`, failing the consumer's
+    /// decode closed.
+    fn dict_bytes(&self, id: u8) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.dictionaries.get(&id) {
+            return Some(bytes.clone());
+        }
+        let entry = *self.prefix_sources.get(&id)?;
+        {
+            let cache = self.prefix_cache.lock().ok()?;
+            if let Some(hit) = cache.entries.get(&id) {
+                return Some(hit.as_ref().clone());
+            }
+        }
+        let _guard = PrefixDepthGuard::enter()?;
+        let plain = match &self.prefix_resolver {
+            Some(resolver) => match (resolver.0)(id)? {
+                Ok(bytes) => bytes,
+                Err(_) => return None,
+            },
+            None => match self.plaintext_for(&entry.source_drop_id)? {
+                Ok(bytes) => bytes,
+                Err(_) => return None,
+            },
+        };
+        if crate::merkle::hash_section(&plain) != entry.source_drop_id {
+            return None;
+        }
+        let view = crate::codec::derive_prefix(entry.codec_id, &plain)?;
+        if view.len() <= PREFIX_CACHE_MAX_BYTES {
+            if let Ok(mut cache) = self.prefix_cache.lock() {
+                if cache.bytes + view.len() > PREFIX_CACHE_MAX_BYTES {
+                    cache.entries.clear();
+                    cache.bytes = 0;
+                }
+                cache.bytes += view.len();
+                cache.entries.insert(id, std::sync::Arc::new(view.clone()));
+            }
+        }
+        Some(view)
+    }
+
     /// Attach the manifest's parsed slab hints (spec §5.11). Backs
     /// [`SlabSource::storage_class`] for tiered-read orchestration.
     pub fn set_hints(&mut self, hints: crate::slab_hints::SlabHints) {
@@ -871,7 +1028,7 @@ impl SlabStore {
         let plaintext = decode_drop(
             record,
             raw,
-            &|id| self.dictionaries.get(&id).cloned(),
+            &|id| self.dict_bytes(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,

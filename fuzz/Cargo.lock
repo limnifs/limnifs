@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "limnifs-core"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "limnifs-format"
-version = "0.4.5"
+version = "0.4.6"
 
 [[package]]
 name = "limnifs-fuzz"
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "limnifs-ocb3"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "aes",
  "cipher",
@@ -528,9 +528,9 @@ dependencies = [
 
 [[package]]
 name = "omnizip"
-version = "0.21.148"
+version = "0.21.152"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14b8dd4c02b279ad0f261f4dbcb6d4d46782143f5db0f84263c6e944acf832d1"
+checksum = "356424ea3b0ff1ae643d300b1b97304622a39da858ff437118ea556b6bff4c86"
 dependencies = [
  "digest 0.11.3",
  "sha2 0.11.3",

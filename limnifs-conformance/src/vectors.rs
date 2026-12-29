@@ -2497,6 +2497,64 @@ fn trailer_vectors() -> Vec<Vector> {
     });
     out.push(v2_profile_delta);
 
+    // Version-3 dictionary sections (#557): the same 34-byte entry
+    // layout as version 2; a ZSTD entry (codec 0x02) is a trained
+    // dictionary drop, a prefix-capable codec entry (0x03 xz, 0x32
+    // text-xform, 0x33 shuffle+xz, 0x34 xml-xform) names the source
+    // drop whose plaintext's canonical prefix view is the consumer
+    // group's LZMA preset dictionary.
+    let mut v3_mixed = trailer_vector(
+        "trailer-dictionary-v3-mixed",
+        "Version-3 dictionary section: one ZSTD trained entry plus one xml-xform warm-start prefix entry",
+    );
+    v3_mixed.spec.dictionary_section = Some(DictionarySectionSpec {
+        dicts: Vec::new(),
+        drops: vec![
+            DictionaryDropSpec {
+                codec_id: 0x02,
+                class_id: 0x00,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v3-text"),
+            },
+            DictionaryDropSpec {
+                codec_id: 0x34,
+                class_id: 0x02,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v3-prefix-source"),
+            },
+        ],
+    });
+    out.push(v3_mixed);
+
+    let mut v3_prefix_codecs = trailer_vector(
+        "trailer-dictionary-v3-prefix-codecs",
+        "Version-3 dictionary section with a warm-start prefix entry for every prefix-capable codec (xz, text-xform, shuffle+xz, xml-xform)",
+    );
+    v3_prefix_codecs.spec.dictionary_section = Some(DictionarySectionSpec {
+        dicts: Vec::new(),
+        drops: vec![
+            DictionaryDropSpec {
+                codec_id: 0x03,
+                class_id: 0x02,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v3-prefix-xz"),
+            },
+            DictionaryDropSpec {
+                codec_id: 0x32,
+                class_id: 0x03,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v3-prefix-text"),
+            },
+            DictionaryDropSpec {
+                codec_id: 0x33,
+                class_id: 0x04,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v3-prefix-shuffle"),
+            },
+            DictionaryDropSpec {
+                codec_id: 0x34,
+                class_id: 0x05,
+                drop_id: hash_section(b"limnifs-conformance-dictionary-v3-prefix-xml"),
+            },
+        ],
+    });
+    out.push(v3_prefix_codecs);
+
     let mut delta_minimal = trailer_vector(
         "trailer-delta-minimal",
         "Trailer with a delta linkage and no tree ops",

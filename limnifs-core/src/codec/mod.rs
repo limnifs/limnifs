@@ -703,6 +703,129 @@ pub fn decompress(
     default_registry().decompress(codec_id, compressed, expected_len)
 }
 
+/// Codecs whose inner xz stream accepts an LZMA preset dictionary
+/// (#557): plain `xz`, `text-xform`, `shuffle+xz` and `xml-xform`.
+#[must_use]
+pub fn supports_prefix(codec_id: u8) -> bool {
+    matches!(
+        codec_id,
+        CODEC_XZ | CODEC_TEXT_XFORM | CODEC_SHUFFLE_XZ | CODEC_XML_XFORM
+    )
+}
+
+/// The canonical warm-start prefix view of a source drop's plaintext
+/// (#557) for `codec_id`: the bytes the codec's inner xz stream
+/// reads — the plaintext itself for `xz`, the word-payload view for
+/// `text-xform` / `xml-xform`, the shuffled stream for `shuffle+xz`.
+/// `None` for codecs without an xz layer. Deterministic, so the
+/// writer and the reader derive the same preset dictionary from the
+/// source drop's plaintext.
+#[must_use]
+pub fn derive_prefix(codec_id: u8, source_plaintext: &[u8]) -> Option<Vec<u8>> {
+    match codec_id {
+        CODEC_XZ => Some(source_plaintext.to_vec()),
+        CODEC_TEXT_XFORM => Some(transform_text::prefix_view(source_plaintext)),
+        CODEC_SHUFFLE_XZ => Some(shuffle_xz::prefix_view(source_plaintext)),
+        CODEC_XML_XFORM => Some(transform_xml::prefix_view(source_plaintext)),
+        _ => None,
+    }
+}
+
+fn unsupported_prefix(codec_id: u8) -> CoreError {
+    CoreError::UnsupportedFeature {
+        feature: format!("codec 0x{codec_id:02X} has no warm-start prefix (xz layer)"),
+    }
+}
+
+/// Compress `plaintext` with `codec_id` warm-started from the
+/// canonical prefix view of `source_plaintext` (#557): the codec's
+/// inner xz stream is compressed with that view as its LZMA preset
+/// dictionary. The decoder re-derives the same view from the same
+/// source bytes ([`decompress_with_prefix`]).
+///
+/// # Errors
+///
+/// [`CoreError::UnsupportedFeature`] when `codec_id` has no xz layer,
+/// [`CoreError::Corrupt`] on encoder failure.
+pub fn compress_with_prefix(
+    codec_id: u8,
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    source_plaintext: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let view =
+        derive_prefix(codec_id, source_plaintext).ok_or_else(|| unsupported_prefix(codec_id))?;
+    match codec_id {
+        CODEC_XZ => xz::compress_with_prefix(plaintext, tunables, &view),
+        CODEC_TEXT_XFORM => transform_text::compress_with_prefix_view(plaintext, tunables, &view),
+        CODEC_SHUFFLE_XZ => shuffle_xz::compress_with_prefix_view(plaintext, tunables, &view),
+        CODEC_XML_XFORM => transform_xml::compress_with_prefix_view(plaintext, tunables, &view),
+        _ => Err(unsupported_prefix(codec_id)),
+    }
+}
+
+/// Decompress a stream produced by [`compress_with_prefix`]: the
+/// preset dictionary is re-derived from `source_plaintext`, which the
+/// caller must have decoded and `BLAKE3`-verified against the source
+/// drop's `DropId`.
+///
+/// # Errors
+///
+/// [`CoreError::UnsupportedFeature`] when `codec_id` has no xz layer,
+/// [`CoreError::Corrupt`] when the stream does not decode with the
+/// derived preset dictionary or the result length differs from
+/// `expected_len`.
+pub fn decompress_with_prefix(
+    codec_id: u8,
+    compressed: &[u8],
+    expected_len: u32,
+    source_plaintext: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let view =
+        derive_prefix(codec_id, source_plaintext).ok_or_else(|| unsupported_prefix(codec_id))?;
+    match codec_id {
+        CODEC_XZ => xz::decompress_with_prefix(compressed, expected_len, &view),
+        CODEC_TEXT_XFORM => {
+            transform_text::decompress_with_prefix_view(compressed, expected_len, &view)
+        }
+        CODEC_SHUFFLE_XZ => {
+            shuffle_xz::decompress_with_prefix_view(compressed, expected_len, &view)
+        }
+        CODEC_XML_XFORM => {
+            transform_xml::decompress_with_prefix_view(compressed, expected_len, &view)
+        }
+        _ => Err(unsupported_prefix(codec_id)),
+    }
+}
+
+/// Decode a drop whose record names a dictionary (`dict_id !=
+/// NO_DICT`) with the resolved dictionary entry bytes: ZSTD uses the
+/// trained-dictionary path (`zstd_dict::decompress_with_dict`); the
+/// prefix-capable codecs treat the bytes as the *source drop's
+/// plaintext* and decode with the preset dictionary derived from it
+/// ([`decompress_with_prefix`], #557).
+///
+/// # Errors
+/// [`CoreError::UnsupportedFeature`] for a `dict_id`-bearing drop
+/// whose codec has no dictionary decode path, [`CoreError::Corrupt`]
+/// on decode failure.
+pub fn decompress_with_dictionary(
+    codec_id: u8,
+    compressed: &[u8],
+    expected_len: u32,
+    dictionary: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    match codec_id {
+        CODEC_ZSTD => zstd_dict::decompress_with_dict(compressed, expected_len, dictionary),
+        codec if supports_prefix(codec) => {
+            decompress_with_prefix(codec, compressed, expected_len, dictionary)
+        }
+        other => Err(CoreError::UnsupportedFeature {
+            feature: format!("codec 0x{other:02X} has no dictionary decode path"),
+        }),
+    }
+}
+
 /// Append one compressed stream's plaintext to `output`, returning
 /// the number of bytes appended. ZSTD frames decode straight into the
 /// existing buffer (the seekable-container decode path assembles all

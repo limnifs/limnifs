@@ -584,25 +584,38 @@ impl ImageReader {
         } else {
             None
         };
-        // Dictionary section: resolve v2 entries through the loaded
-        // local store first, then the remote paged slab set (a
+        // Dictionary section: resolve v2/v3 ZSTD entries through the
+        // loaded local store first, then the remote paged slab set (a
         // manifest-only open fetches the dictionary drop over the
-        // network once, bounded by the fetch budget), and install the
-        // resolved table into both halves of the store.
+        // network once, bounded by the fetch budget), install the
+        // resolved table into both halves of the store, and attach any
+        // v3 warm-start prefix sources (resolved lazily on use, #557).
         if let Some(section) = crate::verify::dictionary_section_from_manifest(manifest)? {
-            let dicts = crate::dictionary_section::resolve_dictionary_entries(&section, &|id| {
-                local_store
-                    .as_ref()
-                    .and_then(|store| store.plaintext_for(id))
-                    .or_else(|| remote_set.as_ref().and_then(|set| set.plaintext_for(id)))
-            })?;
-            let map: std::collections::HashMap<u8, Vec<u8>> =
-                dicts.into_iter().map(|d| (d.class_id, d.data)).collect();
+            let resolved =
+                crate::dictionary_section::resolve_dictionary_section(&section, &|id| {
+                    local_store
+                        .as_ref()
+                        .and_then(|store| store.plaintext_for(id))
+                        .or_else(|| remote_set.as_ref().and_then(|set| set.plaintext_for(id)))
+                })?;
+            let map: std::collections::HashMap<u8, Vec<u8>> = resolved
+                .dictionaries
+                .into_iter()
+                .map(|d| (d.class_id, d.data))
+                .collect();
+            let prefixes: std::collections::HashMap<u8, crate::dictionary_section::PrefixSource> =
+                resolved
+                    .prefix_sources
+                    .into_iter()
+                    .map(|p| (p.class_id, p))
+                    .collect();
             if let Some(store) = &mut local_store {
                 store.set_dictionaries(map.clone());
+                store.set_prefix_sources(prefixes.clone());
             }
             if let Some(set) = &mut remote_set {
                 set.set_dictionaries(map);
+                set.set_prefix_sources(prefixes);
             }
         }
         let store = match (local_store, remote_set) {

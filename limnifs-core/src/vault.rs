@@ -1326,6 +1326,90 @@ pub struct VaultSlabSource {
     /// Dictionary table (`dict_id` → dictionary bytes) resolved from a
     /// snapshot's dictionary section (#536); empty = dictionary-free.
     dictionaries: HashMap<u8, Vec<u8>>,
+    /// Version-3 warm-start prefix sources (`dict_id` → entry, #557),
+    /// resolved lazily per decode: the source drop may live in another
+    /// vault slab, so the per-slab stores get a cross-slab resolver.
+    prefix_sources: HashMap<u8, crate::dictionary_section::PrefixSource>,
+}
+
+/// Build the cross-slab prefix resolver for a vault snapshot: a
+/// version-3 warm-start prefix `dict_id` resolves to its source
+/// drop's plaintext by opening the source's slab store (the source
+/// drop may live in another slab than the consumer, #557).
+fn vault_prefix_resolver(
+    index: &Arc<VaultIndex>,
+    dir: &Path,
+    dictionaries: &HashMap<u8, Vec<u8>>,
+    prefix_sources: &HashMap<u8, crate::dictionary_section::PrefixSource>,
+    vault_key: Option<&crate::vault_crypto::VaultKey>,
+    drop_keyring: Option<&crate::vault_crypto::DropKeyring>,
+) -> crate::slab_store::PrefixResolver {
+    let index = Arc::clone(index);
+    let dir = dir.to_path_buf();
+    let dictionaries = dictionaries.clone();
+    let prefix_sources = prefix_sources.clone();
+    let vault_key = vault_key.cloned();
+    let drop_keyring = drop_keyring.cloned();
+    crate::slab_store::PrefixResolver(Arc::new(move |dict_id| {
+        let entry = *prefix_sources.get(&dict_id)?;
+        vault_decode_drop(
+            &index,
+            &dir,
+            &dictionaries,
+            &prefix_sources,
+            vault_key.as_ref(),
+            drop_keyring.as_ref(),
+            &entry.source_drop_id,
+        )
+    }))
+}
+
+/// Decode one drop from the vault's slabs: open its slab's store
+/// (lazy mmap) with the snapshot's dictionary table, prefix sources
+/// and the same cross-slab resolver attached.
+fn vault_decode_drop(
+    index: &Arc<VaultIndex>,
+    dir: &Path,
+    dictionaries: &HashMap<u8, Vec<u8>>,
+    prefix_sources: &HashMap<u8, crate::dictionary_section::PrefixSource>,
+    vault_key: Option<&crate::vault_crypto::VaultKey>,
+    drop_keyring: Option<&crate::vault_crypto::DropKeyring>,
+    drop_id: &[u8; 32],
+) -> Option<Result<Vec<u8>, CoreError>> {
+    let slab_id = index.slab_of(drop_id)?;
+    let record = index.slab_record(&slab_id)?;
+    let locator = record.locators.first()?;
+    let anchor = dir.join(VAULT_INDEX_FILE);
+    let single = crate::slab_index::SlabIndex {
+        entries: vec![crate::slab_index::SlabIndexEntry {
+            slab_id,
+            locators: vec![LocatorEntry {
+                uri: locator.clone(),
+            }],
+        }],
+    };
+    let mut store = SlabStore::load_mmap(&anchor, &single).ok()?;
+    if let Some(key) = vault_key {
+        store.set_vault_key(key.clone());
+    }
+    if let Some(ring) = drop_keyring {
+        store.set_drop_keyring(ring.clone());
+    }
+    if !dictionaries.is_empty() {
+        store.set_dictionaries(dictionaries.clone());
+    }
+    if !prefix_sources.is_empty() {
+        store.set_prefix_sources(prefix_sources.clone());
+        store.set_prefix_resolver(vault_prefix_resolver(
+            index,
+            dir,
+            dictionaries,
+            prefix_sources,
+            vault_key,
+            drop_keyring,
+        ));
+    }
+    store.plaintext_for(drop_id)
 }
 
 impl VaultSlabSource {
@@ -1340,6 +1424,7 @@ impl VaultSlabSource {
             vault_key: None,
             drop_keyring: None,
             dictionaries: HashMap::new(),
+            prefix_sources: HashMap::new(),
         }
     }
 
@@ -1413,12 +1498,18 @@ impl VaultSlabSource {
         section: &crate::dictionary_section::ParsedDictionarySection,
     ) -> Result<(), CoreError> {
         let resolved =
-            crate::dictionary_section::resolve_dictionary_entries(section, &|drop_id| {
+            crate::dictionary_section::resolve_dictionary_section(section, &|drop_id| {
                 self.plaintext_uncached(drop_id)
             })?;
         self.dictionaries = resolved
+            .dictionaries
             .into_iter()
             .map(|dict| (dict.class_id, dict.data))
+            .collect();
+        self.prefix_sources = resolved
+            .prefix_sources
+            .into_iter()
+            .map(|p| (p.class_id, p))
             .collect();
         self.slabs.lock().expect("slab map lock").clear();
         Ok(())
@@ -1489,6 +1580,17 @@ impl VaultSlabSource {
         }
         if !self.dictionaries.is_empty() {
             store.set_dictionaries(self.dictionaries.clone());
+        }
+        if !self.prefix_sources.is_empty() {
+            store.set_prefix_sources(self.prefix_sources.clone());
+            store.set_prefix_resolver(vault_prefix_resolver(
+                &self.index,
+                &self.dir,
+                &self.dictionaries,
+                &self.prefix_sources,
+                self.vault_key.as_ref(),
+                self.drop_keyring.as_ref(),
+            ));
         }
         Some(store)
     }

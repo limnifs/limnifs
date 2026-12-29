@@ -170,15 +170,100 @@ fn compress_at_level(plaintext: &[u8], level: u8) -> Result<Vec<u8>, CoreError> 
     })
 }
 
+/// The explicit `LzmaOptions` the caller's `xz_*` overrides ask for at
+/// `level`: the level's parser/chain settings with the overrides
+/// applied, the rest at the compressor's defaults (lc 3, lp 0, pb 2,
+/// dict 16 MiB). The optimal-parser cut-off mirrors the compressor's
+/// own rule (level >= 2) — omnizip keeps that threshold private.
+fn xz_options(level: u8, t: &CodecTunables) -> omnizip::lzma::LzmaOptions {
+    let lv = level.clamp(1, 9);
+    let (max_chain_length, default_nice) = omnizip::lzma::codec::match_finder_tuning(lv);
+    let nice_match = if t.xz_nice_match > 0 {
+        t.xz_nice_match
+    } else {
+        default_nice
+    };
+    let defaults = omnizip::lzma::LzmaOptions::default();
+    let dict_size = if t.xz_dict_mb > 0 {
+        t.xz_dict_mb.saturating_mul(1024 * 1024)
+    } else {
+        defaults.dict_size
+    };
+    omnizip::lzma::LzmaOptions {
+        use_optimal_parser: lv >= 2,
+        max_chain_length,
+        nice_match,
+        lc: u32::from(t.xz_lc.unwrap_or(3)),
+        pb: u32::from(t.xz_pb.unwrap_or(2)),
+        greedy_match_len: t.xz_greedy_match_len,
+        skip_insert_stride: t.xz_skip_insert_stride,
+        dict_size,
+        ..defaults
+    }
+}
+
+/// The preset for the profile's tunables (`0` = xz's balanced preset 6).
+fn xz_level(t: &CodecTunables) -> u8 {
+    if t.xz_level > 0 {
+        t.xz_level.min(9)
+    } else {
+        6
+    }
+}
+
+/// Compress `plaintext` warm-started from the LZMA preset dictionary
+/// `prefix` (#557): the stream's first LZMA2 chunk carries the
+/// dictionary but resets the probability state (raw LZMA2
+/// `preset_dict` semantics; only the last `dict_size` prefix bytes are
+/// used). The decoder must supply the same `prefix` through
+/// [`decompress_with_prefix`]; a plain `xz -d` or [`decompress`] fails
+/// on a prefixed stream. Output is a pure function of `(tunables,
+/// prefix, plaintext)` and independent of thread count.
+pub(crate) fn compress_with_prefix(
+    plaintext: &[u8],
+    t: &CodecTunables,
+    prefix: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let level = xz_level(t);
+    let opts = xz_options(level, t);
+    omnizip::lzma::xz_compress_with_options_and_prefix(plaintext, &opts, prefix).map_err(|e| {
+        CoreError::Corrupt {
+            reason: format!("xz compress (level {level}, prefixed) failed: {e}"),
+        }
+    })
+}
+
+/// Decompress an XZ stream produced by [`compress_with_prefix`] with
+/// the same preset dictionary `prefix`.
+pub(crate) fn decompress_with_prefix(
+    compressed: &[u8],
+    expected_len: u32,
+    prefix: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
+        reason: format!("decompress: expected_len {expected_len} exceeds usize"),
+    })?;
+    let result = omnizip::lzma::xz_decompress_with_prefix(compressed, prefix).map_err(|e| {
+        CoreError::Corrupt {
+            reason: format!("xz decompress (prefixed) failed: {e}"),
+        }
+    })?;
+    if result.len() != expected_us {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "xz decompress (prefixed): result length {} does not match plaintext_len {expected_us}",
+                result.len()
+            ),
+        });
+    }
+    Ok(result)
+}
+
 /// Compress at a level with optional LZMA option overrides
 /// (`xz_nice_match`, `xz_lc`, `xz_pb`, `xz_greedy_match_len`,
 /// `xz_skip_insert_stride`, `xz_dict_mb`). With none set, keeps the
 /// preset tuning table (the thread-local `LzmaCompressor` path); any
-/// override rebuilds `LzmaOptions` with the level's parser/chain
-/// settings and the requested overrides, the rest at the compressor's
-/// defaults (lc 3, lp 0, pb 2, dict 16 MiB). The optimal-parser
-/// cut-off mirrors the compressor's own rule (level >= 2) — omnizip
-/// keeps that threshold private.
+/// override rebuilds `LzmaOptions` via [`xz_options`].
 fn compress_at_level_nice(
     plaintext: &[u8],
     level: u8,
@@ -193,30 +278,8 @@ fn compress_at_level_nice(
     {
         return compress_at_level(plaintext, level);
     }
-    let lv = level.clamp(1, 9);
-    let (max_chain_length, default_nice) = omnizip::lzma::codec::match_finder_tuning(lv);
-    let nice_match = if t.xz_nice_match > 0 {
-        t.xz_nice_match
-    } else {
-        default_nice
-    };
-    let defaults = omnizip::lzma::LzmaOptions::default();
-    let dict_size = if t.xz_dict_mb > 0 {
-        t.xz_dict_mb.saturating_mul(1024 * 1024)
-    } else {
-        defaults.dict_size
-    };
-    let opts = omnizip::lzma::LzmaOptions {
-        use_optimal_parser: lv >= 2,
-        max_chain_length,
-        nice_match,
-        lc: u32::from(t.xz_lc.unwrap_or(3)),
-        pb: u32::from(t.xz_pb.unwrap_or(2)),
-        greedy_match_len: t.xz_greedy_match_len,
-        skip_insert_stride: t.xz_skip_insert_stride,
-        dict_size,
-        ..defaults
-    };
+    let opts = xz_options(level, t);
+    let nice_match = opts.nice_match;
     omnizip::lzma::xz_compress_with_options(plaintext, &opts).map_err(|e| CoreError::Corrupt {
         reason: format!("xz compress (level {level}, nice {nice_match}) failed: {e}"),
     })

@@ -60,6 +60,44 @@ use crate::classifier::Classifier;
 use crate::config::WriteConfig;
 use crate::SlabArtifact;
 
+/// Resolves a `dict_id` while deepening: installed dictionary bytes
+/// (v1 inline / v2-v3 ZSTD drops) or a version-3 warm-start prefix
+/// view derived from the source drop's plaintext (looked up through
+/// the parsed slab views; chains recurse depth-bounded).
+struct DictResolver<'a> {
+    dicts: HashMap<u8, Vec<u8>>,
+    prefixes: HashMap<u8, limnifs_core::dictionary_section::PrefixSource>,
+    views: &'a [limnifs_core::SlabView<'a>],
+}
+
+impl DictResolver<'_> {
+    fn lookup(&self, id: u8, depth: usize) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.dicts.get(&id) {
+            return Some(bytes.clone());
+        }
+        if depth > 64 {
+            return None;
+        }
+        let entry = *self.prefixes.get(&id)?;
+        let plain = self.plaintext(&entry.source_drop_id, depth + 1)?;
+        if hash_section(&plain) != entry.source_drop_id {
+            return None;
+        }
+        limnifs_core::codec::derive_prefix(entry.codec_id, &plain)
+    }
+
+    fn plaintext(&self, drop_id: &[u8; 32], depth: usize) -> Option<Vec<u8>> {
+        for view in self.views {
+            if let Some(decoded) =
+                view.plaintext_for_with_dict_lookup(drop_id, &|id| self.lookup(id, depth))
+            {
+                return decoded.ok();
+            }
+        }
+        None
+    }
+}
+
 /// Error during a deepen pass.
 #[derive(Debug)]
 pub enum DeepenError {
@@ -439,35 +477,43 @@ pub fn deepen_image(
         .map_err(|e| DeepenError::Config(e.to_string()))?;
     let seekable = config.defaults.seekable_policy();
 
-    // Dictionary map for decoding dict-aided drops in the source
-    // slabs. Version 1 carries inline bytes; version 2 references
-    // dictionary drops, resolved through the source slabs with the
-    // same DropId verification the reader runs.
-    let dict_map: HashMap<u8, Vec<u8>> = match &parts.dictionary {
-        None => HashMap::new(),
+    // Dictionary resolution for decoding dict-aided drops in the
+    // source slabs: version-1 inline bytes, version-2/3 dictionary
+    // drops (resolved through the source slabs with the same DropId
+    // verification the reader runs), and version-3 warm-start prefix
+    // sources (#557), whose canonical prefix views are derived from
+    // the source drop's plaintext on lookup.
+    let views: Vec<limnifs_core::SlabView<'_>> = slab_bytes
+        .iter()
+        .map(|bytes| parse_slab(bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (dict_entries, prefix_sources) = match &parts.dictionary {
+        None => (Vec::new(), Vec::new()),
         Some(section) => {
-            let entries = match section {
-                ParsedDictionarySection::Inline(inline) => inline.dicts.clone(),
-                ParsedDictionarySection::ByDropId(_) => {
-                    let views: Vec<_> = slab_bytes
-                        .iter()
-                        .map(|bytes| parse_slab(bytes))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    limnifs_core::dictionary_section::resolve_dictionary_entries(
-                        section,
-                        &|drop_id| {
-                            for view in &views {
-                                if let Some(decoded) = view.plaintext_for(drop_id) {
-                                    return Some(decoded);
-                                }
-                            }
-                            None
-                        },
-                    )?
-                }
-            };
-            entries.into_iter().map(|d| (d.class_id, d.data)).collect()
+            let resolved = limnifs_core::dictionary_section::resolve_dictionary_section(
+                section,
+                &|drop_id| {
+                    for view in &views {
+                        if let Some(decoded) = view.plaintext_for(drop_id) {
+                            return Some(decoded);
+                        }
+                    }
+                    None
+                },
+            )?;
+            (resolved.dictionaries, resolved.prefix_sources)
         }
+    };
+    let resolver = DictResolver {
+        dicts: dict_entries
+            .into_iter()
+            .map(|d| (d.class_id, d.data))
+            .collect(),
+        prefixes: prefix_sources
+            .into_iter()
+            .map(|p| (p.class_id, p))
+            .collect(),
+        views: &views,
     };
 
     // 3. Decode + recompress every drop of every slab.
@@ -529,7 +575,7 @@ pub fn deepen_image(
                 }
                 let Some(decoded) = view
                     .plaintext_for_with_dict_lookup(record.drop_id.as_bytes(), &|id| {
-                        dict_map.get(&id).cloned()
+                        resolver.lookup(id, 0)
                     })
                 else {
                     return Err(DeepenError::Core(CoreError::Corrupt {

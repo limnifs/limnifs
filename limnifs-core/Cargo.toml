@@ -41,7 +41,7 @@ omnizip-lz4 = "0.21.136"
 # the final per-module release — so their output is untouched. The
 # merged crate's unconditional `flate2`/container-crypto deps are
 # omnizip-rs#917; full single-crate migration is tracked separately.
-omnizip = { version = "0.21.144", default-features = false, features = [
+omnizip = { version = "0.21.152", default-features = false, features = [
     "lzma",
 ] }
 omnizip-ppmd = "0.21.136"

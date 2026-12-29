@@ -48,6 +48,21 @@ pub const DICTIONARY_SECTION_VERSION: u8 = 1;
 /// Section version 2: dictionary entries reference content-addressed
 /// drops by [`DropId`] instead of carrying inline bytes.
 pub const DICTIONARY_SECTION_VERSION_V2: u8 = 2;
+/// Section version 3 (#557): the same 34-byte entry layout as version
+/// 2, with two entry kinds selected by `codec_id`:
+///
+/// - `codec_id == 0x02` (ZSTD): a trained dictionary drop, resolved
+///   exactly as in version 2 (the dictionary bytes are the drop's
+///   plaintext).
+/// - `codec_id` in {`0x03` xz, `0x32` text-xform, `0x33` shuffle+xz,
+///   `0x34` xml-xform}: a **warm-start prefix source** — the drop
+///   named by `drop_id` is the *source* whose plaintext's canonical
+///   prefix view (`crate::codec::derive_prefix`) is the LZMA preset
+///   dictionary for that codec's inner xz stream. The consumer drop
+///   carries `dict_id == class_id` and is decoded with
+///   `crate::codec::decompress_with_prefix` after the source drop is
+///   decoded and its `DropId` verified.
+pub const DICTIONARY_SECTION_VERSION_V3: u8 = 3;
 const MAX_DICT_COUNT: u8 = 255;
 const MAX_DICT_SIZE: u32 = 1024 * 1024;
 
@@ -68,9 +83,9 @@ pub struct Dictionary {
     pub data: Vec<u8>,
 }
 
-/// One dictionary entry in a version-2 section: the dictionary's bytes
-/// live in a normal content-addressed drop whose `DropId` is `BLAKE3`
-/// over those bytes.
+/// One dictionary entry in a version-2 (or version-3 ZSTD) section:
+/// the dictionary's bytes live in a normal content-addressed drop
+/// whose `DropId` is `BLAKE3` over those bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DictionaryRef {
     pub codec_id: u8,
@@ -78,12 +93,42 @@ pub struct DictionaryRef {
     pub drop_id: [u8; 32],
 }
 
-/// Parsed dictionary section of either wire version.
+/// A version-3 warm-start prefix entry: `class_id` (a drop's
+/// `dict_id`) names a preset dictionary derived from the plaintext of
+/// the drop with `source_drop_id`, viewed through `codec_id`'s
+/// canonical prefix view (`crate::codec::derive_prefix`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixSource {
+    pub codec_id: u8,
+    pub class_id: u8,
+    pub source_drop_id: [u8; 32],
+}
+
+/// A resolved dictionary section: concrete dictionary bytes plus
+/// version-3 warm-start prefix sources. Prefix views are derived
+/// lazily by the store on first use (the source drop may be a
+/// multi-MiB solid group).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedDictionarySection {
+    pub dictionaries: Vec<Dictionary>,
+    pub prefix_sources: Vec<PrefixSource>,
+}
+
+/// Parsed dictionary section of any wire version (1, 2 or 3).
+///
+/// Version 3 parses to the same [`ParsedDictionarySection::ByDropId`]
+/// shape as version 2: the entry `codec_id` selects the entry kind
+/// (`0x02` ZSTD trained dictionary drop; a prefix-capable codec is a
+/// warm-start prefix source, see [`resolve_dictionary_section`]). The
+/// variant set is unchanged from the published 0.4.x API (adding an
+/// enum variant would be a breaking change); use
+/// [`parse_dictionary_section_versioned`] when the wire version byte
+/// itself is needed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedDictionarySection {
     /// Version 1: dictionaries stored inline in the manifest.
     Inline(DictionarySection),
-    /// Version 2: dictionaries stored as content-addressed drops.
+    /// Version 2 (and version 3): content-addressed drop-id entries.
     ByDropId(Vec<DictionaryRef>),
 }
 
@@ -97,7 +142,9 @@ pub enum DictionaryEntry<'a> {
         class_id: u8,
         data: &'a [u8],
     },
-    /// Version 2: `drop_id` names the dictionary drop.
+    /// Version 2 (or version 3): `drop_id` names the referenced drop —
+    /// a dictionary drop, or (version 3, prefix codec) a warm-start
+    /// prefix source.
     ByDropId {
         codec_id: u8,
         class_id: u8,
@@ -106,7 +153,10 @@ pub enum DictionaryEntry<'a> {
 }
 
 impl ParsedDictionarySection {
-    /// The wire version this section was parsed from (1 or 2).
+    /// The wire version this section was parsed from (1 or 2; a
+    /// version-3 section parses to [`Self::ByDropId`] and reports 2
+    /// here — see [`parse_dictionary_section_versioned`] for the
+    /// wire version byte).
     #[must_use]
     pub fn version(&self) -> u8 {
         match self {
@@ -152,6 +202,18 @@ impl ParsedDictionarySection {
     #[must_use]
     pub fn entries(&self) -> Vec<DictionaryEntry<'_>> {
         (0..self.len()).filter_map(|i| self.entry(i)).collect()
+    }
+
+    /// True when any entry is a warm-start prefix source (a
+    /// prefix-capable `codec_id`, version-3 section).
+    #[must_use]
+    pub fn has_prefix_sources(&self) -> bool {
+        match self {
+            Self::ByDropId(dicts) => dicts
+                .iter()
+                .any(|d| crate::codec::supports_prefix(d.codec_id)),
+            Self::Inline(_) => false,
+        }
     }
 }
 
@@ -229,33 +291,53 @@ pub fn parse_dictionary_section(
     })
 }
 
-/// Parse a dictionary section of either wire version: version 1
-/// (inline bytes) or version 2 (content-addressed drop ids). Unknown
+/// Parse a dictionary section of any wire version: version 1 (inline
+/// bytes), version 2 (content-addressed drop ids) or version 3
+/// (version-2 entries plus warm-start prefix sources, #557). Unknown
 /// versions fail closed with [`CoreError::UnsupportedFeature`].
 ///
 /// # Errors
-/// [`CoreError::UnsupportedFeature`] for a version other than 1 or 2,
-/// [`CoreError::Corrupt`] for a version-1 dictionary longer than the
-/// 1 MiB cap, and [`CoreError::TooShort`] on truncated input.
+/// [`CoreError::UnsupportedFeature`] for a version other than 1, 2 or
+/// 3, [`CoreError::Corrupt`] for a version-1 dictionary longer than
+/// the 1 MiB cap, and [`CoreError::TooShort`] on truncated input.
 pub fn parse_dictionary_section_any(
     cursor: &mut ManifestCursor<'_>,
 ) -> Result<ParsedDictionarySection, CoreError> {
+    parse_dictionary_section_versioned(cursor).map(|(_, section)| section)
+}
+
+/// Parse a dictionary section of any wire version and return the wire
+/// version byte alongside the parsed section. Version 3 parses to the
+/// same [`ParsedDictionarySection::ByDropId`] shape as version 2 (the
+/// entry `codec_id` selects prefix-source semantics); the version byte
+/// is returned so conformance and tests can pin it.
+///
+/// # Errors
+/// [`CoreError::UnsupportedFeature`] for a version other than 1, 2 or
+/// 3, [`CoreError::Corrupt`] for a version-1 dictionary longer than
+/// the 1 MiB cap, and [`CoreError::TooShort`] on truncated input.
+pub fn parse_dictionary_section_versioned(
+    cursor: &mut ManifestCursor<'_>,
+) -> Result<(u8, ParsedDictionarySection), CoreError> {
     let section_version = cursor.read_u8()?;
     match section_version {
         DICTIONARY_SECTION_VERSION => {
             let dicts = parse_v1_entries(cursor)?;
-            Ok(ParsedDictionarySection::Inline(DictionarySection {
-                version: section_version,
-                dicts,
-            }))
+            Ok((
+                section_version,
+                ParsedDictionarySection::Inline(DictionarySection {
+                    version: section_version,
+                    dicts,
+                }),
+            ))
         }
-        DICTIONARY_SECTION_VERSION_V2 => {
+        DICTIONARY_SECTION_VERSION_V2 | DICTIONARY_SECTION_VERSION_V3 => {
             let dicts = parse_v2_entries(cursor)?;
-            Ok(ParsedDictionarySection::ByDropId(dicts))
+            Ok((section_version, ParsedDictionarySection::ByDropId(dicts)))
         }
         other => Err(CoreError::UnsupportedFeature {
             feature: format!(
-                "dictionary_section version {other} (supported: {DICTIONARY_SECTION_VERSION}, {DICTIONARY_SECTION_VERSION_V2})"
+                "dictionary_section version {other} (supported: {DICTIONARY_SECTION_VERSION}, {DICTIONARY_SECTION_VERSION_V2}, {DICTIONARY_SECTION_VERSION_V3})"
             ),
         }),
     }
@@ -293,32 +375,83 @@ pub fn encode_dictionary_section_v2(dicts: &[DictionaryRef], out: &mut Vec<u8>) 
     }
 }
 
-/// Resolve every entry of `section` to inline dictionary bytes.
-///
-/// Version-1 entries are inline and pass through unchanged.
-/// Version-2 entries name a dictionary drop: `lookup` must decode that
-/// drop from the loaded slab store (the dictionary drop is a standalone
-/// `NO_DICT` drop), and the plaintext is then verified against the
-/// entry's `drop_id` — `BLAKE3(plaintext) == drop_id`. A missing drop,
-/// a decode failure, or a hash mismatch fails closed with
-/// [`CoreError::Corrupt`].
+/// Encode a version-3 dictionary section: `[version: u8 = 3]
+/// [dict_count: u8]` then the same 34-byte entries as version 2
+/// (`[codec_id: u8][class_id: u8][drop_id: 32]`). An entry with
+/// `codec_id == 0x02` (ZSTD) is a trained dictionary drop (version-2
+/// semantics); an entry with a prefix-capable `codec_id` (`0x03`,
+/// `0x32`, `0x33`, `0x34`) is a warm-start prefix source whose
+/// drop id is the *source* drop.
+pub fn encode_dictionary_section_v3(dicts: &[DictionaryRef], out: &mut Vec<u8>) {
+    out.push(DICTIONARY_SECTION_VERSION_V3);
+    let count = u8::try_from(dicts.len()).unwrap_or(MAX_DICT_COUNT);
+    out.push(count);
+
+    for dict in dicts {
+        out.push(dict.codec_id);
+        out.push(dict.class_id);
+        out.extend_from_slice(&dict.drop_id);
+    }
+}
+
+/// Decode `drop_id` through `lookup` and verify `BLAKE3(plaintext) ==
+/// drop_id`, failing closed with [`CoreError::Corrupt`] on a missing
+/// drop, a decode failure or a hash mismatch.
+fn resolve_verified_drop(
+    lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
+    drop_id: &[u8; 32],
+    label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let bytes = match lookup(drop_id) {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(e)) => {
+            return Err(CoreError::Corrupt {
+                reason: format!("{label}: decode failed: {e}"),
+            });
+        }
+        None => {
+            return Err(CoreError::Corrupt {
+                reason: format!("{label}: not present in any slab"),
+            });
+        }
+    };
+    let actual = hash_section(&bytes);
+    if actual != *drop_id {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "{label}: commitment mismatch — BLAKE3(plaintext) = {}, section entry references {}",
+                DropId::from_bytes(actual).to_text(),
+                DropId::from_bytes(*drop_id).to_text(),
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Resolve every entry of `section`: version-1 inline dictionaries and
+/// version-2 (or version-3 ZSTD) dictionary drops resolve to bytes
+/// here (`lookup` decodes the drop and the plaintext is verified
+/// against `drop_id` — `BLAKE3(plaintext) == drop_id`); version-3
+/// warm-start prefix entries (prefix-capable `codec_id`) come back as
+/// [`PrefixSource`] descriptors for the store to resolve lazily.
 ///
 /// # Errors
-/// [`CoreError::Corrupt`] when a version-2 dictionary drop is missing,
-/// cannot be decoded, or fails its `DropId` verification; decode
-/// errors from `lookup` are propagated wrapped with drop context.
-pub fn resolve_dictionary_entries(
+/// [`CoreError::Corrupt`] when a dictionary drop is missing, cannot
+/// be decoded, or fails its `DropId` verification;
+/// [`CoreError::UnsupportedFeature`] for a version-3 entry whose
+/// `codec_id` is neither ZSTD nor a prefix-capable codec.
+pub fn resolve_dictionary_section(
     section: &ParsedDictionarySection,
     lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
-) -> Result<Vec<Dictionary>, CoreError> {
-    let mut out = Vec::with_capacity(section.len());
+) -> Result<ResolvedDictionarySection, CoreError> {
+    let mut out = ResolvedDictionarySection::default();
     for entry in section.entries() {
         match entry {
             DictionaryEntry::Inline {
                 codec_id,
                 class_id,
                 data,
-            } => out.push(Dictionary {
+            } => out.dictionaries.push(Dictionary {
                 codec_id,
                 class_id,
                 data: data.to_vec(),
@@ -328,63 +461,87 @@ pub fn resolve_dictionary_entries(
                 class_id,
                 drop_id,
             } => {
-                let label = format!(
-                    "dictionary drop {} (codec 0x{codec_id:02X}, class {class_id})",
-                    DropId::from_bytes(*drop_id).to_text()
-                );
-                let bytes = match lookup(drop_id) {
-                    Some(Ok(bytes)) => bytes,
-                    Some(Err(e)) => {
-                        return Err(CoreError::Corrupt {
-                            reason: format!("{label}: decode failed: {e}"),
+                let is_prefix = codec_id != crate::codec::CODEC_ZSTD;
+                if is_prefix {
+                    if !crate::codec::supports_prefix(codec_id) {
+                        return Err(CoreError::UnsupportedFeature {
+                            feature: format!(
+                                "dictionary_section v3 entry codec 0x{codec_id:02X} (class {class_id}) is neither ZSTD nor a warm-start prefix codec"
+                            ),
                         });
                     }
-                    None => {
-                        return Err(CoreError::Corrupt {
-                            reason: format!("{label}: not present in any slab"),
-                        });
-                    }
-                };
-                let actual = hash_section(&bytes);
-                if actual != *drop_id {
-                    return Err(CoreError::Corrupt {
-                        reason: format!(
-                            "{label}: commitment mismatch — BLAKE3(plaintext) = {}, section entry references {}",
-                            DropId::from_bytes(actual).to_text(),
-                            DropId::from_bytes(*drop_id).to_text(),
-                        ),
+                    out.prefix_sources.push(PrefixSource {
+                        codec_id,
+                        class_id,
+                        source_drop_id: *drop_id,
+                    });
+                } else {
+                    let label = format!(
+                        "dictionary drop {} (codec 0x{codec_id:02X}, class {class_id})",
+                        DropId::from_bytes(*drop_id).to_text()
+                    );
+                    let bytes = resolve_verified_drop(lookup, drop_id, &label)?;
+                    out.dictionaries.push(Dictionary {
+                        codec_id,
+                        class_id,
+                        data: bytes,
                     });
                 }
-                out.push(Dictionary {
-                    codec_id,
-                    class_id,
-                    data: bytes,
-                });
             }
         }
     }
     Ok(out)
 }
 
-/// Resolve `section` against `store` and install the dictionaries
-/// (`dict_id` = `class_id` → dictionary bytes) into it.
+/// Resolve the byte-dictionary entries of `section` (see
+/// [`resolve_dictionary_section`]); version-3 warm-start prefix
+/// entries yield no bytes here and are skipped.
+///
+/// # Errors
+/// [`CoreError::Corrupt`] when a version-2 dictionary drop is missing,
+/// cannot be decoded, or fails its `DropId` verification; decode
+/// errors from `lookup` are propagated wrapped with drop context.
+pub fn resolve_dictionary_entries(
+    section: &ParsedDictionarySection,
+    lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
+) -> Result<Vec<Dictionary>, CoreError> {
+    Ok(resolve_dictionary_section(section, lookup)?.dictionaries)
+}
+
+/// Resolve `section` against `store` and install the dictionary table
+/// (`dict_id` = `class_id` → dictionary bytes) and the version-3
+/// warm-start prefix sources into it.
 ///
 /// Version-2 entries are resolved through `store` itself, so the store
 /// must already be loaded when this runs. A dictionary drop carries
 /// `dict_id = NO_DICT` and decodes standalone, so no dictionaries need
 /// to be installed beforehand. Version-1 entries install unchanged.
+/// Version-3 prefix sources are installed as descriptors only: the
+/// store resolves the source drop and derives the canonical prefix
+/// view on first use (#557).
 ///
 /// # Errors
 /// Fails closed with [`CoreError::Corrupt`] when a version-2 dictionary
 /// drop is missing, cannot be decoded, or fails its `DropId`
-/// verification.
+/// verification, and with [`CoreError::UnsupportedFeature`] for a
+/// version-3 entry with an unknown codec.
 pub fn install_dictionaries(
     store: &mut SlabStore,
     section: &ParsedDictionarySection,
 ) -> Result<(), CoreError> {
-    let entries = resolve_dictionary_entries(section, &|drop_id| store.plaintext_for(drop_id))?;
-    let map: HashMap<u8, Vec<u8>> = entries.into_iter().map(|d| (d.class_id, d.data)).collect();
+    let resolved = resolve_dictionary_section(section, &|drop_id| store.plaintext_for(drop_id))?;
+    let map: HashMap<u8, Vec<u8>> = resolved
+        .dictionaries
+        .into_iter()
+        .map(|d| (d.class_id, d.data))
+        .collect();
     store.set_dictionaries(map);
+    let prefixes: HashMap<u8, PrefixSource> = resolved
+        .prefix_sources
+        .into_iter()
+        .map(|p| (p.class_id, p))
+        .collect();
+    store.set_prefix_sources(prefixes);
     Ok(())
 }
 
@@ -536,7 +693,7 @@ mod tests {
 
     #[test]
     fn unknown_version_fails_closed() {
-        for version in [0u8, 3, 255] {
+        for version in [0u8, 4, 255] {
             let encoded = vec![version, 0];
             let mut cursor = ManifestCursor::new(&encoded);
             let err = parse_dictionary_section_any(&mut cursor).expect_err("unknown version");
