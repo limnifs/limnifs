@@ -157,6 +157,7 @@ is one new file + one `register()` call — the dispatch code never changes
 | 0x32 | text-xform | word-replacing text transform over xz (`TXF1`) — frequent words as two-byte codes, raw fallback |
 | 0x33 | shuffle+xz | float32 byte-shuffle ahead of the tuned xz stream (weight class; `0x0E` composite layout) |
 | 0x34 | xml-xform | word + XML markup-token transform over xz (`XMF1`) — `text-xform`'s word dictionary and codes plus frequent `<...>` tag tokens as three-byte codes; word-only and raw fallbacks |
+| 0x35 | ml-xform | ML model-container canonicalization (`MLF1`) — safetensors / PyTorch zip / HDF5 tensors sorted by (name, shape, dtype) into one canonical stream, exact container reconstruction, raw fallback ([docs/ml-xform.md](docs/ml-xform.md)) |
 
 Full rows and bit-level containers: [limnifs/spec registries/11-codec.md](https://github.com/limnifs/spec/blob/main/registries/11-codec.md).
 

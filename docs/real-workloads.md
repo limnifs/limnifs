@@ -238,6 +238,17 @@ sha256):
   LimniFS pays per-drop decode/framing, and cross-variant dedupe does not
   reduce a single variant's decode work).
 
+- **Canonicalization (`#560`, [`docs/ml-xform.md`](ml-xform.md))**: the
+  `ml-xform` codec (`0x35`) parses `model.safetensors`, `pytorch_model.bin`
+  and `tf_model.h5` and emits tensors sorted by `(name, shape, dtype)` in a
+  uniform row-major layout (HDF5 `kernel` datasets axis-reversed, names
+  normalized). The canonical tensor stream of the three files is
+  **byte-identical** (167 tensors, 151,053,665 B) and each container
+  round-trips byte-exactly — but drop identity is still `BLAKE3(plaintext)`
+  of the original container bytes, so these vault numbers are unchanged: the
+  canonical stream makes chunk-level cross-container dedupe *possible*, not
+  automatic.
+
 ## Reproducibility notes
 
 - All downloads are pinned: Docker Hub platform manifest digests (script

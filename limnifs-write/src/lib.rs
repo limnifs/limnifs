@@ -1885,7 +1885,8 @@ fn should_try_specialized_codec(
         }
         limnifs_core::codec::CODEC_RICEPP
         | limnifs_core::codec::CODEC_CSV_XFORM
-        | limnifs_core::codec::CODEC_NUM_XFORM => true,
+        | limnifs_core::codec::CODEC_NUM_XFORM
+        | limnifs_core::codec::CODEC_ML_XFORM => true,
         limnifs_core::codec::CODEC_PCM_XFORM => pcm_xform_eager || general_ratio > 0.15,
         _ => general_ratio > 0.15,
     }

@@ -32,13 +32,14 @@ use std::sync::OnceLock;
 pub mod csv_text;
 pub mod executable;
 pub mod fits;
+pub mod ml_model;
 pub mod pcm_audio;
 pub mod registry;
 
 pub use registry::FileCategorizerRegistry;
 
 /// Process-wide default registry. Populated on first access with
-/// every shipped categorizer (`pcm_audio`, fits, `csv_text`). The
+/// every shipped categorizer (`pcm_audio`, fits, `csv_text`, `ml_model`). The
 /// writer calls `default_registry().categorize(...)` from
 /// `process_file` before `FastCDC`; categorizers that aren't
 /// enabled (their `*_ENABLED` flag is false) return `None`
@@ -54,6 +55,7 @@ pub fn default_registry() -> &'static FileCategorizerRegistry {
             .register(Box::new(fits::FitsCategorizer))
             .register(Box::new(pcm_audio::PcmAudioCategorizer))
             .register(Box::new(csv_text::CsvTextCategorizer))
+            .register(Box::new(ml_model::MlModelCategorizer))
             .register(Box::new(executable::ExecutableCategorizer))
     })
 }
