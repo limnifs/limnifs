@@ -5,6 +5,8 @@
 //! general codecs. Everything reads back byte-exact through
 //! `ImageReader`, and the choice is reproducible.
 
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
