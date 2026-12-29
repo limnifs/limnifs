@@ -903,11 +903,7 @@ pub(super) mod test_support {
             1 => pkl.push(0x85), // TUPLE1
             2 => pkl.push(0x86), // TUPLE2
             3 => pkl.push(0x87), // TUPLE3
-            _ => {
-                pkl.push(0x28); // MARK not usable here: items already pushed
-                                // Not reached by fixtures; keep the fixture simple.
-                unreachable!("fixture shapes are rank <= 3");
-            }
+            _ => panic!("fixture shapes are rank <= 3"),
         }
     }
 }
