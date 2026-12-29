@@ -68,18 +68,21 @@ fn real_containers_round_trip_byte_exact() {
         assert_eq!(&compressed[..4], b"MLF1", "{name}: envelope magic");
         assert_eq!(compressed[4], 0, "{name}: canonical mode");
         let t1 = std::time::Instant::now();
-        let back = decompress(CODEC_ML_XFORM, &compressed, plain.len() as u32).expect("decode");
+        let plain_len = u32::try_from(plain.len()).expect("plaintext length fits u32");
+        let back = decompress(CODEC_ML_XFORM, &compressed, plain_len).expect("decode");
         eprintln!(
             "{name}: compress {t_compress:?}, decompress {:?}",
             t1.elapsed()
         );
         assert_eq!(back.len(), plain.len(), "{name}: length");
         assert!(back == plain, "{name}: byte-exact round trip");
+        let permille = compressed.len() * 1000 / plain.len();
         eprintln!(
-            "{name}: plaintext {} B → ml-xform (xz preset 1) {} B ({:.3}%)",
+            "{name}: plaintext {} B → ml-xform (xz preset 1) {} B ({}.{:03}%)",
             plain.len(),
             compressed.len(),
-            100.0 * compressed.len() as f64 / plain.len() as f64
+            permille / 10,
+            permille % 10 * 100
         );
     }
 }
