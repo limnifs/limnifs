@@ -2,7 +2,7 @@
 
 **Format version:** v1 (manifest header layers `1.1.1`)
 **Normative text:** the [`limnifs/spec`](https://github.com/limnifs/spec) repository (multi-file, byte-level)
-**Conformance vectors:** 233 vectors, SHA-256 pinned in [`limnifs-conformance/spec-vectors.sha256`](../limnifs-conformance/spec-vectors.sha256)
+**Conformance vectors:** 235 vectors, SHA-256 pinned in [`limnifs-conformance/spec-vectors.sha256`](../limnifs-conformance/spec-vectors.sha256)
 **Minimal independent reader:** [`limnifs-reader`](../limnifs-reader) — no dependency on `limnifs-core`
 **Status:** v1 frozen (see below)
 
@@ -65,7 +65,7 @@ The v1 wire format is frozen for the 1.x series (policy:
 | AEAD ids | registry | `0x00` plaintext, `0x01` XChaCha20-Poly1305, `0x02` OCB3-AES-256 | [`registries/10-aead.md`](https://github.com/limnifs/spec/blob/main/registries/10-aead.md) |
 | Feature-flag ids | registry | see the registry | [`registries/14-feature-flags.md`](https://github.com/limnifs/spec/blob/main/registries/14-feature-flags.md) |
 | Locator schemes | registry | `file:`, `http:`, `https:`, `s3:`, `ipfs:`, `limni-p2p:` | [`registries/12-locator.md`](https://github.com/limnifs/spec/blob/main/registries/12-locator.md) |
-| Conformance vectors | `limnifs-conformance` `all_vectors()` | 233 vectors, SHA-256 pinned | [`limnifs-conformance/spec-vectors.sha256`](../limnifs-conformance/spec-vectors.sha256) |
+| Conformance vectors | `limnifs-conformance` `all_vectors()` | 235 vectors, SHA-256 pinned | [`limnifs-conformance/spec-vectors.sha256`](../limnifs-conformance/spec-vectors.sha256) |
 
 ## Normative documents (`limnifs/spec`)
 
@@ -85,7 +85,7 @@ The v1 wire format is frozen for the 1.x series (policy:
 
 ## Conformance vectors
 
-The 233 conformance vectors are declarative `ManifestSpec`s in
+The 235 conformance vectors are declarative `ManifestSpec`s in
 [`limnifs-conformance/src/vectors.rs`](../limnifs-conformance/src/vectors.rs);
 `ManifestBuilder::new(spec).build()` encodes each one into its wire
 manifest bytes and computes the expected `ManifestRoot` and section
@@ -122,7 +122,7 @@ vector bytes are format-level commitments).
 | §5.6 EC params | `ec-params-*` (15) |
 | §5.7 DMS policy | `dms-*` (16) |
 | §5.9 History | `history-*` (35) |
-| §5.11 Trailer (profile descriptor, dictionary section v1/v2, delta linkage) | `trailer-*` (22) |
+| §5.11 Trailer (profile descriptor, dictionary section v1/v2/v3, delta linkage) | `trailer-*` (24) |
 | §5.10 Merkle root | every vector: the harness recomputes the root and compares it to the builder's |
 | §1.1 Identity (`DropId`) | `limnifs-format` tests and the `limnifs-core` codec/slab tests |
 

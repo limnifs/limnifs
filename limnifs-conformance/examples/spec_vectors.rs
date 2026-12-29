@@ -1,15 +1,19 @@
 //! Pin and verify the conformance vectors (#571).
 //!
-//! Builds every `vectors::all_vectors()` manifest with the reference
-//! builder and reports the SHA-256 of its encoded bytes — the pin the
-//! spec document (`docs/format-spec.md`) references. The committed
-//! pin list is `limnifs-conformance/spec-vectors.sha256`.
+//! [`limnifs_conformance::pins::vector_pins`] builds every
+//! `vectors::all_vectors()` manifest with the reference builder and
+//! hashes its encoded bytes with SHA-256 — the pin the spec document
+//! (`docs/format-spec.md`) references. The committed pin list is
+//! `limnifs-conformance/spec-vectors.sha256`.
 //!
 //! Usage:
-//!   cargo run -p limnifs-conformance --example spec_vectors
-//!   cargo run -p limnifs-conformance --example spec_vectors -- --verify
-//!   cargo run -p limnifs-conformance --example spec_vectors -- --write
-//!   cargo run -p limnifs-conformance --example spec_vectors -- --out DIR
+//!
+//! ```text
+//! cargo run -p limnifs-conformance --example spec_vectors
+//! cargo run -p limnifs-conformance --example spec_vectors -- --verify
+//! cargo run -p limnifs-conformance --example spec_vectors -- --write
+//! cargo run -p limnifs-conformance --example spec_vectors -- --out DIR
+//! ```
 //!
 //! `--verify` exits non-zero on any mismatch (a missing, extra or
 //! altered vector); `--write` regenerates the pin list; `--out DIR`
@@ -19,17 +23,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use limnifs_conformance::builder::ManifestBuilder;
-use limnifs_conformance::vectors::all_vectors;
-use sha2::{Digest, Sha256};
-
-fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
+use limnifs_conformance::pins::{vector_pins, PINS_FILE};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,23 +33,20 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--out")
         .map(|w| PathBuf::from(&w[1]));
-    let pins_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spec-vectors.sha256");
+    let pins_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(PINS_FILE);
 
-    let mut vectors = all_vectors();
-    vectors.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut pins: Vec<(String, String)> = Vec::with_capacity(vectors.len());
-    for vector in &vectors {
-        let artifact = ManifestBuilder::new(vector.spec.clone()).build();
-        pins.push((
-            hex(&Sha256::digest(&artifact.bytes)),
-            vector.name.to_string(),
-        ));
-        if let Some(dir) = &out_dir {
-            std::fs::create_dir_all(dir).expect("create out dir");
-            let file = dir.join(format!("{}.lim", vector.name.replace('/', "_")));
-            std::fs::write(file, &artifact.bytes).expect("write vector");
+    let pins = vector_pins();
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).expect("create out dir");
+        for pin in &pins {
+            let file = dir.join(format!("{}.lim", pin.name.replace('/', "_")));
+            std::fs::write(file, &pin.bytes).expect("write vector");
         }
     }
+    let pairs: Vec<(&str, &str)> = pins
+        .iter()
+        .map(|p| (p.sha256.as_str(), p.name.as_str()))
+        .collect();
 
     if write {
         let mut text = String::new();
@@ -67,7 +58,7 @@ fn main() {
             text,
             "# Regenerate with: cargo run -p limnifs-conformance --example spec_vectors -- --write"
         );
-        for (digest, name) in &pins {
+        for (digest, name) in &pairs {
             let _ = writeln!(text, "{digest}  {name}");
         }
         std::fs::write(&pins_path, text).expect("write pin file");
@@ -93,7 +84,10 @@ fn main() {
             want.push((digest.to_string(), name.to_string()));
         }
         want.sort();
-        let mut got = pins.clone();
+        let mut got: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(digest, name)| ((*digest).to_string(), (*name).to_string()))
+            .collect();
         got.sort();
         if got == want {
             println!("{} vector pins verified", got.len());
@@ -132,7 +126,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    for (digest, name) in &pins {
+    for (digest, name) in &pairs {
         println!("{digest}  {name}");
     }
 }
