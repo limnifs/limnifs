@@ -42,6 +42,7 @@
 pub mod builder;
 pub mod differential;
 pub mod harness;
+pub mod pins;
 pub mod vectors;
 
 pub use builder::{ManifestArtifact, ManifestBuilder, ManifestSpec};

@@ -13,6 +13,7 @@ limnifs-format.workspace = true
 limnifs-core.workspace = true
 serde = { workspace = true }
 serde_json = "1.0.157"
+sha2.workspace = true
 
 [lints]
 workspace = true

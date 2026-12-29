@@ -1,0 +1,20 @@
+[package]
+name = "limnifs-reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Minimal, independent, read-only reader for the LimniFS v1 wire format (no limnifs-core dependency)"
+publish = false
+
+[dependencies]
+blake3.workspace = true
+omnizip-codecs = "0.21.136"
+omnizip-lz4 = "0.21.136"
+omnizip-zstd = "0.21.136"
+omnizip = { version = "0.21.152", default-features = false, features = ["lzma"] }
+
+[lints]
+workspace = true
