@@ -4078,3 +4078,74 @@ served-byte counter), TOC route vs manifest-only route:
   host, so the table is the LimniFS-side measurement of the same
   bytes-on-first-file-read metric; the nydus / zstd:chunked rows are
   left for a host that carries them.
+
+## Cross-group warm-start — LZMA preset-dictionary seeding in `max-ratio` — 2026-12-29 (#557)
+
+`max-ratio`'s solid groups now compete **warm-started** from the
+previous group's plaintext (#557). Each group after the first is also
+compressed with the previous group's **canonical prefix view** as its
+LZMA preset dictionary (liblzma `preset_dict` semantics: the dictionary
+history is carried into the stream, the probability state resets at the
+first LZMA2 chunk), and the smaller stream wins (ties keep the cold
+stream). A warm winner marks its group drop with a `dict_id` and emits
+the manifest's dictionary section as **version 3** — a prefix entry
+`(codec_id, class_id, source_drop_id)` naming the source group drop.
+Nothing extra is stored: the reader decodes the source group, verifies
+`BLAKE3(plaintext) == drop_id`, derives the same canonical view (the
+plaintext for `xz`; the word-payload view for `text-xform`; the
+mode-2 word-only payload view for `xml-xform`; the byte-shuffle
+filtered stream for `shuffle+xz`) and decodes the consumer with the
+preset dictionary.
+
+| | |
+|---|---|
+| Engine | `limnifs-bench framewrite <tree> --profile max-ratio`, this change vs clean `main` @ `be38ae3` (v0.4.6), same host, both release builds |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev machine |
+| Accounting | manifest + slab sidecars + metadata sidecar |
+
+| corpus (input B) | main | warm-start | Δ | ratio | create CPU |
+|---|---:|---:|---:|---|---|
+| enwik9 (1,000,000,000) | 211,567,552 | 209,588,658 | −1,978,894 (−0.94% rel) | 21.1568% → 20.9589% | 1,512 → 4,223 s |
+| python (99,829,285) | 20,137,893 | 20,109,609 | −28,284 (−0.14% rel) | 20.1723% → 20.1440% | 95 → 144 s |
+| php (146,847,088) | 12,312,185 | 12,294,933 | −17,252 (−0.14% rel) | 8.3844% → 8.3726% | 67 → 116 s |
+| silesia (211,938,580) | 49,340,307 | 49,337,031 | −3,276 (−0.007% rel) | 23.2805% → 23.2789% | 242 → 548 s |
+
+- **enwik9 −1,978,894 B (−0.94% relative, −0.1979 pp)** — the
+  Wikipedia XML corpus repeats heavily across the 64 MiB group
+  boundaries (shared templates and namespaces, the same markup
+  skeleton), so 14 warm groups each save ~141 KB on average. At
+  20.9589% the image now beats `7z -mx9` (21.0644%) by 0.11 pp and
+  `xz -9e` (21.3370%) by 0.38 pp, and sits 0.19 pp behind
+  `zstd -22 --long=31` (21.1525%) — the previous 21.1568% tied that
+  zstd figure.
+
+- **python −28,284 B (−0.14% relative, −0.0283 pp) and php −17,252 B
+  (−0.14% relative, −0.0117 pp)** — the four-group python tree and the
+  three-group php tree (64 MiB groups) both have 1–2 warm groups; the
+  gain is per warm group ~14 KB / ~8.6 KB. Silesia's text groups barely
+  share content across the 64 MiB boundaries (−3,276 B total, −0.0015
+  pp) — the mixed corpus (`dickens` + `mozilla` + `mr` in group 0 …)
+  has little to reuse from one group to the next, where enwik9's
+  Wikipedia text repeats heavily.
+- **Cost: one warm xz pass per warm group** — the cold winner's payload
+  is re-compressed once with the prefix view (its match finder primed
+  over the whole prefix) plus the canonical-view derivation. Measured
+  create CPU: enwik9 1,512 → 4,223 s (×2.79), silesia 242 → 548 s
+  (×2.26), python 95 → 144 s (×1.52), php 67 → 116 s (×1.73). Wall
+  times on the shared host moved with it.
+- **Decode cost.** A warm group's decode first decodes its source group
+  (and derives the canonical view: `select_words` over the 64 MiB
+  source for the transform codecs); the derived views are cached in a
+  128 MiB working set and chains are depth-bounded at 64. Sequential
+  extraction therefore pays roughly one extra source decode per warm
+  group on first touch — the price of not storing the multi-MiB prefix
+  — and random access needs that chain materialised. `limni verify
+  --deep`, `limni extract`, `limni deepen` and vault reads all decode
+  warm groups; seekable-group profiles (`max-ratio-seekable`, `archive`,
+  `max-ratio-blocks`) keep the no-seed mode.
+- **Ties and cold fallback**: the warm candidate only replaces the cold
+  stream when it is strictly smaller, and the cold encode of every
+  candidate is unchanged — an image with no reusable cross-group
+  content is byte-identical to the cold encode except for where the warm
+  stream shaved bytes. Default profile and `v1_freeze_pin` untouched;
+  old images (dictionary section v1/v2) read unchanged.
