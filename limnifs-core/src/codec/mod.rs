@@ -42,6 +42,7 @@ mod ppmd8;
 mod precomp_common;
 pub mod precomp_deflate;
 pub mod precomp_jpeg;
+mod precomp_jpeg_arith;
 mod ricepp;
 mod shuffle_lz4;
 mod shuffle_xz;
@@ -213,10 +214,11 @@ pub const CODEC_ML_XFORM: u8 = 0x35;
 pub const CODEC_PRECOMP_DEFLATE: u8 = 0x36;
 
 /// Codec id `0x37`: precomp lossless JPEG recompression transform
-/// (`precomp-jpeg`, `PCJ1` container, #562) — baseline JPEG files are
-/// decoded to quantized DCT coefficients stored as component planes
-/// ahead of the profile's xz stream; the original entropy-coded scan
-/// is rebuilt bit-exactly from the coefficients. Other JPEG variants
+/// (`precomp-jpeg`, `PCJ2` container; `PCJ1` payloads still decode,
+/// #562/#615) — baseline JPEG files are decoded to quantized DCT
+/// coefficients coded with a context-modelled binary arithmetic stream
+/// (lepton-class); the original entropy-coded scan is rebuilt
+/// bit-exactly from the coefficients. Other JPEG variants
 /// (progressive, arithmetic-coded) are rejected and fall back to
 /// opaque bytes.
 pub const CODEC_PRECOMP_JPEG: u8 = 0x37;

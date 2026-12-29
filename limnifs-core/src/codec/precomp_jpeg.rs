@@ -1,15 +1,18 @@
 //! Precomp lossless JPEG recompression transform (`0x37`,
-//! `precomp-jpeg`, `PCJ1` container, #562).
+//! `precomp-jpeg`, `PCJ2` container, #562 / #615).
 //!
 //! A JPEG file's bulk is a Huffman-coded entropy stream over quantized
 //! DCT coefficients. The Huffman tables are static (usually tuned for
 //! the whole image, or fixed Annex K tables), so LZMA sees the entropy
 //! bytes as near-noise. This transform decodes a baseline
-//! (sequential, Huffman-coded, 8-bit) scan down to its coefficient
-//! planes, stores the coefficients in a layout LZMA can model (per
-//! component, by zigzag band across all blocks, zigzag-varint values),
-//! and keeps every other byte of the file — SOI, APPn, DQT, SOF, DHT,
-//! SOS headers, EOI, trailing data — verbatim as the skeleton.
+//! (sequential, Huffman-coded, 8-bit) scan down to its quantized DCT
+//! coefficients, codes the coefficients with a lepton-class
+//! context-modelled binary arithmetic coder (`PCJ2`, see
+//! `precomp_jpeg_arith`), and keeps every other byte of the file —
+//! SOI, APPn, DQT, SOF, DHT, SOS headers, EOI, trailing data —
+//! verbatim as the skeleton (xz-compressed when that shrinks it).
+//! Legacy `PCJ1` payloads (zigzag-varint coefficient planes ahead of
+//! xz, #562) still decode byte-exactly.
 //!
 //! On decode the original entropy-coded scan is rebuilt bit-exactly
 //! from the coefficients: the Huffman tables are re-read from the
@@ -18,10 +21,10 @@
 //! (`FF 00`) and restart markers (`RSTn` every DRI MCUs) reproduced,
 //! and the recorded padding bits of each restart segment re-applied.
 //! The encoder verifies the rebuild against the original scan bytes
-//! before accepting a file; any deviation (non-canonical symbol
-//! ordering, unusual padding, corruption) rejects the candidate and
-//! the input falls back to opaque bytes through the writer's normal
-//! codecs.
+//! and the arithmetic stream against the exact coefficients before
+//! accepting a file; any deviation (non-canonical symbol ordering,
+//! unusual padding, corruption) rejects the candidate and the input
+//! falls back to opaque bytes through the writer's normal codecs.
 //!
 //! Supported: baseline sequential DCT scans — SOF0/SOF1, 8-bit
 //! precision, Huffman coded, one scan transformed (in practice the
@@ -32,43 +35,61 @@
 //!
 //! ## Wire format
 //!
-//! Container (`PCJ1`), the shared precomp container:
+//! `PCJ2` container:
 //!
 //! ```text
-//! magic "PCJ1" (4 B)
-//! u8 mode (0 = transformed payload)
+//! magic "PCJ2" (4 B)
+//! u8 mode (0 = raw payload; 2 = payload xz-compressed under the
+//!          profile's tunables)
 //! u32 plaintext_len (LE)
-//! u32 payload_len (LE)
-//! xz stream of the transformed payload (`payload_len` bytes)
+//! u32 payload_len (LE, uncompressed payload length)
+//! payload bytes (mode 0) or xz stream of payload_len bytes (mode 2)
 //! ```
 //!
-//! Transformed payload:
+//! `PCJ2` payload:
 //!
 //! ```text
 //! varint n_candidates
 //! per candidate: varint soi_offset, varint slice_offset, varint slice_len
-//! skeleton bytes   (the input minus every entropy slice)
+//! u8 skeleton_codec (0 = raw, 1 = xz)
+//! varint skeleton_stored_len
+//! skeleton bytes (stored form)
 //! per candidate (in slice order):
 //!   varint n_segments
 //!   n_segments x (u8 pad_bits, u8 pad_value)
-//!   coefficient planes: for each scan component (SOS order),
-//!     for k in 0..64 (zigzag index), for block in 0..block_count:
-//!       zigzag varint (i32 -> u32 LEB128)
+//!   varint arith_len
+//!   arithmetic-coded coefficient stream (`arith_len` bytes)
 //! ```
 //!
 //! `pad_bits` (0..=7) and `pad_value` are the bits that pad the last
 //! partial byte of each restart segment (one segment per restart
 //! interval, the final segment ending at the scan's end marker).
+//!
+//! Legacy `PCJ1` container (decoded on input, no longer emitted): the
+//! shared precomp container `magic "PCJ1" | u8 mode | u32 plaintext_len |
+//! u32 payload_len | xz stream`; payload `varint n_candidates`, the
+//! candidate table, skeleton bytes, then per candidate the pad records
+//! and per-component zigzag-band coefficient planes with run-length
+//! encoded nonzero entries (`n_nz`, zigzag-varint values).
 
 use super::precomp_common::{
-    corrupt, decode_container, encode_container, find_subslice, jpeg_decode_symbol, write_varint,
-    CanonicalDecoder, CanonicalEncoder, Cursor, JpegBitReader, MsbBitWriter, MODE_TRANSFORMED,
+    corrupt, decode_container, find_subslice, jpeg_decode_symbol, write_varint, CanonicalDecoder,
+    CanonicalEncoder, Cursor, JpegBitReader, MsbBitWriter, CONTAINER_HEADER_LEN, MODE_TRANSFORMED,
 };
-use crate::codec::{Codec, CodecTunables};
+use super::precomp_jpeg_arith::{self, BlockGrid};
+use crate::codec::{compress_with_tunables, decompress, Codec, CodecTunables, CODEC_XZ};
 use crate::error::CoreError;
 
-/// Container magic for the precomp-jpeg transform.
-pub(crate) const PRECOMP_JPEG_MAGIC: &[u8; 4] = b"PCJ1";
+/// Container magic for the `PCJ2` precomp-jpeg transform: the coefficient
+/// stream is context-modelled and binary arithmetic coded (#615).
+pub(crate) const PRECOMP_JPEG_MAGIC: &[u8; 4] = b"PCJ2";
+/// Legacy `PCJ1` container magic (#562); decodes byte-exactly.
+pub(crate) const PRECOMP_JPEG_MAGIC_V1: &[u8; 4] = b"PCJ1";
+/// `PCJ2` mode byte: payload stored raw (skeleton compressed separately).
+const MODE_PCJ2_RAW: u8 = 0;
+/// `PCJ2` mode byte: the PCJ2 payload is xz-compressed under the
+/// profile's tunables (kept only if it beats the raw payload).
+const MODE_PCJ2_XZ: u8 = 2;
 /// Smallest JPEG the transform will even look at.
 const MIN_TRANSFORM_LEN: usize = 128;
 /// Bound on the number of JPEG candidates accepted from one buffer.
@@ -369,6 +390,9 @@ struct Geometry {
     block_counts: Vec<usize>,
     restart_interval: usize,
     n_segments: usize,
+    interleaved: bool,
+    mcu_cols: usize,
+    mcu_rows: usize,
 }
 
 fn derive_geometry(header: &ScanHeader) -> Result<Geometry, CoreError> {
@@ -387,9 +411,11 @@ fn derive_geometry(header: &ScanHeader) -> Result<Geometry, CoreError> {
         .ok_or_else(|| corrupt("precomp-jpeg: empty frame"))?;
     let mut blocks_per_mcu = Vec::with_capacity(ns);
     let mut block_counts = Vec::with_capacity(ns);
+    let mut mcu_cols = 0usize;
+    let mut mcu_rows = 0usize;
     let (total_mcus, interleaved) = if ns > 1 {
-        let mcu_cols = header.frame_width.div_ceil(8 * max_h);
-        let mcu_rows = header.frame_height.div_ceil(8 * max_v);
+        mcu_cols = header.frame_width.div_ceil(8 * max_h);
+        mcu_rows = header.frame_height.div_ceil(8 * max_v);
         let total = mcu_cols
             .checked_mul(mcu_rows)
             .ok_or_else(|| corrupt("precomp-jpeg: MCU count overflow"))?;
@@ -440,7 +466,130 @@ fn derive_geometry(header: &ScanHeader) -> Result<Geometry, CoreError> {
         block_counts,
         restart_interval,
         n_segments,
+        interleaved,
+        mcu_cols,
+        mcu_rows,
     })
+}
+
+/// Per-component block grid and the scan-order <-> grid-order map for
+/// the arithmetic coder (#615).
+#[derive(Clone, Debug)]
+struct CompGrid {
+    grid: BlockGrid,
+    interleaved: bool,
+    mcu_cols: usize,
+    h_blocks: usize,
+    v_blocks: usize,
+}
+
+impl CompGrid {
+    fn blocks_per_mcu(&self) -> usize {
+        self.h_blocks * self.v_blocks
+    }
+
+    /// Map a scan-order block index (MCU order for interleaved scans)
+    /// to its raster position in the component's block grid.
+    fn scan_to_grid(&self, scan_idx: usize) -> usize {
+        if !self.interleaved {
+            return scan_idx;
+        }
+        let per = self.blocks_per_mcu();
+        let mcu = scan_idx / per;
+        let rem = scan_idx % per;
+        let by = rem / self.h_blocks;
+        let bx = rem % self.h_blocks;
+        let r = mcu / self.mcu_cols;
+        let c = mcu % self.mcu_cols;
+        (r * self.v_blocks + by) * self.grid.w + c * self.h_blocks + bx
+    }
+
+    /// Inverse of [`Self::scan_to_grid`].
+    fn grid_to_scan(&self, grid_idx: usize) -> usize {
+        if !self.interleaved {
+            return grid_idx;
+        }
+        let row = grid_idx / self.grid.w;
+        let col = grid_idx % self.grid.w;
+        let r = row / self.v_blocks;
+        let by = row % self.v_blocks;
+        let c = col / self.h_blocks;
+        let bx = col % self.h_blocks;
+        (r * self.mcu_cols + c) * self.blocks_per_mcu() + by * self.h_blocks + bx
+    }
+}
+
+/// Build the per-component block grids and verify the scan/grid map is
+/// a bijection over each component's blocks.
+fn component_grids(header: &ScanHeader, geo: &Geometry) -> Result<Vec<CompGrid>, CoreError> {
+    let max_h = header
+        .frame_comps
+        .iter()
+        .map(|c| c.h)
+        .max()
+        .ok_or_else(|| corrupt("precomp-jpeg: empty frame"))?;
+    let max_v = header
+        .frame_comps
+        .iter()
+        .map(|c| c.v)
+        .max()
+        .ok_or_else(|| corrupt("precomp-jpeg: empty frame"))?;
+    let mut out = Vec::with_capacity(header.scan_comps.len());
+    for (si, sc) in header.scan_comps.iter().enumerate() {
+        let comp = &header.frame_comps[sc.frame_idx];
+        let cg = if geo.interleaved {
+            let w = geo
+                .mcu_cols
+                .checked_mul(comp.h)
+                .ok_or_else(|| corrupt("precomp-jpeg: block grid overflow"))?;
+            let h = geo
+                .mcu_rows
+                .checked_mul(comp.v)
+                .ok_or_else(|| corrupt("precomp-jpeg: block grid overflow"))?;
+            CompGrid {
+                grid: BlockGrid { w, h },
+                interleaved: true,
+                mcu_cols: geo.mcu_cols,
+                h_blocks: comp.h,
+                v_blocks: comp.v,
+            }
+        } else {
+            let comp_w = (header.frame_width * comp.h).div_ceil(max_h);
+            let comp_h = (header.frame_height * comp.v).div_ceil(max_v);
+            CompGrid {
+                grid: BlockGrid {
+                    w: comp_w.div_ceil(8),
+                    h: comp_h.div_ceil(8),
+                },
+                interleaved: false,
+                mcu_cols: 0,
+                h_blocks: 1,
+                v_blocks: 1,
+            }
+        };
+        let blocks = cg
+            .grid
+            .blocks()
+            .ok_or_else(|| corrupt("precomp-jpeg: block grid overflow"))?;
+        if blocks != geo.block_counts[si] {
+            return Err(corrupt("precomp-jpeg: block grid does not match geometry"));
+        }
+        let mut seen = vec![false; blocks];
+        for s in 0..blocks {
+            let g = cg.scan_to_grid(s);
+            if g >= blocks || seen[g] {
+                return Err(corrupt("precomp-jpeg: block grid map is not a bijection"));
+            }
+            seen[g] = true;
+        }
+        for g in 0..blocks {
+            if cg.grid_to_scan(g) >= blocks {
+                return Err(corrupt("precomp-jpeg: block grid map is not a bijection"));
+            }
+        }
+        out.push(cg);
+    }
+    Ok(out)
 }
 
 fn extend_bits(bits: u32, size: u32) -> i32 {
@@ -716,10 +865,11 @@ struct FoundJpeg {
     soi: usize,
     slice_offset: usize,
     slice_len: usize,
-    // Stored form ready to serialise: per scan comp, plane-layout
-    // coefficients; plus pad records.
-    geo_blocks: Vec<usize>,
-    planes: Vec<Vec<i32>>,
+    /// Per scan component grid + scan/grid mapping.
+    grids: Vec<CompGrid>,
+    /// Per scan component coefficients in block-grid raster order
+    /// (`blocks * 64` zigzag-ordered values per component).
+    coefs: Vec<Vec<i32>>,
     pads: Vec<(u8, u8)>,
 }
 
@@ -754,27 +904,31 @@ fn try_jpeg_at(buf: &[u8], soi: usize) -> Option<FoundJpeg> {
     if rebuilt.len() != slice_len || rebuilt != buf[entropy_start..entropy_start + slice_len] {
         return None;
     }
-    // Transpose blocks into component zigzag-band planes.
-    let mut planes = Vec::with_capacity(decoded.coefs.len());
-    for (si, coefs) in decoded.coefs.iter().enumerate() {
+    // Reorder blocks into per-component spatial grids so the
+    // arithmetic model sees left/above neighbours in grid order.
+    let grids = component_grids(&header, &geo).ok()?;
+    let mut coefs: Vec<Vec<i32>> = Vec::with_capacity(grids.len());
+    for (si, cg) in grids.iter().enumerate() {
         let blocks = geo.block_counts[si];
-        if coefs.len() != blocks * 64 {
+        if decoded.coefs[si].len() != blocks * 64 {
             return None;
         }
-        let mut plane = vec![0i32; blocks * 64];
-        for b in 0..blocks {
-            for k in 0..64 {
-                plane[k * blocks + b] = coefs[b * 64 + k];
+        let mut grid = vec![0i32; blocks * 64];
+        for s in 0..blocks {
+            let g = cg.scan_to_grid(s);
+            if g >= blocks {
+                return None;
             }
+            grid[g * 64..g * 64 + 64].copy_from_slice(&decoded.coefs[si][s * 64..s * 64 + 64]);
         }
-        planes.push(plane);
+        coefs.push(grid);
     }
     Some(FoundJpeg {
         soi,
         slice_offset: entropy_start,
         slice_len,
-        geo_blocks: geo.block_counts.clone(),
-        planes,
+        grids,
+        coefs,
         pads: decoded.pads,
     })
 }
@@ -798,6 +952,7 @@ fn find_jpegs(buf: &[u8]) -> Vec<FoundJpeg> {
     out
 }
 
+#[cfg(test)]
 fn write_zigzag(out: &mut Vec<u8>, v: i32) {
     let zz = ((v as u32) << 1) ^ ((v >> 31) as u32);
     write_varint(out, u64::from(zz));
@@ -812,10 +967,9 @@ fn read_zigzag(c: &mut Cursor<'_>, what: &str) -> Result<i32, CoreError> {
     Ok(((zz >> 1) as i32) ^ -((zz & 1) as i32))
 }
 
-/// Build the transformed payload from the accepted candidates.
-fn build_payload(buf: &[u8], found: &[FoundJpeg]) -> Result<Vec<u8>, CoreError> {
-    let plaintext_len = buf.len();
-    let bound = super::precomp_common::max_payload_len(plaintext_len);
+/// Split the input into the candidate table and the skeleton (the
+/// input minus every entropy slice).
+fn split_skeleton(buf: &[u8], found: &[FoundJpeg]) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
     let mut table = Vec::new();
     write_varint(&mut table, found.len() as u64);
     let mut slice_total = 0usize;
@@ -827,31 +981,61 @@ fn build_payload(buf: &[u8], found: &[FoundJpeg]) -> Result<Vec<u8>, CoreError> 
             .checked_add(f.slice_len)
             .ok_or_else(|| corrupt("precomp-jpeg: slice total overflow"))?;
     }
-    let skeleton_len = plaintext_len
+    let skeleton_len = buf
+        .len()
         .checked_sub(slice_total)
         .ok_or_else(|| corrupt("precomp-jpeg: slices exceed input"))?;
-    let mut payload = Vec::with_capacity(table.len() + skeleton_len + skeleton_len / 2);
-    payload.extend_from_slice(&table);
+    let mut skeleton = Vec::with_capacity(skeleton_len);
     let mut pos = 0usize;
     for f in found {
         if f.slice_offset < pos {
             return Err(corrupt("precomp-jpeg: overlapping slices"));
         }
-        payload.extend_from_slice(&buf[pos..f.slice_offset]);
+        skeleton.extend_from_slice(&buf[pos..f.slice_offset]);
         pos = f.slice_offset + f.slice_len;
     }
-    payload.extend_from_slice(&buf[pos..]);
-    if payload.len() != table.len() + skeleton_len {
+    skeleton.extend_from_slice(&buf[pos..]);
+    if skeleton.len() != skeleton_len {
         return Err(corrupt("precomp-jpeg: skeleton size mismatch"));
     }
+    Ok((table, skeleton))
+}
+
+/// Transpose grid-order coefficients back into the `PCJ1` zigzag-band
+/// plane layout (test-only: `PCJ1` is decode-compatible only now).
+#[cfg(test)]
+fn planes_from_grid(cg: &CompGrid, grid_coefs: &[i32]) -> Vec<i32> {
+    let blocks = cg.grid.w * cg.grid.h;
+    let mut plane = vec![0i32; blocks * 64];
+    for g in 0..blocks {
+        let s = cg.grid_to_scan(g);
+        for k in 0..64 {
+            plane[k * blocks + s] = grid_coefs[g * 64 + k];
+        }
+    }
+    plane
+}
+
+/// Build the legacy `PCJ1` payload (zigzag-varint coefficient planes)
+/// from the accepted candidates. Test-only: `PCJ2` supersedes it on
+/// encode, while the decoder keeps accepting `PCJ1` payloads.
+#[cfg(test)]
+fn build_payload_v1(buf: &[u8], found: &[FoundJpeg]) -> Result<Vec<u8>, CoreError> {
+    let plaintext_len = buf.len();
+    let bound = super::precomp_common::max_payload_len(plaintext_len);
+    let (table, skeleton) = split_skeleton(buf, found)?;
+    let mut payload = Vec::with_capacity(table.len() + skeleton.len() + skeleton.len() / 2);
+    payload.extend_from_slice(&table);
+    payload.extend_from_slice(&skeleton);
     for f in found {
         write_varint(&mut payload, f.pads.len() as u64);
         for &(pb, pv) in &f.pads {
             payload.push(pb);
             payload.push(pv);
         }
-        for (si, plane) in f.planes.iter().enumerate() {
-            let blocks = f.geo_blocks[si];
+        for (si, grid_coefs) in f.coefs.iter().enumerate() {
+            let plane = planes_from_grid(&f.grids[si], grid_coefs);
+            let blocks = f.grids[si].grid.w * f.grids[si].grid.h;
             for k in 0..64usize {
                 let row = &plane[k * blocks..(k + 1) * blocks];
                 let n_nz = row.iter().filter(|&&v| v != 0).count();
@@ -887,8 +1071,77 @@ fn build_payload(buf: &[u8], found: &[FoundJpeg]) -> Result<Vec<u8>, CoreError> 
     Ok(payload)
 }
 
+/// Build the `PCJ2` payload: candidate table, skeleton (xz-compressed
+/// when that shrinks it, raw otherwise), then per candidate the restart
+/// pad records and the arithmetic-coded coefficient stream. The
+/// arithmetic stream is verified to decode back to the exact
+/// coefficients before the candidate is accepted.
+fn build_payload_v2(
+    buf: &[u8],
+    found: &[FoundJpeg],
+    tunables: &CodecTunables,
+) -> Result<Vec<u8>, CoreError> {
+    let plaintext_len = buf.len();
+    let bound = super::precomp_common::max_payload_len(plaintext_len);
+    let (table, skeleton) = split_skeleton(buf, found)?;
+    let xz_skeleton = compress_with_tunables(CODEC_XZ, &skeleton, tunables).ok();
+    let (sk_codec, sk_bytes): (u8, &[u8]) = match xz_skeleton.as_deref() {
+        Some(xz) if xz.len() < skeleton.len() => (1u8, xz),
+        _ => (0u8, &skeleton),
+    };
+    let mut payload = Vec::with_capacity(table.len() + skeleton.len() + skeleton.len() / 2);
+    payload.extend_from_slice(&table);
+    payload.push(sk_codec);
+    write_varint(&mut payload, sk_bytes.len() as u64);
+    payload.extend_from_slice(sk_bytes);
+    for f in found {
+        let blocks: Vec<BlockGrid> = f.grids.iter().map(|g| g.grid).collect();
+        let arith = precomp_jpeg_arith::encode(&f.coefs, &blocks)?;
+        let back = precomp_jpeg_arith::decode(&arith, &blocks)?;
+        if back != f.coefs {
+            return Err(corrupt("precomp-jpeg: arithmetic round-trip mismatch"));
+        }
+        write_varint(&mut payload, f.pads.len() as u64);
+        for &(pb, pv) in &f.pads {
+            payload.push(pb);
+            payload.push(pv);
+        }
+        write_varint(&mut payload, arith.len() as u64);
+        payload.extend_from_slice(&arith);
+        if payload.len() > bound {
+            return Err(corrupt("precomp-jpeg: transformed payload exceeds bound"));
+        }
+    }
+    if payload.len() > bound {
+        return Err(corrupt("precomp-jpeg: transformed payload exceeds bound"));
+    }
+    Ok(payload)
+}
+
+/// Wrap a `PCJ2` payload in the container header. `body` is either the
+/// raw payload (`MODE_PCJ2_RAW`) or its xz stream (`MODE_PCJ2_XZ`);
+/// `payload_len` is always the uncompressed payload length.
+fn wrap_pcj2(
+    plaintext_len: usize,
+    payload_len: usize,
+    body: &[u8],
+    mode: u8,
+) -> Result<Vec<u8>, CoreError> {
+    let plaintext_u32 =
+        u32::try_from(plaintext_len).map_err(|_| corrupt("precomp-jpeg: plaintext exceeds u32"))?;
+    let payload_u32 =
+        u32::try_from(payload_len).map_err(|_| corrupt("precomp-jpeg: payload exceeds u32"))?;
+    let mut out = Vec::with_capacity(CONTAINER_HEADER_LEN + body.len());
+    out.extend_from_slice(PRECOMP_JPEG_MAGIC);
+    out.push(mode);
+    out.extend_from_slice(&plaintext_u32.to_le_bytes());
+    out.extend_from_slice(&payload_u32.to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
 /// Decode a `PCJ1` payload back to the exact original bytes.
-fn decode_payload(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreError> {
+fn decode_payload_v1(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreError> {
     let mut c = Cursor::new(payload);
     let n_cand = c.read_varint_usize("jpeg candidate count")?;
     if n_cand > MAX_CANDIDATES || n_cand > payload.len() + 1 {
@@ -1031,6 +1284,200 @@ fn decode_payload(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreEr
     Ok(out)
 }
 
+/// Decode a `PCJ2` payload back to the exact original bytes.
+fn decode_payload_v2(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreError> {
+    let mut c = Cursor::new(payload);
+    let n_cand = c.read_varint_usize("jpeg candidate count")?;
+    if n_cand > MAX_CANDIDATES || n_cand > payload.len() + 1 {
+        return Err(corrupt("precomp-jpeg: candidate count out of range"));
+    }
+    let mut table: Vec<(usize, usize, usize)> = Vec::with_capacity(n_cand.min(64));
+    let mut slice_total = 0usize;
+    for _ in 0..n_cand {
+        let soi = c.read_varint_usize("jpeg soi offset")?;
+        let off = c.read_varint_usize("jpeg slice offset")?;
+        let len = c.read_varint_usize("jpeg slice len")?;
+        if len == 0 || soi >= off {
+            return Err(corrupt("precomp-jpeg: bad slice geometry"));
+        }
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| corrupt("precomp-jpeg: slice overflow"))?;
+        if end > expected_len {
+            return Err(corrupt("precomp-jpeg: slice past expected length"));
+        }
+        if let Some(&(_, p_off, p_len)) = table.last() {
+            if off < p_off + p_len {
+                return Err(corrupt("precomp-jpeg: slices out of order"));
+            }
+        }
+        slice_total = slice_total
+            .checked_add(len)
+            .ok_or_else(|| corrupt("precomp-jpeg: slice total overflow"))?;
+        table.push((soi, off, len));
+    }
+    let skeleton_len = expected_len
+        .checked_sub(slice_total)
+        .ok_or_else(|| corrupt("precomp-jpeg: slices exceed expected length"))?;
+    let sk_codec = c.read_u8("jpeg skeleton codec")?;
+    let sk_stored_len = c.read_varint_usize("jpeg skeleton length")?;
+    let sk_stored = c.take(sk_stored_len, "jpeg skeleton")?;
+    let skeleton: Vec<u8> = match sk_codec {
+        0 => {
+            if sk_stored.len() != skeleton_len {
+                return Err(corrupt("precomp-jpeg: skeleton size mismatch"));
+            }
+            sk_stored.to_vec()
+        }
+        1 => {
+            let want = u32::try_from(skeleton_len)
+                .map_err(|_| corrupt("precomp-jpeg: skeleton length exceeds u32"))?;
+            decompress(CODEC_XZ, sk_stored, want)?
+        }
+        _ => return Err(corrupt("precomp-jpeg: unknown skeleton codec")),
+    };
+    if skeleton.len() != skeleton_len {
+        return Err(corrupt("precomp-jpeg: decoded skeleton size mismatch"));
+    }
+    let mut mc = Cursor::new(c.rest());
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+    let mut skel_pos = 0usize;
+    for &(soi, off, len) in &table {
+        let gap = off - out.len();
+        if skel_pos + gap > skeleton.len() {
+            return Err(corrupt("precomp-jpeg: skeleton underrun"));
+        }
+        out.extend_from_slice(&skeleton[skel_pos..skel_pos + gap]);
+        skel_pos += gap;
+        let header = parse_headers(&out, soi, 0)
+            .map_err(|e| corrupt(format!("precomp-jpeg: header reparse: {e}")))?;
+        if header.entropy_start != off {
+            return Err(corrupt("precomp-jpeg: replay header ends off slice"));
+        }
+        let geo = derive_geometry(&header)?;
+        let grids = component_grids(&header, &geo)?;
+        // A baseline Huffman scan spends at least two coded bits per
+        // block (a DC symbol and an EOB symbol), so a slice of `len`
+        // bytes cannot carry more than `4 * len` blocks; keep the
+        // allocation bounded by the slice the header claims to rebuild.
+        let max_blocks_total = len.saturating_mul(4).saturating_add(64);
+        let mut total_blocks = 0usize;
+        for cg in &grids {
+            let blocks = cg
+                .grid
+                .blocks()
+                .ok_or_else(|| corrupt("precomp-jpeg: block grid overflow"))?;
+            total_blocks = total_blocks
+                .checked_add(blocks)
+                .ok_or_else(|| corrupt("precomp-jpeg: block count overflow"))?;
+        }
+        if total_blocks > max_blocks_total {
+            return Err(corrupt("precomp-jpeg: block count exceeds payload"));
+        }
+        let n_segments = mc.read_varint_usize("jpeg segment count")?;
+        if n_segments != geo.n_segments {
+            return Err(corrupt("precomp-jpeg: segment count mismatch"));
+        }
+        let mut pads = Vec::with_capacity(n_segments.min(1024));
+        for _ in 0..n_segments {
+            let pb = mc.read_u8("jpeg pad bits")?;
+            let pv = mc.read_u8("jpeg pad value")?;
+            if pb > 7 {
+                return Err(corrupt("precomp-jpeg: pad bits > 7"));
+            }
+            pads.push((pb, pv));
+        }
+        let arith_len = mc.read_varint_usize("jpeg arithmetic length")?;
+        let arith = mc.take(arith_len, "jpeg arithmetic stream")?;
+        let blocks: Vec<BlockGrid> = grids.iter().map(|g| g.grid).collect();
+        let grid_coefs = precomp_jpeg_arith::decode(arith, &blocks)?;
+        let mut coefs: Vec<Vec<i32>> = Vec::with_capacity(header.scan_comps.len());
+        for (si, cg) in grids.iter().enumerate() {
+            let nblocks = geo.block_counts[si];
+            let mut scan = vec![0i32; nblocks * 64];
+            for g in 0..nblocks {
+                let s = cg.grid_to_scan(g);
+                scan[s * 64..s * 64 + 64].copy_from_slice(&grid_coefs[si][g * 64..g * 64 + 64]);
+            }
+            coefs.push(scan);
+        }
+        let bytes = encode_entropy(&header, &geo, &coefs, &pads)?;
+        if bytes.len() != len {
+            return Err(corrupt(format!(
+                "precomp-jpeg: re-encoded scan {} bytes, expected {len}",
+                bytes.len()
+            )));
+        }
+        out.extend_from_slice(&bytes);
+    }
+    let tail = expected_len - out.len();
+    if skel_pos + tail != skeleton.len() {
+        return Err(corrupt("precomp-jpeg: skeleton size mismatch"));
+    }
+    out.extend_from_slice(&skeleton[skel_pos..]);
+    if mc.remaining() != 0 {
+        return Err(corrupt("precomp-jpeg: trailing payload bytes"));
+    }
+    if out.len() != expected_len {
+        return Err(corrupt("precomp-jpeg: decoded length mismatch"));
+    }
+    Ok(out)
+}
+
+/// Decode a `PCJ2` container (`MODE_PCJ2_RAW` or `MODE_PCJ2_XZ`).
+fn decode_transform_v2(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    if compressed.len() < CONTAINER_HEADER_LEN || &compressed[..4] != PRECOMP_JPEG_MAGIC {
+        return Err(corrupt("precomp-jpeg: bad PCJ2 magic or truncated header"));
+    }
+    let mode = compressed[4];
+    let plaintext_len =
+        u32::from_le_bytes([compressed[5], compressed[6], compressed[7], compressed[8]]);
+    let payload_len = u32::from_le_bytes([
+        compressed[9],
+        compressed[10],
+        compressed[11],
+        compressed[12],
+    ]);
+    if plaintext_len != expected_len {
+        return Err(corrupt(format!(
+            "precomp-jpeg: container plaintext_len {plaintext_len} != expected {expected_len}"
+        )));
+    }
+    let expected_us =
+        usize::try_from(expected_len).map_err(|_| corrupt("precomp-jpeg: expected > usize"))?;
+    let payload_us =
+        usize::try_from(payload_len).map_err(|_| corrupt("precomp-jpeg: payload > usize"))?;
+    if payload_us > super::precomp_common::max_payload_len(expected_us) {
+        return Err(corrupt(format!(
+            "precomp-jpeg: payload_len {payload_us} exceeds bound for expected {expected_us}"
+        )));
+    }
+    let body = &compressed[CONTAINER_HEADER_LEN..];
+    let payload = match mode {
+        MODE_PCJ2_RAW => {
+            if body.len() != payload_us {
+                return Err(corrupt("precomp-jpeg: PCJ2 payload length mismatch"));
+            }
+            body.to_vec()
+        }
+        MODE_PCJ2_XZ => decompress(CODEC_XZ, body, payload_len)?,
+        _ => {
+            return Err(corrupt(format!(
+                "precomp-jpeg: unknown container mode {mode}"
+            )))
+        }
+    };
+    decode_payload_v2(&payload, expected_us)
+}
+
+fn keep_smaller(best: &mut Option<Vec<u8>>, candidate: Result<Vec<u8>, CoreError>) {
+    if let Ok(cand) = candidate {
+        if best.as_ref().is_none_or(|b| cand.len() < b.len()) {
+            *best = Some(cand);
+        }
+    }
+}
+
 fn encode_transform(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, CoreError> {
     if plaintext.len() < MIN_TRANSFORM_LEN {
         return Err(corrupt("precomp-jpeg: input too small"));
@@ -1039,25 +1486,47 @@ fn encode_transform(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8
     if found.is_empty() {
         return Err(corrupt("precomp-jpeg: no baseline JPEG found"));
     }
-    let payload = build_payload(plaintext, &found)?;
-    encode_container(
-        PRECOMP_JPEG_MAGIC,
-        MODE_TRANSFORMED,
-        plaintext.len(),
-        &payload,
-        tunables,
-    )
+    let mut best: Option<Vec<u8>> = None;
+    if let Ok(payload_v2) = build_payload_v2(plaintext, &found, tunables) {
+        // Candidate 1: the PCJ2 payload stored raw (the skeleton is
+        // compressed separately only when xz shrinks it).
+        keep_smaller(
+            &mut best,
+            wrap_pcj2(
+                plaintext.len(),
+                payload_v2.len(),
+                &payload_v2,
+                MODE_PCJ2_RAW,
+            ),
+        );
+        // Candidate 2: the same PCJ2 payload xz-compressed as a whole,
+        // kept only if it beats the raw payload.
+        if let Ok(xz_payload) = compress_with_tunables(CODEC_XZ, &payload_v2, tunables) {
+            keep_smaller(
+                &mut best,
+                wrap_pcj2(plaintext.len(), payload_v2.len(), &xz_payload, MODE_PCJ2_XZ),
+            );
+        }
+    }
+    best.ok_or_else(|| corrupt("precomp-jpeg: no reversible candidate"))
 }
 
 fn decode_transform(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-    let (mode, payload) =
-        decode_container(compressed, expected_len, PRECOMP_JPEG_MAGIC, "precomp-jpeg")?;
+    if compressed.len() >= 4 && &compressed[..4] == PRECOMP_JPEG_MAGIC {
+        return decode_transform_v2(compressed, expected_len);
+    }
+    let (mode, payload) = decode_container(
+        compressed,
+        expected_len,
+        PRECOMP_JPEG_MAGIC_V1,
+        "precomp-jpeg",
+    )?;
     if mode != MODE_TRANSFORMED {
         return Err(corrupt(format!(
             "precomp-jpeg: unknown container mode {mode}"
         )));
     }
-    decode_payload(
+    decode_payload_v1(
         &payload,
         usize::try_from(expected_len).map_err(|_| corrupt("precomp-jpeg: expected > usize"))?,
     )
@@ -1098,6 +1567,7 @@ impl Codec for PrecompJpegCodec {
 
 #[cfg(test)]
 mod tests {
+    use super::super::precomp_common::encode_container;
     use super::*;
     use crate::codec::{compress, decompress, CODEC_PRECOMP_JPEG};
 
@@ -1558,5 +2028,134 @@ mod tests {
         let back =
             decompress(CODEC_PRECOMP_JPEG, &compressed, buf.len() as u32).expect("decompress");
         assert_eq!(back, buf);
+    }
+
+    #[test]
+    fn component_grid_maps_cover_common_sampling_factors() {
+        for (hs, vs) in [(1usize, 1usize), (2, 1), (1, 2), (2, 2), (4, 1)] {
+            let frame_comps = vec![
+                FrameComp {
+                    id: 1,
+                    h: hs,
+                    v: vs,
+                },
+                FrameComp { id: 2, h: 1, v: 1 },
+                FrameComp { id: 3, h: 1, v: 1 },
+            ];
+            let scan_comps = (0..3)
+                .map(|i| ScanComp {
+                    frame_idx: i,
+                    dc_tab: 0,
+                    ac_tab: 0,
+                })
+                .collect();
+            let header = ScanHeader {
+                frame_width: 100,
+                frame_height: 70,
+                frame_comps,
+                scan_comps,
+                dc_lens: [None, None, None, None],
+                ac_lens: [None, None, None, None],
+                restart_interval: 0,
+                entropy_start: 0,
+            };
+            let geo = derive_geometry(&header).expect("geometry");
+            let grids = component_grids(&header, &geo).expect("grids");
+            for (si, cg) in grids.iter().enumerate() {
+                let blocks = geo.block_counts[si];
+                let mut seen = vec![false; blocks];
+                for s in 0..blocks {
+                    let g = cg.scan_to_grid(s);
+                    assert!(g < blocks, "sampling {hs}x{vs}: grid index out of range");
+                    assert!(!seen[g], "sampling {hs}x{vs}: duplicate grid index");
+                    seen[g] = true;
+                    assert_eq!(cg.grid_to_scan(g), s, "sampling {hs}x{vs}: inverse map");
+                }
+            }
+        }
+        // Non-interleaved single-component scan: raster order is identity.
+        let header = ScanHeader {
+            frame_width: 100,
+            frame_height: 70,
+            frame_comps: vec![FrameComp { id: 1, h: 2, v: 2 }],
+            scan_comps: vec![ScanComp {
+                frame_idx: 0,
+                dc_tab: 0,
+                ac_tab: 0,
+            }],
+            dc_lens: [None, None, None, None],
+            ac_lens: [None, None, None, None],
+            restart_interval: 0,
+            entropy_start: 0,
+        };
+        let geo = derive_geometry(&header).expect("geometry");
+        let grids = component_grids(&header, &geo).expect("grids");
+        let cg = &grids[0];
+        for s in 0..geo.block_counts[0] {
+            assert_eq!(cg.scan_to_grid(s), s);
+            assert_eq!(cg.grid_to_scan(s), s);
+        }
+    }
+
+    #[test]
+    fn pcj1_payloads_still_decode_byte_exact() {
+        let tunables = CodecTunables::default();
+        for (name, data) in all_baseline_fixtures() {
+            let found = find_jpegs(data);
+            assert!(!found.is_empty(), "{name}: found");
+            let payload = build_payload_v1(data, &found).expect("v1 payload");
+            let container = encode_container(
+                PRECOMP_JPEG_MAGIC_V1,
+                MODE_TRANSFORMED,
+                data.len(),
+                &payload,
+                &tunables,
+            )
+            .expect("v1 container");
+            assert_eq!(&container[..4], PRECOMP_JPEG_MAGIC_V1, "{name}");
+            let back = decode_transform(&container, data.len() as u32)
+                .unwrap_or_else(|e| panic!("{name}: v1 decode: {e}"));
+            assert_eq!(back, data, "{name}: v1 byte-exact");
+        }
+    }
+
+    #[test]
+    fn pcj2_raw_and_xz_modes_both_round_trip() {
+        let tunables = CodecTunables::default();
+        for (name, data) in all_baseline_fixtures() {
+            let found = find_jpegs(data);
+            let payload = build_payload_v2(data, &found, &tunables).expect("v2 payload");
+            let raw = wrap_pcj2(data.len(), payload.len(), &payload, MODE_PCJ2_RAW)
+                .expect("raw container");
+            assert_eq!(
+                decode_transform(&raw, data.len() as u32).expect("raw decode"),
+                data,
+                "{name}: raw mode"
+            );
+            let xz = compress_with_tunables(CODEC_XZ, &payload, &tunables).expect("xz payload");
+            let zipped =
+                wrap_pcj2(data.len(), payload.len(), &xz, MODE_PCJ2_XZ).expect("xz container");
+            assert_eq!(
+                decode_transform(&zipped, data.len() as u32).expect("xz decode"),
+                data,
+                "{name}: xz mode"
+            );
+        }
+    }
+
+    #[test]
+    fn pcj2_output_is_byte_reproducible() {
+        let a = compress(CODEC_PRECOMP_JPEG, BASELINE_JPEG).expect("compress a");
+        let b = compress(CODEC_PRECOMP_JPEG, BASELINE_JPEG).expect("compress b");
+        assert_eq!(a, b, "PCJ2 encoding is deterministic");
+        assert_eq!(&a[..4], PRECOMP_JPEG_MAGIC);
+        let xz =
+            compress_with_tunables(CODEC_XZ, BASELINE_JPEG, &CodecTunables::default()).expect("xz");
+        assert!(
+            a.len() < xz.len(),
+            "PCJ2 {} bytes vs xz {} bytes",
+            a.len(),
+            xz.len()
+        );
     }
 }

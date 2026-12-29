@@ -160,7 +160,7 @@ is one new file + one `register()` call — the dispatch code never changes
 | 0x35 | ml-xform | ML model-container canonicalization (`MLF1`) — safetensors / PyTorch zip / HDF5 tensors sorted by (name, shape, dtype) into one canonical stream, exact container reconstruction, raw fallback ([docs/ml-xform.md](docs/ml-xform.md)) |
 
 | 0x36 | precomp-deflate | precomp deflate-stream recompression (`PCD1`) — ZIP/JAR/GZIP/PNG deflate streams decoded to raw bytes + columnar token metadata ahead of xz; byte-exact rebuild, opaque fallback on any parse failure |
-| 0x37 | precomp-jpeg | precomp baseline-JPEG recompression (`PCJ1`) — DCT coefficient planes ahead of xz, entropy scan re-emitted bit-exactly; progressive/arithmetic JPEGs fall back to opaque |
+| 0x37 | precomp-jpeg | precomp baseline-JPEG recompression (`PCJ2` context-modelled arithmetic-coded DCT coefficients; `PCJ1` still decodes) — entropy scan re-emitted bit-exactly; progressive/arithmetic JPEGs fall back to opaque |
 
 Full rows and bit-level containers: [limnifs/spec registries/11-codec.md](https://github.com/limnifs/spec/blob/main/registries/11-codec.md).
 
