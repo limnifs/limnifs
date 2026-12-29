@@ -67,3 +67,13 @@ jobs:
 
       - name: Stat file
         run: ./target/release/limni stat /tmp/e2e-test.lim /hello.txt
+
+      # Kernel EROFS format conformance (issue #596): export the image and
+      # have erofs-utils' fsck.erofs validate it on the Linux runner.
+      - name: Export EROFS and check with fsck.erofs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends erofs-utils
+          ./target/release/limni export-erofs /tmp/e2e-test.lim /tmp/e2e-test.erofs
+          fsck.erofs /tmp/e2e-test.erofs

@@ -1,4 +1,5 @@
-//! Clean-room pure-Rust EROFS image writer — plain (uncompressed) profile.
+//! Clean-room pure-Rust EROFS image writer and reader/verifier — plain
+//! (uncompressed) profile.
 //!
 //! Implements the EROFS core on-disk format from the published
 //! specification (erofs/docs → ondisk/core_ondisk.md):
@@ -21,10 +22,18 @@
 //!
 //! Scope: plain profile only — no compression, no xattrs, no inline
 //! data, no 48-bit layout. Images are static (not incremental).
+//!
+//! [`read_erofs`] parses and structurally validates an image without
+//! mounting; [`verify_erofs`] checks it against the source metadata blob
+//! and store. Stability guarantees and limits are documented in
+//! `docs/erofs.md`.
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+mod verify;
+pub use verify::{read_erofs, verify_erofs, ErofsEntry, ErofsFileType, ErofsListing};
 
 use limnifs_core::inode::{
     ContentHandle, Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
@@ -72,7 +81,9 @@ pub enum ErofsError {
     Core(CoreError),
     /// An I/O error writing the output image.
     Io(std::io::Error),
-    /// The tree cannot be represented in the EROFS core format.
+    /// The tree cannot be represented in the EROFS core format, or an
+    /// image handed to [`read_erofs`] / [`verify_erofs`] is malformed or
+    /// does not match its source tree.
     Invalid(String),
 }
 
@@ -809,5 +820,372 @@ mod tests {
             Err(e) => panic!("failed to run fsck.erofs: {e}"),
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn special_inode(number: u64, mode: u32, handle: ContentHandle) -> Inode {
+        Inode {
+            number,
+            mode,
+            uid: 0,
+            gid: 0,
+            mtime_ns: 1_700_000_002_000_000_000,
+            ctime_ns: 0,
+            nlink: 1,
+            atime_ns: None,
+            xattrs: Vec::new(),
+            content_handle: handle,
+        }
+    }
+
+    /// Nested tree covering every supported node kind: a hard-linked
+    /// regular file, a multi-block file, a symlink, a subdirectory, and
+    /// char/block device, FIFO and socket nodes.
+    fn full_blob() -> MetadataBlob {
+        let root_entries = vec![
+            DirEntry {
+                name: "a.txt".into(),
+                inode_number: 2,
+                entry_type: entry_type::FILE,
+            },
+            DirEntry {
+                name: "chardev".into(),
+                inode_number: 6,
+                entry_type: entry_type::SPECIAL,
+            },
+            DirEntry {
+                name: "fifo".into(),
+                inode_number: 7,
+                entry_type: entry_type::SPECIAL,
+            },
+            DirEntry {
+                name: "sub".into(),
+                inode_number: 3,
+                entry_type: entry_type::DIRECTORY,
+            },
+            DirEntry {
+                name: "zlink".into(),
+                inode_number: 4,
+                entry_type: entry_type::SYMLINK,
+            },
+        ];
+        let sub_entries = vec![
+            DirEntry {
+                name: "alias.txt".into(),
+                inode_number: 2,
+                entry_type: entry_type::FILE,
+            },
+            DirEntry {
+                name: "b.bin".into(),
+                inode_number: 5,
+                entry_type: entry_type::FILE,
+            },
+            DirEntry {
+                name: "blockdev".into(),
+                inode_number: 8,
+                entry_type: entry_type::SPECIAL,
+            },
+            DirEntry {
+                name: "socket".into(),
+                inode_number: 9,
+                entry_type: entry_type::SPECIAL,
+            },
+        ];
+        let mut a = file_inode(2, b"hello erofs\n");
+        a.nlink = 2;
+        let mut link = file_inode(4, b"");
+        link.mode = S_IFLNK | 0o777;
+        link.content_handle = ContentHandle::Symlink("a.txt".into());
+        MetadataBlob {
+            inodes: vec![
+                dir_inode(1, &root_entries),
+                a,
+                dir_inode(3, &sub_entries),
+                link,
+                file_inode(5, &[7u8; 5000]),
+                special_inode(6, S_IFCHR | 0o600, ContentHandle::Device(0x0103)),
+                special_inode(7, S_IFIFO | 0o644, ContentHandle::Pipe(0)),
+                special_inode(8, S_IFBLK | 0o660, ContentHandle::Device(0x0801)),
+                special_inode(9, S_IFSOCK | 0o755, ContentHandle::Pipe(0)),
+            ],
+            dir_nodes: vec![
+                DirectoryNode {
+                    version: 1,
+                    entries: root_entries,
+                },
+                DirectoryNode {
+                    version: 1,
+                    entries: sub_entries,
+                },
+            ],
+        }
+    }
+
+    fn assert_invalid(result: &Result<ErofsListing, ErofsError>, needle: &str) {
+        match result {
+            Err(ErofsError::Invalid(reason)) => {
+                assert!(
+                    reason.contains(needle),
+                    "expected {needle:?} in error reason, got {reason:?}"
+                );
+            }
+            other => panic!("expected ErofsError::Invalid containing {needle:?}, got {other:?}"),
+        }
+    }
+
+    /// Locate the inode whose `i_size` is `size`; returns
+    /// `(nid, byte offset of its first data block)`.
+    fn locate_inode_by_size(img: &[u8], size: u64) -> (u64, usize) {
+        let meta_start = META_BLKADDR as usize * BLOCK_SIZE;
+        let inos = le64(img, SUPERBLOCK_OFFSET + 0x10);
+        for i in 1..=inos {
+            let nid = 2 * i;
+            let off = meta_start + usize::try_from(nid * 32).expect("offset fits");
+            if le64(img, off + 8) == size {
+                let start_block = le32(img, off + 16) as usize;
+                return (nid, start_block * BLOCK_SIZE);
+            }
+        }
+        panic!("no inode with size {size}");
+    }
+
+    fn root_dir_data_offset(img: &[u8]) -> usize {
+        let root_off = META_BLKADDR as usize * BLOCK_SIZE + 2 * 32;
+        le32(img, root_off + 16) as usize * BLOCK_SIZE
+    }
+
+    #[test]
+    fn read_erofs_lists_nested_tree_with_all_node_kinds() {
+        let blob = full_blob();
+        let img = export(&blob);
+        let listing = read_erofs(&img).expect("image parses");
+        assert_eq!(
+            u64::from(listing.blocks) * 4096,
+            img.len() as u64,
+            "block count matches image size"
+        );
+        assert_eq!(listing.inodes, 9, "nine distinct inodes for ten paths");
+        assert_eq!(listing.root_nid, 2);
+
+        let paths: Vec<&str> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "",
+                "a.txt",
+                "chardev",
+                "fifo",
+                "sub",
+                "sub/alias.txt",
+                "sub/b.bin",
+                "sub/blockdev",
+                "sub/socket",
+                "zlink",
+            ],
+            "root first, then depth-first in sorted name order"
+        );
+
+        let get = |path: &str| -> &ErofsEntry {
+            listing
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .unwrap_or_else(|| panic!("entry {path:?}"))
+        };
+
+        let root = get("");
+        assert_eq!(root.file_type, ErofsFileType::Directory);
+        assert_eq!(root.nid, listing.root_nid);
+        assert_eq!(root.mode, (S_IFDIR | 0o755) as u16);
+        assert_eq!(root.nlink, 2);
+        assert_eq!(root.mtime_secs, 1_700_000_000);
+        assert_eq!(root.mtime_nsec, 0);
+        assert!(root.content_hash.is_none());
+
+        let a = get("a.txt");
+        assert_eq!(a.file_type, ErofsFileType::Regular);
+        assert_eq!(a.mode, (S_IFREG | 0o644) as u16);
+        assert_eq!(a.uid, 1000);
+        assert_eq!(a.gid, 1000);
+        assert_eq!(a.nlink, 2);
+        assert_eq!(a.size, 12);
+        assert_eq!(a.mtime_secs, 1_700_000_001);
+        assert_eq!(
+            a.content_hash,
+            Some(limnifs_core::hash_section(b"hello erofs\n"))
+        );
+
+        let alias = get("sub/alias.txt");
+        assert_eq!(alias.file_type, ErofsFileType::Regular);
+        assert_eq!(alias.nid, a.nid, "hard link shares one NID");
+        assert_eq!(alias.content_hash, a.content_hash);
+
+        let b = get("sub/b.bin");
+        assert_eq!(b.file_type, ErofsFileType::Regular);
+        assert_eq!(b.size, 5000);
+        assert_eq!(
+            b.content_hash,
+            Some(limnifs_core::hash_section(&[7u8; 5000]))
+        );
+        assert_ne!(b.nid, a.nid);
+
+        let zlink = get("zlink");
+        assert_eq!(zlink.file_type, ErofsFileType::Symlink);
+        assert_eq!(zlink.symlink_target.as_deref(), Some(&b"a.txt"[..]));
+        assert_eq!(zlink.size, 5);
+        assert_eq!(zlink.mode, (S_IFLNK | 0o777) as u16);
+
+        let chardev = get("chardev");
+        assert_eq!(chardev.file_type, ErofsFileType::CharDevice);
+        assert_eq!(chardev.device, Some(0x0103));
+        assert_eq!(chardev.size, 0);
+        assert_eq!(chardev.mode, (S_IFCHR | 0o600) as u16);
+
+        let blockdev = get("sub/blockdev");
+        assert_eq!(blockdev.file_type, ErofsFileType::BlockDevice);
+        assert_eq!(blockdev.device, Some(0x0801));
+
+        let fifo = get("fifo");
+        assert_eq!(fifo.file_type, ErofsFileType::Fifo);
+        assert!(fifo.device.is_none());
+
+        let socket = get("sub/socket");
+        assert_eq!(socket.file_type, ErofsFileType::Socket);
+        assert!(socket.device.is_none());
+
+        let sub = get("sub");
+        assert_eq!(sub.file_type, ErofsFileType::Directory);
+        assert_ne!(sub.nid, root.nid);
+    }
+
+    #[test]
+    fn verify_erofs_round_trips_written_image() {
+        let blob = full_blob();
+        let img = export(&blob);
+        let listing = verify_erofs::<dyn SlabSource>(&img, &blob, 1, None)
+            .expect("image matches the source tree");
+        assert_eq!(listing, read_erofs(&img).expect("read"));
+
+        // A different source tree (sample_blob has no hard links or
+        // special files) is rejected.
+        let other = export(&sample_blob());
+        let result = verify_erofs::<dyn SlabSource>(&other, &blob, 1, None);
+        assert_invalid(&result, "a.txt");
+    }
+
+    #[test]
+    fn superblock_corruption_is_detected() {
+        let blob = full_blob();
+        let img = export(&blob);
+
+        let mut bad = img.clone();
+        bad[SUPERBLOCK_OFFSET] ^= 0xFF;
+        assert_invalid(&read_erofs(&bad), "magic");
+
+        // Any superblock field flip breaks the CRC32-C checksum.
+        let mut bad = img.clone();
+        bad[SUPERBLOCK_OFFSET + 0x24] ^= 0x01;
+        assert_invalid(&read_erofs(&bad), "checksum");
+
+        let mut bad = img.clone();
+        bad[SUPERBLOCK_OFFSET + 4] ^= 0x01;
+        assert_invalid(&read_erofs(&bad), "checksum");
+
+        // The reserved head of block 0 must stay zero.
+        let mut bad = img.clone();
+        bad[0] = 1;
+        assert_invalid(&read_erofs(&bad), "reserved head");
+
+        // Truncation: image length no longer matches the declared blocks.
+        let truncated = img[..img.len() - BLOCK_SIZE].to_vec();
+        assert_invalid(&read_erofs(&truncated), "blocks");
+
+        // A head too short for a block.
+        assert_invalid(&read_erofs(&img[..16]), "smaller than one");
+    }
+
+    #[test]
+    fn file_block_corruption_is_detected() {
+        let blob = full_blob();
+        let img = export(&blob);
+        let (_nid, data_start) = locate_inode_by_size(&img, 5000);
+
+        let mut bad = img.clone();
+        bad[data_start + 100] ^= 0xFF;
+
+        // EROFS has no per-file checksum: the image still parses, but the
+        // BLAKE3 content hash changes.
+        let listing = read_erofs(&bad).expect("structurally valid");
+        let b = listing
+            .entries
+            .iter()
+            .find(|e| e.path == "sub/b.bin")
+            .expect("sub/b.bin listed");
+        assert_ne!(
+            b.content_hash,
+            Some(limnifs_core::hash_section(&[7u8; 5000]))
+        );
+
+        // verify_erofs against the source tree rejects the corruption.
+        match verify_erofs::<dyn SlabSource>(&bad, &blob, 1, None) {
+            Err(ErofsError::Invalid(reason)) => {
+                assert!(reason.contains("sub/b.bin"), "reason: {reason}");
+                assert!(reason.contains("content hash"), "reason: {reason}");
+            }
+            other => panic!("expected content-hash mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_padding_corruption_is_detected() {
+        let blob = full_blob();
+        let img = export(&blob);
+        let (_nid, data_start) = locate_inode_by_size(&img, 5000);
+        let mut bad = img.clone();
+        // Byte 5000 lies in the zero padding after the 5000-byte payload.
+        bad[data_start + 5000] = 0xAA;
+        assert_invalid(&read_erofs(&bad), "padding");
+    }
+
+    #[test]
+    fn directory_corruption_is_detected() {
+        let blob = full_blob();
+        let img = export(&blob);
+        let root_dir = root_dir_data_offset(&img);
+
+        // Break the entry-array bound: first dirent's nameoff (bytes 8..10).
+        let mut bad = img.clone();
+        bad[root_dir + 8] = 0;
+        bad[root_dir + 9] = 0;
+        assert_invalid(&read_erofs(&bad), "first nameoff");
+
+        // Break sorted order: reuse the previous entry's nameoff for the
+        // third entry (`.`, `..`, `a.txt`, ...).
+        let mut bad = img.clone();
+        let prev_nameoff = &bad[root_dir + 12 + 8..root_dir + 12 + 10];
+        let duplicate = [prev_nameoff[0], prev_nameoff[1]];
+        bad[root_dir + 24 + 8..root_dir + 24 + 10].copy_from_slice(&duplicate);
+        assert_invalid(&read_erofs(&bad), "strictly increasing");
+
+        // Point `.` at the wrong NID.
+        let mut bad = img.clone();
+        bad[root_dir..root_dir + 8].fill(0);
+        assert_invalid(&read_erofs(&bad), "'.' entry points to nid 0");
+
+        // A flipped byte in a directory entry name changes the listed names
+        // but still parses unless ordering breaks; verify catches it by path.
+        let mut bad = img.clone();
+        // `a.txt`'s name bytes: find the ASCII name in the root block and
+        // flip 'a' -> 'b' (keeps order between ".." and "chardev").
+        let pos = bad[root_dir..root_dir + BLOCK_SIZE]
+            .windows(5)
+            .position(|w| w == b"a.txt")
+            .expect("a.txt name present");
+        bad[root_dir + pos] = b'b';
+        let listing = read_erofs(&bad).expect("still sorted: b.txt between .. and chardev");
+        assert!(listing.entries.iter().any(|e| e.path == "b.txt"));
+        assert_invalid(
+            &verify_erofs::<dyn SlabSource>(&bad, &blob, 1, None),
+            "missing entry",
+        );
     }
 }

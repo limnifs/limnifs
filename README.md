@@ -83,6 +83,12 @@ cargo build --release
   tar / tar.gz / tgz through the same streaming path (tar.gz decoded
   by a pure-Rust RFC 1952 reader); SquashFS and DwarFS inputs are
   detected and rejected until readers ship.
+- **EROFS export and verification.** `limni export-erofs <image> <out.erofs>`
+  writes a bootable, deterministic plain-profile EROFS image (clean-room
+  pure-Rust writer); `limnifs_write::erofs::read_erofs` validates the
+  superblock (magic + CRC32-C), inode tree, sorted directory entries and
+  data layout without mounting, and `verify_erofs` checks every entry and
+  BLAKE3 content hash against the source tree. See [docs/erofs.md](docs/erofs.md).
 - **Dry-run planning + shell completions.** `limni limn SRC --dry-run`
   walks, chunks, classifies, and whole-file categorizes the tree and
   reports predicted drops (exact BLAKE3 ids + dedup), input bytes, and
