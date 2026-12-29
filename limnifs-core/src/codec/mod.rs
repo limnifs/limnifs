@@ -39,6 +39,9 @@ mod lz4_fast;
 mod pcm;
 mod ppmd;
 mod ppmd8;
+mod precomp_common;
+pub mod precomp_deflate;
+pub mod precomp_jpeg;
 mod ricepp;
 mod shuffle_lz4;
 mod shuffle_xz;
@@ -199,6 +202,24 @@ pub const CODEC_XML_XFORM: u8 = 0x34;
 /// the exact original container bytes on decode; unparseable input
 /// falls back to opaque bytes (#560). Spec note: `docs/ml-xform.md`.
 pub const CODEC_ML_XFORM: u8 = 0x35;
+
+/// Codec id `0x36`: precomp deflate-stream recompression transform
+/// (`precomp-deflate`, `PCD1` container, #562) — finds RFC 1951
+/// deflate streams inside ZIP/JAR entries, GZIP members and PNG IDAT
+/// chunks, decodes them to raw bytes recompressed by the profile's xz
+/// stream, and stores the exact block/token metadata needed to rebuild
+/// each original stream byte-for-byte. Inputs without a transformable
+/// stream are rejected (the writer falls back to its normal codecs).
+pub const CODEC_PRECOMP_DEFLATE: u8 = 0x36;
+
+/// Codec id `0x37`: precomp lossless JPEG recompression transform
+/// (`precomp-jpeg`, `PCJ1` container, #562) — baseline JPEG files are
+/// decoded to quantized DCT coefficients stored as component planes
+/// ahead of the profile's xz stream; the original entropy-coded scan
+/// is rebuilt bit-exactly from the coefficients. Other JPEG variants
+/// (progressive, arithmetic-coded) are rejected and fall back to
+/// opaque bytes.
+pub const CODEC_PRECOMP_JPEG: u8 = 0x37;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -597,6 +618,11 @@ impl Default for CodecRegistry {
         registry.register(Box::new(transform_xml::XmlXformCodec));
         // ML model-container canonicalization transform (`0x35`, #560).
         registry.register(Box::new(transform_ml::MlXformCodec));
+
+        // Precomp deflate-stream recompression (`0x36`, #562).
+        registry.register(Box::new(precomp_deflate::PrecompDeflateCodec));
+        // Precomp lossless JPEG recompression (`0x37`, #562).
+        registry.register(Box::new(precomp_jpeg::PrecompJpegCodec));
         registry
     }
 }

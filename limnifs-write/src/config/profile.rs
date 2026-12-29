@@ -198,7 +198,13 @@ pub fn max_ratio() -> WriteConfig {
             // model weights: the float32 byte planes compress where the
             // interleaved stream does not. Text groups short-circuit
             // before it, so it costs nothing there.
-            codecs: vec!["xml-xform".into(), "shuffle+xz".into(), "zstd".into()],
+            codecs: vec![
+                "xml-xform".into(),
+                "shuffle+xz".into(),
+                "precomp-deflate".into(),
+                "precomp-jpeg".into(),
+                "zstd".into(),
+            ],
             min_size_threshold: 256,
             skip_for_binary: false,
             short_circuit_threshold: 400,
@@ -1282,6 +1288,8 @@ mod tests {
                 vec![
                     "xml-xform".to_string(),
                     "shuffle+xz".to_string(),
+                    "precomp-deflate".to_string(),
+                    "precomp-jpeg".to_string(),
                     "zstd".to_string()
                 ],
                 "{name}"
@@ -1361,9 +1369,11 @@ mod tests {
             vec![
                 "xml-xform".to_string(),
                 "shuffle+xz".to_string(),
+                "precomp-deflate".to_string(),
+                "precomp-jpeg".to_string(),
                 "zstd".to_string()
             ],
-            "max-ratio runs xz (through xml-xform) first, shuffle+xz and zstd as the binary-band fallbacks"
+            "max-ratio runs xz (through xml-xform) first, shuffle+xz, the precomp container transforms (#562) and zstd as the binary-band fallbacks"
         );
         assert_eq!(mr.tournament.short_circuit_threshold, 400);
         assert_eq!(mr.codec_tunables.xz.preset, 5);
