@@ -198,6 +198,12 @@ pub fn max_ratio() -> WriteConfig {
             // model weights: the float32 byte planes compress where the
             // interleaved stream does not. Text groups short-circuit
             // before it, so it costs nothing there.
+            // #614: the precomp container transforms are exempt from the
+            // 40% short-circuit: a ratio-solved general codec can hide a
+            // group that embeds deflate streams (silesia mozilla: the tar
+            // reads as 26% to xml-xform while precomp-deflate v2 reaches
+            // 23.6%), so they are still tried; groups without deflate or
+            // JPEG signatures pay only the scan (~185 ms per 64 MiB).
             codecs: vec![
                 "xml-xform".into(),
                 "shuffle+xz".into(),

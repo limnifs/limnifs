@@ -4332,8 +4332,9 @@ acceptance target (mozilla ≥ 2% relative) is not met.**
 - The token metadata is the limiting factor for deflate: exact-precomp
   gains need either a byte-exact re-encoder for the common zlib /
   Java Deflater encoders (recompress-and-verify — the classic precomp
-  method) or a parse predictor that stores only deviations; neither is
-  implemented.
+  method) or a parse predictor that stores only deviations; the parse
+  predictor lands in the #614 section below, the re-encoder remains
+  open.
 - PNG `IDAT` streams are parsed and rebuilt byte-exactly (including
   streams split across consecutive chunks) but the sampled PNGs did
   not beat the general codec, and the intermediate-payload bound (4×
@@ -4398,3 +4399,132 @@ back to opaque bytes through the writer's general codecs.
 - Progressive JPEGs: unchanged (`no baseline JPEG found`), fall back to
   opaque bytes. `PCJ1` payload decode compatibility and byte-exact
   round-trips are covered by unit tests.
+
+## precomp-deflate v2 — parse-predictor metadata — 2026-12-30 (#614)
+
+`precomp-deflate` (codec `0x36`) now emits the `PCD2` container. Each
+accepted deflate stream picks, per stream, the smaller raw metadata
+layout: the #562 exact columnar token streams (`PCD2` meta mode 0, the
+`PCD1` layout) or a **parse predictor** (meta mode 1) that replays a
+deterministic LZ77 parse over the decoded bytes and stores only the
+deviations. The predictor is a port of zlib's `deflate_slow` at level
+6 with the default `windowBits = 15` / `memLevel = 8` /
+`Z_DEFAULT_STRATEGY` — the configuration Java's `Deflater` uses for
+`ZipOutputStream` entries: 32 KiB window (`MAX_DIST = 32506`), 15-bit
+three-byte hash with shift 5, hash chains capped at 128 candidates,
+lazy matching (`good_length = 8`, `max_lazy = 16`, `nice_length = 128`),
+length-3 matches past `TOO_FAR = 4096` discarded. Block headers
+(BFINAL/BTYPE + dynamic Huffman header) stay verbatim; stored blocks
+carry their bytes in the raw pool and fast-forward the predictor.
+Matched tokens cost one gap increment; a mismatch stores a literal or
+length/distance pair in columnar deviation regions (kinds, length
+codes, distances) and resynchronises the predictor at the next token.
+The byte-exact rebuild gate from #562 is unchanged: every accepted
+stream is re-encoded from its stored description (through the same
+predictor) and must equal the original bytes. `PCD1` payloads keep
+decoding. The writer's tournament now also exempts the precomp codecs
+from the 40% ratio short-circuit: previously a group that reached
+≤40% under `xml-xform` skipped `precomp-deflate` entirely, which is
+why the #562 `max-ratio` image was neutral.
+
+| | |
+|---|---|
+| Harness | codec-level: `compress_with_tunables` with `max-ratio`'s tunables (xz preset 5, nice 64, lc 4, pb 0, greedy 64, stride 2, 64 MiB dict) vs plain `xz` under the same tunables; whole-image `limnifs-bench framewrite --profile max-ratio` on a single-file tree holding the silesia `mozilla` file (51,220,480 B, sha256 `657fc376…963b`) |
+| Machine | macOS 14, arm64 (Apple Silicon, shared dev machine) |
+
+### Mozilla JARs (silesia `mozilla`, `chrome/*.jar`)
+
+19 jars, 2,310 deflate streams, 2,517,007 tokens. On the 2,303 streams
+that select predictor mode the predicted token stream matches the
+actual parse with **zero deviations**; 7 tiny streams keep the exact
+layout. Per-jar sizes are the compressed container (codec-level, same
+tunables as #562):
+
+| jar (input B) | xz | precomp-deflate | Δ vs xz | meta: exact → predictor |
+|---|---:|---:|---:|---:|
+| US.jar (22,892) | 17,204 | 8,289 | **−51.8%** | 14,259 → 1,671 |
+| chatzilla.jar (106,693) | 99,940 | 72,889 | **−27.1%** | 113,951 → 2,637 |
+| classic.jar (291,073) | 214,740 | 138,073 | **−35.7%** | 111,878 → 12,986 |
+| comm.jar (887,074) | 815,328 | 438,881 | **−46.2%** | 859,303 → 28,242 |
+| content-packs.jar (3,576) | 3,316 | 3,157 | −4.8% | 2,938 → 199 |
+| embed-sample.jar (10,934) | 9,220 | 6,421 | **−30.4%** | 8,404 → 880 |
+| en-US.jar (683,232) | 610,828 | 420,017 | **−31.2%** | 511,615 → 27,965 |
+| en-mac.jar (2,758) | 1,948 | 1,841 | −5.5% | 1,059 → 342 |
+| en-unix.jar (4,680) | 2,960 | 2,505 | **−15.4%** | 1,644 → 524 |
+| en-win.jar (3,855) | 2,520 | 2,077 | **−17.6%** | 1,379 → 419 |
+| forms.jar (21,390) | 18,848 | 9,345 | **−50.4%** | 17,882 → 1,002 |
+| help.jar (12,060) | 11,592 | 10,389 | −10.4% | 12,462 → 477 |
+| inspector.jar (191,085) | 155,156 | 74,801 | **−51.8%** | 161,682 → 8,998 |
+| messenger.jar (467,203) | 439,884 | 233,921 | **−46.8%** | 475,253 → 15,105 |
+| modern.jar (550,643) | 453,000 | 353,985 | **−21.9%** | 135,772 → 13,238 |
+| pipnss.jar (485) | 484 | 565 | +16.7% (kept as xz) | 185 → 58 |
+| pippki.jar (92,213) | 83,628 | 34,009 | **−59.3%** | 73,597 → 4,785 |
+| toolkit.jar (227,227) | 216,592 | 130,513 | **−39.7%** | 225,527 → 7,156 |
+| venkman.jar (175,327) | 148,976 | 104,185 | **−30.1%** | 121,554 → 3,103 |
+| **total** | **3,306,164** | **2,045,863** | **−38.1%** | **2,850,344 → 129,787 (−95.4%)** |
+
+- Every jar except the 485-byte `pipnss.jar` beats plain xz (18/19;
+  #562's exact metadata won 6/19), and the metadata pool shrinks by
+  95.4% raw. `pipnss.jar` expands and the writer keeps the general
+  codec (no regression).
+
+### Standalone whole-file transform (silesia `mozilla` tar)
+
+| | bytes | encode wall |
+|---|---:|---:|
+| plain xz (`max-ratio` tunables) | 13,711,412 | 30.3 s |
+| precomp-deflate `PCD2` | **12,351,373** | 45.7 s |
+| Δ vs plain xz | **−1,360,039 (−9.92%)** | |
+
+This clears the standalone fallback bar (≤ 13.57 MB) by a wide margin:
+#562's exact-token transform was 13.85 MB (~1% behind plain xz), so the
+predictor removes about 1.5 MB. Decompressing the 12,351,373-byte
+container reproduces the 51,220,480-byte file byte-for-byte.
+
+### Silesia `mozilla` in the `max-ratio` image
+
+| | image (manifest + slab) |
+|---|---:|
+| baseline `max-ratio` image (same host, before #614) | 13,474,766 B |
+| this change | **12,171,130 B (−1,303,636 B, −9.67%)** |
+| acceptance target (≤ 13,205,000 B) | **met** |
+
+The file lands in one 51,121,208 B solid group (class `Binary`).
+`xml-xform` runs first and reaches 13,371,697 B (26.2%, under the 40%
+short-circuit); with the precomp-exempt short-circuit `precomp-deflate`
+is still tried and wins the group at 12,083,521 B. `limni verify
+--deep` is clean (5 drops, all content hashes match) and `/mozilla`
+extracts with the original sha256.
+
+- **Create cost**: the 51 MiB group runs both `xml-xform` and
+  `precomp-deflate` xz passes — compress phase wall 91.3 s / CPU 62.8 s
+  vs 54.4 s / 22.1 s before. On a 64 MiB group with no deflate or JPEG
+  signatures the added scans cost 121.5 ms (`precomp-deflate`) + 63.1 ms
+  (`precomp-jpeg`) and no xz pass.
+
+### Full silesia (supplementary)
+
+| | image |
+|---|---:|
+| recorded prior `max-ratio` silesia (#568 note / #557 warm image) | 49,340,307 B / 49,337,031 B |
+| this change (211,938,580 B tree, 10 drops) | **47,987,419 B (−2.7% vs the #557 image)** |
+
+The first group (67,083,287 B, containing the `mozilla` tar) is won by
+`precomp-deflate` at 16,456,837 B (the old image's `text-xform` group
+was 17,790,989 B); the other three groups stay with `xml-xform`.
+Wall time was 651 s on the shared host. **Caveat**: `limni verify
+--deep` on this full-silesia image still fails on the last,
+warm-started `xml-xform` group with `xz decompress (prefixed) failed:
+Invalid distance: 449863527` — the same failure already recorded for
+#557's warm silesia image (`.scratch/557/verify-deep-warm-silesia.txt`);
+it is in the warm-start prefix decoder path, not touched by #614, and
+the single-group `mozilla` image above verifies clean.
+
+### What remains
+
+- The predictor is zlib `deflate_slow` level 6 only; streams from other
+  encoders (miniz_oxide, libdeflate, other levels/strategies) fall back
+  to the exact token metadata per stream. A byte-exact re-encoder or a
+  small multi-config predictor search is not implemented.
+- No PNG corpus measurement was taken with the predictor; PNG `IDAT`
+  streams are covered by the split-chunk round-trip tests.
