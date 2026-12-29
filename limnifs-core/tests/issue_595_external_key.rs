@@ -172,8 +172,7 @@ fn opaque_handle_signs_manifest_verified_by_existing_verifier() {
     // v3 sidecar carries the key reference and still verifies.
     let limsig = sign_manifest_to_limsig_with_external_key(&signer, &root).expect("limsig");
     assert_eq!(limsig[4], LIMSIG_VERSION_V3);
-    let (decoded, reference) =
-        decode_limsig_with_key_reference(&limsig).expect("decode limsig v3");
+    let (decoded, reference) = decode_limsig_with_key_reference(&limsig).expect("decode limsig v3");
     assert_eq!(decoded, signed);
     assert_eq!(reference.as_deref(), Some("mock:enclave-slot-1"));
     verify_manifest_signature(&decoded).expect("verify decoded v3");
@@ -275,8 +274,7 @@ fn mldsa_handle_signs_both_schemes_and_verifies() {
     let root = [0x42u8; 32];
     for scheme in [SignScheme::MlDsa65, SignScheme::MlDsa87] {
         let kp = MlDsaKeyPair::from_seed(scheme, &[0x65; 32]).expect("kp");
-        let handle =
-            SoftwareKeyHandle::from_ml_dsa_bytes(scheme, &kp.to_bytes()).expect("handle");
+        let handle = SoftwareKeyHandle::from_ml_dsa_bytes(scheme, &kp.to_bytes()).expect("handle");
         let signed = sign_manifest_with_external_key(&handle, &root).expect("sign");
         assert_eq!(signed.scheme, scheme);
         assert_eq!(signed.public_key, kp.public_bytes());
@@ -331,13 +329,11 @@ fn vault_key_envelopes_carry_algorithm_and_key_reference() {
             .expect("software load"),
         key
     );
-    assert!(
-        load_vault_key_with_external_handle(
-            dir.path(),
-            &HiddenBytesHandle::x25519([0x12; 32], None)
-        )
-        .is_err()
-    );
+    assert!(load_vault_key_with_external_handle(
+        dir.path(),
+        &HiddenBytesHandle::x25519([0x12; 32], None)
+    )
+    .is_err());
 }
 
 #[test]
@@ -385,5 +381,7 @@ fn handle_failure_modes_fail_closed() {
     let manifest = limnifs_core::signing::ManifestSignature::from(
         sign(&SigningKeyPair::from_bytes([0x55; 32]), &root).expect("sign"),
     );
-    assert!(manifest.to_limsig_with_key_reference(Some(&too_long)).is_err());
+    assert!(manifest
+        .to_limsig_with_key_reference(Some(&too_long))
+        .is_err());
 }

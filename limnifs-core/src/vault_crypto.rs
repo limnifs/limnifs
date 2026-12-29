@@ -672,12 +672,11 @@ fn decode_hybrid_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> {
             });
         }
         let ek = &bytes[pos..pos + crate::key_wrap_pq::HYBRID_ENCAPS_KEY_LEN];
-        let recipient =
-            crate::key_wrap_pq::HybridPublicKey::from_bytes(ek).map_err(|e| {
-                CoreError::Corrupt {
-                    reason: format!("vault.key: recipient key: {e}"),
-                }
-            })?;
+        let recipient = crate::key_wrap_pq::HybridPublicKey::from_bytes(ek).map_err(|e| {
+            CoreError::Corrupt {
+                reason: format!("vault.key: recipient key: {e}"),
+            }
+        })?;
         recipients.push(recipient);
         pos += crate::key_wrap_pq::HYBRID_ENCAPS_KEY_LEN;
         let kem_ciphertext =
@@ -727,13 +726,8 @@ fn decode_external_envelopes(bytes: &[u8]) -> Result<VaultEnvelopes, CoreError> 
         reason: "vault.key: recipient count exceeds usize".into(),
     })?;
     let body_len = bytes.len() - 32;
-    let (records, pos) = crate::external_key::decode_external_records(
-        bytes,
-        HEADER,
-        body_len,
-        count,
-        "vault.key",
-    )?;
+    let (records, pos) =
+        crate::external_key::decode_external_records(bytes, HEADER, body_len, count, "vault.key")?;
     if pos != body_len {
         return Err(CoreError::Corrupt {
             reason: "vault.key: trailing bytes after envelopes".into(),
@@ -1193,7 +1187,10 @@ pub fn load_vault_key_with_external_handle(
         VaultEnvelopes::Hybrid {
             aead_id, wrapped, ..
         } => unwrap_first_hybrid_envelope_with_external_handle(
-            handle, aead_id, &wrapped, "vault.key",
+            handle,
+            aead_id,
+            &wrapped,
+            "vault.key",
         ),
         VaultEnvelopes::External { aead_id, records } => {
             unwrap_first_external_record_with_handle(handle, aead_id, &records, "vault.key")
@@ -1250,7 +1247,12 @@ pub fn load_vault_key_with_hybrid_identity(
             })
         }
         VaultEnvelopes::External { aead_id, records } => {
-            unwrap_first_external_record_with_hybrid_identity(identity, aead_id, &records, "vault.key")
+            unwrap_first_external_record_with_hybrid_identity(
+                identity,
+                aead_id,
+                &records,
+                "vault.key",
+            )
         }
     }
 }
@@ -1519,7 +1521,9 @@ fn decode_drop_key_envelopes(bytes: &[u8]) -> Result<([u8; 32], DropEnvelopes), 
 
 /// Decode a version-3 (external-key) per-drop key envelope file.
 #[cfg(feature = "key-wrap")]
-fn decode_drop_key_envelopes_external(bytes: &[u8]) -> Result<([u8; 32], DropEnvelopes), CoreError> {
+fn decode_drop_key_envelopes_external(
+    bytes: &[u8],
+) -> Result<([u8; 32], DropEnvelopes), CoreError> {
     const HEADER: usize = 4 + 1 + 1 + 32 + 4;
     verify_envelope_checksum(bytes, "drop key envelope")?;
     let aead_id = bytes[5];
@@ -1924,12 +1928,9 @@ pub fn load_drop_key_with_external_handle(
                 "drop key envelope",
             )
         }
-        DropEnvelopes::External { aead_id, records } => unwrap_first_external_record_with_handle(
-            handle,
-            aead_id,
-            &records,
-            "drop key envelope",
-        ),
+        DropEnvelopes::External { aead_id, records } => {
+            unwrap_first_external_record_with_handle(handle, aead_id, &records, "drop key envelope")
+        }
     }
 }
 
@@ -2584,8 +2585,7 @@ mod tests {
             use crate::external_key::ExternalKeyAlgorithm;
             use crate::key_wrap_pq::HybridKeyPair;
             let bob = HybridKeyPair::from_seed(&[0x55; 32]).expect("bob");
-            write_vault_key_envelopes_hybrid(&dir, &key, &[bob.public_key()])
-                .expect("write v2");
+            write_vault_key_envelopes_hybrid(&dir, &key, &[bob.public_key()]).expect("write v2");
             let hybrid_handle =
                 SoftwareKeyHandle::from_mlkem768_x25519_seed([0x55; 32]).expect("handle");
             assert_eq!(
@@ -2617,17 +2617,15 @@ mod tests {
         let dir = tempdir("ext-drop");
         let key = VaultKey::from_master([0x88; 32], AEAD_XCHACHA20_POLY1305).expect("key");
         let drop = drop_id(7);
-        let alice =
-            SoftwareKeyHandle::from_x25519_secret([0x51; 32]).with_key_reference("se:drop");
+        let alice = SoftwareKeyHandle::from_x25519_secret([0x51; 32]).with_key_reference("se:drop");
         let mut recipients = vec![ExternalKeyRecipient::from_handle(&alice).expect("recipient")];
         #[cfg(feature = "key-wrap-pq")]
         {
-            let hybrid =
-                SoftwareKeyHandle::from_mlkem768_x25519_seed([0x52; 32]).expect("hybrid");
+            let hybrid = SoftwareKeyHandle::from_mlkem768_x25519_seed([0x52; 32]).expect("hybrid");
             recipients.push(ExternalKeyRecipient::from_handle(&hybrid).expect("hybrid"));
         }
-        let size = write_drop_key_envelope_external(&dir, &drop, &key, &recipients)
-            .expect("write drop");
+        let size =
+            write_drop_key_envelope_external(&dir, &drop, &key, &recipients).expect("write drop");
         let raw = std::fs::read(drop_key_path(&dir, &drop)).expect("raw");
         assert_eq!(&raw[..5], b"LDKE\x03");
         assert_eq!(raw.len(), size);
@@ -2670,8 +2668,8 @@ mod tests {
         // Start from a legacy v1 file written for alice's raw public key.
         write_vault_key_envelopes(&dir, &key, &[pubkey_bytes(&keypair(0x44))]).expect("v1");
         let bob_recipient = ExternalKeyRecipient::from_handle(&bob).expect("bob recipient");
-        let size = rewrap_vault_key_envelopes_external(&dir, &alice, &[bob_recipient])
-            .expect("rewrap");
+        let size =
+            rewrap_vault_key_envelopes_external(&dir, &alice, &[bob_recipient]).expect("rewrap");
         assert!(size < 4096, "rotation rewraps only the tiny envelope file");
         assert_eq!(
             vault_key_envelope_version(&dir).expect("version"),
@@ -2691,8 +2689,7 @@ mod tests {
         use crate::external_key::{ExternalKeyRecipient, SoftwareKeyHandle};
         let dir = tempdir("ext-bad");
         let key = VaultKey::from_master([0x99; 32], AEAD_XCHACHA20_POLY1305).expect("key");
-        let alice =
-            SoftwareKeyHandle::from_x25519_secret([0x61; 32]).with_key_reference("ref");
+        let alice = SoftwareKeyHandle::from_x25519_secret([0x61; 32]).with_key_reference("ref");
         let recipient = ExternalKeyRecipient::from_handle(&alice).expect("recipient");
         write_vault_key_envelopes_external(&dir, &key, std::slice::from_ref(&recipient))
             .expect("write");

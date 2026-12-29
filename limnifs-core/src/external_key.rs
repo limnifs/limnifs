@@ -228,7 +228,11 @@ impl fmt::Display for ExternalKeyError {
             Self::UnsupportedOperation {
                 algorithm,
                 operation,
-            } => write!(f, "external key: {} does not support {operation}", algorithm.name()),
+            } => write!(
+                f,
+                "external key: {} does not support {operation}",
+                algorithm.name()
+            ),
             Self::FeatureRequired { feature, algorithm } => write!(
                 f,
                 "external key: {} requires the `{feature}` feature",
@@ -520,9 +524,9 @@ pub fn unwrap_key_hybrid_with_external_handle<H: ExternalKeyHandle + ?Sized>(
         )));
     }
     let (ct_pq, ct_t_slice) = kem_ciphertext.split_at(crate::key_wrap_pq::MLKEM768_CIPHERTEXT_LEN);
-    let ct_t: [u8; crate::key_wrap_pq::X25519_LEN] = ct_t_slice.try_into().map_err(|_| {
-        ExternalKeyError::Crypto("MLKEM768-X25519 ciphertext is malformed".into())
-    })?;
+    let ct_t: [u8; crate::key_wrap_pq::X25519_LEN] = ct_t_slice
+        .try_into()
+        .map_err(|_| ExternalKeyError::Crypto("MLKEM768-X25519 ciphertext is malformed".into()))?;
     let ss_pq = handle.ml_kem768_decapsulate(ct_pq)?;
     let ss_t = handle.x25519_diffie_hellman(&ct_t)?;
     let ek_t = recipient.x25519_public();
@@ -568,7 +572,7 @@ pub fn sign_manifest_with_external_key<H: ExternalKeyHandle + ?Sized>(
                 return Err(ExternalKeyError::FeatureRequired {
                     feature: "signing-mldsa",
                     algorithm: ExternalKeyAlgorithm::MlDsa65,
-                })
+                });
             }
             #[cfg(feature = "signing-mldsa")]
             {
@@ -581,7 +585,7 @@ pub fn sign_manifest_with_external_key<H: ExternalKeyHandle + ?Sized>(
                 return Err(ExternalKeyError::FeatureRequired {
                     feature: "signing-mldsa",
                     algorithm: ExternalKeyAlgorithm::MlDsa87,
-                })
+                });
             }
             #[cfg(feature = "signing-mldsa")]
             {
@@ -695,9 +699,9 @@ impl SoftwareKeyHandle {
     pub fn from_x25519_secret(secret: [u8; 32]) -> Self {
         Self {
             algorithm: ExternalKeyAlgorithm::X25519,
-            material: SoftwareKeyMaterial::X25519(
-                crate::key_wrap::KeyPair::from_secret_bytes(secret),
-            ),
+            material: SoftwareKeyMaterial::X25519(crate::key_wrap::KeyPair::from_secret_bytes(
+                secret,
+            )),
             key_reference: None,
         }
     }
@@ -727,9 +731,9 @@ impl SoftwareKeyHandle {
     pub fn from_ed25519_seed(seed: [u8; 32]) -> Self {
         Self {
             algorithm: ExternalKeyAlgorithm::Ed25519,
-            material: SoftwareKeyMaterial::Ed25519(
-                crate::signing::SigningKeyPair::from_bytes(seed),
-            ),
+            material: SoftwareKeyMaterial::Ed25519(crate::signing::SigningKeyPair::from_bytes(
+                seed,
+            )),
             key_reference: None,
         }
     }
@@ -883,7 +887,11 @@ impl ExternalKeyRecipient {
     /// public key does not match the algorithm, or the backend error
     /// from [`ExternalKeyHandle::public_key`].
     pub fn from_handle(handle: &dyn ExternalKeyHandle) -> Result<Self, ExternalKeyError> {
-        Self::new(handle.algorithm(), handle.public_key()?, handle.key_reference())
+        Self::new(
+            handle.algorithm(),
+            handle.public_key()?,
+            handle.key_reference(),
+        )
     }
 
     /// Build and validate a recipient descriptor.
@@ -1063,8 +1071,7 @@ pub(crate) fn encode_external_record(
             #[cfg(not(feature = "key-wrap-pq"))]
             {
                 return Err(CoreError::UnsupportedFeature {
-                    feature: "external key algorithm MLKEM768-X25519 (requires key-wrap-pq)"
-                        .into(),
+                    feature: "external key algorithm MLKEM768-X25519 (requires key-wrap-pq)".into(),
                 });
             }
         }
@@ -1103,8 +1110,7 @@ pub(crate) fn decode_external_records(
         return Err(corrupt("truncated external envelope".into()));
     }
     let mut pos = start;
-    let mut records =
-        Vec::with_capacity(count.min((body_end - start) / MIN_EXTERNAL_RECORD_LEN));
+    let mut records = Vec::with_capacity(count.min((body_end - start) / MIN_EXTERNAL_RECORD_LEN));
     for _ in 0..count {
         if body_end - pos < 1 {
             return Err(corrupt("truncated external envelope record".into()));
@@ -1208,7 +1214,10 @@ mod tests {
         ];
         for algorithm in all {
             let id = algorithm.wire_id();
-            assert_eq!(ExternalKeyAlgorithm::from_wire_id(id).expect("parse"), algorithm);
+            assert_eq!(
+                ExternalKeyAlgorithm::from_wire_id(id).expect("parse"),
+                algorithm
+            );
         }
         let expected_lens = [
             (ExternalKeyAlgorithm::X25519, 32),
@@ -1332,11 +1341,8 @@ mod tests {
 
         // The handle's X25519 half unwraps a v1 envelope addressed to it.
         let x25519_half = software.x25519_public_key();
-        let v1 = crate::key_wrap::wrap_key(
-            &x25519_dalek::PublicKey::from(x25519_half),
-            master,
-        )
-        .expect("v1 wrap");
+        let v1 = crate::key_wrap::wrap_key(&x25519_dalek::PublicKey::from(x25519_half), master)
+            .expect("v1 wrap");
         assert_eq!(
             unwrap_key_with_external_handle(&handle, &v1).expect("x25519 half"),
             master
@@ -1386,11 +1392,9 @@ mod tests {
         let handle = SoftwareKeyHandle::from_ed25519_seed(seed);
         let root = [0x42u8; 32];
         let signed = sign_manifest_with_external_key(&handle, &root).expect("sign");
-        let software = crate::signing::sign(
-            &crate::signing::SigningKeyPair::from_bytes(seed),
-            &root,
-        )
-        .expect("software sign");
+        let software =
+            crate::signing::sign(&crate::signing::SigningKeyPair::from_bytes(seed), &root)
+                .expect("software sign");
         assert_eq!(signed.scheme, crate::signing::SignScheme::Ed25519);
         assert_eq!(signed.public_key, software.public_key);
         assert_eq!(signed.signature, software.signature);
@@ -1511,7 +1515,8 @@ mod tests {
             body.extend_from_slice(&encode_external_record(recipient, master).expect("encode"));
         }
         let (records, end) =
-            decode_external_records(&body, 0, body.len(), recipients.len(), "test").expect("decode");
+            decode_external_records(&body, 0, body.len(), recipients.len(), "test")
+                .expect("decode");
         assert_eq!(end, body.len());
         assert_eq!(records.len(), recipients.len());
         for (record, recipient) in records.iter().zip(&recipients) {
@@ -1538,8 +1543,12 @@ mod tests {
         }
         // Re-decoding with the wrong count or bounds fails closed.
         assert!(decode_external_records(&body, 0, body.len(), 1, "test").is_ok());
-        assert!(decode_external_records(&body, 0, body.len() - 1, recipients.len(), "test").is_err());
-        assert!(decode_external_records(&body, 0, body.len(), recipients.len() + 1, "test").is_err());
+        assert!(
+            decode_external_records(&body, 0, body.len() - 1, recipients.len(), "test").is_err()
+        );
+        assert!(
+            decode_external_records(&body, 0, body.len(), recipients.len() + 1, "test").is_err()
+        );
         assert!(decode_external_records(&body, body.len() + 1, body.len(), 0, "test").is_err());
     }
 
@@ -1560,7 +1569,11 @@ mod tests {
         assert!(decode_external_records(&bad, 0, bad.len(), 1, "test").is_err());
         // Oversized reference length.
         let mut bad = good.clone();
-        bad[1..3].copy_from_slice(&u16::try_from(KEY_REFERENCE_MAX_LEN + 1).expect("fits").to_le_bytes());
+        bad[1..3].copy_from_slice(
+            &u16::try_from(KEY_REFERENCE_MAX_LEN + 1)
+                .expect("fits")
+                .to_le_bytes(),
+        );
         assert!(decode_external_records(&bad, 0, bad.len(), 1, "test").is_err());
         // Truncated at every prefix length fails closed.
         for len in 0..good.len() {
@@ -1596,11 +1609,7 @@ mod tests {
         ));
         let long_ref = "x".repeat(KEY_REFERENCE_MAX_LEN + 1);
         assert!(matches!(
-            ExternalKeyRecipient::new(
-                ExternalKeyAlgorithm::X25519,
-                vec![0u8; 32],
-                Some(long_ref)
-            ),
+            ExternalKeyRecipient::new(ExternalKeyAlgorithm::X25519, vec![0u8; 32], Some(long_ref)),
             Err(ExternalKeyError::InvalidKey(_))
         ));
     }

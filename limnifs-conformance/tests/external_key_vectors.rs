@@ -34,8 +34,8 @@
 use limnifs_core::external_key::{
     sign_manifest_to_limsig_with_external_key, sign_manifest_with_external_key,
     unwrap_key_hybrid_with_external_handle, unwrap_key_with_external_handle,
-    wrap_key_hybrid_with_external_handle, wrap_key_with_external_handle, SoftwareKeyHandle,
-    ExternalKeyAlgorithm, ExternalKeyHandle,
+    wrap_key_hybrid_with_external_handle, wrap_key_with_external_handle, ExternalKeyAlgorithm,
+    ExternalKeyHandle, SoftwareKeyHandle,
 };
 use limnifs_core::key_wrap::{unwrap_key, wrap_key, KeyPair};
 use limnifs_core::key_wrap_pq::{
@@ -71,8 +71,8 @@ fn hex_decode(hex: &str) -> Vec<u8> {
 
 #[test]
 fn x25519_external_handle_vector() {
-    let handle = SoftwareKeyHandle::from_x25519_secret(X25519_SECRET_11)
-        .with_key_reference("vector:x25519");
+    let handle =
+        SoftwareKeyHandle::from_x25519_secret(X25519_SECRET_11).with_key_reference("vector:x25519");
     assert_eq!(handle.algorithm(), ExternalKeyAlgorithm::X25519);
     assert_eq!(
         handle.public_key().expect("public key"),
@@ -125,8 +125,7 @@ fn ed25519_external_handle_and_limsig_v3_vector() {
         ))
     );
     // Same bytes as the software signer over the same seed.
-    let software =
-        sign(&SigningKeyPair::from_bytes(ED25519_SEED), &ROOT).expect("software sign");
+    let software = sign(&SigningKeyPair::from_bytes(ED25519_SEED), &ROOT).expect("software sign");
     assert_eq!(signed.signature, software.signature);
     assert_eq!(signed.public_key, software.public_key);
     verify_manifest_signature(&signed).expect("verify");
@@ -191,11 +190,9 @@ fn hybrid_external_handle_matches_software_identity() {
         unwrap_key_hybrid(&software, &envelope).expect("software unwrap"),
         master
     );
-    let software_envelope =
-        wrap_key_hybrid(&software.public_key(), master).expect("software wrap");
+    let software_envelope = wrap_key_hybrid(&software.public_key(), master).expect("software wrap");
     assert_eq!(
-        unwrap_key_hybrid_with_external_handle(&handle, &software_envelope)
-            .expect("handle unwrap"),
+        unwrap_key_hybrid_with_external_handle(&handle, &software_envelope).expect("handle unwrap"),
         master
     );
     // The hybrid handle's public key ends in the X25519 public half

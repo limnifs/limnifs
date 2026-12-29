@@ -968,9 +968,8 @@ fn decode_limsig_v3(bytes: &[u8]) -> Result<(ManifestSignature, Option<String>),
     let key_reference = if ref_len == 0 {
         None
     } else {
-        let reference = std::str::from_utf8(&bytes[fixed + 2..expected]).map_err(|_| {
-            SignError::Crypto("limsig: v3 key reference is not valid UTF-8".into())
-        })?;
+        let reference = std::str::from_utf8(&bytes[fixed + 2..expected])
+            .map_err(|_| SignError::Crypto("limsig: v3 key reference is not valid UTF-8".into()))?;
         Some(reference.to_owned())
     };
     Ok((
