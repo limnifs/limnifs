@@ -1,5 +1,5 @@
 //! Precomp deflate-stream recompression transform (`0x36`,
-//! `precomp-deflate`, `PCD1` container, #562).
+//! `precomp-deflate`, `PCD1`/`PCD2` containers, #562, #614).
 //!
 //! The ratio codecs cannot see through DEFLATE: a ZIP/JAR, GZIP file
 //! or PNG carries an RFC 1951 stream whose compressed bytes look like
@@ -14,10 +14,21 @@
 //!    exact block header bits (verbatim — BFINAL/BTYPE plus the
 //!    dynamic Huffman header), and the token decisions (literal runs
 //!    and length/distance pairs). The decoded bytes ("raw pool") and
-//!    the token-decision stream are what LZMA gets to model: the raw
-//!    bytes compress like the payloads they are, and the parse stream
-//!    is a tiny side channel — literal bytes are recovered from the raw
-//!    pool, so they are stored once.
+//!    the token metadata are what LZMA gets to model: the raw bytes
+//!    compress like the payloads they are, and the metadata is a tiny
+//!    side channel — literal bytes are recovered from the raw pool, so
+//!    they are stored once.
+//!
+//!    Two metadata layouts exist, selected per stream:
+//!    - **exact** (`PCD1`, and `PCD2` meta mode 0): the columnar token
+//!      streams described below;
+//!    - **predictor** (`PCD2` meta mode 1, #614): a deterministic
+//!      zlib-level-6 parse predictor replays over the decoded bytes
+//!      and only the deviations from its token stream are stored. On
+//!      zlib/Java `Deflater` streams this is typically a complete match
+//!      and the metadata collapses to the verbatim block headers. See
+//!      [`super::precomp_deflate_v2`] for the predictor and layout.
+//!
 //! 3. **Verify**: before a stream is accepted, the parser re-encodes
 //!    its own description and requires the result to equal the
 //!    original stream bytes. Any mismatch (non-canonical encoder
@@ -27,7 +38,8 @@
 //! 4. The transformed payload — stream table, skeleton (the original
 //!    bytes minus the deflate spans), raw pool, metadata pool — is
 //!    compressed with `xz` under the profile's tunables and wrapped in
-//!    the shared container header (`PCD1`).
+//!    the shared container header (`PCD2`; `PCD1` payloads from
+//!    v0.4.7 keep decoding).
 //!
 //! Decoding reverses the pipeline: decompress the payload, rebuild
 //! each deflate stream bit-exactly from its raw bytes and metadata,
@@ -37,10 +49,10 @@
 //!
 //! ## Wire format
 //!
-//! Container (`PCD1`), see [`crate::codec::precomp_common`]:
+//! Container, see [`crate::codec::precomp_common`]:
 //!
 //! ```text
-//! magic "PCD1" (4 B)
+//! magic "PCD2" (or "PCD1" for v0.4.7 payloads) (4 B)
 //! u8 mode (0 = transformed payload)
 //! u32 plaintext_len (LE)
 //! u32 payload_len (LE)
@@ -56,12 +68,14 @@
 //!   per slice: varint offset, varint len      (absolute input offsets)
 //!   varint raw_off, varint raw_len            (into raw pool)
 //!   varint meta_off, varint meta_len          (into meta pool)
+//!   u8 meta_mode   (PCD2 only; PCD1 streams are always mode 0)
+//!                  (0 = exact token streams, 1 = predictor deviations)
 //! skeleton bytes   (the input minus every slice; len = plaintext_len - sum slice lens)
 //! raw pool bytes   (concatenated decoded payloads)
 //! meta pool bytes  (concatenated per-stream block descriptions)
 //! ```
 //!
-//! Per-stream metadata:
+//! Per-stream metadata, exact mode (`PCD1` / `PCD2` meta mode 0):
 //!
 //! ```text
 //! repeat until the block header's BFINAL bit is 1:
@@ -78,6 +92,9 @@
 //! u8 tail_pad   (the unused high bits of the final stream byte, masked)
 //! ```
 //!
+//! Per-stream metadata, predictor mode (`PCD2` meta mode 1), see
+//! [`super::precomp_deflate_v2`].
+//!
 //! Stored-block padding bits and the stream's final partial-byte
 //! padding are carried verbatim, so a re-encoded stream is
 //! byte-identical to the original even when an encoder left non-zero
@@ -90,17 +107,25 @@ use super::precomp_common::{
     write_varint, BitReader, BitWriter, CanonicalDecoder, CanonicalEncoder, Cursor,
     MODE_TRANSFORMED,
 };
+use super::precomp_deflate_v2;
 use crate::codec::{Codec, CodecTunables};
 use crate::error::CoreError;
 
-/// Container magic for the precomp-deflate transform.
-pub(crate) const PRECOMP_DEFLATE_MAGIC: &[u8; 4] = b"PCD1";
+/// Container magic emitted by the encoder: predictor-capable `PCD2`
+/// (#614). Each stream's metadata layout is selected by its mode byte.
+pub(crate) const PRECOMP_DEFLATE_MAGIC: &[u8; 4] = b"PCD2";
+/// Container magic of the v0.4.7 payloads (`#562`); still decoded.
+const PRECOMP_DEFLATE_MAGIC_V1: &[u8; 4] = b"PCD1";
+/// Per-stream metadata mode: exact token streams (`PCD1` layout).
+const META_MODE_EXACT: u8 = 0;
+/// Per-stream metadata mode: parse-predictor deviations (`PCD2`).
+const META_MODE_PREDICTOR: u8 = 1;
 
 /// Inputs smaller than this are not worth scanning.
 const MIN_TRANSFORM_LEN: usize = 64;
 /// Hard cap on block-header bits (dynamic header max is well under
 /// this: 3 + 14 + 19*3 + (288+32) symbols x 7 extra + 7).
-const MAX_HEADER_BITS: usize = 16384;
+pub(super) const MAX_HEADER_BITS: usize = 16384;
 /// Maximum raw (decoded) bytes accepted per stream: the RFC 1951
 /// expansion bound (no valid stream can exceed 1032x) plus slack.
 const fn raw_stream_limit(stream_len: usize) -> usize {
@@ -214,40 +239,159 @@ fn parse_dynamic_header(br: &mut BitReader<'_>) -> Result<(Vec<u8>, Vec<u8>), Co
     Ok((lens, dist_lens))
 }
 
+/// One decoded token decision inside a Huffman block. Literal bytes
+/// come from the decoded payload at the token's output position, so
+/// the token only records the decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Token {
+    Literal,
+    Match { length: u16, distance: u16 },
+}
+
+impl Token {
+    /// Output bytes covered by the token.
+    pub(super) fn output_len(self) -> usize {
+        match self {
+            Token::Literal => 1,
+            Token::Match { length, .. } => usize::from(length),
+        }
+    }
+}
+
+/// One RFC 1951 block of a parsed stream.
+pub(super) struct ParsedBlock {
+    /// 0 stored, 1 fixed Huffman, 2 dynamic Huffman.
+    pub(super) btype: u32,
+    /// Verbatim LSB-first header bits (BFINAL/BTYPE + dynamic header).
+    pub(super) packed: Vec<u8>,
+    pub(super) nbits: usize,
+    /// Stored-block length (0 for Huffman blocks).
+    pub(super) stored_len: usize,
+    /// Token decisions (empty for stored blocks).
+    pub(super) tokens: Vec<Token>,
+}
+
 /// Parsed description of one raw RFC 1951 deflate stream.
 struct ParsedStream {
     /// Decoded payload bytes.
     payload: Vec<u8>,
     /// Block/token description (see module docs).
     meta: Vec<u8>,
+    /// Layout of `meta`: [`META_MODE_EXACT`] or [`META_MODE_PREDICTOR`].
+    meta_mode: u8,
     /// Bytes of `stream` consumed by this deflate stream.
     consumed: usize,
+}
+
+/// Byte length of an unsigned LEB128 varint.
+fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Exact-token metadata size of one Huffman block's columnar streams:
+/// `(runs_bytes, n_matches, dists_bytes)` (length codes are one byte
+/// each). Mirrors what [`build_v1_meta`] writes.
+fn token_stream_bytes(tokens: &[Token]) -> (usize, usize, usize) {
+    let mut runs_bytes = 0usize;
+    let mut n_matches = 0usize;
+    let mut dists_bytes = 0usize;
+    let mut run = 0u64;
+    for &tok in tokens {
+        match tok {
+            Token::Literal => run += 1,
+            Token::Match { distance, .. } => {
+                runs_bytes += varint_len(run);
+                run = 0;
+                n_matches += 1;
+                dists_bytes += varint_len(u64::from(distance));
+            }
+        }
+    }
+    runs_bytes += varint_len(run);
+    (runs_bytes, n_matches, dists_bytes)
+}
+
+/// Build the `PCD1` exact-token metadata for a parsed stream.
+fn build_v1_meta(blocks: &[ParsedBlock], tail_pad: u8) -> Result<Vec<u8>, CoreError> {
+    let mut block_meta: Vec<u8> = Vec::new();
+    let mut runs_all: Vec<u8> = Vec::new();
+    let mut lens_all: Vec<u8> = Vec::new();
+    let mut dists_all: Vec<u8> = Vec::new();
+    for blk in blocks {
+        write_varint(&mut block_meta, blk.nbits as u64);
+        block_meta.extend_from_slice(&blk.packed);
+        if blk.btype == 0 {
+            write_varint(&mut block_meta, blk.stored_len as u64);
+            continue;
+        }
+        let mut run = 0u64;
+        let mut n_matches = 0usize;
+        for &tok in &blk.tokens {
+            match tok {
+                Token::Literal => run += 1,
+                Token::Match { length, distance } => {
+                    write_varint(&mut runs_all, run);
+                    run = 0;
+                    lens_all.push(
+                        u8::try_from(length - 3)
+                            .map_err(|_| corrupt("deflate: match length out of range"))?,
+                    );
+                    write_varint(&mut dists_all, u64::from(distance));
+                    n_matches += 1;
+                }
+            }
+        }
+        write_varint(&mut runs_all, run);
+        write_varint(&mut block_meta, n_matches as u64);
+    }
+    // Stream metadata: block table, the runs-region length, then the
+    // three columnar token regions, then the tail pad byte.
+    let mut meta = block_meta;
+    write_varint(&mut meta, runs_all.len() as u64);
+    meta.extend_from_slice(&runs_all);
+    meta.extend_from_slice(&lens_all);
+    meta.extend_from_slice(&dists_all);
+    meta.push(tail_pad);
+    Ok(meta)
 }
 
 /// Parse one raw deflate stream, recording the exact block structure
 /// needed to rebuild it.
 fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, CoreError> {
+    parse_deflate_stream_inner(stream, max_raw, true)
+}
+
+/// Parse core: `allow_predictor` selects whether the predictor-mode
+/// metadata is built and considered for each stream (the encoder);
+/// `false` forces the exact-token layout (`PCD1` compatibility tests).
+fn parse_deflate_stream_inner(
+    stream: &[u8],
+    max_raw: usize,
+    allow_predictor: bool,
+) -> Result<ParsedStream, CoreError> {
     let mut br = BitReader::new(stream);
     let mut payload: Vec<u8> = Vec::new();
-    // Block table (headers, stored lengths, per-block match counts)
-    // plus the three columnar token streams (literal runs, length
-    // codes, distances) shared by every Huffman block of the stream.
-    let mut block_meta: Vec<u8> = Vec::new();
-    let mut runs_all: Vec<u8> = Vec::new();
-    let mut lens_all: Vec<u8> = Vec::new();
-    let mut dists_all: Vec<u8> = Vec::new();
+    let mut blocks: Vec<ParsedBlock> = Vec::new();
+    // Approximate exact-metadata bytes accumulated so far, kept for
+    // the runaway guard below.
+    let mut block_table_bytes = 0usize;
     let mut token_bytes_total = 0usize;
+    let mut tokens_total = 0usize;
     let mut remaining_raw = max_raw;
 
     loop {
         let hdr_start = br.bit_pos();
         let bfinal = br.read_bits(1)?;
         let btype = br.read_bits(2)?;
-        block_meta.reserve(64);
         // Guard against a hostile length computed from a lying header:
         // every block consumes at least 3 bits of input, so the meta
         // bytes can never exceed a fixed multiple of the input.
-        if block_meta.len() + token_bytes_total
+        if block_table_bytes + token_bytes_total
             > stream.len().saturating_mul(16).saturating_add(1 << 16)
         {
             return Err(corrupt("deflate: metadata runaway"));
@@ -265,8 +409,7 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
                 if nbits > MAX_HEADER_BITS {
                     return Err(corrupt("deflate: stored header too long"));
                 }
-                write_varint(&mut block_meta, nbits as u64);
-                block_meta.extend_from_slice(&pack_bits(stream, hdr_start, nbits));
+                let packed = pack_bits(stream, hdr_start, nbits);
                 let len = br.read_bits(16)? as usize;
                 let nlen = br.read_bits(16)? as usize;
                 if nlen != (!len & 0xFFFF) {
@@ -285,7 +428,15 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
                 payload.extend_from_slice(data);
                 remaining_raw -= len;
                 br.seek_bit(data_start * 8 + len * 8);
-                write_varint(&mut block_meta, len as u64);
+                block_table_bytes +=
+                    varint_len(nbits as u64) + packed.len() + varint_len(len as u64);
+                blocks.push(ParsedBlock {
+                    btype: 0,
+                    packed,
+                    nbits,
+                    stored_len: len,
+                    tokens: Vec::new(),
+                });
             }
             1 | 2 => {
                 let (lit_lens, dist_lens) = if btype == 1 {
@@ -298,8 +449,7 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
                 if nbits > MAX_HEADER_BITS {
                     return Err(corrupt("deflate: block header too long"));
                 }
-                write_varint(&mut block_meta, nbits as u64);
-                block_meta.extend_from_slice(&pack_bits(stream, hdr_start, nbits));
+                let packed = pack_bits(stream, hdr_start, nbits);
                 let lit_owned;
                 let dist_owned;
                 let (lit, dist): (&CanonicalDecoder, &CanonicalDecoder) = if btype == 1 {
@@ -310,14 +460,7 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
                     dist_owned = CanonicalDecoder::new(&dist_lens, 15, "deflate dist")?;
                     (&lit_owned, &dist_owned)
                 };
-                // Collect the block's token decisions into columnar
-                // streams: literal-run lengths, compact length codes
-                // (one byte per match), and distances. The columnar
-                // layout keeps each stream homogeneous, which LZMA
-                // models far better than interleaved tuples.
-                let mut runs: Vec<u32> = vec![0];
-                let mut len_codes: Vec<u8> = Vec::new();
-                let mut distances: Vec<u32> = Vec::new();
+                let mut tokens: Vec<Token> = Vec::new();
                 loop {
                     let sym = lit.decode_lsb(&mut br, "deflate lit")?;
                     match sym {
@@ -327,9 +470,7 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
                             }
                             payload.push(sym as u8);
                             remaining_raw -= 1;
-                            if let Some(last) = runs.last_mut() {
-                                *last += 1;
-                            }
+                            tokens.push(Token::Literal);
                         }
                         256 => break,
                         257..=285 => {
@@ -359,14 +500,12 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
                                 // (the caller falls back to opaque).
                                 return Err(corrupt("deflate: non-canonical length-258 encoding"));
                             }
-                            let code = u8::try_from(length - 3)
-                                .map_err(|_| corrupt("deflate: match length out of range"))?;
-                            len_codes.push(code);
-                            distances.push(
-                                u32::try_from(distance)
+                            tokens.push(Token::Match {
+                                length: u16::try_from(length)
+                                    .map_err(|_| corrupt("deflate: match length out of range"))?,
+                                distance: u16::try_from(distance)
                                     .map_err(|_| corrupt("deflate: distance out of range"))?,
-                            );
-                            runs.push(0);
+                            });
                             for _ in 0..length {
                                 let b = payload[payload.len() - distance];
                                 payload.push(b);
@@ -376,17 +515,28 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
                         _ => return Err(corrupt("deflate: invalid literal/length symbol")),
                     }
                 }
-                // Block table gets the match count; the token streams
-                // accumulate into the stream-wide columnar regions.
-                write_varint(&mut block_meta, len_codes.len() as u64);
-                for &r in &runs {
-                    write_varint(&mut runs_all, u64::from(r));
+                // Every Huffman token consumes at least one bit of the
+                // stream, so a valid parse can never exceed 8 tokens
+                // per input byte; this bounds the token vector against
+                // hostile single-bit-code streams (the metadata-bytes
+                // guard above only accounts for columnar bytes).
+                tokens_total = tokens_total
+                    .checked_add(tokens.len())
+                    .ok_or_else(|| corrupt("deflate: token count overflow"))?;
+                if tokens_total > stream.len().saturating_mul(8).saturating_add(64) {
+                    return Err(corrupt("deflate: token count runaway"));
                 }
-                lens_all.extend_from_slice(&len_codes);
-                for &d in &distances {
-                    write_varint(&mut dists_all, u64::from(d));
-                }
-                token_bytes_total += runs_all.len() + lens_all.len() + dists_all.len();
+                let (runs_bytes, n_matches, dists_bytes) = token_stream_bytes(&tokens);
+                block_table_bytes +=
+                    varint_len(nbits as u64) + packed.len() + varint_len(n_matches as u64);
+                token_bytes_total += runs_bytes + n_matches + dists_bytes;
+                blocks.push(ParsedBlock {
+                    btype,
+                    packed,
+                    nbits,
+                    stored_len: 0,
+                    tokens,
+                });
             }
             _ => return Err(corrupt("deflate: reserved BTYPE 3")),
         }
@@ -406,24 +556,44 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
     } else {
         stream[consumed - 1] & !((1u8 << tail_used) - 1)
     };
-    // Stream metadata: block table, the runs-region length, then the
-    // three columnar token regions, then the tail pad byte.
-    let mut meta = block_meta;
-    write_varint(&mut meta, runs_all.len() as u64);
-    meta.extend_from_slice(&runs_all);
-    meta.extend_from_slice(&lens_all);
-    meta.extend_from_slice(&dists_all);
-    meta.push(tail_pad);
+    let v1_meta = build_v1_meta(&blocks, tail_pad)?;
+    let (meta, meta_mode) = if allow_predictor {
+        // #614: try the parse-predictor layout; keep it only when it
+        // is strictly smaller in raw bytes than the exact token layout.
+        match precomp_deflate_v2::build_v2_meta(&payload, &blocks, tail_pad, v1_meta.len()) {
+            Some(v2_meta) if v2_meta.len() < v1_meta.len() => (v2_meta, META_MODE_PREDICTOR),
+            _ => (v1_meta, META_MODE_EXACT),
+        }
+    } else {
+        (v1_meta, META_MODE_EXACT)
+    };
     Ok(ParsedStream {
         payload,
         meta,
+        meta_mode,
         consumed,
     })
 }
 
+/// Rebuild one stream from its metadata in the given layout.
+fn reconstruct_stream(
+    stream_len: usize,
+    payload: &[u8],
+    meta: &[u8],
+    meta_mode: u8,
+) -> Result<Vec<u8>, CoreError> {
+    match meta_mode {
+        META_MODE_EXACT => reconstruct_deflate_stream(stream_len, payload, meta),
+        META_MODE_PREDICTOR => precomp_deflate_v2::reconstruct_v2_stream(stream_len, payload, meta),
+        _ => Err(corrupt(format!(
+            "deflate: unknown metadata mode {meta_mode}"
+        ))),
+    }
+}
+
 /// Derive the literal/length and distance code lengths for a fixed or
 /// dynamic block from its packed header bits (BFINAL/BTYPE + header).
-fn tables_from_header(
+pub(super) fn tables_from_header(
     btype: u32,
     packed: &[u8],
     nbits: usize,
@@ -452,7 +622,7 @@ fn tables_from_header(
 /// Decode a compact one-byte length code (`length - 3` for lengths
 /// 3..=258) back to `(sym_idx, extra_value, extra_bits, length)`.
 /// Length 258 uses the canonical 258 symbol (285).
-fn decode_len_code(code: u8) -> Result<(usize, u32, u32, usize), CoreError> {
+pub(super) fn decode_len_code(code: u8) -> Result<(usize, u32, u32, usize), CoreError> {
     let length = usize::from(code) + 3;
     if length == 258 {
         return Ok((28, 0, 0, 258));
@@ -471,7 +641,7 @@ fn decode_len_code(code: u8) -> Result<(usize, u32, u32, usize), CoreError> {
 }
 
 /// Map a distance value to `(distance_symbol, extra_value, extra_bits)`.
-fn distance_to_symbol(distance: u32) -> Result<(usize, u32, u32), CoreError> {
+pub(super) fn distance_to_symbol(distance: u32) -> Result<(usize, u32, u32), CoreError> {
     if distance == 0 || distance > 32768 {
         return Err(corrupt("deflate: distance out of range"));
     }
@@ -647,8 +817,13 @@ fn reconstruct_deflate_stream(
 /// Verify a candidate stream: parse, re-encode, compare byte-exact.
 fn parse_and_verify(stream: &[u8], max_raw: usize) -> Option<ParsedStream> {
     let parsed = parse_deflate_stream(stream, max_raw).ok()?;
-    let rebuilt =
-        reconstruct_deflate_stream(parsed.consumed, &parsed.payload, &parsed.meta).ok()?;
+    let rebuilt = reconstruct_stream(
+        parsed.consumed,
+        &parsed.payload,
+        &parsed.meta,
+        parsed.meta_mode,
+    )
+    .ok()?;
     if rebuilt.len() != stream.len() || rebuilt != stream {
         return None;
     }
@@ -661,6 +836,7 @@ struct FoundStream {
     slices: Vec<(usize, usize)>,
     payload: Vec<u8>,
     meta: Vec<u8>,
+    meta_mode: u8,
 }
 
 impl FoundStream {
@@ -734,6 +910,7 @@ fn try_contiguous_stream(
         slices: vec![(start, len)],
         payload: parsed.payload,
         meta: parsed.meta,
+        meta_mode: parsed.meta_mode,
     });
     true
 }
@@ -766,7 +943,7 @@ fn scan_zip(buf: &[u8], budget: &mut ScanBudget, out: &mut Vec<FoundStream>) {
                             let max_raw = raw_stream_limit(buf.len() - ds).min(budget.raw_left);
                             if let Some(parsed) =
                                 parse_deflate_stream(&buf[ds..], max_raw).ok().filter(|p| {
-                                    reconstruct_deflate_stream(p.consumed, &p.payload, &p.meta)
+                                    reconstruct_stream(p.consumed, &p.payload, &p.meta, p.meta_mode)
                                         .is_ok_and(|r| r == buf[ds..ds + p.consumed])
                                 })
                             {
@@ -780,6 +957,7 @@ fn scan_zip(buf: &[u8], budget: &mut ScanBudget, out: &mut Vec<FoundStream>) {
                                         slices: vec![(ds, parsed.consumed)],
                                         payload: parsed.payload,
                                         meta: parsed.meta,
+                                        meta_mode: parsed.meta_mode,
                                     });
                                     next = end;
                                 }
@@ -815,7 +993,7 @@ fn scan_gzip(buf: &[u8], budget: &mut ScanBudget, out: &mut Vec<FoundStream>) {
                         if let Some(parsed) = parse_deflate_stream(&buf[hdr_end..], max_raw)
                             .ok()
                             .filter(|p| {
-                                reconstruct_deflate_stream(p.consumed, &p.payload, &p.meta)
+                                reconstruct_stream(p.consumed, &p.payload, &p.meta, p.meta_mode)
                                     .is_ok_and(|r| r == buf[hdr_end..hdr_end + p.consumed])
                             })
                         {
@@ -832,6 +1010,7 @@ fn scan_gzip(buf: &[u8], budget: &mut ScanBudget, out: &mut Vec<FoundStream>) {
                                         slices: vec![(hdr_end, parsed.consumed)],
                                         payload: parsed.payload,
                                         meta: parsed.meta,
+                                        meta_mode: parsed.meta_mode,
                                     });
                                     next = trailer + 8;
                                 }
@@ -949,9 +1128,14 @@ fn try_png_at(buf: &[u8], i: usize, budget: &mut ScanBudget) -> Option<(FoundStr
     budget.parse_bytes_left -= concat_total;
     let max_raw = raw_stream_limit(concat_total - 6).min(budget.raw_left);
     let parsed = parse_deflate_stream(&concat[2..], max_raw).ok()?;
-    let rebuilt = reconstruct_deflate_stream(parsed.consumed, &parsed.payload, &parsed.meta)
-        .ok()
-        .filter(|r| r == &concat[2..2 + parsed.consumed])?;
+    let rebuilt = reconstruct_stream(
+        parsed.consumed,
+        &parsed.payload,
+        &parsed.meta,
+        parsed.meta_mode,
+    )
+    .ok()
+    .filter(|r| r == &concat[2..2 + parsed.consumed])?;
     let _ = rebuilt;
     if 2 + parsed.consumed + 4 != concat_total {
         return None;
@@ -982,6 +1166,7 @@ fn try_png_at(buf: &[u8], i: usize, budget: &mut ScanBudget) -> Option<(FoundStr
             slices,
             payload: parsed.payload,
             meta: parsed.meta,
+            meta_mode: parsed.meta_mode,
         },
         end_pos.max(i + 8),
     ))
@@ -1009,7 +1194,13 @@ fn find_deflate_streams(buf: &[u8]) -> Vec<FoundStream> {
 }
 
 /// Build the transformed payload described in the module docs.
-fn build_payload(buf: &[u8], streams: &[FoundStream]) -> Result<Vec<u8>, CoreError> {
+/// `with_modes` writes the `PCD2` per-stream metadata-mode byte; the
+/// `PCD1` layout omits it (every stream is exact-token mode).
+fn build_payload(
+    buf: &[u8],
+    streams: &[FoundStream],
+    with_modes: bool,
+) -> Result<Vec<u8>, CoreError> {
     let plaintext_len = buf.len();
     let bound = super::precomp_common::max_payload_len(plaintext_len);
     // Stream table first.
@@ -1031,6 +1222,9 @@ fn build_payload(buf: &[u8], streams: &[FoundStream]) -> Result<Vec<u8>, CoreErr
         write_varint(&mut table, s.payload.len() as u64);
         write_varint(&mut table, meta_off as u64);
         write_varint(&mut table, s.meta.len() as u64);
+        if with_modes {
+            table.push(s.meta_mode);
+        }
         raw_off += s.payload.len();
         raw_total += s.payload.len();
         meta_off += s.meta.len();
@@ -1081,10 +1275,17 @@ struct DecodedStream {
     raw_len: usize,
     meta_off: usize,
     meta_len: usize,
+    meta_mode: u8,
 }
 
 /// Decode a transformed payload back to the exact input bytes.
-fn decode_payload(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreError> {
+/// `with_modes` reads the `PCD2` per-stream mode byte (`PCD1` payloads
+/// carry no mode byte and are always exact-token mode 0).
+fn decode_payload(
+    payload: &[u8],
+    expected_len: usize,
+    with_modes: bool,
+) -> Result<Vec<u8>, CoreError> {
     let mut c = Cursor::new(payload);
     let n_streams = c.read_varint_usize("stream count")?;
     if n_streams > payload.len().saturating_add(1) {
@@ -1126,6 +1327,17 @@ fn decode_payload(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreEr
         let raw_len = c.read_varint_usize("raw len")?;
         let meta_off = c.read_varint_usize("meta offset")?;
         let meta_len = c.read_varint_usize("meta len")?;
+        let meta_mode = if with_modes {
+            let mode = c.read_u8("stream metadata mode")?;
+            if mode != META_MODE_EXACT && mode != META_MODE_PREDICTOR {
+                return Err(corrupt(format!(
+                    "precomp-deflate: unknown stream metadata mode {mode}"
+                )));
+            }
+            mode
+        } else {
+            META_MODE_EXACT
+        };
         raw_total = raw_total
             .checked_add(raw_len)
             .ok_or_else(|| corrupt("precomp-deflate: raw total overflow"))?;
@@ -1138,6 +1350,7 @@ fn decode_payload(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreEr
             raw_len,
             meta_off,
             meta_len,
+            meta_mode,
         });
     }
     let skeleton_len = expected_len
@@ -1169,7 +1382,7 @@ fn decode_payload(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreEr
             .get(stream.meta_off..stream.meta_off.saturating_add(stream.meta_len))
             .ok_or_else(|| corrupt("precomp-deflate: meta range out of bounds"))?;
         let stream_len: usize = stream.slices.iter().map(|&(_, len)| len).sum();
-        let bytes = reconstruct_deflate_stream(stream_len, raw, meta)?;
+        let bytes = reconstruct_stream(stream_len, raw, meta, stream.meta_mode)?;
         let mut bp = 0usize;
         for &(off, len) in &stream.slices {
             if off < prev_end {
@@ -1209,7 +1422,7 @@ fn encode_transform(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8
     if streams.is_empty() {
         return Err(corrupt("precomp-deflate: no deflate streams found"));
     }
-    let payload = build_payload(plaintext, &streams)?;
+    let payload = build_payload(plaintext, &streams, true)?;
     encode_container(
         PRECOMP_DEFLATE_MAGIC,
         MODE_TRANSFORMED,
@@ -1219,14 +1432,19 @@ fn encode_transform(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8
     )
 }
 
-/// Decode a `PCD1` container back to the exact plaintext.
+/// Decode a `PCD1`/`PCD2` container back to the exact plaintext.
 fn decode_transform(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-    let (mode, payload) = decode_container(
-        compressed,
-        expected_len,
-        PRECOMP_DEFLATE_MAGIC,
-        "precomp-deflate",
-    )?;
+    let magic = compressed
+        .get(..4)
+        .ok_or_else(|| corrupt("precomp-deflate: bad magic or truncated header"))?;
+    let (magic, with_modes): (&[u8; 4], bool) = if magic == PRECOMP_DEFLATE_MAGIC_V1 {
+        (PRECOMP_DEFLATE_MAGIC_V1, false)
+    } else if magic == PRECOMP_DEFLATE_MAGIC {
+        (PRECOMP_DEFLATE_MAGIC, true)
+    } else {
+        return Err(corrupt("precomp-deflate: bad magic or truncated header"));
+    };
+    let (mode, payload) = decode_container(compressed, expected_len, magic, "precomp-deflate")?;
     if mode != MODE_TRANSFORMED {
         return Err(corrupt(format!(
             "precomp-deflate: unknown container mode {mode}"
@@ -1235,6 +1453,7 @@ fn decode_transform(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, Cor
     decode_payload(
         &payload,
         usize::try_from(expected_len).map_err(|_| corrupt("precomp-deflate: expected > usize"))?,
+        with_modes,
     )
 }
 
@@ -1444,9 +1663,13 @@ mod tests {
             let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
             assert_eq!(parsed.payload, data);
             assert_eq!(parsed.consumed, raw.len());
-            let rebuilt =
-                reconstruct_deflate_stream(parsed.consumed, &parsed.payload, &parsed.meta)
-                    .expect("reconstruct");
+            let rebuilt = reconstruct_stream(
+                parsed.consumed,
+                &parsed.payload,
+                &parsed.meta,
+                parsed.meta_mode,
+            )
+            .expect("reconstruct");
             assert_eq!(rebuilt, raw);
         }
     }
@@ -1456,8 +1679,13 @@ mod tests {
         let stream = dynamic_block_stream();
         let parsed = parse_deflate_stream(&stream, usize::MAX).expect("parse dynamic");
         assert_eq!(parsed.payload, b"AAB");
-        let rebuilt = reconstruct_deflate_stream(parsed.consumed, &parsed.payload, &parsed.meta)
-            .expect("reconstruct dynamic");
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct dynamic");
         assert_eq!(rebuilt, stream);
     }
 
@@ -1466,8 +1694,13 @@ mod tests {
         let stream = stored_block_with_padding();
         let parsed = parse_deflate_stream(&stream, usize::MAX).expect("parse stored");
         assert_eq!(parsed.payload, b"abc");
-        let rebuilt = reconstruct_deflate_stream(parsed.consumed, &parsed.payload, &parsed.meta)
-            .expect("reconstruct stored");
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct stored");
         assert_eq!(rebuilt, stream, "padding bits preserved");
     }
 
@@ -1476,8 +1709,13 @@ mod tests {
         let stream = empty_fixed_stream();
         let parsed = parse_deflate_stream(&stream, usize::MAX).expect("parse empty");
         assert!(parsed.payload.is_empty());
-        let rebuilt = reconstruct_deflate_stream(parsed.consumed, &parsed.payload, &parsed.meta)
-            .expect("reconstruct empty");
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct empty");
         assert_eq!(rebuilt, stream);
     }
 
@@ -1609,9 +1847,13 @@ mod tests {
             let idx = (state as usize >> 16) % mutated.len();
             mutated[idx] ^= 1 << ((state >> 8) & 7);
             if let Ok(parsed) = parse_deflate_stream(&mutated, usize::MAX) {
-                let rebuilt =
-                    reconstruct_deflate_stream(parsed.consumed, &parsed.payload, &parsed.meta)
-                        .expect("reconstruct");
+                let rebuilt = reconstruct_stream(
+                    parsed.consumed,
+                    &parsed.payload,
+                    &parsed.meta,
+                    parsed.meta_mode,
+                )
+                .expect("reconstruct");
                 assert_eq!(&rebuilt[..], &mutated[..parsed.consumed.min(mutated.len())]);
             }
         }
@@ -1640,5 +1882,584 @@ mod tests {
     fn _ensure_helper_stays_used() {
         let v = varint(300);
         assert_eq!(v, vec![0xAC, 0x02]);
+    }
+}
+
+#[cfg(test)]
+mod predictor_tests {
+    use super::*;
+    use crate::codec::precomp_common::{adler32, crc32, CanonicalEncoder};
+    use crate::codec::precomp_deflate_v2::ZlibPredictor;
+    use crate::codec::{compress, decompress, CODEC_PRECOMP_DEFLATE};
+
+    /// Real zlib (level 6, raw deflate, default window/memLevel)
+    /// output for [`zlib_l6_plaintext`], generated once offline so the
+    /// predictor is checked against an encoder it did not derive from.
+    const ZLIB_L6_RAW: &[u8] = &[
+        0x85, 0xd7, 0xbb, 0x6a, 0x1c, 0x51, 0x10, 0x84, 0xe1, 0x5c, 0x4f, 0x71, 0x42, 0x19, 0x07,
+        0x9a, 0xbe, 0xf7, 0xe0, 0x87, 0x71, 0x60, 0xb4, 0x20, 0x30, 0x6b, 0x10, 0x12, 0x08, 0x8c,
+        0xde, 0x5d, 0xa1, 0x4e, 0x31, 0x50, 0x9d, 0x57, 0xf4, 0x7f, 0x3b, 0xb3, 0xd3, 0xb7, 0xf7,
+        0xfb, 0x9f, 0xb7, 0x97, 0x7f, 0xf7, 0x75, 0xfb, 0x7d, 0x3c, 0x7e, 0xfc, 0x58, 0xff, 0xd7,
+        0xeb, 0xf3, 0xdb, 0xfb, 0xeb, 0x7d, 0x7d, 0xac, 0x9f, 0xeb, 0xf8, 0xb5, 0x3e, 0xd7, 0xd3,
+        0xd3, 0xfa, 0xfb, 0x72, 0x7f, 0x5e, 0xc7, 0xc3, 0xed, 0x7b, 0x2b, 0x97, 0xad, 0xec, 0x5b,
+        0xd9, 0xb7, 0x7a, 0xd9, 0xea, 0xbe, 0xd5, 0x7d, 0x6b, 0x97, 0xad, 0xed, 0x5b, 0xdb, 0xb7,
+        0x7e, 0xd9, 0xfa, 0xbe, 0xf5, 0x7d, 0x1b, 0x97, 0x6d, 0xec, 0xdb, 0xd8, 0xb7, 0x79, 0xd9,
+        0xe6, 0xbe, 0xcd, 0x7d, 0x7b, 0x6d, 0x56, 0xfb, 0xb6, 0x78, 0xb3, 0xde, 0xb7, 0xcd, 0x9b,
+        0x9d, 0xfb, 0xf6, 0xe4, 0xcd, 0x04, 0xe0, 0xe4, 0xe0, 0xd5, 0x04, 0xe9, 0x84, 0x77, 0x13,
+        0xc0, 0x13, 0xe5, 0xe5, 0x04, 0xf8, 0xc4, 0x78, 0x3b, 0x01, 0x40, 0xf1, 0xe1, 0x17, 0x07,
+        0x84, 0x12, 0xbc, 0x9f, 0x00, 0xa2, 0xe4, 0x50, 0x10, 0x18, 0xa5, 0x86, 0x82, 0x00, 0x29,
+        0x3d, 0x14, 0x04, 0x4a, 0x39, 0x79, 0x41, 0x05, 0x4b, 0x3d, 0x78, 0x41, 0x05, 0x4b, 0x15,
+        0x5e, 0x50, 0xf1, 0x41, 0xd4, 0xe1, 0xa9, 0x05, 0x4b, 0x35, 0x5e, 0x50, 0xc1, 0x52, 0x9d,
+        0x17, 0x54, 0xb0, 0xd4, 0xe0, 0x05, 0x15, 0x2c, 0x35, 0x87, 0x82, 0x60, 0xa9, 0x35, 0x14,
+        0x04, 0x4b, 0xed, 0xa1, 0x20, 0x58, 0xea, 0xc9, 0x0b, 0x1a, 0x58, 0xda, 0x31, 0xbc, 0xf9,
+        0xc0, 0xd2, 0x84, 0x17, 0x34, 0xb0, 0x34, 0xe5, 0x05, 0x0d, 0x5f, 0xab, 0xc6, 0x0b, 0x1a,
+        0x58, 0x9a, 0xf3, 0x82, 0x06, 0x96, 0x16, 0xbc, 0xa0, 0x81, 0xa5, 0xe5, 0x50, 0x10, 0x2c,
+        0xad, 0x86, 0x82, 0x60, 0x69, 0x3d, 0x14, 0x04, 0x4b, 0x3b, 0x79, 0x41, 0x07, 0x4b, 0x3f,
+        0x78, 0x41, 0x07, 0x4b, 0x17, 0x5e, 0xd0, 0xc1, 0xd2, 0x95, 0x17, 0x74, 0xb0, 0x74, 0xe3,
+        0x05, 0x1d, 0xff, 0x24, 0x9d, 0x17, 0x74, 0xb0, 0xf4, 0xe0, 0x05, 0x1d, 0x2c, 0x3d, 0x87,
+        0x82, 0x60, 0xe9, 0x35, 0x14, 0x04, 0x4b, 0xef, 0xa1, 0x20, 0x58, 0xfa, 0xc9, 0x0b, 0x06,
+        0x58, 0xc6, 0xc1, 0x0b, 0x06, 0x58, 0x86, 0xf0, 0x82, 0x01, 0x96, 0xa1, 0xbc, 0x60, 0x80,
+        0x65, 0x18, 0x2f, 0x18, 0x60, 0x19, 0xce, 0x0b, 0x06, 0x7e, 0xf2, 0x04, 0x2f, 0x18, 0x60,
+        0x19, 0x39, 0x14, 0x04, 0xcb, 0xa8, 0xa1, 0x20, 0x58, 0x46, 0x0f, 0x05, 0xc1, 0x32, 0x4e,
+        0x5e, 0x30, 0xc1, 0x32, 0x0f, 0x5e, 0x30, 0xc1, 0x32, 0x85, 0x17, 0x4c, 0xb0, 0x4c, 0xe5,
+        0x05, 0x13, 0x2c, 0xd3, 0x78, 0xc1, 0x04, 0xcb, 0x74, 0x5e, 0x30, 0xc1, 0x32, 0x83, 0x17,
+        0x4c, 0xfc, 0x80, 0xcd, 0xa1, 0x20, 0x58, 0x66, 0x0d, 0x05, 0xc1, 0x32, 0x7b, 0x28, 0x08,
+        0x96, 0x79, 0xf2, 0x82, 0x05, 0x96, 0x35, 0x5c, 0x20, 0x05, 0x96, 0x35, 0xdc, 0x20, 0x05,
+        0x96, 0x35, 0x5c, 0x21, 0x05, 0x96, 0x35, 0xdc, 0x21, 0x05, 0x96, 0x35, 0x5c, 0x22, 0x05,
+        0x96, 0x35, 0xdc, 0x22, 0x05, 0x96, 0x35, 0x5d, 0x23, 0x78, 0x8e, 0x0c, 0xf7, 0x48, 0x81,
+        0x65, 0x0d, 0x17, 0x49, 0x81, 0x65, 0x0d, 0x37, 0x49, 0x83, 0x65, 0x0f, 0x37, 0x49, 0x83,
+        0x65, 0x0f, 0x37, 0x49, 0x83, 0x65, 0x0f, 0x37, 0x49, 0x83, 0x65, 0x0f, 0x37, 0x49, 0x83,
+        0x65, 0x0f, 0x37, 0x49, 0x83, 0x65, 0x0f, 0x37, 0x49, 0x83, 0x65, 0x0f, 0x37, 0x49, 0x83,
+        0x65, 0x0f, 0x37, 0x49, 0xe3, 0x71, 0x39, 0xdc, 0x24, 0x0d, 0x96, 0x7d, 0x3e, 0x7c, 0x01,
+    ];
+
+    fn zlib_l6_plaintext() -> Vec<u8> {
+        let mut out = String::new();
+        for i in 0..90 {
+            out.push_str(&format!(
+                "function f_{n}(x) {{ return x + {i}; }} // line {i}\n",
+                n = i % 7
+            ));
+        }
+        out.into_bytes()
+    }
+
+    fn sample_text() -> Vec<u8> {
+        let mut out = String::new();
+        for i in 0..600 {
+            out.push_str(&format!(
+                "function button_{n}(value) {{ return value + {i}; }} // html line {i}\n",
+                n = i % 13
+            ));
+        }
+        out.into_bytes()
+    }
+
+    fn predicted_tokens(payload: &[u8]) -> Vec<Token> {
+        let mut pred = ZlibPredictor::new(payload);
+        let mut tokens = Vec::new();
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            let tok = pred.next_token().expect("predictor token");
+            assert_eq!(pred.emitted_start(), pos);
+            tokens.push(tok);
+            pos += tok.output_len();
+        }
+        assert_eq!(pos, payload.len());
+        tokens
+    }
+
+    fn emit_tokens(
+        bw: &mut BitWriter,
+        payload: &[u8],
+        p: &mut usize,
+        tokens: &[Token],
+        lit: &CanonicalEncoder,
+        dist: &CanonicalEncoder,
+    ) {
+        for &tok in tokens {
+            match tok {
+                Token::Literal => {
+                    lit.write_lsb(bw, usize::from(payload[*p]), "lit")
+                        .expect("lit");
+                    *p += 1;
+                }
+                Token::Match { length, distance } => {
+                    let code = u8::try_from(length - 3).expect("len code");
+                    let (lsym, extra, ebits, len) = decode_len_code(code).expect("len code");
+                    lit.write_lsb(bw, 257 + lsym, "len").expect("len");
+                    bw.write_bits(extra, ebits);
+                    let (dsym, dextra, dbits) =
+                        distance_to_symbol(u32::from(distance)).expect("dist");
+                    dist.write_lsb(bw, dsym, "dist").expect("dist");
+                    bw.write_bits(dextra, dbits);
+                    *p += len;
+                }
+            }
+        }
+    }
+
+    fn fixed_encoders() -> (CanonicalEncoder, CanonicalEncoder) {
+        (
+            CanonicalEncoder::new(&fixed_lit_lens(), 15, "lit").expect("lit"),
+            CanonicalEncoder::new(&fixed_dist_lens(), 15, "dist").expect("dist"),
+        )
+    }
+
+    fn write_fixed_block(
+        bw: &mut BitWriter,
+        payload: &[u8],
+        p: &mut usize,
+        tokens: &[Token],
+        bfinal: bool,
+        lit: &CanonicalEncoder,
+        dist: &CanonicalEncoder,
+    ) {
+        bw.write_bits(u32::from(bfinal), 1);
+        bw.write_bits(1, 2);
+        emit_tokens(bw, payload, p, tokens, lit, dist);
+        lit.write_lsb(bw, 256, "eob").expect("eob");
+    }
+
+    fn write_stored_block(bw: &mut BitWriter, data: &[u8], bfinal: bool) {
+        bw.write_bits(u32::from(bfinal), 1);
+        bw.write_bits(0, 2);
+        while !bw.is_byte_aligned() {
+            bw.write_bit(0);
+        }
+        let len = u16::try_from(data.len()).expect("stored len");
+        bw.write_bytes_aligned(&len.to_le_bytes()).expect("len");
+        bw.write_bytes_aligned(&(!len).to_le_bytes()).expect("nlen");
+        bw.write_bytes_aligned(data).expect("data");
+    }
+
+    /// Write a dynamic-Huffman block whose literal/length and distance
+    /// alphabets both use 9-bit canonical codes over all 286 + 30
+    /// symbols; the code-length alphabet carries symbols 0 and 9 at
+    /// two bits each (`hclen = 7`).
+    fn write_dynamic_block(
+        bw: &mut BitWriter,
+        payload: &[u8],
+        p: &mut usize,
+        tokens: &[Token],
+        bfinal: bool,
+    ) {
+        let lit_lens = vec![9u8; 286];
+        let dist_lens = vec![9u8; 30];
+        let mut cl_lens = [0u8; 19];
+        cl_lens[0] = 2;
+        cl_lens[9] = 2;
+        let cl_enc = CanonicalEncoder::new(&cl_lens, 15, "cl").expect("cl");
+        bw.write_bits(u32::from(bfinal), 1);
+        bw.write_bits(2, 2);
+        bw.write_bits((286 - 257) as u32, 5);
+        bw.write_bits((30 - 1) as u32, 5);
+        bw.write_bits(7 - 4, 4);
+        for &sym in CL_ORDER.iter().take(7) {
+            bw.write_bits(u32::from(cl_lens[sym]), 3);
+        }
+        for _ in 0..286 {
+            cl_enc.write_lsb(bw, 9, "cl").expect("cl");
+        }
+        for _ in 0..30 {
+            cl_enc.write_lsb(bw, 9, "cl").expect("cl");
+        }
+        let lit = CanonicalEncoder::new(&lit_lens, 15, "lit").expect("lit");
+        let dist = CanonicalEncoder::new(&dist_lens, 15, "dist").expect("dist");
+        emit_tokens(bw, payload, p, tokens, &lit, &dist);
+        lit.write_lsb(bw, 256, "eob").expect("eob");
+    }
+
+    fn v2_mismatch_count(meta: &[u8]) -> usize {
+        let mut m = Cursor::new(meta);
+        assert_eq!(m.read_u8("predictor id").expect("id"), 1);
+        let mut total = 0usize;
+        loop {
+            let nbits = m.read_varint_usize("header bits").expect("nbits");
+            let packed = m.take((nbits + 7) / 8, "header bits").expect("packed");
+            let bfinal = packed[0] & 1 == 1;
+            let btype = (packed[0] >> 1) & 3;
+            match btype {
+                0 => {
+                    let _ = m.read_varint_usize("stored len").expect("stored");
+                }
+                1 | 2 => {
+                    let _ = m.read_varint_usize("n tokens").expect("tokens");
+                    total += m.read_varint_usize("n mismatches").expect("mismatches");
+                }
+                _ => panic!("bad btype in v2 meta"),
+            }
+            if bfinal {
+                break;
+            }
+        }
+        total
+    }
+
+    fn zip_entry(name: &str, raw: &[u8], crc: u32, plain_len: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(raw.len()).expect("fits u32").to_le_bytes());
+        out.extend_from_slice(&plain_len.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(name.len()).expect("fits u16").to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(raw);
+        out
+    }
+
+    fn png_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&u32::try_from(data.len()).expect("fits u32").to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    fn png_with_raw_deflate(plain: &[u8], raw: &[u8], split: usize) -> Vec<u8> {
+        let mut zlib = vec![0x78, 0x9C];
+        zlib.extend_from_slice(raw);
+        zlib.extend_from_slice(&adler32(plain).to_be_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&png_chunk(b"IHDR", &[0u8; 13]));
+        let step = (zlib.len() / split.max(1)).max(1);
+        let mut pos = 0usize;
+        while pos < zlib.len() {
+            let end = (pos + step).min(zlib.len());
+            out.extend_from_slice(&png_chunk(b"IDAT", &zlib[pos..end]));
+            pos = end;
+        }
+        out.extend_from_slice(&png_chunk(b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn predictor_matches_real_zlib_level6_stream_exactly() {
+        let plain = zlib_l6_plaintext();
+        let parsed = parse_deflate_stream(ZLIB_L6_RAW, usize::MAX).expect("parse");
+        assert_eq!(parsed.payload, plain);
+        assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
+        assert_eq!(v2_mismatch_count(&parsed.meta), 0, "zero deviations");
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct");
+        assert_eq!(rebuilt, ZLIB_L6_RAW);
+        // The predictor layout collapses the metadata: the exact
+        // token stream is much larger than headers + zero deviations.
+        let exact = parse_deflate_stream_inner(ZLIB_L6_RAW, usize::MAX, false).expect("exact");
+        assert_eq!(exact.meta_mode, META_MODE_EXACT);
+        assert!(
+            parsed.meta.len() * 4 < exact.meta.len(),
+            "predictor meta {} vs exact {}",
+            parsed.meta.len(),
+            exact.meta.len()
+        );
+
+        // Through the codec, inside a ZIP, a GZIP member and a PNG with
+        // the zlib stream split over three IDAT chunks.
+        let zip = zip_entry(
+            "a.js",
+            ZLIB_L6_RAW,
+            crc32(&plain),
+            u32::try_from(plain.len()).expect("fits u32"),
+        );
+        let mut gzip = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+        gzip.extend_from_slice(ZLIB_L6_RAW);
+        gzip.extend_from_slice(&crc32(&plain).to_le_bytes());
+        gzip.extend_from_slice(&u32::try_from(plain.len()).expect("fits u32").to_le_bytes());
+        let png = png_with_raw_deflate(&plain, ZLIB_L6_RAW, 3);
+        for container in [zip, gzip, png] {
+            let compressed = compress(CODEC_PRECOMP_DEFLATE, &container).expect("compress");
+            assert_eq!(&compressed[..4], b"PCD2");
+            let back = decompress(
+                CODEC_PRECOMP_DEFLATE,
+                &compressed,
+                u32::try_from(container.len()).expect("fits u32"),
+            )
+            .expect("decompress");
+            assert_eq!(back, container);
+        }
+    }
+
+    #[test]
+    fn predictor_match_fixed_and_multiblock_round_trip() {
+        let payload = sample_text();
+        let tokens = predicted_tokens(&payload);
+        let split = tokens.len() / 2;
+        let (lit, dist) = fixed_encoders();
+        let mut bw = BitWriter::new();
+        let mut p = 0usize;
+        write_fixed_block(
+            &mut bw,
+            &payload,
+            &mut p,
+            &tokens[..split],
+            false,
+            &lit,
+            &dist,
+        );
+        write_fixed_block(
+            &mut bw,
+            &payload,
+            &mut p,
+            &tokens[split..],
+            true,
+            &lit,
+            &dist,
+        );
+        assert_eq!(p, payload.len());
+        let raw = bw.finish_with_tail_pad(0).expect("finish");
+
+        let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
+        assert_eq!(v2_mismatch_count(&parsed.meta), 0);
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct");
+        assert_eq!(rebuilt, raw);
+    }
+
+    #[test]
+    fn predictor_mismatch_stream_round_trips_with_deviations() {
+        let payload = sample_text();
+        let tokens = predicted_tokens(&payload);
+        // Replace one predicted match with a literal followed by the
+        // shortened match; the decoded payload is unchanged but the
+        // token decisions deviate from the prediction.
+        let mut modified = Vec::with_capacity(tokens.len() + 1);
+        let mut replaced = false;
+        for &tok in &tokens {
+            match tok {
+                Token::Match { length, distance } if !replaced && length >= 4 => {
+                    modified.push(Token::Literal);
+                    modified.push(Token::Match {
+                        length: length - 1,
+                        distance,
+                    });
+                    replaced = true;
+                }
+                other => modified.push(other),
+            }
+        }
+        assert!(replaced, "payload has a match of length >= 4");
+
+        let (lit, dist) = fixed_encoders();
+        let mut bw = BitWriter::new();
+        let mut p = 0usize;
+        write_fixed_block(&mut bw, &payload, &mut p, &modified, true, &lit, &dist);
+        assert_eq!(p, payload.len());
+        let raw = bw.finish_with_tail_pad(0).expect("finish");
+
+        let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
+        assert!(
+            v2_mismatch_count(&parsed.meta) >= 1,
+            "deviation stream records the altered token"
+        );
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct");
+        assert_eq!(rebuilt, raw);
+
+        // Through the codec inside a ZIP container.
+        let zip = zip_entry(
+            "dev.js",
+            &raw,
+            crc32(&payload),
+            u32::try_from(payload.len()).expect("fits u32"),
+        );
+        let compressed = compress(CODEC_PRECOMP_DEFLATE, &zip).expect("compress");
+        let back = decompress(
+            CODEC_PRECOMP_DEFLATE,
+            &compressed,
+            u32::try_from(zip.len()).expect("fits u32"),
+        )
+        .expect("decompress");
+        assert_eq!(back, zip);
+    }
+
+    #[test]
+    fn predictor_stored_and_fixed_blocks_round_trip() {
+        let payload = sample_text();
+        let mut pred = ZlibPredictor::new(&payload);
+        let mut block1 = Vec::new();
+        let mut p = 0usize;
+        for _ in 0..40 {
+            let tok = pred.next_token().expect("token");
+            assert_eq!(pred.emitted_start(), p);
+            block1.push(tok);
+            p += tok.output_len();
+        }
+        // A stored block covering the next 37 raw bytes.
+        let stored_len = 37usize;
+        let stored = payload[p..p + stored_len].to_vec();
+        p += stored_len;
+        pred.skip_to(p);
+        let mut block3 = Vec::new();
+        while p < payload.len() {
+            let tok = pred.next_token().expect("token");
+            assert_eq!(pred.emitted_start(), p);
+            block3.push(tok);
+            p += tok.output_len();
+        }
+        assert_eq!(p, payload.len());
+
+        let (lit, dist) = fixed_encoders();
+        let mut bw = BitWriter::new();
+        let mut wp = 0usize;
+        write_fixed_block(&mut bw, &payload, &mut wp, &block1, false, &lit, &dist);
+        assert_eq!(
+            wp,
+            payload.len() - stored_len - block3.iter().map(|t| t.output_len()).sum::<usize>()
+        );
+        write_stored_block(&mut bw, &stored, false);
+        wp += stored_len;
+        write_fixed_block(&mut bw, &payload, &mut wp, &block3, true, &lit, &dist);
+        assert_eq!(wp, payload.len());
+        let raw = bw.finish_with_tail_pad(0).expect("finish");
+
+        let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
+        assert_eq!(v2_mismatch_count(&parsed.meta), 0);
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct");
+        assert_eq!(rebuilt, raw);
+    }
+
+    #[test]
+    fn predictor_dynamic_block_round_trips() {
+        let payload = sample_text();
+        let tokens = predicted_tokens(&payload);
+        let mut bw = BitWriter::new();
+        let mut p = 0usize;
+        write_dynamic_block(&mut bw, &payload, &mut p, &tokens, true);
+        assert_eq!(p, payload.len());
+        let raw = bw.finish_with_tail_pad(0).expect("finish");
+
+        let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
+        assert_eq!(v2_mismatch_count(&parsed.meta), 0);
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct");
+        assert_eq!(rebuilt, raw);
+    }
+
+    #[test]
+    fn exact_metadata_fallback_when_predictor_meta_is_larger() {
+        // A stream that codes a repetitive payload as literals only:
+        // the exact layout is one literal run; the predictor turns
+        // every literal into a deviation, so the encoder keeps the
+        // exact layout.
+        let payload = sample_text();
+        let tokens = vec![Token::Literal; payload.len()];
+        let (lit, dist) = fixed_encoders();
+        let mut bw = BitWriter::new();
+        let mut p = 0usize;
+        write_fixed_block(&mut bw, &payload, &mut p, &tokens, true, &lit, &dist);
+        assert_eq!(p, payload.len());
+        let raw = bw.finish_with_tail_pad(0).expect("finish");
+
+        let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(parsed.meta_mode, META_MODE_EXACT);
+        let rebuilt = reconstruct_stream(
+            parsed.consumed,
+            &parsed.payload,
+            &parsed.meta,
+            parsed.meta_mode,
+        )
+        .expect("reconstruct");
+        assert_eq!(rebuilt, raw);
+    }
+
+    #[test]
+    fn png_split_stream_selects_predictor_mode_and_round_trips() {
+        let plain = zlib_l6_plaintext();
+        let png = png_with_raw_deflate(&plain, ZLIB_L6_RAW, 3);
+        let streams = find_deflate_streams(&png);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].meta_mode, META_MODE_PREDICTOR);
+        let compressed = compress(CODEC_PRECOMP_DEFLATE, &png).expect("compress");
+        let back = decompress(
+            CODEC_PRECOMP_DEFLATE,
+            &compressed,
+            u32::try_from(png.len()).expect("fits u32"),
+        )
+        .expect("decompress");
+        assert_eq!(back, png);
+    }
+
+    #[test]
+    fn pcd1_payloads_still_decode() {
+        let plain = zlib_l6_plaintext();
+        let parsed =
+            parse_deflate_stream_inner(ZLIB_L6_RAW, usize::MAX, false).expect("exact parse");
+        assert_eq!(parsed.meta_mode, META_MODE_EXACT);
+        let name = "legacy.js";
+        let ds = 30 + name.len();
+        let buf = zip_entry(
+            name,
+            ZLIB_L6_RAW,
+            crc32(&plain),
+            u32::try_from(plain.len()).expect("fits u32"),
+        );
+        let stream = FoundStream {
+            slices: vec![(ds, ZLIB_L6_RAW.len())],
+            payload: parsed.payload,
+            meta: parsed.meta,
+            meta_mode: META_MODE_EXACT,
+        };
+        let payload =
+            build_payload(&buf, std::slice::from_ref(&stream), false).expect("legacy payload");
+        let container = encode_container(
+            PRECOMP_DEFLATE_MAGIC_V1,
+            MODE_TRANSFORMED,
+            buf.len(),
+            &payload,
+            &CodecTunables::default(),
+        )
+        .expect("legacy container");
+        assert_eq!(&container[..4], b"PCD1");
+        let back = decompress(
+            CODEC_PRECOMP_DEFLATE,
+            &container,
+            u32::try_from(buf.len()).expect("fits u32"),
+        )
+        .expect("decode legacy");
+        assert_eq!(back, buf);
     }
 }

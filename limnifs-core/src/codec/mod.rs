@@ -41,6 +41,7 @@ mod ppmd;
 mod ppmd8;
 mod precomp_common;
 pub mod precomp_deflate;
+mod precomp_deflate_v2;
 pub mod precomp_jpeg;
 mod precomp_jpeg_arith;
 mod ricepp;
@@ -205,12 +206,15 @@ pub const CODEC_XML_XFORM: u8 = 0x34;
 pub const CODEC_ML_XFORM: u8 = 0x35;
 
 /// Codec id `0x36`: precomp deflate-stream recompression transform
-/// (`precomp-deflate`, `PCD1` container, #562) — finds RFC 1951
-/// deflate streams inside ZIP/JAR entries, GZIP members and PNG IDAT
-/// chunks, decodes them to raw bytes recompressed by the profile's xz
-/// stream, and stores the exact block/token metadata needed to rebuild
-/// each original stream byte-for-byte. Inputs without a transformable
-/// stream are rejected (the writer falls back to its normal codecs).
+/// (`precomp-deflate`, `PCD2` container; legacy `PCD1` payloads still
+/// decode, #562/#614) — finds RFC 1951 deflate streams inside ZIP/JAR
+/// entries, GZIP members and PNG IDAT chunks, decodes them to raw bytes
+/// recompressed by the profile's xz stream, and stores the metadata
+/// needed to rebuild each original stream byte-for-byte. Metadata is
+/// per-stream either a zlib-level-6 parse predictor with a deviation
+/// stream (`PCD2` mode 1, #614) or the exact columnar token streams
+/// (`PCD1`/`PCD2` mode 0). Inputs without a transformable stream are
+/// rejected (the writer falls back to its normal codecs).
 pub const CODEC_PRECOMP_DEFLATE: u8 = 0x36;
 
 /// Codec id `0x37`: precomp lossless JPEG recompression transform

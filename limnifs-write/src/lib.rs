@@ -2307,8 +2307,19 @@ pub(crate) fn compress_chunk_with_tournament(
     }
 
     let mut best: Option<(u8, std::sync::Arc<[u8]>)> = None;
+    let mut short_circuited = false;
     for &codec_id in &tournament.codec_ids {
         if codec_id == limnifs_core::codec::CODEC_STORE {
+            continue;
+        }
+        // #614: the container transforms are exempt from the ratio
+        // short-circuit. A general codec under the threshold says
+        // nothing about whether the chunk embeds deflate streams (a
+        // tar of JARs reads as ordinary binary to xml-xform while its
+        // decoded payloads compress far better), so the precomp codecs
+        // in the tournament are still evaluated; the remaining general
+        // codecs stay skipped.
+        if short_circuited && !is_precomp_codec(codec_id) {
             continue;
         }
         let c = match limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables) {
@@ -2326,7 +2337,7 @@ pub(crate) fn compress_chunk_with_tournament(
         if tournament.short_circuit_permille > 0
             && ratio_permille <= tournament.short_circuit_permille
         {
-            break;
+            short_circuited = true;
         }
     }
 
@@ -2475,8 +2486,14 @@ fn compress_group_with_tournament(
     // Best corpus-dictionary candidate, evaluated beside the baseline
     // and never feeding the baseline's short-circuit.
     let mut best_dict: Option<(u8, std::sync::Arc<[u8]>)> = None;
+    // #614: the precomp transforms stay in the running after the
+    // short-circuit fires (see `compress_chunk_with_tournament`).
+    let mut short_circuited = false;
     for &codec_id in &tournament.codec_ids {
         if codec_id == limnifs_core::codec::CODEC_STORE {
+            continue;
+        }
+        if short_circuited && !is_precomp_codec(codec_id) {
             continue;
         }
         let cold = limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables)
@@ -2518,7 +2535,7 @@ fn compress_group_with_tournament(
             if tournament.short_circuit_permille > 0
                 && ratio_permille <= tournament.short_circuit_permille
             {
-                break;
+                short_circuited = true;
             }
         }
     }
@@ -6325,6 +6342,56 @@ mod tests {
                 || codec_id == limnifs_core::codec::CODEC_BROTLI,
             "expected ZSTD or Brotli to win, got codec {codec_id}"
         );
+        assert!(compressed.len() < chunk.len());
+    }
+
+    #[test]
+    fn tournament_tries_precomp_transforms_after_short_circuit() {
+        // #614: a ratio-solved general codec must not hide a container
+        // transform. LZ4 compresses the repetitive prelude below the
+        // short-circuit threshold; the tournament must still try
+        // precomp-deflate, which beats LZ4 on the embedded archive.
+        let plain: Vec<u8> = b"repeated payload line for the archive entry\n".repeat(3000);
+        let z = limnifs_core::codec::compress(limnifs_core::codec::CODEC_DEFLATE, &plain)
+            .expect("deflate");
+        let raw = &z[2..z.len() - 4];
+        let name = b"entry.txt";
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(b"compressible prelude: ");
+        chunk.extend_from_slice(&b"filler text repeated for lz4 ".repeat(5000));
+        chunk.extend_from_slice(b"PK\x03\x04");
+        chunk.extend_from_slice(&20u16.to_le_bytes());
+        chunk.extend_from_slice(&0u16.to_le_bytes()); // flags
+        chunk.extend_from_slice(&8u16.to_le_bytes()); // method deflate
+        chunk.extend_from_slice(&0u16.to_le_bytes()); // time
+        chunk.extend_from_slice(&0u16.to_le_bytes()); // date
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // crc (not checked)
+        chunk.extend_from_slice(&u32::try_from(raw.len()).expect("fits u32").to_le_bytes());
+        chunk.extend_from_slice(&u32::try_from(plain.len()).expect("fits u32").to_le_bytes());
+        chunk.extend_from_slice(&u16::try_from(name.len()).expect("fits u16").to_le_bytes());
+        chunk.extend_from_slice(&0u16.to_le_bytes());
+        chunk.extend_from_slice(name);
+        chunk.extend_from_slice(raw);
+
+        let tunables = limnifs_core::codec::CodecTunables::default();
+        let tournament = TournamentSpec {
+            codec_ids: vec![
+                limnifs_core::codec::CODEC_LZ4,
+                limnifs_core::codec::CODEC_PRECOMP_DEFLATE,
+            ],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 400,
+        };
+        let (codec_id, compressed) = compress_chunk_with_tournament(
+            &chunk,
+            classifier::Class::Binary,
+            limnifs_core::codec::CODEC_LZ4,
+            limnifs_core::codec::CODEC_LZ4,
+            &tunables,
+            &tournament,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_PRECOMP_DEFLATE);
         assert!(compressed.len() < chunk.len());
     }
 
