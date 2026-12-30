@@ -417,6 +417,65 @@ locators delegate to an `HttpLocator` with the webpki roots); without
 it they fail to connect — point them at plain-`http://` gateways to
 use `s3:` / `ipfs:` locators.
 
+### S3 request signing (`s3-auth` feature)
+
+Signed requests for private buckets, IAM-role credentials and STS
+session tokens are an opt-in `limnifs-core` feature, so default builds
+stay unauthenticated and add no cryptographic dependency:
+
+```toml
+[dependencies]
+limnifs-core = { version = "0.4", features = ["s3-auth"] }
+```
+
+`s3-auth` implies `http`. It adds no new dependencies: HMAC-SHA256 is
+implemented directly on the existing `sha2` dependency (RFC 2104) and
+there is no `hmac` or `aws-sdk` crate. `S3Locator` signs every GET with
+AWS SigV4 (`AWS4-HMAC-SHA256`, service `s3`) over the actual `Host`
+header (including a non-default port) and the full request target:
+`x-amz-date` (UTC `YYYYMMDDTHHMMSSZ`), `x-amz-content-sha256` (the
+SHA-256 of the empty body; `UNSIGNED-PAYLOAD` is also supported by the
+signer), `x-amz-security-token` when a session token is configured,
+`Range` on range requests, canonical URI (each path segment
+percent-encoded per SigV4), canonical query string, sorted canonical
+headers, credential scope `<date>/<region>/s3/aws4_request`, and the
+`Authorization` header. The signed request goes through the existing
+`HttpLocator` path, so keep-alive pooling, TLS session resumption,
+retry/failover and the remote disk cache apply unchanged. Secrets and
+signature values never appear in `Debug` output.
+
+Constructors (all additive; the unsigned constructors above are
+unchanged and still fetch public buckets):
+
+| Constructor | Use |
+|---|---|
+| `S3Locator::with_credentials(access_key, secret_key, session_token, region, endpoint)` | Explicit credentials; `session_token` is `Option<String>` for STS / IAM-role sessions. |
+| `S3Locator::with_credentials_and_locator(credentials, region, endpoint, inner)` | The same, sending through a caller-built `HttpLocator` (e.g. a private CA via `with_extra_trust_anchors_pem`). |
+| `S3Locator::from_env()` | Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, and an optional endpoint override (`AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the AWS default). |
+
+```rust
+use limnifs_core::s3_locator::S3Locator;
+use limnifs_core::fetch::Locator;
+
+let s3 = S3Locator::with_credentials(
+    "AKIA...",                 // access key id
+    "wJalr...",                // secret access key
+    None,                      // Some(token) for STS / IAM-role credentials
+    "us-east-1",               // signing region
+    "https://s3.us-east-1.amazonaws.com",
+);
+let bytes = s3.fetch_range("s3://private-bucket/slab-0-abc.bin", 0, 4096)?;
+
+// Or from the standard AWS environment variables:
+let s3 = S3Locator::from_env()?;
+```
+
+The signer is also usable directly (`limnifs_core::sigv4::{SigV4Signer,
+Credentials, SignRequest}`) and takes a caller-supplied Unix timestamp so
+its canonical request, string-to-sign and signature are deterministic.
+S3 keys in `s3://bucket/key` URIs are treated as raw text and
+percent-encoded once for the request target.
+
 ### TLS: `https://` locators (`http-tls` feature)
 
 `https://` slab locators are an opt-in feature of `limnifs-core`

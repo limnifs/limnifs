@@ -256,6 +256,133 @@ impl HttpLocator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .put(conn);
     }
+
+    /// Interpret a range-request response: 206 is the requested slice,
+    /// a server that ignores `Range` (200) is sliced in memory to honour
+    /// the caller's contract, and 416 (range past EOF) returns empty.
+    fn range_response(
+        &self,
+        response: RawResponse,
+        uri: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, LocatorError> {
+        if response.status == 200 {
+            let body = response.into_body(uri)?;
+            let start = offset.min(body.len() as u64);
+            let end = start.saturating_add(length).min(body.len() as u64);
+            let s = usize::try_from(start).unwrap_or(usize::MAX);
+            let e = usize::try_from(end).unwrap_or(usize::MAX);
+            return Ok(body[s..e].to_vec());
+        }
+        if response.status == 206 {
+            return response.into_body(uri);
+        }
+        if response.status == 416 {
+            return Ok(Vec::new());
+        }
+        Err(LocatorError::Status {
+            code: response.status,
+            body: response.body_string(),
+        })
+    }
+}
+
+/// The `Range` header value for `[offset, offset + length)`.
+fn range_header(offset: u64, length: u64) -> Result<String, LocatorError> {
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| LocatorError::InvalidUri {
+            reason: format!("offset ({offset}) + length ({length}) overflows u64"),
+        })?
+        .saturating_sub(1);
+    Ok(format!("bytes={offset}-{end}"))
+}
+
+/// Facts about the outgoing request that a signing hook needs.
+#[cfg(feature = "s3-auth")]
+pub(crate) struct RequestContext<'a> {
+    /// HTTP method (`GET`).
+    pub method: &'static str,
+    /// The `Host` header value as it will be sent (host, plus `:port`
+    /// when the port is non-default).
+    pub host_header: &'a str,
+    /// The request path as parsed from the URI (before canonicalisation).
+    pub path: &'a str,
+    /// The `Range` header value, when this is a range request.
+    pub range: Option<&'a str>,
+}
+
+/// Headers produced by a signing hook, plus an optional canonical request
+/// target to send in place of the raw path.
+#[cfg(feature = "s3-auth")]
+pub(crate) struct RequestAuth {
+    pub headers: Vec<(String, String)>,
+    pub path: Option<String>,
+}
+
+#[cfg(feature = "s3-auth")]
+impl HttpLocator {
+    /// Fetch a URI through the ordinary request path, adding headers from
+    /// `sign`. The hook receives the actual `Host` header and request
+    /// path this request will carry, so a signature computed over them
+    /// matches what goes on the wire.
+    pub(crate) fn fetch_signed(
+        &self,
+        uri: &str,
+        sign: &dyn Fn(&RequestContext<'_>) -> Result<RequestAuth, LocatorError>,
+    ) -> Result<Vec<u8>, LocatorError> {
+        let mut req = HttpRequest::new(uri, self.agent.clone(), self.timeout)?;
+        let auth = {
+            let host_header = req.host_header();
+            let ctx = RequestContext {
+                method: "GET",
+                host_header: &host_header,
+                path: &req.path,
+                range: None,
+            };
+            sign(&ctx)?
+        };
+        apply_request_auth(&mut req, auth);
+        let response = req.send(self)?;
+        response.into_body(uri)
+    }
+
+    /// Range counterpart of [`HttpLocator::fetch_signed`]: the hook also
+    /// receives the `Range` header value so it can be signed.
+    pub(crate) fn fetch_range_signed(
+        &self,
+        uri: &str,
+        offset: u64,
+        length: u64,
+        sign: &dyn Fn(&RequestContext<'_>) -> Result<RequestAuth, LocatorError>,
+    ) -> Result<Vec<u8>, LocatorError> {
+        let range = range_header(offset, length)?;
+        let mut req = HttpRequest::new(uri, self.agent.clone(), self.timeout)?.with_range(range);
+        let auth = {
+            let host_header = req.host_header();
+            let ctx = RequestContext {
+                method: "GET",
+                host_header: &host_header,
+                path: &req.path,
+                range: req.range.as_deref(),
+            };
+            sign(&ctx)?
+        };
+        apply_request_auth(&mut req, auth);
+        let response = req.send(self)?;
+        self.range_response(response, uri, offset, length)
+    }
+}
+
+/// Install the headers (and canonical request target) from a signing
+/// hook on `req`.
+#[cfg(feature = "s3-auth")]
+fn apply_request_auth(req: &mut HttpRequest, auth: RequestAuth) {
+    if let Some(path) = auth.path {
+        req.path = path;
+    }
+    req.extra_headers = auth.headers;
 }
 
 impl Default for HttpLocator {
@@ -271,40 +398,11 @@ impl Locator for HttpLocator {
     }
 
     fn fetch_range(&self, uri: &str, offset: u64, length: u64) -> Result<Vec<u8>, LocatorError> {
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| LocatorError::InvalidUri {
-                reason: format!("offset ({offset}) + length ({length}) overflows u64"),
-            })?
-            .saturating_sub(1);
-        let range = format!("bytes={offset}-{end}");
+        let range = range_header(offset, length)?;
         let response = HttpRequest::new(uri, self.agent.clone(), self.timeout)?
             .with_range(range)
             .send(self)?;
-        // 206 Partial Content is expected for a range request; a
-        // server that ignores Range (returning 200) is also tolerated
-        // — we slice in memory to honour the caller's contract.
-        if response.status == 200 {
-            let body = response.into_body(uri)?;
-            let start = offset.min(body.len() as u64);
-            let end = start.saturating_add(length).min(body.len() as u64);
-            let s = usize::try_from(start).unwrap_or(usize::MAX);
-            let e = usize::try_from(end).unwrap_or(usize::MAX);
-            return Ok(body[s..e].to_vec());
-        }
-        if response.status == 206 {
-            return response.into_body(uri);
-        }
-        if response.status == 416 {
-            // Range past EOF — return empty per the Locator contract
-            // (mirrors the default-impl behaviour of clamping offset
-            // to total length).
-            return Ok(Vec::new());
-        }
-        Err(LocatorError::Status {
-            code: response.status,
-            body: response.body_string(),
-        })
+        self.range_response(response, uri, offset, length)
     }
 
     fn scheme(&self) -> &'static str {
@@ -404,6 +502,9 @@ struct HttpRequest {
     path: String,
     scheme: Scheme,
     range: Option<String>,
+    /// Extra headers written verbatim after the built-in headers (used by
+    /// signed S3 requests: `x-amz-*` and `Authorization`).
+    extra_headers: Vec<(String, String)>,
     agent: String,
     timeout: Duration,
 }
@@ -425,6 +526,7 @@ impl HttpRequest {
             path,
             scheme,
             range: None,
+            extra_headers: Vec::new(),
             agent,
             timeout,
         })
@@ -433,6 +535,12 @@ impl HttpRequest {
     fn with_range(mut self, range: String) -> Self {
         self.range = Some(range);
         self
+    }
+
+    /// The `Host` header value: the host name, plus `:port` when the port
+    /// is not the scheme default. SigV4 signs this exact value.
+    fn host_header(&self) -> String {
+        host_header_value(self.scheme, &self.host, self.port)
     }
 
     /// The authority a connection for this request is pooled under.
@@ -526,17 +634,35 @@ impl HttpRequest {
             .as_ref()
             .map(|r| format!("Range: {r}\r\n"))
             .unwrap_or_default();
+        let extra_headers: String = self
+            .extra_headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\n\
-             Connection: keep-alive\r\nAccept: */*\r\n{range_header}\r\n",
+             Connection: keep-alive\r\nAccept: */*\r\n{range_header}{extra_headers}\r\n",
             path = self.path,
-            host = self.host,
+            host = self.host_header(),
             agent = self.agent,
-            range_header = range_header,
         );
         transport.write_all(request.as_bytes())?;
         transport.flush()?;
         Ok(())
+    }
+}
+
+/// The HTTP `Host` header value for a request: `host` alone when the port
+/// is the scheme default, `host:port` otherwise.
+fn host_header_value(scheme: Scheme, host: &str, port: u16) -> String {
+    let default_port = match scheme {
+        Scheme::Http => 80,
+        Scheme::Https => 443,
+    };
+    if port == default_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
     }
 }
 

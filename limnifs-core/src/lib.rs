@@ -101,6 +101,8 @@ pub mod shamir;
 pub mod signing;
 #[cfg(feature = "signing")]
 pub mod sigstore;
+#[cfg(feature = "s3-auth")]
+pub mod sigv4;
 pub mod slab;
 pub mod slab_cache;
 pub mod slab_hints;
@@ -199,5 +201,11 @@ pub use toc::{
 pub use http_locator::HttpLocator;
 #[cfg(feature = "http")]
 pub use s3_locator::{S3Locator, DEFAULT_S3_ENDPOINT};
+#[cfg(feature = "s3-auth")]
+pub use sigv4::{
+    canonical_query_string, canonical_uri, format_amz_date, hex_encode, hmac_sha256, sha256_hex,
+    signing_key, unix_seconds_now, uri_encode, Credentials, SigV4Signer, SignRequest,
+    SignedRequest, ALGORITHM, EMPTY_BODY_SHA256, UNSIGNED_PAYLOAD,
+};
 
 pub use limnifs_format::{ManifestRoot, MANIFEST_HEADER_LEN};
