@@ -22,10 +22,14 @@
 //! request signing: [`S3Locator::with_credentials`] (explicit access
 //! key / secret / optional session token / region / endpoint),
 //! [`S3Locator::with_credentials_and_locator`] (supply your own
-//! [`HttpLocator`], e.g. for a private CA), and [`S3Locator::from_env`]
+//! [`HttpLocator`], e.g. for a private CA), [`S3Locator::from_env`]
 //! (standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 //! `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, optional
-//! `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`). Signing is pure Rust
+//! `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`) and
+//! [`S3Locator::from_env_with_overrides`] (the same environment with
+//! explicit region / endpoint overrides and an `Ok(None)` unsigned
+//! fallback when no credentials are set; used by the `limni` CLI's
+//! `--remote` S3 signing, #644). Signing is pure Rust
 //! over the existing `sha2` dependency (no `hmac` / `aws-sdk` crate);
 //! default builds carry no signing code and pay no cryptographic cost.
 //! Signed GETs still go through [`HttpLocator`], so keep-alive pooling,
@@ -150,34 +154,73 @@ impl S3Locator {
     /// Empty values are treated as unset.
     #[cfg(feature = "s3-auth")]
     pub fn from_env() -> Result<Self, LocatorError> {
-        Self::from_env_vars(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+        Self::from_env_vars(get_env)
+    }
+
+    /// Like [`S3Locator::from_env`], with optional signing-region and
+    /// endpoint overrides (the CLI's `--s3-region` / `--s3-endpoint`)
+    /// and a caller-supplied [`HttpLocator`] for the actual requests
+    /// (e.g. one configured with a private CA via
+    /// [`HttpLocator::with_extra_trust_anchors_pem`]).
+    ///
+    /// Returns `Ok(None)` when neither `AWS_ACCESS_KEY_ID` nor
+    /// `AWS_SECRET_ACCESS_KEY` is set — the caller should keep the
+    /// unsigned public-bucket path. Setting only one of the two is a
+    /// configuration error, as is a missing region. A non-empty
+    /// `region` / `endpoint` override wins over the environment; every
+    /// other variable is read exactly as in [`S3Locator::from_env`].
+    #[cfg(feature = "s3-auth")]
+    pub fn from_env_with_overrides(
+        region: Option<&str>,
+        endpoint: Option<&str>,
+        inner: HttpLocator,
+    ) -> Result<Option<Self>, LocatorError> {
+        Self::from_env_vars_with(get_env, region, endpoint, inner)
     }
 
     #[cfg(feature = "s3-auth")]
     fn from_env_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, LocatorError> {
-        let missing = |name: &str| {
-            LocatorError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("S3 signing configuration: environment variable {name} is not set"),
-            ))
-        };
-        let access_key = get("AWS_ACCESS_KEY_ID").ok_or_else(|| missing("AWS_ACCESS_KEY_ID"))?;
-        let secret_key =
-            get("AWS_SECRET_ACCESS_KEY").ok_or_else(|| missing("AWS_SECRET_ACCESS_KEY"))?;
+        Self::from_env_vars_with(get, None, None, HttpLocator::new())?
+            .ok_or_else(|| missing_env("AWS_ACCESS_KEY_ID"))
+    }
+
+    #[cfg(feature = "s3-auth")]
+    fn from_env_vars_with(
+        get: impl Fn(&str) -> Option<String>,
+        region_override: Option<&str>,
+        endpoint_override: Option<&str>,
+        inner: HttpLocator,
+    ) -> Result<Option<Self>, LocatorError> {
+        let access_key = get("AWS_ACCESS_KEY_ID");
+        let secret_key = get("AWS_SECRET_ACCESS_KEY");
+        if access_key.is_none() && secret_key.is_none() {
+            return Ok(None);
+        }
+        let access_key = access_key.ok_or_else(|| missing_env("AWS_ACCESS_KEY_ID"))?;
+        let secret_key = secret_key.ok_or_else(|| missing_env("AWS_SECRET_ACCESS_KEY"))?;
         let session_token = get("AWS_SESSION_TOKEN");
-        let region = get("AWS_REGION")
+        let region = region_override
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| get("AWS_REGION"))
             .or_else(|| get("AWS_DEFAULT_REGION"))
-            .ok_or_else(|| missing("AWS_REGION or AWS_DEFAULT_REGION"))?;
-        let endpoint = get("AWS_ENDPOINT_URL_S3")
+            .ok_or_else(|| missing_env("AWS_REGION or AWS_DEFAULT_REGION"))?;
+        let endpoint = endpoint_override
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| get("AWS_ENDPOINT_URL_S3"))
             .or_else(|| get("AWS_ENDPOINT_URL"))
             .unwrap_or_else(|| DEFAULT_S3_ENDPOINT.to_owned());
-        Ok(Self::with_credentials(
-            access_key,
-            secret_key,
-            session_token,
+        let mut credentials = Credentials::new(access_key, secret_key);
+        if let Some(token) = session_token {
+            credentials = credentials.with_session_token(token);
+        }
+        Ok(Some(Self::with_credentials_and_locator(
+            credentials,
             region,
             endpoint,
-        ))
+            inner,
+        )))
     }
 
     fn translate(&self, uri: &str) -> Result<String, LocatorError> {
@@ -269,6 +312,21 @@ fn scheme_of(uri: &str) -> &str {
         Some(pos) => &uri[..pos],
         None => "",
     }
+}
+
+/// Read one environment variable, treating an empty value as unset.
+#[cfg(feature = "s3-auth")]
+fn get_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// The error for a missing S3 signing environment variable.
+#[cfg(feature = "s3-auth")]
+fn missing_env(name: &str) -> LocatorError {
+    LocatorError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("S3 signing configuration: environment variable {name} is not set"),
+    ))
 }
 
 #[cfg(test)]
@@ -1045,6 +1103,56 @@ mod tests {
                 format!("{err}").contains("AWS_REGION or AWS_DEFAULT_REGION"),
                 "{err}"
             );
+        }
+
+        #[test]
+        fn from_env_with_overrides_returns_none_without_credentials_and_errors_on_partial() {
+            let get = |_: &str| None;
+            let locator = S3Locator::from_env_vars_with(get, None, None, HttpLocator::new())
+                .expect("no credentials");
+            assert!(locator.is_none(), "no credentials keeps the unsigned path");
+
+            // Only the access key set: a half-configured credential pair
+            // is an error, never a silent unsigned fallback.
+            let mut vars = HashMap::new();
+            vars.insert("AWS_ACCESS_KEY_ID", "ENVKEY");
+            let get = |name: &str| vars.get(name).map(|v| (*v).to_owned());
+            let err = S3Locator::from_env_vars_with(get, None, None, HttpLocator::new())
+                .expect_err("partial credentials");
+            assert!(format!("{err}").contains("AWS_SECRET_ACCESS_KEY"), "{err}");
+        }
+
+        #[test]
+        fn from_env_with_overrides_prefers_explicit_region_and_endpoint() {
+            let mut vars = HashMap::new();
+            vars.insert("AWS_ACCESS_KEY_ID", "ENVKEY");
+            vars.insert("AWS_SECRET_ACCESS_KEY", "ENVSECRET");
+            vars.insert("AWS_SESSION_TOKEN", "ENVTOKEN");
+            vars.insert("AWS_REGION", "eu-central-1");
+            vars.insert("AWS_ENDPOINT_URL_S3", "http://env-endpoint:9000");
+            let get = |name: &str| vars.get(name).map(|v| (*v).to_owned());
+
+            let s3 = S3Locator::from_env_vars_with(
+                get,
+                Some("us-west-2"),
+                Some("http://cli-endpoint:9000"),
+                HttpLocator::new(),
+            )
+            .expect("overrides")
+            .expect("credentials present");
+            assert_eq!(s3.endpoint, "http://cli-endpoint:9000");
+            let signer = s3.signer.expect("signer configured");
+            assert_eq!(signer.region(), "us-west-2");
+            assert_eq!(signer.credentials().access_key_id(), "ENVKEY");
+            assert_eq!(signer.credentials().session_token(), Some("ENVTOKEN"));
+
+            // Empty overrides are treated as unset; the environment wins.
+            let get = |name: &str| vars.get(name).map(|v| (*v).to_owned());
+            let s3 = S3Locator::from_env_vars_with(get, Some(""), Some(""), HttpLocator::new())
+                .expect("empty overrides")
+                .expect("credentials present");
+            assert_eq!(s3.endpoint, "http://env-endpoint:9000");
+            assert_eq!(s3.signer.expect("signer").region(), "eu-central-1");
         }
     }
 }

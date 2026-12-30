@@ -61,9 +61,13 @@ cargo build --release
   `RemoteFetchBudget`. The CLI reads manifest-only images directly:
   `limni ls/stat/tree/cat/cat-multi/extract/diff/verify --deep --remote`
   resolves the slab locators through the same reader (`--max-fetch-bytes`,
-  `--max-total-bytes`, `--s3-endpoint`, `--ipfs-gateway`, `--cache-dir`
+  `--max-total-bytes`, `--s3-endpoint`, `--s3-auth`, `--s3-region`,
+  `--ipfs-gateway`, `--cache-dir`
   with `--cache-max-bytes` for a persistent on-disk cache of fetched
-  remote slab ranges, and `--ca-cert <PEM>` with `http-tls`). Emit the
+  remote slab ranges, and `--ca-cert <PEM>` with `http-tls`). S3 SigV4
+  signing for `s3://` locators is the opt-in `s3-auth` feature
+  (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, optional
+  `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`). Emit the
   remote locators with `limni limn/layer
   --slab-uri-prefix <uri>` (plus `--manifest-only`), rewrite an existing
   local image's manifest with `limni export-manifest <image> --out m.lim
@@ -288,6 +292,7 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | (default) | BLAKE3, LZ4, ZSTD, Brotli, DEFLATE, Snappy, Ed25519 | yes |
 | `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`); enables the CLI's `--remote` read commands | network required |
 | `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store` or the CLI's `--ca-cert <PEM>`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
+| `s3-auth` | AWS SigV4 request signing for `s3://` remote slab locators (implies `http`; CLI `--s3-auth` / `--s3-region`, credentials from the AWS environment) | network required |
 | `fuse` | FUSE mount | system FUSE required |
 | `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (CLI) | yes |
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |

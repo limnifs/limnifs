@@ -8,6 +8,16 @@
 //! `RemoteLocatorEndpoints`, and `--ca-cert` onto an `HttpLocator`
 //! that trusts a private CA bundle beside the built-in webpki roots.
 //!
+//! Under the opt-in `s3-auth` feature (#644), `s3://` slab locators are
+//! signed with AWS SigV4 when credentials are present in the standard
+//! AWS environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+//! optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`):
+//! the signing `S3Locator` is registered in a `MultiLocator` beside the
+//! HTTP locator, overriding `--s3-endpoint` / `--s3-region` on top of
+//! the environment. Without credentials `s3://` keeps the unsigned
+//! public-bucket path; secrets are never accepted on the command line
+//! or logged.
+//!
 //! The flags are compiled into every build; without the `http` feature
 //! `--remote` fails with an explicit "built without the `http` feature"
 //! error and the default build stays air-gapped (no network code is
@@ -45,17 +55,34 @@ pub struct RemoteReadArgs {
     pub max_total_bytes: Option<u64>,
     /// Remote reads only: S3-compatible endpoint URL for `s3://` slab
     /// locators (path-style: `s3://bucket/key` ->
-    /// `<endpoint>/bucket/key`). Defaults to the public AWS endpoint.
+    /// `<endpoint>/bucket/key`). Defaults to `AWS_ENDPOINT_URL_S3`,
+    /// then `AWS_ENDPOINT_URL`, else the public AWS endpoint.
     #[arg(long, value_name = "URL", requires = "remote")]
     pub s3_endpoint: Option<String>,
+    /// Remote reads only: require AWS SigV4 request signing for `s3://`
+    /// slab locators. Credentials come from the standard AWS
+    /// environment — `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+    /// optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`
+    /// — never from the command line. Needs a build with the `s3-auth`
+    /// feature (and `http`). Without this flag, credentials already in
+    /// the environment still sign `s3://` requests when `s3-auth` is
+    /// compiled in; without credentials `s3://` stays unsigned.
+    #[arg(long, requires = "remote")]
+    pub s3_auth: bool,
+    /// Remote reads only: signing region for S3 SigV4 requests,
+    /// overriding `AWS_REGION` / `AWS_DEFAULT_REGION`. Needs a build
+    /// with the `s3-auth` feature (and `http`).
+    #[arg(long, value_name = "REGION", requires = "remote")]
+    pub s3_region: Option<String>,
     /// Remote reads only: IPFS HTTP gateway URL for `ipfs://` slab
     /// locators (`ipfs://cid/path` -> `<gateway>/ipfs/cid/path`).
     /// Defaults to the public ipfs.io gateway.
     #[arg(long, value_name = "URL", requires = "remote")]
     pub ipfs_gateway: Option<String>,
     /// Remote reads only: PEM bundle of CA certificates for `https://`
-    /// slab locators, trusted on top of the built-in webpki roots.
-    /// Requires a build with the `http-tls` feature.
+    /// slab locators (and signed `s3://` locators under `s3-auth`),
+    /// trusted on top of the built-in webpki roots. Requires a build
+    /// with the `http-tls` feature.
     #[arg(long, value_name = "PEM", requires = "remote")]
     pub ca_cert: Option<PathBuf>,
     /// Remote reads only: persistent on-disk cache directory for
@@ -103,15 +130,32 @@ impl RemoteReadArgs {
         }
         #[cfg(not(feature = "http"))]
         {
-            let reason = if self.ca_cert.is_some() {
+            let reason = if self.s3_auth || self.s3_region.is_some() {
+                "--s3-auth / --s3-region need S3 request signing, but this limni was built without the `s3-auth` feature (rebuild with `--features s3-auth`, which implies `http`)".to_owned()
+            } else if self.ca_cert.is_some() {
                 "--ca-cert needs TLS support, but this limni was built without the `http-tls` feature (rebuild with `--features http-tls`, which implies `http`)".to_owned()
             } else {
-                "--remote needs network-first reads, but this limni was built without the `http` feature (rebuild with `--features http`; add `http-tls` for https:// slab locators)".to_owned()
+                "--remote needs network-first reads, but this limni was built without the `http` feature (rebuild with `--features http`; add `http-tls` for https:// slab locators, `s3-auth` for signed s3:// locators)".to_owned()
             };
-            Err(CliError::Unsupported { reason })
+            return Err(CliError::Unsupported { reason });
         }
         #[cfg(feature = "http")]
         {
+            #[cfg(not(feature = "s3-auth"))]
+            {
+                if self.s3_auth || self.s3_region.is_some() {
+                    let flag = if self.s3_auth {
+                        "--s3-auth"
+                    } else {
+                        "--s3-region"
+                    };
+                    return Err(CliError::Unsupported {
+                        reason: format!(
+                            "{flag} needs S3 request signing, but this limni was built without the `s3-auth` feature (rebuild with `--features s3-auth`)"
+                        ),
+                    });
+                }
+            }
             let mut budget = limnifs_core::read::RemoteFetchBudget::default();
             if let Some(max) = self.max_fetch_bytes {
                 budget.max_fetch_bytes = max;
@@ -151,12 +195,13 @@ impl RemoteReadArgs {
     }
 
     /// Build the `http(s)://` locator: the default webpki-roots one, or
-    /// one that also trusts the `--ca-cert` PEM bundle.
+    /// one that also trusts the `--ca-cert` PEM bundle. With `s3-auth`
+    /// the same locator is the transport under a signing `S3Locator`.
     #[cfg(feature = "http")]
-    fn build_locator(&self) -> Result<std::sync::Arc<dyn limnifs_core::fetch::Locator>, CliError> {
+    fn build_http_locator(&self) -> Result<limnifs_core::http_locator::HttpLocator, CliError> {
         use limnifs_core::http_locator::HttpLocator;
         let Some(path) = &self.ca_cert else {
-            return Ok(std::sync::Arc::new(HttpLocator::new()));
+            return Ok(HttpLocator::new());
         };
         #[cfg(feature = "http-tls")]
         {
@@ -164,12 +209,11 @@ impl RemoteReadArgs {
                 path: path.clone(),
                 source,
             })?;
-            let locator = HttpLocator::new()
+            HttpLocator::new()
                 .with_extra_trust_anchors_pem(&pem)
                 .map_err(|e| CliError::Unsupported {
                     reason: format!("--ca-cert {}: {e}", path.display()),
-                })?;
-            Ok(std::sync::Arc::new(locator))
+                })
         }
         #[cfg(not(feature = "http-tls"))]
         {
@@ -179,6 +223,50 @@ impl RemoteReadArgs {
                     path.display()
                 ),
             })
+        }
+    }
+
+    /// Build the remote locator chain: the HTTP(S) locator, plus — with
+    /// the `s3-auth` feature and credentials in the AWS environment — a
+    /// signing `S3Locator` registered beside it in a `MultiLocator` so
+    /// `s3://` slab locators are signed with SigV4 (#644). Without
+    /// credentials the `s3://` path is unchanged (unsigned public
+    /// bucket); `--s3-auth` / `--s3-region` in a build without the
+    /// `s3-auth` feature are refused by `resolve`.
+    #[cfg(feature = "http")]
+    fn build_locator(&self) -> Result<std::sync::Arc<dyn limnifs_core::fetch::Locator>, CliError> {
+        let http = self.build_http_locator()?;
+        #[cfg(feature = "s3-auth")]
+        {
+            use limnifs_core::fetch::MultiLocator;
+            use limnifs_core::s3_locator::S3Locator;
+
+            let s3 = S3Locator::from_env_with_overrides(
+                self.s3_region.as_deref(),
+                self.s3_endpoint.as_deref(),
+                http.clone(),
+            )
+            .map_err(|e| CliError::Unsupported {
+                reason: format!(
+                    "S3 request signing: {e}; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN) and AWS_REGION or AWS_DEFAULT_REGION, or pass --s3-region"
+                ),
+            })?;
+            let Some(s3) = s3 else {
+                if self.s3_auth {
+                    return Err(CliError::Unsupported {
+                        reason: "--s3-auth needs S3 signing credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN, AWS_REGION or AWS_DEFAULT_REGION) in the environment; secrets are never accepted on the command line".to_owned(),
+                    });
+                }
+                return Ok(std::sync::Arc::new(http));
+            };
+            let mut chain = MultiLocator::new();
+            chain.register(Box::new(http));
+            chain.register(Box::new(s3));
+            return Ok(std::sync::Arc::new(chain));
+        }
+        #[cfg(not(feature = "s3-auth"))]
+        {
+            Ok(std::sync::Arc::new(http))
         }
     }
 }
