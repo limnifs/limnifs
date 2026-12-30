@@ -147,7 +147,14 @@ fn balanced_claims_small_checkpoints_with_ml_xform() {
     std::fs::create_dir_all(&src).expect("mkdir src");
     let data = synthetic_safetensors(8, 4096);
     std::fs::write(src.join("pytorch_model.safetensors"), &data).expect("write fixture");
-    let cfg = profile::select(profile::BALANCED).expect("balanced exists");
+    let mut cfg = profile::select(profile::BALANCED).expect("balanced exists");
+    // Run the whole-file Brotli/ZSTD baseline at its fast tier: the
+    // routing assertion must not hinge on whether the brotli encoder
+    // version beats ml-xform by a few bytes on the synthetic fixture
+    // (omnizip 0.21.153 vs the held 0.21.117, #610) — as in the
+    // max-ratio sibling above.
+    cfg.codec_tunables.brotli.quality = 1;
+    cfg.codec_tunables.zstd.quality = 2;
     let art = write_directory_with_config(&src, &cfg).expect("write");
     let codecs = drop_codecs(&art);
     assert!(
