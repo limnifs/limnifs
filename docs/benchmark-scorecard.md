@@ -3946,6 +3946,10 @@ section above. Every weight group below picked `shuffle+xz`.
   (xz decode plus one byte transpose).
 - `item_size` is fixed at 4 (float32 / int32). float16/bfloat16 weight
   files (`item_size` 2) and a per-group item-size probe are follow-ups.
+  (Addressed in #634 — see the section below: the f16/bf16 measurement
+  shows item_size 4 is already within 0.2% of the best size there, and
+  the deterministic per-group probe selects item_size 8 for 8-byte
+  element data.)
 
 ## Competitor matrix — enwik9, linux, gpt2 rows — 2026-12-28 (#556)
 
@@ -4556,3 +4560,93 @@ the single-group `mozilla` image above verifies clean as well.
   small multi-config predictor search is not implemented (#635).
 - No PNG corpus measurement was taken with the predictor; PNG `IDAT`
   streams are covered by the split-chunk round-trip tests (#635).
+
+## shuffle+xz item_size 2 / 4 / 8 — f16/bf16 vs f64/i64 — 2026-12-30 (#634)
+
+Issue #634 asked whether the weight-class codec (`shuffle+xz`, 0x33)
+should stop hard-coding `item_size` 4 for float16/bfloat16 (2-byte
+elements) and 8-byte weights (float64 / int64), and choose the size per
+group. Measured first, with the real codec and the `max-ratio`
+weight-class group tunables (xz preset 5, nice_match 64, lc 4, pb 2,
+greedy_match_len 64, skip_insert_stride 2, LZMA default 16 MiB
+dictionary): `ByteShuffle::new(s)` + `compress_with_tunables(CODEC_XZ)`
+for `s` in {2, 4, 8}, plain xz for reference, on 16 MiB windows and on
+64 MiB windows (= one `max-ratio` solid group).
+
+Inputs: the benchmark `whisper-tiny` and `gpt2` `model.safetensors`
+(F32, read-only) converted to bf16 (top 16 bits) and f16 (IEEE half)
+with recomputed headers (`whisper-tiny`: 75.5 MB; `gpt2`: 274.1 MB),
+whisper-tiny converted to f64 (302.1 MB), a synthetic full-mantissa
+f64 weight file (16 MiB: random 52-bit mantissa, exponent 1020–1023),
+and synthetic int64 arrays (16 MiB each: token ids 0..50256, monotonic
+millisecond timestamps, signed small ints).
+
+### float16 / bfloat16 — item_size 4 is already the right size
+
+| corpus | window | xz | s2 | s4 | s8 | s2 vs s4 | s8 vs s4 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| whisper-tiny bf16 | 64 MiB group | 46,005,740 | 43,943,040 | 43,868,680 | **43,783,292** | +0.17% | −0.19% |
+| whisper-tiny bf16 | 16 MiB × 5 | 52,057,872 | 49,858,744 | 49,796,524 | **49,710,976** | +0.13% | −0.17% |
+| whisper-tiny f16 | 16 MiB × 5 | 65,936,488 | 63,243,920 | 63,182,972 | **63,068,820** | +0.10% | −0.18% |
+| gpt2 bf16 | 64 MiB × 5 | 175,467,500 | **172,116,052** | 172,175,324 | 172,315,676 | −0.03% | +0.08% |
+| gpt2 bf16 | 16 MiB × 17 | 175,619,428 | **172,181,912** | 172,335,852 | 172,525,224 | −0.09% | +0.11% |
+| gpt2 f16 | 16 MiB × 17 | 222,381,612 | **213,841,596** | 213,925,620 | 214,001,764 | −0.04% | +0.04% |
+
+The hypothesis that 2-byte elements want `item_size` 2 does not hold:
+item_size 4 splits the even and odd 2-byte elements into separate lanes
+(e0.lo, e0.hi, e1.lo, e1.hi), each lane is still a pure byte position,
+and the exponent clustering survives. The best size flips by model
+(whisper prefers 8, gpt2 prefers 2) but stays within ±0.2% of
+item_size 4; even a per-window oracle gains only 0.37% (whisper bf16,
+16 MiB windows), 0.10% (gpt2 bf16, 16 MiB), 0.05% (gpt2 bf16, 64 MiB)
+and 0.04% (gpt2 f16, 16 MiB). Picking 2 by dtype (`F16`/`BF16`) would
+make whisper-tiny *larger* than item_size 4. No change is made for
+f16/bf16: the selector keeps item_size 4.
+
+### float64 / int64 — item_size 8 wins clearly
+
+| corpus | window | xz | s2 | s4 | s8 | s2 vs s4 | s8 vs s4 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| whisper-tiny f64 (cast from f32) | 16 MiB × 19 | 68,341,552 | 68,125,220 | 67,321,580 | **64,005,736** | +1.19% | −4.93% |
+| f64 full-mantissa weights | 16 MiB | 15,634,316 | 15,622,592 | 14,844,512 | **14,648,964** | +5.24% | −1.32% |
+| int64 token ids 0..50256 | 16 MiB | 4,205,476 | 4,245,520 | 4,285,356 | **4,154,652** | −0.93% | −3.05% |
+| int64 monotonic timestamps | 16 MiB | 2,150,144 | 2,372,168 | 2,002,600 | **1,711,816** | +18.45% | −14.52% |
+| int64 small signed ints | 16 MiB | 3,152,448 | 3,454,492 | 3,659,696 | **3,255,784** | −5.61% | −11.04% |
+
+item_size 4 interleaves the two 4-byte halves of each 8-byte element
+into every lane (lane 0 gets byte 0 and byte 4, …), so the
+sign/exponent lane never forms on its own; item_size 8 separates all
+eight byte positions and records 1.3–14.5% relative gain over
+item_size 4 (and beats plain xz by 6.3% on the full-mantissa f64 file
+and whisper-tiny f64). Caveat: `max-ratio` short-circuits at 40%
+after the first codec, so `shuffle+xz` only competes when plain xz is
+above 40% — the bf16/f16 groups (69–87%) and full-mantissa f64 (93%)
+qualify; f32-cast f64 (22.7% plain xz) and small-range int64 (13–25%)
+short-circuit before it.
+
+### Shipped selector (#634)
+
+`shuffle_xz::choose_item_size(plaintext)` is a bounded order-0
+lane-purity probe: up to four evenly spaced 64 KiB windows (256 KiB
+sampled, plaintexts under 64 KiB keep item_size 4), exact integer
+collision statistic per item size
+`P(s) = Σ_lanes (Σ_byte c² − M) / (s · M · (M − 1))` (the unbiased
+per-lane collision estimator, M samples per lane). 8 is selected only
+when `P(8) ≥ 1.02 · P(4)`, else 4; item_size 2 is never selected
+(merging 4's lanes into 2's cannot raise P — P(2) ≤ P(4) — and the xz
+measurement above agrees). Measured separation: P(8)/P(4) 1.89 (f64
+full-mantissa), 1.47 (f64 cast), 1.16–1.99 (int64) vs ≤ 1.004 (bf16),
+≤ 1.001 (f32), ≤ 1.001 (text), ≤ 1.002 (random).
+
+The same function derives the warm-start prefix view
+(`codec::derive_prefix` → `shuffle_xz::prefix_view`), so writer and
+reader agree on the source's item size; payloads that still select 4
+derive the exact pre-#634 view (pinned by a fixture test), and
+warm-started streams written with the legacy item_size-4 view still
+decode through a fallback in `decompress_with_prefix_view` (the xz
+block CRC32 rejects the wrong dictionary, then the legacy view is
+re-derived from the shuffled source). The stream stays self-describing
+(`[tag][item_size]`), so item_size 2/4/8 streams all decode with the
+stock decoder. `max-ratio` images of 4-byte-element data (gpt2 f32)
+are byte-unchanged. Container dtype headers are not required: the byte
+probe recognises 8-byte element data in mid-file groups too.

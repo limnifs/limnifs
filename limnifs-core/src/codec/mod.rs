@@ -183,9 +183,10 @@ pub const CODEC_METADATA_XFORM: u8 = 0x29;
 pub const CODEC_TEXT_XFORM: u8 = 0x32;
 
 /// Codec id `0x33`: shuffle + xz composite (`shuffle+xz`) — BLOSC2 byte
-/// shuffle (float32 `item_size`) ahead of the profile's tuned xz stream
-/// for the weight class; same `[filtered_len][inner]` composite layout
-/// as `0x0E` (#568).
+/// shuffle ahead of the profile's tuned xz stream for the weight class;
+/// the `item_size` is chosen per plaintext (4 for 4-byte elements, 8
+/// for 8-byte elements, #634); same `[filtered_len][inner]` composite
+/// layout as `0x0E` (#568).
 pub const CODEC_SHUFFLE_XZ: u8 = 0x33;
 
 /// Codec id `0x34`: word + XML markup-token transform (`xml-xform`,
