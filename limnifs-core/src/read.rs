@@ -37,7 +37,7 @@
 //! [`crate::slab_cache::CachedSlabStore`].
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::CoreError;
 use crate::inode::{ContentHandle, Inode, SliceRef};
@@ -82,6 +82,12 @@ impl Default for ReadConfig {
         }
     }
 }
+
+/// Default byte cap for the persistent remote slab cache (#617):
+/// 256 MiB of cache entry files (header + payload). Override per
+/// reader with [`RemoteFetchBudget::cache_max_bytes`] (CLI:
+/// `--cache-max-bytes`).
+pub const DEFAULT_REMOTE_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Remote-fetch budgets for manifest-only (network-first) opens — the
 /// DoS guard an untrusted manifest is read under. Passed to
@@ -131,6 +137,25 @@ pub struct RemoteFetchBudget {
     /// read. Lives on this `#[non_exhaustive]` struct rather than on
     /// [`ReadConfig`] so `ReadConfig` stays exhaustively constructible.
     pub remote_prefetch_frames: usize,
+    /// Persistent on-disk cache for remote slab ranges (#617): a
+    /// directory holding fetched slab page runs and seekable frames,
+    /// keyed by the manifest's slab identity plus the requested
+    /// `(offset, len)` and checksummed with `BLAKE3`. `None` (default)
+    /// keeps remote reads in-memory only. Cache hits are served from
+    /// disk and are **not** charged against this budget — only real
+    /// network fetches are. Takes effect for manifest-only opens (the
+    /// `http` feature); the CLI flag is `--cache-dir`. A corrupt or
+    /// missing entry is discarded and re-fetched once, never surfaced
+    /// as an error.
+    pub cache_dir: Option<PathBuf>,
+    /// Byte cap for the persistent remote slab cache (#617): the total
+    /// size of the entry files kept in `cache_dir` (header + payload;
+    /// default 256 MiB, [`DEFAULT_REMOTE_CACHE_MAX_BYTES`], CLI
+    /// `--cache-max-bytes`). When a store pushes the directory past
+    /// the cap, the least recently used entries are evicted. A single
+    /// entry larger than the cap is not stored. Ignored when
+    /// `cache_dir` is `None`.
+    pub cache_max_bytes: u64,
 }
 
 impl RemoteFetchBudget {
@@ -146,6 +171,8 @@ impl RemoteFetchBudget {
             max_total_bytes,
             max_attempts_per_locator: crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR,
             remote_prefetch_frames: 0,
+            cache_dir: None,
+            cache_max_bytes: DEFAULT_REMOTE_CACHE_MAX_BYTES,
         }
     }
 }
@@ -157,6 +184,8 @@ impl Default for RemoteFetchBudget {
             max_total_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
             max_attempts_per_locator: crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR,
             remote_prefetch_frames: 0,
+            cache_dir: None,
+            cache_max_bytes: DEFAULT_REMOTE_CACHE_MAX_BYTES,
         }
     }
 }
@@ -324,7 +353,12 @@ impl ImageReader {
     ///
     /// Remote fetches are bounded by the passed [`RemoteFetchBudget`]
     /// (`max_fetch_bytes` per request, `max_total_bytes` lifetime),
-    /// both enforced before any network I/O.
+    /// both enforced before any network I/O. A persistent bounded
+    /// disk cache for the fetched slab ranges is opt-in through
+    /// [`RemoteFetchBudget::cache_dir`] /
+    /// [`RemoteFetchBudget::cache_max_bytes`] (#617): cached ranges are
+    /// served without network I/O and are not charged against the
+    /// budget (`crate::remote_cache`).
     ///
     /// For each slab, an existing local sidecar named by a `file:`
     /// locator wins; otherwise every supported remote locator on the
@@ -518,7 +552,21 @@ impl ImageReader {
             budget.max_fetch_bytes,
             budget.max_total_bytes,
         ));
-        let mut store = open_manifest_only_store_with_locator(
+        // Persistent remote slab cache (#617), opt-in via
+        // `RemoteFetchBudget::cache_dir`: one cache instance per open,
+        // shared by every remote slab of the image.
+        let remote_cache = budget
+            .cache_dir
+            .as_deref()
+            .map(|dir| {
+                crate::remote_cache::RemoteSlabCache::new(dir, budget.cache_max_bytes)
+                    .map(std::sync::Arc::new)
+                    .map_err(|e| CoreError::Corrupt {
+                        reason: format!("remote cache directory {}: {e}", dir.display()),
+                    })
+            })
+            .transpose()?;
+        let mut store = open_manifest_only_store_with_locator_and_cache(
             manifest,
             image_dir,
             config,
@@ -527,6 +575,7 @@ impl ImageReader {
             budget.remote_prefetch_frames,
             endpoints,
             http,
+            remote_cache,
         )?;
         // Dictionary section: resolve v2/v3 ZSTD entries through the
         // loaded store (a manifest-only open fetches the dictionary
@@ -757,7 +806,9 @@ fn open_local_slab(path: &Path) -> Result<crate::slab_store::SlabSource, CoreErr
 /// sections are **not** installed here — the caller resolves and
 /// installs the manifest's section through
 /// [`CachedSlabStore::install_dictionaries`] once every store in the
-/// overlay chain exists.
+/// overlay chain exists. For a persistent disk cache for the remote
+/// ranges, use [`open_manifest_only_store_with_locator_and_cache`]
+/// (#617).
 ///
 /// # Errors
 ///
@@ -774,6 +825,49 @@ pub fn open_manifest_only_store_with_locator(
     remote_prefetch_frames: usize,
     endpoints: &RemoteLocatorEndpoints,
     http: std::sync::Arc<dyn crate::fetch::Locator>,
+) -> Result<CachedSlabStore, CoreError> {
+    open_manifest_only_store_with_locator_and_cache(
+        manifest,
+        image_dir,
+        config,
+        budget,
+        max_attempts_per_locator,
+        remote_prefetch_frames,
+        endpoints,
+        http,
+        None,
+    )
+}
+
+/// [`open_manifest_only_store_with_locator`] with an optional shared
+/// persistent disk cache for remote slab ranges (#617).
+///
+/// `cache` is installed per remote slab above the failover and budget
+/// readers: every range read (record-table page at open, drop payload
+/// pages, seekable `LMSK` per-frame fetches) checks the cache first,
+/// fetches on miss, and stores the fetched bytes on success. Cache
+/// hits are served from disk and are **not** charged against `budget`
+/// — only real network fetches are. Pass one `Arc<RemoteSlabCache>`
+/// across several calls (e.g. a layer image plus its `--base` images)
+/// so the whole chain shares one cache and one size cap; `None`
+/// leaves remote reads in-memory only, identical to
+/// [`open_manifest_only_store_with_locator`].
+///
+/// # Errors
+///
+/// Same as [`open_manifest_only_store_with_locator`].
+#[cfg(feature = "http")]
+#[allow(clippy::too_many_arguments)]
+pub fn open_manifest_only_store_with_locator_and_cache(
+    manifest: &[u8],
+    image_dir: &Path,
+    config: ReadConfig,
+    budget: std::sync::Arc<crate::paged_slab::FetchBudget>,
+    max_attempts_per_locator: usize,
+    remote_prefetch_frames: usize,
+    endpoints: &RemoteLocatorEndpoints,
+    http: std::sync::Arc<dyn crate::fetch::Locator>,
+    cache: Option<std::sync::Arc<crate::remote_cache::RemoteSlabCache>>,
 ) -> Result<CachedSlabStore, CoreError> {
     use crate::fetch::{
         FailoverPositionedReader, FailoverTarget, Locator, LocatorPositionedReader,
@@ -909,10 +1003,20 @@ pub fn open_manifest_only_store_with_locator(
                 FailoverTarget::new(uri, bounded)
             })
             .collect();
-        remote_readers.push(Arc::new(FailoverPositionedReader::new(
-            targets,
-            max_attempts,
-        )));
+        let failover: Arc<dyn PositionedReader> =
+            Arc::new(FailoverPositionedReader::new(targets, max_attempts));
+        // Persistent disk cache (#617): keyed by the manifest slab
+        // identity and range, above the failover/budget readers so a
+        // cache hit costs zero fetch budget.
+        let slab_reader: Arc<dyn PositionedReader> = match cache.as_ref() {
+            Some(cache) => Arc::new(crate::remote_cache::CachingPositionedReader::new(
+                entry.slab_id,
+                failover,
+                Arc::clone(cache),
+            )),
+            None => failover,
+        };
+        remote_readers.push(slab_reader);
     }
 
     let has_local = !local_sources.is_empty();
@@ -1215,6 +1319,10 @@ mod tests {
         assert_send_sync_unpin::<crate::fetch::LocatorPositionedReader>();
         assert_send_sync_unpin::<crate::fetch::FailoverTarget>();
         assert_send_sync_unpin::<crate::fetch::FailoverPositionedReader>();
+        #[cfg(feature = "http")]
+        assert_send_sync_unpin::<crate::remote_cache::RemoteSlabCache>();
+        #[cfg(feature = "http")]
+        assert_send_sync_unpin::<crate::remote_cache::CachingPositionedReader>();
 
         assert_unwind_safe::<ReadConfig>();
         assert_unwind_safe::<ImageReader>();

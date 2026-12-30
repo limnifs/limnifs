@@ -58,6 +58,20 @@ pub struct RemoteReadArgs {
     /// Requires a build with the `http-tls` feature.
     #[arg(long, value_name = "PEM", requires = "remote")]
     pub ca_cert: Option<PathBuf>,
+    /// Remote reads only: persistent on-disk cache directory for
+    /// fetched remote slab bytes (page runs and seekable frames),
+    /// keyed by slab identity and range and checksummed with BLAKE3.
+    /// Re-reading the same remote image serves cached ranges from disk
+    /// without network fetches. Without this flag remote reads stay
+    /// in-memory only.
+    #[arg(long, value_name = "PATH", requires = "remote")]
+    pub cache_dir: Option<PathBuf>,
+    /// Remote reads only: byte cap for the `--cache-dir` cache — the
+    /// total size of cached entry files (default 256 MiB). When a
+    /// store passes the cap, the least recently used entries are
+    /// evicted. Requires `--cache-dir`.
+    #[arg(long, value_name = "BYTES", requires = "cache_dir")]
+    pub cache_max_bytes: Option<u64>,
 }
 
 /// Validated runtime settings for one `--remote` invocation: the
@@ -68,6 +82,9 @@ pub struct RemoteRuntime {
     pub endpoints: limnifs_core::read::RemoteLocatorEndpoints,
     pub locator: std::sync::Arc<dyn limnifs_core::fetch::Locator>,
     pub budget: limnifs_core::read::RemoteFetchBudget,
+    /// Persistent remote slab cache shared by every remote store of
+    /// the invocation (`--cache-dir`); `None` when the flag is absent.
+    pub cache: Option<std::sync::Arc<limnifs_core::remote_cache::RemoteSlabCache>>,
 }
 
 /// Placeholder when the `http` feature is off: `resolve` never returns
@@ -105,11 +122,30 @@ impl RemoteReadArgs {
             let mut endpoints = limnifs_core::read::RemoteLocatorEndpoints::default();
             endpoints.s3_endpoint = self.s3_endpoint.clone();
             endpoints.ipfs_gateway = self.ipfs_gateway.clone();
+            let cache = match &self.cache_dir {
+                Some(dir) => {
+                    let max_bytes = self
+                        .cache_max_bytes
+                        .unwrap_or(limnifs_core::read::DEFAULT_REMOTE_CACHE_MAX_BYTES);
+                    let cache = limnifs_core::remote_cache::RemoteSlabCache::new(dir, max_bytes)
+                        .map_err(|source| CliError::Unsupported {
+                            reason: format!("--cache-dir {}: {source}", dir.display()),
+                        })?;
+                    // The library `ImageReader::open_manifest_only*` path
+                    // (verify --deep --remote) enables its cache from the
+                    // budget fields.
+                    budget.cache_dir = Some(dir.clone());
+                    budget.cache_max_bytes = max_bytes;
+                    Some(std::sync::Arc::new(cache))
+                }
+                None => None,
+            };
             let locator = self.build_locator()?;
             Ok(Some(RemoteRuntime {
                 endpoints,
                 locator,
                 budget,
+                cache,
             }))
         }
     }

@@ -3333,7 +3333,7 @@ fn load_remote_slab_chain(
     ));
     let open_store = |path: &Path, bytes: &[u8]| -> Result<CachedSlabStore, CliError> {
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        limnifs_core::read::open_manifest_only_store_with_locator(
+        limnifs_core::read::open_manifest_only_store_with_locator_and_cache(
             bytes,
             dir,
             limnifs_core::read::ReadConfig::default(),
@@ -3342,6 +3342,7 @@ fn load_remote_slab_chain(
             remote.budget.remote_prefetch_frames,
             &remote.endpoints,
             std::sync::Arc::clone(&remote.locator),
+            remote.cache.clone(),
         )
         .map_err(|source| CliError::FormatFailed {
             path: path.to_path_buf(),

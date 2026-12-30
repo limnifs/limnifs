@@ -899,3 +899,99 @@ fn remote_reads_resolve_a_dictionary_section() {
     let verify = run(&["verify", img, "--deep", "--remote"]);
     assert_success(&verify, "verify --deep --remote on a dictionary image");
 }
+
+#[test]
+fn cache_dir_serves_repeated_remote_cat_with_zero_requests() {
+    let fx = build_fixture("cache", LocatorStyle::Http, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let cache = TempDir::new("cache-dir");
+    let cache_path = cache.path().to_str().expect("utf8 cache path");
+
+    // Cold invocation: fetches slabs and populates the cache directory.
+    let cold = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--cache-dir",
+        cache_path,
+    ]);
+    assert_success(&cold, "cat --remote --cache-dir (cold)");
+    assert_eq!(cold.stdout, fx.file("big.bin"));
+    assert!(fx.server.requests() > 0, "cold read must fetch slabs");
+    let entries: Vec<_> = std::fs::read_dir(cache.path())
+        .expect("read cache dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(!entries.is_empty(), "cache dir must be populated");
+    for entry in &entries {
+        let name = entry.file_name().into_string().expect("utf8 cache entry");
+        assert_eq!(name.len(), 68, "fixed-size key digest name: {name}");
+        assert!(
+            std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rmc")),
+            "cache entry must carry the .rmc suffix: {name}"
+        );
+        assert!(name[..64].bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    // Second invocation (a fresh process) is served from the disk
+    // cache: byte-exact output and zero HTTP requests.
+    let before = fx.server.requests();
+    let warm = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--cache-dir",
+        cache_path,
+    ]);
+    assert_success(&warm, "cat --remote --cache-dir (warm)");
+    assert_eq!(warm.stdout, fx.file("big.bin"));
+    assert_eq!(
+        fx.server.requests(),
+        before,
+        "warm read must issue zero HTTP requests"
+    );
+
+    // --cache-max-bytes only applies alongside --cache-dir.
+    let bad = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--cache-max-bytes",
+        "1024",
+    ]);
+    assert!(
+        !bad.status.success(),
+        "--cache-max-bytes must require --cache-dir"
+    );
+
+    // A cap smaller than one entry still serves the read (nothing is
+    // kept on disk).
+    let tiny = TempDir::new("cache-tiny");
+    let capped = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--cache-dir",
+        tiny.path().to_str().expect("utf8"),
+        "--cache-max-bytes",
+        "1024",
+    ]);
+    assert_success(&capped, "cat --remote --cache-max-bytes 1024");
+    assert_eq!(capped.stdout, fx.file("big.bin"));
+    let total: u64 = std::fs::read_dir(tiny.path())
+        .expect("read tiny cache")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|meta| meta.len())
+        .sum();
+    assert!(
+        total <= 1024,
+        "tiny cache holds {total} bytes, over its 1024-byte cap"
+    );
+}
