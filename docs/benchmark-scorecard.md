@@ -4427,9 +4427,61 @@ back to opaque bytes through the writer's general codecs.
   xz 18–75 ms); decode 9–49 ms per photo (wall-clock on a shared dev
   machine, so it moves with host load). `PCJ2` raw mode was chosen on all
   9 photos (the xz-over-payload candidate never won).
-- Progressive JPEGs: unchanged (`no baseline JPEG found`), fall back to
-  opaque bytes. `PCJ1` payload decode compatibility and byte-exact
+- Progressive JPEGs were unchanged at #615 (`no baseline JPEG found`,
+  fall back to opaque bytes); #636 adds progressive support (next
+  subsection). `PCJ1` payload decode compatibility and byte-exact
   round-trips are covered by unit tests.
+
+### Progressive JPEG support (`PCJ3`) — 2026-12-30 (#636)
+
+`precomp-jpeg` now transforms progressive JPEGs (SOF2, 8-bit Huffman):
+all scans are decoded to the final reconstructed quantized DCT
+coefficient grids (spectral selection `Ss/Se`, successive approximation
+`Ah/Al`, DC/AC scans, EOB runs), coded with the same context-modelled
+arithmetic stream as baseline, and every scan slice is re-encoded
+canonically (IJG/libjpeg-turbo EOB-run, refinement correction-bit and
+restart padding decisions) under the bit-exact rebuild gate. Inputs
+containing any progressive candidate emit the additive `PCJ3` container
+(magic `PCJ3`, same 13-byte header as `PCJ2`; payload = candidate table
+with per-candidate slice lists, skeleton, per-candidate arithmetic
+coefficient stream and per-slice pad records); the decoder re-parses
+the scan script from the skeleton and rebuilds each slice. Baseline-only
+inputs still emit `PCJ2` byte-for-byte (`PCJ1`/`PCJ2` payloads keep
+decoding).
+
+| | |
+|---|---|
+| Harness | codec-level: `compress_with_tunables` with `max-ratio`'s tunables (xz preset 5, nice 64, lc 4, pb 0, greedy 64, stride 2, 64 MiB dict) vs plain `xz` under the same tunables; progressive set = the 9 baseline photos converted losslessly with `jpegtran -progressive -copy all` |
+| Machine | macOS 14, arm64 (Apple Silicon, shared dev machine) |
+
+| photo (input B) | xz | PCJ3 | Δ vs xz | Δ vs original JPEG |
+|---|---:|---:|---:|---:|
+| prog_0.jpg (125,453) | 124,420 | 115,184 | −7.42% | −8.19% |
+| prog_1.jpg (74,871) | 73,168 | 61,208 | −16.35% | −18.25% |
+| prog_2.jpg (193,186) | 193,912 | 172,800 | −10.89% | −10.55% |
+| prog_3.jpg (294,638) | 295,784 | 266,481 | −9.91% | −9.56% |
+| prog_4.jpg (109,751) | 109,868 | 90,796 | −17.36% | −17.27% |
+| prog_5.jpg (50,853) | 46,636 | 34,977 | −25.00% | −31.22% |
+| prog_6.jpg (163,879) | 163,220 | 144,926 | −11.21% | −11.57% |
+| prog_7.jpg (84,257) | 83,020 | 71,153 | −14.29% | −15.55% |
+| prog_8.jpg (57,491) | 54,864 | 43,557 | −20.61% | −24.24% |
+| **total (1,154,379)** | **1,144,892** | **1,001,082** | **−12.56%** | **−13.28%** |
+
+- **9 of 9 progressive photos beat plain xz**; per-photo mean Δ vs xz
+  **−14.78%** (aggregate −12.56%), per-photo mean Δ vs the original JPEG
+  **−16.27%** (aggregate −13.28%). The ≥ 70% win and positive aggregate
+  gain acceptance targets are met. `PCJ3` raw mode won on all 9 photos.
+- Progressive restart-marker photos (same encoding with
+  `jpegtran -progressive -restart 2`): prog_restart_5 53,283 → 35,869 B
+  and prog_restart_8 58,938 → 44,425 B (both xz-over-payload mode, byte-exact
+  round-trip). The baseline 9-photo set is unchanged: still 9/9 PCJ2 win,
+  1,000,200 B total, −17.92% vs xz / −19.50% vs original.
+- Covered by unit tests: progressive round-trips (interleaved DC scans,
+  single-component DC scans, AC first/refine scans, EOB runs, restarts,
+  odd-dimension padded MCU grids, unsorted DHT HUFFVAL order), mixed
+  baseline+progressive buffers, trailing bytes, PCJ1/PCJ2 compatibility,
+  and corrupt/truncated progressive fallback. Arithmetic-coded and
+  non-8-bit JPEG variants still fall back to opaque bytes.
 
 ## precomp-deflate v2 — parse-predictor metadata — 2026-12-30 (#614)
 
