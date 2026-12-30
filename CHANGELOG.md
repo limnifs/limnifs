@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.10] — 2026-12-30
+
+**S3 SigV4 signing behind opt-in `s3-auth` (#638) and a `flatten` dictionary refusal (#632).** `S3Locator` can now sign range GETs with AWS SigV4 for private buckets, IAM-role credentials and STS session tokens (`limnifs-core` feature `s3-auth = ["http"]`): a pure-Rust signer over the existing `sha2` dependency (RFC 2104 HMAC-SHA256, RFC 4231 vectors), `with_credentials` / `with_credentials_and_locator` / `from_env` constructors, and the existing `HttpLocator` path (keep-alive pool, TLS resumption, failover, disk cache) unchanged; default builds and the unsigned public-bucket path are untouched. `limnifs_write::flatten` now refuses a layer with a non-empty dictionary section (v1/v2/v3) by name (`UnsupportedFeature`) instead of emitting a manifest whose `dict_id`-bearing drops could never decode — the same policy as EC/DMS layers. Docs: `docs/benchmark-scorecard.md` gains an Engine 0.4.9 measurements table and the stale warm-silesia `verify --deep` caveat is replaced by the #624 resolution. All additions are additive 0.4.x APIs; default profile, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
