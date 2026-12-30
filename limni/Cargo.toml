@@ -57,11 +57,18 @@ http = ["limnifs-core/http"]
 # TLS for network-first `https://` slab locators (rustls + aws-lc-rs;
 # see limnifs-core `http-tls`); implies the CLI `http` gate.
 http-tls = ["http", "limnifs-core/http-tls"]
+# AWS SigV4 request signing for `s3://` remote slab locators
+# (`--remote`, `--s3-auth`, `--s3-region`; see limnifs-core `s3-auth`,
+# #644). Opt-in — implies `http`; default builds stay unsigned.
+s3-auth = ["http", "limnifs-core/s3-auth"]
 
 [dev-dependencies]
 # Integration tests build per-drop-key sealed vaults (#498), which need
 # the HPKE key-envelope helpers.
 limnifs-write = { workspace = true, features = ["key-wrap"] }
+# The mock S3 in `tests/cli_remote.rs` recomputes AWS SigV4 signatures
+# independently of the signer under test (#644).
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

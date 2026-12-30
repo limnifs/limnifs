@@ -450,9 +450,12 @@ impl ImageReader {
     /// `supports_scheme` the supplied locator answers true (e.g. a
     /// [`crate::fetch::MultiLocator`] over `gs://`, `az://`, `mem://`
     /// backends) is routed to it, behind the same `RemoteFetchBudget`
-    /// and per-frame ranged-read path. `s3:` / `ipfs:` locators still
-    /// resolve through `endpoints`. The `Locator` trait and
-    /// `MultiLocator::register` are stable public extension points.
+    /// and per-frame ranged-read path. `s3:` is routed to it too when
+    /// the supplied locator claims the scheme via `supports_scheme("s3")`
+    /// (e.g. a `MultiLocator` carrying a signing `S3Locator`, #644);
+    /// otherwise `s3:` and `ipfs:` resolve through `endpoints`. The
+    /// `Locator` trait and `MultiLocator::register` are stable public
+    /// extension points.
     ///
     /// # Errors
     ///
@@ -790,7 +793,8 @@ fn open_local_slab(path: &Path) -> Result<crate::slab_store::SlabSource, CoreErr
 /// is present (same precedence as [`ImageReader::open`]), otherwise to
 /// **every** supported remote locator on the entry (`http://`,
 /// `https://` with `http-tls`, `s3://`, `ipfs://`, or a scheme the
-/// caller-supplied `http` locator accepts), composed as a
+/// caller-supplied `http` locator accepts — including `s3://` when the
+/// supplied locator claims it, e.g. a signing `S3Locator`), composed as a
 /// failover reader in manifest order (#612), behind the shared
 /// runtime fetch `budget`. `max_attempts_per_locator` bounds the
 /// per-locator attempts for transient transport errors (at least 1);
@@ -954,6 +958,12 @@ pub fn open_manifest_only_store_with_locator_and_cache(
                     selected.push((Arc::clone(&http), locator.uri.as_str()));
                 }
                 Some("https") if http.supports_scheme("https") => {
+                    selected.push((Arc::clone(&http), locator.uri.as_str()));
+                }
+                Some("s3") if http.supports_scheme("s3") => {
+                    // A caller-supplied locator that claims `s3` (e.g. a
+                    // `MultiLocator` carrying a signing `S3Locator`, #644)
+                    // wins over the endpoints-built public locator.
                     selected.push((Arc::clone(&http), locator.uri.as_str()));
                 }
                 Some("s3") => {

@@ -20,6 +20,43 @@ use limnifs_core::{
     ManifestCursor, SLAB_INDEX_SECTION_VERSION,
 };
 
+#[cfg(feature = "s3-auth")]
+use sha2::{Digest, Sha256};
+
+// -------------------- mock S3 SigV4 validation (#644) --------------------
+
+/// Credentials the mock S3 expects on signed requests.
+#[cfg(feature = "s3-auth")]
+#[derive(Clone, Debug)]
+struct ExpectedAuth {
+    access_key: String,
+    secret_key: String,
+    region: String,
+    session_token: Option<String>,
+}
+
+/// One request as received by the mock server.
+#[cfg(feature = "s3-auth")]
+#[derive(Clone, Debug)]
+struct SeenRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+}
+
+/// Per-server `SigV4` expectation and observations. `serve_connection`
+/// records every request; when `expected` is set it independently
+/// recomputes the AWS `SigV4` signature and answers 403 on a mismatch.
+#[derive(Default)]
+struct ServerAuthState {
+    #[cfg(feature = "s3-auth")]
+    expected: Option<ExpectedAuth>,
+    #[cfg(feature = "s3-auth")]
+    seen: Vec<SeenRequest>,
+    #[cfg(feature = "s3-auth")]
+    sig_valid: Vec<bool>,
+}
+
 // -------------------- local HTTP range server --------------------
 
 struct SlabServer {
@@ -27,6 +64,8 @@ struct SlabServer {
     stop: Arc<AtomicBool>,
     requests: Arc<AtomicU64>,
     served_bytes: Arc<AtomicU64>,
+    #[cfg_attr(not(feature = "s3-auth"), allow(dead_code))]
+    auth: Arc<Mutex<ServerAuthState>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -40,10 +79,12 @@ impl SlabServer {
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicU64::new(0));
         let served_bytes = Arc::new(AtomicU64::new(0));
+        let auth = Arc::new(Mutex::new(ServerAuthState::default()));
         let files = Arc::new(Mutex::new(files));
         let thread_stop = Arc::clone(&stop);
         let thread_requests = Arc::clone(&requests);
         let thread_served = Arc::clone(&served_bytes);
+        let thread_auth = Arc::clone(&auth);
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -51,7 +92,13 @@ impl SlabServer {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                        serve_connection(stream, &files, &thread_requests, &thread_served);
+                        serve_connection(
+                            stream,
+                            &files,
+                            &thread_requests,
+                            &thread_served,
+                            &thread_auth,
+                        );
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1));
@@ -65,6 +112,7 @@ impl SlabServer {
             stop,
             requests,
             served_bytes,
+            auth,
             handle: Some(handle),
         }
     }
@@ -75,6 +123,26 @@ impl SlabServer {
 
     fn served_bytes(&self) -> u64 {
         self.served_bytes.load(Ordering::Acquire)
+    }
+
+    /// Require every incoming request to carry a valid AWS `SigV4`
+    /// signature for `expected`; invalid signatures get 403.
+    #[cfg(feature = "s3-auth")]
+    fn expect_sigv4(&self, expected: ExpectedAuth) {
+        self.auth.lock().expect("auth lock").expected = Some(expected);
+    }
+
+    /// Every request the server received, in order.
+    #[cfg(feature = "s3-auth")]
+    fn seen_requests(&self) -> Vec<SeenRequest> {
+        self.auth.lock().expect("auth lock").seen.clone()
+    }
+
+    /// Signature-validation outcome per request received while an
+    /// expectation was installed (`true` = valid, `false` = rejected).
+    #[cfg(feature = "s3-auth")]
+    fn sig_validations(&self) -> Vec<bool> {
+        self.auth.lock().expect("auth lock").sig_valid.clone()
     }
 }
 
@@ -87,19 +155,13 @@ impl Drop for SlabServer {
     }
 }
 
-/// Serve one HTTP/1.1 range request on a plain TCP stream.
-fn serve_connection(
-    mut stream: TcpStream,
-    files: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    requests: &Arc<AtomicU64>,
-    served_bytes: &Arc<AtomicU64>,
-) {
-    let mut range: Option<(u64, u64)> = None;
+/// Read the request line and lowercased header map of one HTTP/1.1
+/// request; `None` on EOF before a request line.
+fn read_request_head(stream: &mut TcpStream) -> Option<(String, String, HashMap<String, String>)> {
+    let mut headers: HashMap<String, String> = HashMap::new();
     let mut request_line: Option<String> = None;
     loop {
-        let Some(line) = read_line(&mut stream) else {
-            return;
-        };
+        let line = read_line(stream)?;
         if line.trim_end().is_empty() {
             break;
         }
@@ -107,23 +169,73 @@ fn serve_connection(
             request_line = Some(line);
             continue;
         }
-        if let Some(value) = line.trim_end().strip_prefix("Range:") {
-            if let Some(rest) = value.trim().strip_prefix("bytes=") {
-                if let Some((start, end)) = rest.split_once('-') {
-                    let s = start.parse::<u64>().unwrap_or(0);
-                    let e = end.parse::<u64>().unwrap_or(u64::MAX);
-                    range = Some((s, e));
-                }
-            }
+        if let Some((name, value)) = line.trim_end().split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
-    let path = request_line
-        .as_deref()
-        .and_then(|line| line.split_whitespace().nth(1))
+    let request_line = request_line.unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let target = parts.next().unwrap_or("/").to_owned();
+    Some((method, target, headers))
+}
+
+/// Serve one HTTP/1.1 range request on a plain TCP stream. With an
+/// installed `SigV4` expectation, an unsigned or mis-signed request is
+/// rejected with 403 `SignatureDoesNotMatch` before any bytes are sent.
+fn serve_connection(
+    mut stream: TcpStream,
+    files: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    requests: &Arc<AtomicU64>,
+    served_bytes: &Arc<AtomicU64>,
+    auth: &Arc<Mutex<ServerAuthState>>,
+) {
+    let Some((method, target, headers)) = read_request_head(&mut stream) else {
+        return;
+    };
+    requests.fetch_add(1, Ordering::AcqRel);
+
+    #[cfg(feature = "s3-auth")]
+    {
+        let mut state = auth.lock().expect("auth lock");
+        let seen = SeenRequest {
+            method,
+            target: target.clone(),
+            headers: headers.clone(),
+        };
+        let valid = state.expected.clone().map(|expected| {
+            let valid = validate_sigv4(&seen, &expected);
+            state.sig_valid.push(valid);
+            valid
+        });
+        state.seen.push(seen);
+        drop(state);
+        if valid == Some(false) {
+            let body = b"SignatureDoesNotMatch";
+            let head = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+            return;
+        }
+    }
+    #[cfg(not(feature = "s3-auth"))]
+    let _ = (auth, method);
+
+    let path = target
+        .split('?')
+        .next()
         .unwrap_or("/")
         .trim_start_matches('/')
         .to_owned();
-    requests.fetch_add(1, Ordering::AcqRel);
+    let range = headers.get("range").and_then(|value| {
+        let rest = value.strip_prefix("bytes=")?;
+        let (start, end) = rest.split_once('-')?;
+        Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
+    });
 
     let body = files.lock().expect("files lock").get(&path).cloned();
     let Some(body) = body else {
@@ -169,6 +281,180 @@ fn serve_connection(
         let _ = stream.flush();
         served_bytes.fetch_add(body.len() as u64, Ordering::AcqRel);
     }
+}
+
+/// Test-local HMAC-SHA256 over `sha2` (independent of the signer under
+/// test; pinned by the RFC 4231 vectors in `limnifs-core`).
+#[cfg(feature = "s3-auth")]
+fn test_hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        block[..32].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block[i];
+        opad[i] ^= block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&out);
+    result
+}
+
+#[cfg(feature = "s3-auth")]
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+/// Split an `Authorization: AWS4-HMAC-SHA256 ...` header into
+/// `(Credential, SignedHeaders, Signature)`.
+#[cfg(feature = "s3-auth")]
+fn parse_authorization_header(auth: &str) -> Option<(&str, &str, &str)> {
+    let rest = auth.strip_prefix("AWS4-HMAC-SHA256 ")?;
+    let mut credential = None;
+    let mut signed_headers = None;
+    let mut signature = None;
+    for part in rest.split(", ") {
+        if let Some(v) = part.strip_prefix("Credential=") {
+            credential = Some(v);
+        } else if let Some(v) = part.strip_prefix("SignedHeaders=") {
+            signed_headers = Some(v);
+        } else if let Some(v) = part.strip_prefix("Signature=") {
+            signature = Some(v);
+        }
+    }
+    Some((credential?, signed_headers?, signature?))
+}
+
+/// Recompute the AWS `SigV4` signature for a received request from its
+/// method, target and headers, and compare it with the received
+/// `Authorization` header. Any mismatch — wrong key, wrong region,
+/// missing or wrong session token, unsigned `Range`, tampered header —
+/// returns `false`.
+#[cfg(feature = "s3-auth")]
+fn validate_sigv4(req: &SeenRequest, expected: &ExpectedAuth) -> bool {
+    use limnifs_core::sigv4::{EMPTY_BODY_SHA256, UNSIGNED_PAYLOAD};
+
+    let Some(auth) = req.headers.get("authorization") else {
+        return false;
+    };
+    let Some((credential, signed_headers, signature)) = parse_authorization_header(auth) else {
+        return false;
+    };
+
+    let scope: Vec<&str> = credential.split('/').collect();
+    if scope.len() != 5 || scope[0] != expected.access_key {
+        return false;
+    }
+    let date = scope[1];
+    if scope[2] != expected.region || scope[3] != "s3" || scope[4] != "aws4_request" {
+        return false;
+    }
+
+    let Some(amz_date) = req.headers.get("x-amz-date") else {
+        return false;
+    };
+    if amz_date.len() != 16
+        || amz_date.as_bytes()[8] != b'T'
+        || !amz_date.ends_with('Z')
+        || &amz_date[..8] != date
+    {
+        return false;
+    }
+
+    let Some(payload_hash) = req.headers.get("x-amz-content-sha256") else {
+        return false;
+    };
+    let known_hash = payload_hash == EMPTY_BODY_SHA256
+        || payload_hash == UNSIGNED_PAYLOAD
+        || (payload_hash.len() == 64 && payload_hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !known_hash {
+        return false;
+    }
+
+    match &expected.session_token {
+        Some(token) => {
+            if req.headers.get("x-amz-security-token").map(String::as_str) != Some(token.as_str()) {
+                return false;
+            }
+            if !signed_headers
+                .split(';')
+                .any(|h| h == "x-amz-security-token")
+            {
+                return false;
+            }
+        }
+        None => {
+            if req.headers.contains_key("x-amz-security-token") {
+                return false;
+            }
+        }
+    }
+
+    let signed_list: Vec<&str> = signed_headers.split(';').collect();
+    if signed_list.windows(2).any(|w| w[0] >= w[1]) {
+        return false;
+    }
+    for required in ["host", "x-amz-content-sha256", "x-amz-date"] {
+        if !signed_list.contains(&required) {
+            return false;
+        }
+    }
+    if req.headers.contains_key("range") && !signed_list.contains(&"range") {
+        return false;
+    }
+
+    let mut canonical_headers = String::new();
+    for name in &signed_list {
+        let Some(value) = req.headers.get(*name) else {
+            return false;
+        };
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(value.trim());
+        canonical_headers.push('\n');
+    }
+
+    let (target_path, query) = match req.target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (req.target.as_str(), ""),
+    };
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        req.method, target_path, query, canonical_headers, signed_headers, payload_hash
+    );
+    let hashed = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
+    let scope = format!("{date}/{}/s3/aws4_request", expected.region);
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashed}");
+
+    let k_date = test_hmac_sha256(
+        format!("AWS4{}", expected.secret_key).as_bytes(),
+        date.as_bytes(),
+    );
+    let k_region = test_hmac_sha256(&k_date, expected.region.as_bytes());
+    let k_service = test_hmac_sha256(&k_region, b"s3");
+    let k_signing = test_hmac_sha256(&k_service, b"aws4_request");
+    let expected_sig = hex_lower(&test_hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    signature.len() == 64 && signature == expected_sig
 }
 
 /// Read one CRLF-terminated line (terminator stripped) from a blocking
@@ -436,11 +722,32 @@ fn limni() -> String {
     std::env::var("CARGO_BIN_EXE_limni").expect("limni binary path")
 }
 
+/// AWS environment variables cleared from every child process so tests
+/// stay hermetic on machines with ambient credentials (#644).
+const AWS_ENV_VARS: [&str; 7] = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+];
+
+fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    let mut command = std::process::Command::new(limni());
+    command.args(args);
+    for name in AWS_ENV_VARS {
+        command.env_remove(name);
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().expect("spawn limni")
+}
+
 fn run(args: &[&str]) -> std::process::Output {
-    std::process::Command::new(limni())
-        .args(args)
-        .output()
-        .expect("spawn limni")
+    run_with_env(args, &[])
 }
 
 fn assert_success(out: &std::process::Output, what: &str) {
@@ -994,4 +1301,354 @@ fn cache_dir_serves_repeated_remote_cat_with_zero_requests() {
         total <= 1024,
         "tiny cache holds {total} bytes, over its 1024-byte cap"
     );
+}
+
+// -------------------- S3 request signing (#644) --------------------
+
+/// Credentials the signed-S3 tests expect the mock server to validate.
+#[cfg(feature = "s3-auth")]
+fn expected_cli_auth(session_token: Option<&str>) -> ExpectedAuth {
+    ExpectedAuth {
+        access_key: "AKIDCLI".into(),
+        secret_key: "CLISECRETKEY".into(),
+        region: "us-west-2".into(),
+        session_token: session_token.map(str::to_owned),
+    }
+}
+
+/// Signed `s3://` reads use the AWS environment credentials: the mock
+/// S3 independently validates every `SigV4` signature (range requests
+/// included), the bytes match, `--s3-endpoint` and `AWS_ENDPOINT_URL_S3`
+/// both select the endpoint, and the secret never appears in output.
+#[cfg(feature = "s3-auth")]
+#[test]
+fn s3_signed_remote_read_uses_environment_credentials() {
+    let fx = build_fixture("s3-signed", LocatorStyle::S3, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    fx.server.expect_sigv4(expected_cli_auth(None));
+    let endpoint = format!("http://{}", fx.server.addr);
+
+    let out = run_with_env(
+        &[
+            "cat",
+            img,
+            "/big.bin",
+            "--remote",
+            "--s3-endpoint",
+            &endpoint,
+        ],
+        &[
+            ("AWS_ACCESS_KEY_ID", "AKIDCLI"),
+            ("AWS_SECRET_ACCESS_KEY", "CLISECRETKEY"),
+            ("AWS_REGION", "us-west-2"),
+        ],
+    );
+    assert_success(&out, "cat --remote signed s3");
+    assert_eq!(out.stdout, fx.file("big.bin"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("CLISECRETKEY"),
+        "secret must never reach the output: {stderr}"
+    );
+    let seen = fx.server.seen_requests();
+    assert!(!seen.is_empty(), "cat --remote must fetch over s3://");
+    assert!(
+        fx.server.sig_validations().iter().all(|valid| *valid)
+            && !fx.server.sig_validations().is_empty(),
+        "every request must carry a valid SigV4 signature: {:?}",
+        fx.server.sig_validations()
+    );
+    for req in &seen {
+        assert_eq!(req.method, "GET");
+        assert!(req.target.starts_with("/bucket/slabs/"), "{:?}", req.target);
+        let auth = req
+            .headers
+            .get("authorization")
+            .expect("Authorization header");
+        assert!(
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDCLI/"),
+            "{auth}"
+        );
+        assert!(auth.contains("/us-west-2/s3/aws4_request"), "{auth}");
+    }
+
+    // Endpoint env fallback: AWS_ENDPOINT_URL_S3 is used without a flag.
+    let before = fx.server.sig_validations().len();
+    let out = run_with_env(
+        &["cat", img, "/text.txt", "--remote"],
+        &[
+            ("AWS_ACCESS_KEY_ID", "AKIDCLI"),
+            ("AWS_SECRET_ACCESS_KEY", "CLISECRETKEY"),
+            ("AWS_REGION", "us-west-2"),
+            ("AWS_ENDPOINT_URL_S3", &endpoint),
+        ],
+    );
+    assert_success(&out, "cat --remote signed s3 via AWS_ENDPOINT_URL_S3");
+    assert_eq!(out.stdout, fx.file("text.txt"));
+    let validations = fx.server.sig_validations();
+    assert!(validations.len() > before, "second read must sign requests");
+    assert!(
+        validations.iter().all(|valid| *valid),
+        "AWS_ENDPOINT_URL_S3 requests must be signed: {validations:?}"
+    );
+}
+
+/// `--s3-region` overrides `AWS_REGION`/`AWS_DEFAULT_REGION`, and an
+/// `AWS_SESSION_TOKEN` is sent as `x-amz-security-token` and signed.
+#[cfg(feature = "s3-auth")]
+#[test]
+fn s3_region_flag_overrides_environment_and_session_token_is_sent() {
+    let fx = build_fixture("s3-region", LocatorStyle::S3, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    fx.server
+        .expect_sigv4(expected_cli_auth(Some("CLISESSIONTOKEN")));
+    let endpoint = format!("http://{}", fx.server.addr);
+
+    let out = run_with_env(
+        &[
+            "cat",
+            img,
+            "/big.bin",
+            "--remote",
+            "--s3-endpoint",
+            &endpoint,
+            "--s3-region",
+            "us-west-2",
+        ],
+        &[
+            ("AWS_ACCESS_KEY_ID", "AKIDCLI"),
+            ("AWS_SECRET_ACCESS_KEY", "CLISECRETKEY"),
+            ("AWS_DEFAULT_REGION", "eu-central-1"),
+            ("AWS_SESSION_TOKEN", "CLISESSIONTOKEN"),
+        ],
+    );
+    assert_success(&out, "cat --remote --s3-region");
+    assert_eq!(out.stdout, fx.file("big.bin"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("CLISESSIONTOKEN") && !stderr.contains("CLISECRETKEY"),
+        "credentials must never reach the output: {stderr}"
+    );
+    let seen = fx.server.seen_requests();
+    assert!(!seen.is_empty());
+    assert!(
+        fx.server.sig_validations().iter().all(|valid| *valid),
+        "signed requests must validate: {:?}",
+        fx.server.sig_validations()
+    );
+    for req in &seen {
+        assert_eq!(
+            req.headers.get("x-amz-security-token").map(String::as_str),
+            Some("CLISESSIONTOKEN")
+        );
+        assert!(req
+            .headers
+            .get("authorization")
+            .expect("Authorization")
+            .contains("/us-west-2/s3/aws4_request"));
+    }
+}
+
+/// A wrong secret produces an invalid signature, which the mock S3
+/// rejects with 403; the CLI fails with an error (and never echoes the
+/// secret).
+#[cfg(feature = "s3-auth")]
+#[test]
+fn s3_signed_request_with_wrong_secret_is_rejected() {
+    let fx = build_fixture("s3-wrong-secret", LocatorStyle::S3, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    fx.server.expect_sigv4(expected_cli_auth(None));
+    let endpoint = format!("http://{}", fx.server.addr);
+
+    let out = run_with_env(
+        &[
+            "cat",
+            img,
+            "/big.bin",
+            "--remote",
+            "--s3-endpoint",
+            &endpoint,
+        ],
+        &[
+            ("AWS_ACCESS_KEY_ID", "AKIDCLI"),
+            ("AWS_SECRET_ACCESS_KEY", "WRONGSECRETKEY"),
+            ("AWS_REGION", "us-west-2"),
+        ],
+    );
+    assert!(!out.status.success(), "wrong secret must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("403") || stderr.contains("SignatureDoesNotMatch"),
+        "expected a signature rejection: {stderr}"
+    );
+    assert!(
+        !stderr.contains("WRONGSECRETKEY"),
+        "secret must never appear in errors: {stderr}"
+    );
+    assert!(
+        fx.server.sig_validations().iter().any(|valid| !*valid),
+        "mock S3 must have rejected a bad signature"
+    );
+}
+
+/// With `s3-auth` compiled in but no credentials in the environment,
+/// the `s3://` path stays unsigned (public-bucket behaviour) and sends
+/// no `Authorization` or `x-amz-*` headers.
+#[cfg(feature = "s3-auth")]
+#[test]
+fn s3_public_path_without_credentials_is_unsigned() {
+    let fx = build_fixture("s3-unsigned", LocatorStyle::S3, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let endpoint = format!("http://{}", fx.server.addr);
+
+    // `run` clears all AWS_* variables from the child process.
+    let out = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--s3-endpoint",
+        &endpoint,
+    ]);
+    assert_success(&out, "unsigned s3 --remote");
+    assert_eq!(out.stdout, fx.file("big.bin"));
+    let seen = fx.server.seen_requests();
+    assert!(!seen.is_empty());
+    for req in &seen {
+        for header in [
+            "authorization",
+            "x-amz-date",
+            "x-amz-content-sha256",
+            "x-amz-security-token",
+        ] {
+            assert!(
+                !req.headers.contains_key(header),
+                "unsigned request carried {header}"
+            );
+        }
+    }
+    assert!(
+        fx.server.sig_validations().is_empty(),
+        "no signature expectation was installed"
+    );
+}
+
+/// `--s3-auth` explicitly requires credentials: without them the CLI
+/// fails before any network I/O and names the environment variables.
+#[cfg(feature = "s3-auth")]
+#[test]
+fn s3_auth_flag_without_credentials_fails_clearly() {
+    let fx = build_fixture("s3-auth-no-creds", LocatorStyle::S3, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let endpoint = format!("http://{}", fx.server.addr);
+
+    let out = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--s3-auth",
+        "--s3-endpoint",
+        &endpoint,
+    ]);
+    assert!(
+        !out.status.success(),
+        "--s3-auth without credentials must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("AWS_ACCESS_KEY_ID") && stderr.contains("AWS_SECRET_ACCESS_KEY"),
+        "error must name the required environment variables: {stderr}"
+    );
+    assert_eq!(
+        fx.server.requests(),
+        0,
+        "credential refusal precedes network"
+    );
+}
+
+/// Credentials present in the environment but no region is a clear
+/// configuration error (core's `from_env` semantics).
+#[cfg(feature = "s3-auth")]
+#[test]
+fn s3_credentials_without_region_fail_clearly() {
+    let fx = build_fixture("s3-no-region", LocatorStyle::S3, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let endpoint = format!("http://{}", fx.server.addr);
+
+    let out = run_with_env(
+        &[
+            "cat",
+            img,
+            "/big.bin",
+            "--remote",
+            "--s3-endpoint",
+            &endpoint,
+        ],
+        &[
+            ("AWS_ACCESS_KEY_ID", "AKIDCLI"),
+            ("AWS_SECRET_ACCESS_KEY", "CLISECRETKEY"),
+        ],
+    );
+    assert!(!out.status.success(), "missing region must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("AWS_REGION") && stderr.contains("AWS_DEFAULT_REGION"),
+        "error must name the region variables: {stderr}"
+    );
+    assert!(
+        stderr.contains("--s3-region"),
+        "error should point at --s3-region: {stderr}"
+    );
+    assert_eq!(
+        fx.server.requests(),
+        0,
+        "configuration refusal precedes network"
+    );
+}
+
+/// Without the `s3-auth` feature, `--s3-auth` and `--s3-region` are
+/// refused with a clear feature message instead of being silently
+/// ignored — the unsigned path is never substituted for a requested
+/// auth.
+#[cfg(not(feature = "s3-auth"))]
+#[test]
+fn s3_auth_flags_require_the_s3_auth_feature() {
+    let fx = build_fixture("s3-no-feature", LocatorStyle::S3, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let endpoint = format!("http://{}", fx.server.addr);
+
+    let auth = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--s3-auth",
+        "--s3-endpoint",
+        &endpoint,
+    ]);
+    assert!(!auth.status.success(), "--s3-auth needs the feature");
+    let stderr = String::from_utf8_lossy(&auth.stderr);
+    assert!(
+        stderr.contains("built without the `s3-auth` feature"),
+        "expected the s3-auth feature refusal: {stderr}"
+    );
+
+    let region = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--s3-region",
+        "us-east-1",
+        "--s3-endpoint",
+        &endpoint,
+    ]);
+    assert!(!region.status.success(), "--s3-region needs the feature");
+    let stderr = String::from_utf8_lossy(&region.stderr);
+    assert!(
+        stderr.contains("built without the `s3-auth` feature"),
+        "expected the s3-auth feature refusal: {stderr}"
+    );
+    assert_eq!(fx.server.requests(), 0, "feature refusal precedes network");
 }
