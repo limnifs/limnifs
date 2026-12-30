@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.9] — 2026-12-30
+
+**Persistent remote slab cache (#617).** Manifest-only reads can now keep fetched slab bytes on disk: `--cache-dir <PATH>` with `--remote` on the `limni` read commands (or `RemoteFetchBudget::cache_dir` / `cache_max_bytes` for library callers) installs a bounded, content-addressed cache (`limnifs_core::remote_cache::RemoteSlabCache`) in front of the remote positioned readers. Entries are keyed by the manifest `SlabId` plus slab-relative `(offset, len)` and named by a fixed-size BLAKE3 digest, carry a header with a payload checksum (a corrupt or truncated entry is discarded and re-fetched once, never surfaced), are written atomically (temp file + rename) and evicted deterministically by LRU to the configured cap (`--cache-max-bytes`, default 256 MiB). Cache hits cost zero `FetchBudget` bytes — only real network fetches are charged — so repeated `cat`/`extract`/`verify --deep` runs against the same remote image avoid the network entirely. All additions are additive 0.4.x APIs; default profile, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
