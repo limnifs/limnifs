@@ -1,27 +1,16 @@
-//! libdeflate codec (0x14): pure-Rust RFC 1951 via `omnizip-libdeflate`.
+//! libdeflate codec (0x14): pure-Rust RFC 1951 via `omnizip::libdeflate`.
 //!
-//! `omnizip-libdeflate` is omnizip's in-house port of libdeflate
-//! (LZ77 + fixed-Huffman encode, canonical Huffman inflate). The wire
-//! format is byte-compatible with [`crate::codec::DeflateCodec`] (0x05)
-//! — both are RFC 1951 DEFLATE wrapped in RFC 1950 zlib — but the
-//! implementation differs:
+//! `omnizip::libdeflate` is omnizip's in-house port of libdeflate
+//! (LZ77 + dynamic/fixed-Huffman encode, canonical Huffman inflate).
+//! The wire format is byte-compatible with [`crate::codec::DeflateCodec`]
+//! (0x05) — both are RFC 1951 DEFLATE wrapped in RFC 1950 zlib — but
+//! the two keep separate wire-format ids so a reader can tell which
+//! implementation produced a drop.
 //!
-//! - **0x05 (DeflateCodec)**: wraps `miniz_oxide`. Dynamic-Huffman
-//!   encoder, mature ecosystem. Better ratio on most inputs.
-//! - **0x14 (LibdeflateCodec)**: omnizip's pure-Rust port. Stored
-//!   blocks for tiny inputs, LZ77 + fixed-Huffman otherwise. No
-//!   dynamic-Huffman encode yet (Phase 1 per omnizip's roadmap).
-//!   Targets decode speed; encode ratio is currently worse than 0x05
-//!   on compressible inputs.
-//!
-//! ## Known upstream bug: Adler-32 trailer
-//!
-//! `omnizip-libdeflate` 0.14.6 computes the zlib trailer's Adler-32
-//! over the COMPRESSED stream rather than the original plaintext,
-//! violating RFC 1950 §9. miniz_oxide and `gzip -d` reject the
-//! stream. Our wrapper re-computes the Adler-32 over the plaintext
-//! and replaces the trailer so output is byte-compatible with
-//! `gzip`/`zlib`. Filed upstream as `docs/omnizip-proposals/libdeflate-adler32.md`.
+//! Since omnizip 0.21.154 the encoder computes the zlib trailer's
+//! Adler-32 over the plaintext (RFC 1950 §9); the earlier wrapper
+//! workaround that patched the trailer (`docs/omnizip-proposals/libdeflate-adler32.md`)
+//! is gone, and a unit test pins the trailer over plaintext.
 //!
 //! ## When to use 0x14
 //!
@@ -47,30 +36,21 @@ impl Codec for LibdeflateCodec {
     }
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let codec = omnizip_libdeflate::LibdeflateCodec::new();
-        let mut out = omnizip_codecs::Codec::compress(
+        let codec = omnizip::libdeflate::LibdeflateCodec::new();
+        omnizip::codecs::Codec::compress(
             &codec,
             plaintext,
-            omnizip_codecs::CompressionLevel::default(),
+            omnizip::codecs::CompressionLevel::default(),
         )
-        .map_err(libdeflate_err)?;
-        // Workaround for omnizip-libdeflate 0.14.6 Adler-32 bug:
-        // recompute over plaintext and patch the trailer. zlib stream
-        // layout is [2-byte header][deflate body][4-byte Adler-32 BE].
-        if out.len() >= 6 {
-            let correct = adler32(plaintext);
-            let trailer_start = out.len() - 4;
-            out[trailer_start..].copy_from_slice(&correct.to_be_bytes());
-        }
-        Ok(out)
+        .map_err(libdeflate_err)
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
             reason: format!("decompress: expected_len {expected_len} exceeds usize"),
         })?;
-        let codec = omnizip_libdeflate::LibdeflateCodec::new();
-        let result = omnizip_codecs::Codec::decompress(&codec, compressed, expected_len)
+        let codec = omnizip::libdeflate::LibdeflateCodec::new();
+        let result = omnizip::codecs::Codec::decompress(&codec, compressed, expected_len)
             .map_err(libdeflate_err)?;
         if result.len() != expected_us {
             return Err(CoreError::Corrupt {
@@ -84,27 +64,49 @@ impl Codec for LibdeflateCodec {
     }
 }
 
-fn libdeflate_err(e: omnizip_codecs::OmnizipError) -> CoreError {
+fn libdeflate_err(e: omnizip::codecs::OmnizipError) -> CoreError {
     CoreError::Corrupt {
         reason: format!("libdeflate: {e}"),
     }
 }
 
-/// Compute the Adler-32 checksum of `data` per RFC 1950 §9.
-fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65521;
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
-    }
-    (b << 16) | a
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compute the Adler-32 checksum of `data` per RFC 1950 §9.
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD_ADLER: u32 = 65521;
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in data {
+            a = (a + u32::from(byte)) % MOD_ADLER;
+            b = (b + a) % MOD_ADLER;
+        }
+        (b << 16) | a
+    }
+
+    #[test]
+    fn adler32_trailer_is_over_plaintext() {
+        // The zlib trailer must be Adler-32 of the UNCOMPRESSED data
+        // (RFC 1950 §9). omnizip 0.21.154 computes it correctly; this
+        // pins the upstream fix so the wrapper patch cannot regress.
+        for data in [
+            b"The quick brown fox jumps over the lazy dog. ".repeat(50),
+            (0..9000u32).map(|i| (i % 233) as u8).collect::<Vec<u8>>(),
+            b"".to_vec(),
+        ] {
+            let compressed = LibdeflateCodec.compress(&data).expect("compress");
+            assert!(compressed.len() >= 6, "zlib header + trailer present");
+            assert_eq!(&compressed[..2], &[0x78, 0x9c], "zlib header");
+            let trailer = &compressed[compressed.len() - 4..];
+            assert_eq!(
+                trailer,
+                adler32(&data).to_be_bytes(),
+                "Adler-32 trailer must be over plaintext"
+            );
+        }
+    }
 
     #[test]
     fn round_trip_text() {

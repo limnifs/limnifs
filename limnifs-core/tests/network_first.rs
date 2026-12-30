@@ -1251,6 +1251,31 @@ fn manifest_only_image_reads_byte_exact_over_s3_locators() {
 }
 
 #[test]
+fn manifest_only_s3_routes_to_a_caller_supplied_s3_locator() {
+    // Locators are `s3://bucket/<name>`; the default endpoints point at
+    // the public AWS host, so success proves a caller-supplied locator
+    // that claims `s3` (#644 — e.g. a signing S3Locator) is routed the
+    // scheme ahead of the endpoints-built one.
+    let fx = build_fixture_with("bucket/", |_server, name| format!("s3://bucket/{name}"));
+    let supplied: Arc<dyn limnifs_core::fetch::Locator> = Arc::new(
+        limnifs_core::s3_locator::S3Locator::with_endpoint(format!("http://{}", fx.server.addr)),
+    );
+    let reader = ImageReader::open_manifest_only_with_locator(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+        &RemoteLocatorEndpoints::default(),
+        supplied,
+    )
+    .expect("open through the caller-supplied s3 locator");
+    assert!(
+        fx.server.requests() > 0,
+        "opening must fetch the slab record tables through the supplied S3 locator"
+    );
+    assert_files_byte_exact(&reader, &fx.files);
+}
+
+#[test]
 fn s3_locator_path_enforces_the_fetch_budget_before_network() {
     let fx = build_fixture_with("bucket/", |_server, name| format!("s3://bucket/{name}"));
     let mut endpoints = RemoteLocatorEndpoints::default();

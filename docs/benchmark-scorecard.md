@@ -3946,6 +3946,10 @@ section above. Every weight group below picked `shuffle+xz`.
   (xz decode plus one byte transpose).
 - `item_size` is fixed at 4 (float32 / int32). float16/bfloat16 weight
   files (`item_size` 2) and a per-group item-size probe are follow-ups.
+  (Addressed in #634 — see the section below: the f16/bf16 measurement
+  shows item_size 4 is already within 0.2% of the best size there, and
+  the deterministic per-group probe selects item_size 8 for 8-byte
+  element data.)
 
 ## Competitor matrix — enwik9, linux, gpt2 rows — 2026-12-28 (#556)
 
@@ -4423,9 +4427,61 @@ back to opaque bytes through the writer's general codecs.
   xz 18–75 ms); decode 9–49 ms per photo (wall-clock on a shared dev
   machine, so it moves with host load). `PCJ2` raw mode was chosen on all
   9 photos (the xz-over-payload candidate never won).
-- Progressive JPEGs: unchanged (`no baseline JPEG found`), fall back to
-  opaque bytes. `PCJ1` payload decode compatibility and byte-exact
+- Progressive JPEGs were unchanged at #615 (`no baseline JPEG found`,
+  fall back to opaque bytes); #636 adds progressive support (next
+  subsection). `PCJ1` payload decode compatibility and byte-exact
   round-trips are covered by unit tests.
+
+### Progressive JPEG support (`PCJ3`) — 2026-12-30 (#636)
+
+`precomp-jpeg` now transforms progressive JPEGs (SOF2, 8-bit Huffman):
+all scans are decoded to the final reconstructed quantized DCT
+coefficient grids (spectral selection `Ss/Se`, successive approximation
+`Ah/Al`, DC/AC scans, EOB runs), coded with the same context-modelled
+arithmetic stream as baseline, and every scan slice is re-encoded
+canonically (IJG/libjpeg-turbo EOB-run, refinement correction-bit and
+restart padding decisions) under the bit-exact rebuild gate. Inputs
+containing any progressive candidate emit the additive `PCJ3` container
+(magic `PCJ3`, same 13-byte header as `PCJ2`; payload = candidate table
+with per-candidate slice lists, skeleton, per-candidate arithmetic
+coefficient stream and per-slice pad records); the decoder re-parses
+the scan script from the skeleton and rebuilds each slice. Baseline-only
+inputs still emit `PCJ2` byte-for-byte (`PCJ1`/`PCJ2` payloads keep
+decoding).
+
+| | |
+|---|---|
+| Harness | codec-level: `compress_with_tunables` with `max-ratio`'s tunables (xz preset 5, nice 64, lc 4, pb 0, greedy 64, stride 2, 64 MiB dict) vs plain `xz` under the same tunables; progressive set = the 9 baseline photos converted losslessly with `jpegtran -progressive -copy all` |
+| Machine | macOS 14, arm64 (Apple Silicon, shared dev machine) |
+
+| photo (input B) | xz | PCJ3 | Δ vs xz | Δ vs original JPEG |
+|---|---:|---:|---:|---:|
+| prog_0.jpg (125,453) | 124,420 | 115,184 | −7.42% | −8.19% |
+| prog_1.jpg (74,871) | 73,168 | 61,208 | −16.35% | −18.25% |
+| prog_2.jpg (193,186) | 193,912 | 172,800 | −10.89% | −10.55% |
+| prog_3.jpg (294,638) | 295,784 | 266,481 | −9.91% | −9.56% |
+| prog_4.jpg (109,751) | 109,868 | 90,796 | −17.36% | −17.27% |
+| prog_5.jpg (50,853) | 46,636 | 34,977 | −25.00% | −31.22% |
+| prog_6.jpg (163,879) | 163,220 | 144,926 | −11.21% | −11.57% |
+| prog_7.jpg (84,257) | 83,020 | 71,153 | −14.29% | −15.55% |
+| prog_8.jpg (57,491) | 54,864 | 43,557 | −20.61% | −24.24% |
+| **total (1,154,379)** | **1,144,892** | **1,001,082** | **−12.56%** | **−13.28%** |
+
+- **9 of 9 progressive photos beat plain xz**; per-photo mean Δ vs xz
+  **−14.78%** (aggregate −12.56%), per-photo mean Δ vs the original JPEG
+  **−16.27%** (aggregate −13.28%). The ≥ 70% win and positive aggregate
+  gain acceptance targets are met. `PCJ3` raw mode won on all 9 photos.
+- Progressive restart-marker photos (same encoding with
+  `jpegtran -progressive -restart 2`): prog_restart_5 53,283 → 35,869 B
+  and prog_restart_8 58,938 → 44,425 B (both xz-over-payload mode, byte-exact
+  round-trip). The baseline 9-photo set is unchanged: still 9/9 PCJ2 win,
+  1,000,200 B total, −17.92% vs xz / −19.50% vs original.
+- Covered by unit tests: progressive round-trips (interleaved DC scans,
+  single-component DC scans, AC first/refine scans, EOB runs, restarts,
+  odd-dimension padded MCU grids, unsorted DHT HUFFVAL order), mixed
+  baseline+progressive buffers, trailing bytes, PCJ1/PCJ2 compatibility,
+  and corrupt/truncated progressive fallback. Arithmetic-coded and
+  non-8-bit JPEG variants still fall back to opaque bytes.
 
 ## precomp-deflate v2 — parse-predictor metadata — 2026-12-30 (#614)
 
@@ -4550,9 +4606,297 @@ the single-group `mozilla` image above verifies clean as well.
 
 ### What remains
 
-- The predictor is zlib `deflate_slow` level 6 only; streams from other
-  encoders (miniz_oxide, libdeflate, other levels/strategies) fall back
-  to the exact token metadata per stream. A byte-exact re-encoder or a
-  small multi-config predictor search is not implemented (#635).
-- No PNG corpus measurement was taken with the predictor; PNG `IDAT`
-  streams are covered by the split-chunk round-trip tests (#635).
+- Resolved by #635 (15 zlib configurations: levels 1–9 default and
+  levels 4–9 `Z_FILTERED`; see the #635 section below). A byte-exact
+  re-encoder and libdeflate/miniz_oxide/zlib-ng parsers remain out of
+  scope.
+- Resolved by #635: PNG `IDAT` corpus tables are in the #635 section
+  below.
+
+## shuffle+xz item_size 2 / 4 / 8 — f16/bf16 vs f64/i64 — 2026-12-30 (#634)
+
+Issue #634 asked whether the weight-class codec (`shuffle+xz`, 0x33)
+should stop hard-coding `item_size` 4 for float16/bfloat16 (2-byte
+elements) and 8-byte weights (float64 / int64), and choose the size per
+group. Measured first, with the real codec and the `max-ratio`
+weight-class group tunables (xz preset 5, nice_match 64, lc 4, pb 2,
+greedy_match_len 64, skip_insert_stride 2, LZMA default 16 MiB
+dictionary): `ByteShuffle::new(s)` + `compress_with_tunables(CODEC_XZ)`
+for `s` in {2, 4, 8}, plain xz for reference, on 16 MiB windows and on
+64 MiB windows (= one `max-ratio` solid group).
+
+Inputs: the benchmark `whisper-tiny` and `gpt2` `model.safetensors`
+(F32, read-only) converted to bf16 (top 16 bits) and f16 (IEEE half)
+with recomputed headers (`whisper-tiny`: 75.5 MB; `gpt2`: 274.1 MB),
+whisper-tiny converted to f64 (302.1 MB), a synthetic full-mantissa
+f64 weight file (16 MiB: random 52-bit mantissa, exponent 1020–1023),
+and synthetic int64 arrays (16 MiB each: token ids 0..50256, monotonic
+millisecond timestamps, signed small ints).
+
+### float16 / bfloat16 — item_size 4 is already the right size
+
+| corpus | window | xz | s2 | s4 | s8 | s2 vs s4 | s8 vs s4 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| whisper-tiny bf16 | 64 MiB group | 46,005,740 | 43,943,040 | 43,868,680 | **43,783,292** | +0.17% | −0.19% |
+| whisper-tiny bf16 | 16 MiB × 5 | 52,057,872 | 49,858,744 | 49,796,524 | **49,710,976** | +0.13% | −0.17% |
+| whisper-tiny f16 | 16 MiB × 5 | 65,936,488 | 63,243,920 | 63,182,972 | **63,068,820** | +0.10% | −0.18% |
+| gpt2 bf16 | 64 MiB × 5 | 175,467,500 | **172,116,052** | 172,175,324 | 172,315,676 | −0.03% | +0.08% |
+| gpt2 bf16 | 16 MiB × 17 | 175,619,428 | **172,181,912** | 172,335,852 | 172,525,224 | −0.09% | +0.11% |
+| gpt2 f16 | 16 MiB × 17 | 222,381,612 | **213,841,596** | 213,925,620 | 214,001,764 | −0.04% | +0.04% |
+
+The hypothesis that 2-byte elements want `item_size` 2 does not hold:
+item_size 4 splits the even and odd 2-byte elements into separate lanes
+(e0.lo, e0.hi, e1.lo, e1.hi), each lane is still a pure byte position,
+and the exponent clustering survives. The best size flips by model
+(whisper prefers 8, gpt2 prefers 2) but stays within ±0.2% of
+item_size 4; even a per-window oracle gains only 0.37% (whisper bf16,
+16 MiB windows), 0.10% (gpt2 bf16, 16 MiB), 0.05% (gpt2 bf16, 64 MiB)
+and 0.04% (gpt2 f16, 16 MiB). Picking 2 by dtype (`F16`/`BF16`) would
+make whisper-tiny *larger* than item_size 4. No change is made for
+f16/bf16: the selector keeps item_size 4.
+
+### float64 / int64 — item_size 8 wins clearly
+
+| corpus | window | xz | s2 | s4 | s8 | s2 vs s4 | s8 vs s4 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| whisper-tiny f64 (cast from f32) | 16 MiB × 19 | 68,341,552 | 68,125,220 | 67,321,580 | **64,005,736** | +1.19% | −4.93% |
+| f64 full-mantissa weights | 16 MiB | 15,634,316 | 15,622,592 | 14,844,512 | **14,648,964** | +5.24% | −1.32% |
+| int64 token ids 0..50256 | 16 MiB | 4,205,476 | 4,245,520 | 4,285,356 | **4,154,652** | −0.93% | −3.05% |
+| int64 monotonic timestamps | 16 MiB | 2,150,144 | 2,372,168 | 2,002,600 | **1,711,816** | +18.45% | −14.52% |
+| int64 small signed ints | 16 MiB | 3,152,448 | 3,454,492 | 3,659,696 | **3,255,784** | −5.61% | −11.04% |
+
+item_size 4 interleaves the two 4-byte halves of each 8-byte element
+into every lane (lane 0 gets byte 0 and byte 4, …), so the
+sign/exponent lane never forms on its own; item_size 8 separates all
+eight byte positions and records 1.3–14.5% relative gain over
+item_size 4 (and beats plain xz by 6.3% on the full-mantissa f64 file
+and whisper-tiny f64). Caveat: `max-ratio` short-circuits at 40%
+after the first codec, so `shuffle+xz` only competes when plain xz is
+above 40% — the bf16/f16 groups (69–87%) and full-mantissa f64 (93%)
+qualify; f32-cast f64 (22.7% plain xz) and small-range int64 (13–25%)
+short-circuit before it.
+
+### Shipped selector (#634)
+
+`shuffle_xz::choose_item_size(plaintext)` is a bounded order-0
+lane-purity probe: up to four evenly spaced 64 KiB windows (256 KiB
+sampled, plaintexts under 64 KiB keep item_size 4), exact integer
+collision statistic per item size
+`P(s) = Σ_lanes (Σ_byte c² − M) / (s · M · (M − 1))` (the unbiased
+per-lane collision estimator, M samples per lane). 8 is selected only
+when `P(8) ≥ 1.02 · P(4)`, else 4; item_size 2 is never selected
+(merging 4's lanes into 2's cannot raise P — P(2) ≤ P(4) — and the xz
+measurement above agrees). Measured separation: P(8)/P(4) 1.89 (f64
+full-mantissa), 1.47 (f64 cast), 1.16–1.99 (int64) vs ≤ 1.004 (bf16),
+≤ 1.001 (f32), ≤ 1.001 (text), ≤ 1.002 (random).
+
+The same function derives the warm-start prefix view
+(`codec::derive_prefix` → `shuffle_xz::prefix_view`), so writer and
+reader agree on the source's item size; payloads that still select 4
+derive the exact pre-#634 view (pinned by a fixture test), and
+warm-started streams written with the legacy item_size-4 view still
+decode through a fallback in `decompress_with_prefix_view` (the xz
+block CRC32 rejects the wrong dictionary, then the legacy view is
+re-derived from the shuffled source). The stream stays self-describing
+(`[tag][item_size]`), so item_size 2/4/8 streams all decode with the
+stock decoder. `max-ratio` images of 4-byte-element data (gpt2 f32)
+are byte-unchanged. Container dtype headers are not required: the byte
+probe recognises 8-byte element data in mid-file groups too.
+
+## precomp-deflate predictor coverage — zlib levels 1–9, `Z_FILTERED`, PNG `IDAT` corpus — 2026-12-30 (#635)
+
+`precomp-deflate` (`PCD2` meta mode 1) now selects among 15 zlib parse
+predictors per stream instead of zlib `deflate_slow` level 6 only. The
+`predictor_id` byte that already started the `PCD2` mode-1 metadata is
+extended additively — id 1 stays zlib L6 so existing `PCD2` payloads
+decode unchanged, and `PCD1` is untouched:
+
+| id | zlib configuration | id | zlib configuration |
+|---|---|---|---|
+| 1 | L6 `deflate_slow` default (legacy) | 9 | L3 `deflate_fast` |
+| 2 | L4 `deflate_slow` default | 10 | L4 `Z_FILTERED` |
+| 3 | L5 `deflate_slow` default | 11 | L5 `Z_FILTERED` |
+| 4 | L7 `deflate_slow` default | 12 | L6 `Z_FILTERED` (`libpng` default) |
+| 5 | L8 `deflate_slow` default | 13 | L7 `Z_FILTERED` |
+| 6 | L9 `deflate_slow` default | 14 | L8 `Z_FILTERED` |
+| 7 | L1 `deflate_fast` | 15 | L9 `Z_FILTERED` |
+| 8 | L2 `deflate_fast` | | |
+
+The encoder tries the configurations in cost order with the `#614` L6
+default first (a zero-deviation match short-circuits the search, so
+streams it fully predicts produce identical metadata to #614). It keeps
+the smallest metadata strictly below the exact layout, prunes each
+candidate at the current byte bound, and abandons non-default
+candidates once more than 32 deviations exceed `tokens_seen / 128`
+(≈0.78 %), so a foreign encoder does not pay for fifteen full chain
+searches. The byte-exact rebuild gate is unchanged. Python-`zlib`
+raw-deflate fixtures (levels 1–9 default for two payloads; `Z_FILTERED`
+levels 4–9 for the text payload and levels 6/9 for the mixed payload)
+pin every configuration to zero deviations, predictor-mode selection
+and byte-exact round-trip; Python's zlib streams match bundled zlib
+1.4 byte-for-byte.
+
+| | |
+|---|---|
+| Harness | codec-level: `compress_with_tunables` with `max-ratio`'s tunables (xz preset 5, nice 64, lc 4, pb 0, greedy 64, stride 2, 64 MiB dict) vs plain `xz` under the same tunables |
+| Machine | macOS 14, arm64 (Apple Silicon, shared dev machine); timings are single-shot |
+
+### Generated PNG corpus (Python `zlib`, `memLevel = 8`)
+
+PNGs are 320×240 RGB with adaptive scanline filters and two `IDAT`
+chunks: three images × {level 6, level 9, level 6 `Z_FILTERED`} plus
+three more distinct images (grid level 9, UI level 6 filtered, photo2
+level 6). Every stream selects predictor mode with zero deviations.
+
+| png | orig | xz | precomp-deflate | Δ vs xz | predictor id |
+|---|---:|---:|---:|---:|---:|
+| gen_gradient_l6.png | 1,521 | 896 | 549 | **−38.73%** | 1 (L6) |
+| gen_gradient_l9.png | 1,322 | 920 | 553 | **−39.89%** | 6 (L9) |
+| gen_gradient_l6_filtered.png | 1,522 | 876 | 553 | **−36.87%** | 12 (L6 filtered) |
+| gen_shapes_l6.png | 984 | 460 | 437 | **−5.00%** | 1 (L6) |
+| gen_shapes_l9.png | 783 | 420 | 433 | +3.10% (kept as xz) | 6 (L9) |
+| gen_shapes_l6_filtered.png | 984 | 460 | 437 | **−5.00%** | 1 (L6) |
+| gen_photo_l6.png | 135,376 | 136,840 | 122,485 | **−10.49%** | 1 (L6) |
+| gen_photo_l9.png | 135,376 | 136,840 | 122,485 | **−10.49%** | 1 (L6; same parse as L9) |
+| gen_photo_l6_filtered.png | 143,326 | 141,104 | 122,973 | **−12.85%** | 12 (L6 filtered) |
+| gen_grid_l9.png | 5,317 | 5,172 | 4,497 | **−13.05%** | 6 (L9) |
+| gen_ui_l6_filtered.png | 1,241 | 780 | 549 | **−29.62%** | 1 (L6; same stream) |
+| gen_photo2_l6.png | 128,386 | 129,896 | 117,021 | **−9.91%** | 1 (L6) |
+
+- **Distinct-image concatenation** (6 PNGs, one encoding each:
+  gradient L6, shapes L6, photo L6, grid L9, UI L6 filtered, photo2
+  L6): 272,825 B → plain xz 273,676 B vs precomp-deflate **244,453 B
+  (−10.68%)**; round-trip byte-exact, all 6 streams predictor mode
+  with zero deviations (ids: 1×5, 6×1); encode 1.18 s, decode 0.44 s.
+  Per-file sum over the same 6: xz 274,044 → precomp 245,538
+  (−10.40%).
+- 12-file matrix total: per-file sum 554,664 → 492,972 (−11.12%);
+  concatenated 416,276 → 244,809 (−41.19%) is skewed by cross-file
+  dedup because the corpus repeats the same pixels at L6/L9/filtered.
+  Encode 14–141 ms per synthetic image.
+
+### Existing PNGs on disk (PIL / zlib-ng)
+
+8 PNGs from local scratch corpora (read-only): 1200×675 photo PNGs
+and UI screenshots, produced by PIL which links zlib-ng 1.3.1 rather
+than vanilla zlib. The zlib parse predictors either deviate from those
+streams or the #562 anti-bomb bounds reject high-expansion images.
+
+| png | orig | xz | precomp-deflate | Δ vs xz | result |
+|---|---:|---:|---:|---:|---|
+| photo_0.png | 785,804 | 794,084 | 950,341 | +19.68% | id 1, 115,902 deviations; writer keeps xz |
+| photo_1.png | 745,640 | 754,664 | 1,016,593 | +34.71% | id 1, 142,070 deviations; writer keeps xz |
+| photo_2.png | 1,216,800 | 1,230,352 | 1,446,309 | +17.55% | id 1, 159,995 deviations; writer keeps xz |
+| shot-fixture.png | 175,182 | 171,000 | 114,329 | **−33.14%** | id 1, 6,022 deviations; 396 ms |
+| shot-weight.png | 100,696 | 98,840 | 74,373 | **−24.75%** | id 1, 4,174 deviations; 234 ms |
+| shot-ops.png | 219,653 | 209,760 | — | — | rejected: transformed payload 2,828,414 > 1,927,188 bound |
+| wasm-demo-console-card.png | 56,228 | 52,568 | — | — | rejected: 2.41 MB raw > 1.50 MB scan raw budget |
+| wasm-demo-verify-top.png | 330,535 | 326,212 | — | — | rejected: 3.84 MB raw > 3.69 MB scan raw budget |
+
+- **Acceptance met**: two real screenshot PNGs beat plain `max-ratio`
+  xz (**−33.14%** and **−24.75%**). Both are streams the default L6
+  predictor reproduces with sparse deviations; the decoded pixels
+  compress far better through xz than the deflate stream, and the
+  deviating metadata (~15–23 KB) is small. Photos lose because their
+  deviating metadata (544–704 KB) outweighs the xz gain on 2.43 MB raw
+  (`max-ratio` keeps xz — no regression). The three rejected PNGs hit
+  the existing #562 anti-bomb limits (4× plaintext + 1 MiB transformed
+  payload; 8× + 1 MiB scan raw budget), not the predictor. The existing
+  PNGs were left read-only in `.scratch/`.
+
+### Mozilla JAR regression (19 jars)
+
+Codec-level on the 19 silesia `mozilla` jars (3,754,400 B): plain xz
+3,306,164 B, precomp-deflate **2,040,211 B (−38.29%)** — #614 recorded
+2,045,863 B. All 2,354 accepted streams round-trip byte-exact; 2,347
+use predictor mode (2,303 id 1, 42 id 12, 2 id 5) and 7 keep the exact
+layout. Only three jars differ from the #614 table: venkman.jar
+104,185 → 98,473 B (42 stored-PNG `IDAT` streams now predicted by the
+`Z_FILTERED` L6 id 12), classic.jar 138,073 → 138,037 B, and
+modern.jar 353,985 → 354,081 B; the other 16 jars are unchanged.
+Encode 7–910 ms per jar on the shared host.
+
+### What remains
+
+- libdeflate, miniz_oxide and zlib-ng parse algorithms are still not
+  modelled; streams from those encoders fall back to exact metadata or,
+  where the default L6 predictor deviates sparsely, keep the id-1
+  deviation layout.
+- No new container mode was needed: the configuration id fits in the
+  existing metadata's leading `predictor_id` byte additively.
+- High-expansion PNG corpora still hit the #562 intermediate-payload
+  and scan-raw bounds; per-file grouping avoids this, while multi-PNG
+  solid groups containing such images fall back to the general codec.
+
+## balanced solid window — 8 MiB ZSTD-6 groups at the fast tier (#637) — 2026-12-30
+
+`balanced` (the default fast tier) now folds eligible chunk drops into
+8 MiB solid-window groups and compresses each group through the
+tournament: the LZ4 probe, then ZSTD quality 6 (`Default` band — L6
+strategy, 2 MiB window), with the 40% short-circuit disabled
+(`short_circuit_threshold: 0`) so LZ4 on a group cannot skip the ZSTD
+pass. The group size matches `max-ratio-fast` / `balanced-solid`.
+Chunking (64 KiB average FastCDC), metadata (`zstd` q3), the LZ4
+binary chunk codec, categorizers and dictionary policy are unchanged;
+`web` and `embedded` pin solid grouping off and keep the pre-#637
+chunk encoder (ZSTD q2, 40% short-circuit). The decode unit becomes
+one 8 MiB group drop (as in `max-ratio-fast`); see
+[read-performance.md](read-performance.md) for the read-side table.
+
+Harness: fresh-process sweep driver calling
+`write_directory_with_config` (accounting = manifest + slabs +
+metadata sidecar, same as `framewrite`), release build, 10-core arm64
+macOS shared dev host, 2026-12-30. The host ran at load average 70–110
+during the sweep, so the wall column is the minimum of 3 fresh-process
+runs and is still host-saturated — the CPU column (minimum user+sys of
+the same runs) is the stable comparison (e.g. python's wall reads
+8.08 s before vs 6.79 s after while CPU rises 2.19 s → 3.54 s). Every
+profile/config produced identical image bytes across all three fresh
+processes.
+
+| corpus (input B) | profile | image B | ratio | min wall | CPU | CPU MB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| php (146,847,088) | balanced (before, chunk only) | 28,308,257 | 19.2774% | 3.13 s | 2.22 s | 63.1 |
+| php | **balanced (after: 8 MiB, q6, no short-circuit)** | 16,774,397 | **11.4230%** | 5.86 s | 3.24 s | 43.2 |
+| php | balanced-solid | 15,045,506 | 10.2457% | 8.21 s | 6.10 s | 23.0 |
+| python (99,829,285) | balanced (before, chunk only) | 35,587,608 | 35.6485% | 8.08 s | 2.19 s | 43.5 |
+| python | **balanced (after)** | 24,699,116 | **24.7414%** | 6.79 s | 3.54 s | 26.9 |
+| python | balanced-solid | 23,755,907 | 23.7965% | 12.58 s | 6.78 s | 14.0 |
+| linux (1,353,499,897) | balanced (before, chunk only) | 359,138,447 | 26.5341% | 13.71 s | 13.83 s | 93.3 |
+| linux | **balanced (after)** | 187,479,867 | **13.8515%** | 35.96 s | 29.28 s | 44.1 |
+| linux | balanced-solid | 174,656,712 | 12.9041% | 53.57 s | 61.80 s | 20.9 |
+| silesia (211,938,580) | balanced (before, chunk only) | 93,167,248 | 43.9596% | 1.28 s | 1.57 s | 128.7 |
+| silesia | **balanced (after)** | 63,332,670 | **29.8826%** | 5.74 s | 5.04 s | 40.1 |
+| silesia | balanced-solid | 59,426,867 | 28.0397% | 11.40 s | 13.99 s | 14.4 |
+
+- **Against the 2026-12-14 scorecard references**: php 11.42% vs
+  `squashfs-zstd15` 11.26% (+0.16 pp; `tar+zstd-1` 14.53%); python
+  24.74% vs 25.00% (−0.26 pp; `tar+zstd-1` 28.58%); linux 13.85% vs
+  14.51% (−0.66 pp; `tar+zstd-1` 17.25%); silesia 29.88% vs 29.7375%
+  (+0.15 pp; `tar+zstd-1` 34.5904%, `squashfs (zstd-1)` 35.6281%,
+  `dwarfs -l6` 25.0963%). All four corpora are within 0.2 pp of or
+  below `squashfs-zstd15` — the #637 acceptance asked for silesia
+  within ~+3 pp of it.
+- **Create CPU cost**: 1.46× (php), 1.62× (python), 2.12× (linux),
+  3.21× (silesia) the chunk-only profile — about 2× on the source
+  trees — and roughly half of `balanced-solid`'s CPU (0.36–0.53×).
+- **Level ladder** (same fresh-process harness, 3 runs each; 8 MiB
+  groups, short-circuit off): quality 3 (`Fast`, L3) gives php
+  12.4251% / python 26.6531% / linux 15.6166% / silesia 32.0001% at
+  2.81 / 2.71 / 20.22 / 3.26 s CPU (13–31% less CPU than q6, silesia
+  +2.27 pp over `squashfs-zstd15`); quality 12 (`Better`, L12 —
+  `balanced-solid`'s ZSTD band without its `metadata-xform` and
+  dictionary) gives 10.8272% / 23.9290% / 13.1557% / 28.7507% at
+  6.74 / 7.91 / 81.16 / 14.10 s CPU (near `balanced-solid`'s ratio at
+  `balanced-solid`'s CPU). Quality 6 is the knee. A 4/8/16 MiB
+  group-size probe at q6 stayed within ±0.1 pp on php/python/silesia;
+  8 MiB keeps the established fast-solid group size.
+- **Recommendation**: keep `balanced` as the default for mixed
+  source/binary trees (now solid-window ratio at fast-tier CPU); use
+  `balanced-solid` when a tighter fast-tier ratio on source trees is
+  worth ~2× the create CPU (ZSTD-19 + `metadata-xform`; php 10.25%,
+  python 23.80%, linux 12.90%, silesia 28.04%); use `web` (32 KiB
+  chunks, 64 KiB frames, solid groups off) or `embedded` when a small
+  random-read decode unit matters; `max-ratio` / `archive` remain the
+  smallest-output tier. The decode-unit trade for `balanced` is one
+  8 MiB group drop per read (as `max-ratio-fast`).

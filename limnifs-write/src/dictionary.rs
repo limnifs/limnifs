@@ -1,12 +1,12 @@
 //! ZSTD dictionary training — writer-side API.
 //!
 //! Wraps `limnifs_core::codec::zstd_dict` (which wraps
-//! `omnizip_zstd::train_dictionary`) at the writer layer. The
+//! `omnizip::zstd::train_dictionary`) at the writer layer. The
 //! codec-layer API takes raw samples; this layer adds:
 //!
 //! - Per-content-class sample collection (text, binary, etc.).
 //! - Configurable trainer (FrequencyTrainer today; FastCover via
-//!   `omnizip_zstd::FastCoverTrainer` when needed).
+//!   `omnizip::zstd::FastCoverTrainer` when needed).
 //! - Dictionary id allocation (0x00..=0xFE; 0xFF is `NO_DICT`).
 //! - Integration with `WriteConfig::dictionaries`.
 //!

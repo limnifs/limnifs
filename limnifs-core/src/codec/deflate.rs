@@ -1,19 +1,20 @@
-//! DEFLATE codec (0x05): RFC 1951 via `omnizip-deflate` (pure Rust).
+//! DEFLATE codec (0x05): RFC 1951 via `omnizip::deflate` (pure Rust).
 //!
 //! Encodes zlib-framed DEFLATE streams (RFC 1950 wrapper around RFC 1951
 //! body) at levels 0–9. Universal compatibility: gzip, zlib, PNG, HTTP
 //! content-encoding. Lower ratio than ZSTD/Brotli/LZMA but universally
 //! interoperable.
 //!
-//! `omnizip-deflate` wraps `miniz_oxide` internally. We go through the
-//! omnizip API rather than calling `miniz_oxide` directly so the codec
-//! stack stays first-party (omnizip) end-to-end.
+//! `omnizip::deflate` delegates to omnizip's in-house pure-Rust
+//! libdeflate encoder/decoder (the same engine as codec 0x14, with its
+//! own wire-format id). We go through the omnizip API so the codec stack
+//! stays first-party end-to-end.
 
 use crate::codec::Codec;
 use crate::error::CoreError;
 
 /// Default compression level for the codec trait's `compress()` path.
-/// Level 6 is `miniz_oxide`'s default and `zlib`'s default.
+/// Level 6 is zlib's default.
 pub(crate) const DEFAULT_LEVEL: u8 = 6;
 
 /// DEFLATE codec. Zlib-framed RFC 1951 streams.
@@ -36,8 +37,8 @@ impl Codec for DeflateCodec {
         let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
             reason: format!("decompress: expected_len {expected_len} exceeds usize"),
         })?;
-        let codec = omnizip_deflate::DeflateCodec::new();
-        let result = omnizip_codecs::Codec::decompress(&codec, compressed, expected_len)
+        let codec = omnizip::deflate::DeflateCodec::new();
+        let result = omnizip::codecs::Codec::decompress(&codec, compressed, expected_len)
             .map_err(deflate_err)?;
         if result.len() != expected_us {
             return Err(CoreError::Corrupt {
@@ -51,7 +52,7 @@ impl Codec for DeflateCodec {
     }
 }
 
-fn deflate_err(e: omnizip_codecs::OmnizipError) -> CoreError {
+fn deflate_err(e: omnizip::codecs::OmnizipError) -> CoreError {
     CoreError::Corrupt {
         reason: format!("deflate: {e}"),
     }
@@ -65,19 +66,17 @@ fn deflate_err(e: omnizip_codecs::OmnizipError) -> CoreError {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Corrupt`] if the encoder fails (rare; the
-/// underlying `miniz_oxide` encoder is infallible in practice).
+/// Returns [`CoreError::Corrupt`] if the encoder fails.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn compress(plaintext: &[u8], level: u8) -> Result<Vec<u8>, CoreError> {
-    let codec = omnizip_deflate::DeflateCodec::new();
-    let omnizip_level = omnizip_codecs::CompressionLevel::new(level_to_omnizip(level));
-    omnizip_codecs::Codec::compress(&codec, plaintext, omnizip_level).map_err(deflate_err)
+    let codec = omnizip::deflate::DeflateCodec::new();
+    let omnizip_level = omnizip::codecs::CompressionLevel::new(level_to_omnizip(level));
+    omnizip::codecs::Codec::compress(&codec, plaintext, omnizip_level).map_err(deflate_err)
 }
 
-/// Map LimniFS's 0–9 level to omnizip-deflate's compression level enum.
-/// omnizip-deflate delegates to miniz_oxide, which accepts 1–9 (with 0
-/// treated as no-compression stored blocks in some versions; we clamp
-/// to 1 to be safe).
+/// Map LimniFS's 0–9 level to `omnizip::deflate`'s compression level.
+/// omnizip's encoder accepts 0–9 (0 = stored blocks; we clamp 0 to 1 to
+/// stay on the compressed path).
 fn level_to_omnizip(level: u8) -> u8 {
     match level {
         0 => 1,

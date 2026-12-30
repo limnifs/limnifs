@@ -15,7 +15,7 @@
 //! | 0x02 | zstd  | yes (`ruzstd` `Fastest`) | yes (`ruzstd`) | Pure Rust; ZSTD level 1 |
 //! | 0x03 | xz    | yes (`omnizip-lzma`) | yes (`omnizip-lzma`) | LZMA2 in XZ container |
 //! | 0x04 | brotli | yes (`brotli` q11) | yes (`brotli`) | Best ratio; pure Rust |
-//! | 0x05 | deflate | yes (`miniz_oxide`) | yes (`miniz_oxide`) | RFC 1951; universal interop; pure Rust |
+//! | 0x05 | deflate | yes (`omnizip::deflate`) | yes (`omnizip::deflate`) | RFC 1951; universal interop; pure Rust |
 //! | 0x06 | snappy | yes (`omnizip-snappy`) | yes (`omnizip-snappy`) | Google's high-speed codec; pure Rust |
 //!
 //! **100% pure Rust.** No C libraries. Air-gapped safe.
@@ -41,9 +41,12 @@ mod ppmd;
 mod ppmd8;
 mod precomp_common;
 pub mod precomp_deflate;
+#[cfg(test)]
+mod precomp_deflate_fixtures;
 mod precomp_deflate_v2;
 pub mod precomp_jpeg;
 mod precomp_jpeg_arith;
+mod precomp_jpeg_prog;
 mod ricepp;
 mod shuffle_lz4;
 mod shuffle_xz;
@@ -82,7 +85,7 @@ pub const CODEC_XZ: u8 = 0x03;
 /// Codec id 0x04: Brotli frame format (`brotli`, pure Rust). Encode at
 /// quality 11 (best ratio); decode at any quality.
 pub const CODEC_BROTLI: u8 = 0x04;
-/// Codec id 0x05: DEFLATE stream format (`miniz_oxide`, pure Rust).
+/// Codec id 0x05: DEFLATE stream format (`omnizip::deflate`, pure Rust).
 /// Raw RFC 1951 inside a zlib wrapper (RFC 1950).
 pub const CODEC_DEFLATE: u8 = 0x05;
 /// Codec id 0x06: Snappy format (`omnizip-snappy` → `snap`, pure Rust).
@@ -122,10 +125,11 @@ pub const CODEC_LZ4_HC: u8 = 0x13;
 
 /// Codec id 0x14: libdeflate-compatible DEFLATE (pure-Rust port).
 /// Wire-compatible with `CODEC_DEFLATE` (0x05) — both are RFC 1951
-/// DEFLATE wrapped in RFC 1950 zlib. Different implementation:
-/// `omnizip-libdeflate` is omnizip's in-house pure-Rust port
-/// (LZ77 + fixed-Huffman + canonical Huffman inflate), focused on
-/// decode speed; `omnizip-deflate` (0x05) wraps `miniz_oxide`.
+/// DEFLATE wrapped in RFC 1950 zlib. Different implementation id:
+/// `omnizip::libdeflate` is omnizip's in-house pure-Rust port
+/// (LZ77 + dynamic/fixed-Huffman + canonical Huffman inflate), focused
+/// on decode speed; `omnizip::deflate` (0x05) delegates to the same
+/// engine today.
 ///
 /// LimniFS exposes both so users can pick the implementation that
 /// wins on their workload. Round-trip is byte-compatible: a writer
@@ -182,9 +186,10 @@ pub const CODEC_METADATA_XFORM: u8 = 0x29;
 pub const CODEC_TEXT_XFORM: u8 = 0x32;
 
 /// Codec id `0x33`: shuffle + xz composite (`shuffle+xz`) — BLOSC2 byte
-/// shuffle (float32 `item_size`) ahead of the profile's tuned xz stream
-/// for the weight class; same `[filtered_len][inner]` composite layout
-/// as `0x0E` (#568).
+/// shuffle ahead of the profile's tuned xz stream for the weight class;
+/// the `item_size` is chosen per plaintext (4 for 4-byte elements, 8
+/// for 8-byte elements, #634); same `[filtered_len][inner]` composite
+/// layout as `0x0E` (#568).
 pub const CODEC_SHUFFLE_XZ: u8 = 0x33;
 
 /// Codec id `0x34`: word + XML markup-token transform (`xml-xform`,
@@ -218,13 +223,13 @@ pub const CODEC_ML_XFORM: u8 = 0x35;
 pub const CODEC_PRECOMP_DEFLATE: u8 = 0x36;
 
 /// Codec id `0x37`: precomp lossless JPEG recompression transform
-/// (`precomp-jpeg`, `PCJ2` container; `PCJ1` payloads still decode,
-/// #562/#615) — baseline JPEG files are decoded to quantized DCT
-/// coefficients coded with a context-modelled binary arithmetic stream
-/// (lepton-class); the original entropy-coded scan is rebuilt
-/// bit-exactly from the coefficients. Other JPEG variants
-/// (progressive, arithmetic-coded) are rejected and fall back to
-/// opaque bytes.
+/// (`precomp-jpeg`, `PCJ2`/`PCJ3` containers; `PCJ1` payloads still
+/// decode, #562/#615/#636) — baseline and progressive (SOF2) JPEG
+/// files are decoded to quantized DCT coefficients coded with a
+/// context-modelled binary arithmetic stream (lepton-class); the
+/// original entropy-coded scan(s) are rebuilt bit-exactly from the
+/// coefficients. Other JPEG variants (arithmetic-coded, lossless,
+/// 12-bit) are rejected and fall back to opaque bytes.
 pub const CODEC_PRECOMP_JPEG: u8 = 0x37;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
@@ -975,8 +980,9 @@ pub(crate) fn decompress_append(
 }
 
 /// Compress with LZ4, prepending the original size as a 4-byte LE
-/// header. Routes through `omnizip-lz4::Lz4FastCodec` so callers stay
-/// first-party (omnizip) for the codec implementation.
+/// header. Routes through the frozen `omnizip-lz4` 0.21.136
+/// `Lz4FastCodec` (see `limnifs-core/Cargo.toml` — the unified
+/// 0.21.154 encoder changed output and would break the v1 freeze pin).
 #[must_use]
 pub fn compress_lz4_with_size(plaintext: &[u8]) -> Vec<u8> {
     let codec = omnizip_lz4::Lz4FastCodec;
@@ -1197,8 +1203,10 @@ mod tests {
         // probe measured ref-L19 worse than ref-L1). Pathology looked
         // like 50 KB; a byte is parser tuning.
         let input: Vec<u8> = b"The quick brown fox jumps over the lazy dog. ".repeat(2000);
-        let l1 = omnizip_zstd::compress(&input, omnizip_zstd::ZstdLevel::Fastest).expect("zstd L1");
-        let l6 = omnizip_zstd::compress(&input, omnizip_zstd::ZstdLevel::Default).expect("zstd L6");
+        let l1 =
+            omnizip::zstd::compress(&input, omnizip::zstd::ZstdLevel::Fastest).expect("zstd L1");
+        let l6 =
+            omnizip::zstd::compress(&input, omnizip::zstd::ZstdLevel::Default).expect("zstd L6");
         assert!(
             l6.len() <= l1.len() + 64,
             "ZSTD L6 ({}) grossly worse than L1 ({}); level differentiation broken",

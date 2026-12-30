@@ -227,7 +227,11 @@ enum Command {
         /// max-ratio-seekable, max-ratio-ultra, max-ratio-blocks, max-speed,
         /// balanced, balanced-solid, competitive, max-read, max-write,
         /// max-write-rw, max-read-rw, balanced-rw, web, archive,
-        /// embedded. Default: balanced.
+        /// embedded. Default: balanced (64 KiB chunks folded into 8 MiB
+        /// solid-window groups, ZSTD quality 6 + LZ4). balanced-solid is
+        /// ZSTD quality 19 over 8 MiB groups + metadata-xform (tighter
+        /// fast-tier ratio at ~2x create CPU); max-ratio is the smallest
+        /// output; web/embedded keep the small chunk decode unit.
         #[arg(long)]
         profile: Option<String>,
         /// Progress reporting during the pack: files/s and MB/s to

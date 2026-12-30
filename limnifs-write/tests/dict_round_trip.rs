@@ -66,6 +66,11 @@ fn dict_compressed_image_round_trips() {
 
     let mut config = profile::balanced();
     config.defaults.text_codec = "zstd".into();
+    // #637: `balanced` now folds chunks into 8 MiB solid groups, and
+    // the solid-group pass skips dictionary training (a dict-compressed
+    // frame cannot be regrouped). Pin grouping off so this test keeps
+    // exercising the `train_and_apply_dictionary` path.
+    config.solid_group_bytes = 0;
     config.dictionaries.enabled = true;
     config.dictionaries.min_class_size = 50;
     config.dictionaries.max_dict_size = 8192;

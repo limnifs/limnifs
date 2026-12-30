@@ -1,4 +1,4 @@
-//! Parse-predictor mode for `precomp-deflate` (`PCD2`, #614).
+//! Parse-predictor mode for `precomp-deflate` (`PCD2`, #614, #635).
 //!
 //! The `#562` `PCD1` payload stores the exact token decisions of every
 //! Huffman block (literal runs, length codes, distances), which costs
@@ -7,22 +7,33 @@
 //! LZ77 parse predictor run over the already-decoded output bytes, with
 //! only the deviations from the prediction stored.
 //!
-//! ## Predictor
+//! ## Predictors
 //!
-//! [`ZlibPredictor`] is a faithful port of `zlib`'s `deflate_slow` at
-//! compression level 6 with the default `windowBits = 15`,
-//! `memLevel = 8` and `Z_DEFAULT_STRATEGY` (the configuration Java's
-//! `Deflater` uses for `ZipOutputStream` entries — the common producer
-//! of JAR deflate streams):
+//! [`ZlibPredictor`] is a faithful port of `zlib`'s two greedy
+//! parse loops with the default `windowBits = 15`, `memLevel = 8`
+//! (32 KiB window, `MAX_DIST = 32506`, 15-bit three-byte hash with
+//! shift 5, hash chains indexed modulo the window):
 //!
-//! - 32 KiB window (`MAX_DIST = 32506`), 15-bit hash of three bytes
-//!   with shift 5, hash chains capped at 128 candidates;
-//! - lazy matching: `good_length = 8` (chain depth `/ 4` once the
-//!   pending match is that long), `max_lazy = 16` (do not search when
-//!   the pending match is longer), `nice_length = 128` (stop the chain
-//!   walk at a match this long);
-//! - length-3 matches farther than `TOO_FAR = 4096` are discarded;
-//!   the canonical 258 length symbol is used.
+//! - `deflate_slow` (levels 4–9, lazy matching): `configuration_table`
+//!   entries `(good_length, max_lazy, nice_length, max_chain)` of
+//!   `(4,4,16,16)` (L4), `(8,16,32,32)` (L5), `(8,16,128,128)` (L6,
+//!   the `#614` predictor — what Java's `Deflater` uses for
+//!   `ZipOutputStream` entries), `(8,32,128,256)` (L7),
+//!   `(32,128,258,1024)` (L8), `(32,258,258,4096)` (L9);
+//! - `deflate_fast` (levels 1–3, no lazy matching): `(4,4,8,4)`
+//!   (L1), `(4,5,16,8)` (L2), `(4,6,32,32)` (L3), where `max_lazy` is
+//!   also the match length up to which the strings inside a match are
+//!   inserted into the hash table;
+//! - the `Z_FILTERED` strategy for levels 4–9, which additionally
+//!   discards matches of length ≤ 5 (`libpng`'s default strategy).
+//!
+//! Length-3 matches farther than `TOO_FAR = 4096` are discarded, and
+//! the canonical 258 length symbol is used. [`PREDICTOR_CONFIGS`]
+//! assigns each configuration a wire id: id 1 is zlib level 6
+//! (`deflate_slow`, default strategy) and stays stable so `PCD2`
+//! payloads written by v0.4.8+ keep decoding; the remaining ids cover
+//! levels 4/5/7/8/9 default, levels 1–3 `deflate_fast`, and levels
+//! 4–9 `Z_FILTERED`. Ids are append-only wire format.
 //!
 //! The predictor tokenizes the full decoded payload of a stream. Both
 //! the encoder and the decoder hold that payload (the raw pool), so
@@ -35,7 +46,8 @@
 //! - **mismatch**: the gap is emitted and the actual token is stored
 //!   in the deviation columns (kind, compact length code, distance).
 //!   The predictor is then resynchronised at the next output position
-//!   with an empty lazy state and the hash chains rebuilt up to there.
+//!   with an empty lazy state and the hash chains covering the
+//!   positions before it.
 //!
 //! Stored blocks carry their bytes in the raw pool and no tokens; the
 //! predictor is fast-forwarded over them (hash chains still cover the
@@ -47,7 +59,7 @@
 //! ## `PCD2` per-stream metadata (`meta_mode = 1`)
 //!
 //! ```text
-//! u8 predictor_id                  (1 = ZLIB6, the port described above)
+//! u8 predictor_id                  (see `PREDICTOR_CONFIGS`; 1 = zlib L6)
 //! repeat until the block header's BFINAL bit is 1:
 //!   varint header_bits_len
 //!   ceil(header_bits_len / 8) bytes   (verbatim LSB-first bits)
@@ -69,8 +81,23 @@
 //! Per Huffman block the mismatch positions are `gap_0`,
 //! `pos_i + 1 + gap_i`, ... so a fully-predicted block appends zero
 //! deviation bytes. The per-stream mode byte in the `PCD2` stream table
-//! selects this layout (`1`) or the exact `PCD1` token layout (`0`);
-//! the encoder keeps the smaller raw metadata per stream.
+//! selects this layout (`1`) or the exact `PCD1` token layout (`0`).
+//!
+//! ## Encoder search
+//!
+//! The encoder runs a bounded multi-configuration search per stream:
+//! it tries the configurations in [`PREDICTOR_SEARCH_ORDER`] (cost
+//! order, the `#614` L6 default first) and keeps the smallest metadata
+//! that is strictly smaller than both the exact layout and the
+//! incumbent. Each candidate is aborted as soon as its metadata reaches
+//! the current bound; non-default candidates are also abandoned once
+//! their deviations outpace the mismatch-rate guard (see
+//! [`MISMATCH_RATE_DIVISOR`]), and a candidate that reproduces the
+//! whole token stream with zero deviations short-circuits the search:
+//! no other configuration can beat the header-only metadata for the
+//! same block table. The result is deterministic: same stream, same
+//! metadata. The byte-exact rebuild gate in
+//! [`super::precomp_deflate`] is unchanged.
 
 use super::precomp_common::{corrupt, write_varint, BitWriter, CanonicalEncoder, Cursor};
 use super::precomp_deflate::{
@@ -78,20 +105,32 @@ use super::precomp_deflate::{
 };
 use crate::error::CoreError;
 
-/// Predictor id: zlib `deflate_slow` level 6, default window/memLevel.
+/// Predictor id: zlib `deflate_slow` level 6, default window/memLevel
+/// and `Z_DEFAULT_STRATEGY` (the `#614` predictor).
 pub(super) const PREDICTOR_ZLIB6: u8 = 1;
+/// Other default-strategy `deflate_slow` levels.
+const PREDICTOR_ZLIB4: u8 = 2;
+const PREDICTOR_ZLIB5: u8 = 3;
+const PREDICTOR_ZLIB7: u8 = 4;
+const PREDICTOR_ZLIB8: u8 = 5;
+const PREDICTOR_ZLIB9: u8 = 6;
+/// `deflate_fast` levels 1–3.
+const PREDICTOR_ZLIB1_FAST: u8 = 7;
+const PREDICTOR_ZLIB2_FAST: u8 = 8;
+const PREDICTOR_ZLIB3_FAST: u8 = 9;
+/// `deflate_slow` levels 4–9 with the `Z_FILTERED` strategy.
+const PREDICTOR_ZLIB4_FILTERED: u8 = 10;
+const PREDICTOR_ZLIB5_FILTERED: u8 = 11;
+const PREDICTOR_ZLIB6_FILTERED: u8 = 12;
+const PREDICTOR_ZLIB7_FILTERED: u8 = 13;
+const PREDICTOR_ZLIB8_FILTERED: u8 = 14;
+const PREDICTOR_ZLIB9_FILTERED: u8 = 15;
 
 /// RFC 1951 minimum / maximum match lengths.
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 /// zlib `MAX_DIST = w_size - MIN_LOOKAHEAD = 32768 - 262`.
 const MAX_DIST: usize = 32_506;
-/// zlib level-6 `configuration_table` entry: good_length, max_lazy,
-/// nice_length, max_chain.
-const GOOD_LEN: usize = 8;
-const MAX_LAZY: usize = 16;
-const NICE_LEN: usize = 128;
-const MAX_CHAIN: usize = 128;
 /// zlib `TOO_FAR`: length-3 matches farther than this are discarded.
 const TOO_FAR: usize = 4096;
 /// zlib `w_mask` / hash table size for `memLevel = 8` (`hash_bits = 15`).
@@ -100,9 +139,169 @@ const HASH_SIZE: usize = 1 << 15;
 /// Sentinel "no position" in the hash tables.
 const NIL: i64 = -1;
 
-/// One undo record for the most recent hash-chain insertion, so a
-/// mismatch against a one-byte literal token can rewind the one
-/// look-ahead position the predictor inserted past the token start.
+/// Which zlib parse loop a predictor configuration ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParserKind {
+    /// zlib `deflate_slow`: lazy matching (levels 4–9).
+    Slow,
+    /// zlib `deflate_fast`: greedy matching, no lazy evaluation
+    /// (levels 1–3).
+    Fast,
+}
+
+/// One zlib parser configuration the predictor can replay.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PredictorConfig {
+    /// Wire predictor id (stored as the first metadata byte).
+    pub(super) id: u8,
+    /// zlib `good_match`: chain depth is divided by four once the
+    /// pending match is at least this long.
+    pub(super) good_len: usize,
+    /// zlib `max_lazy_match` (`deflate_slow`: do not search when the
+    /// pending match is at least this long; `deflate_fast`: also the
+    /// `max_insert_length` cap for inserting strings inside a match).
+    pub(super) max_lazy: usize,
+    /// zlib `nice_match`: stop the chain walk at a match this long.
+    pub(super) nice_len: usize,
+    /// zlib `max_chain_length`: hash-chain candidates per search.
+    pub(super) max_chain: usize,
+    pub(super) parser: ParserKind,
+    /// zlib `Z_FILTERED`: discard matches of length ≤ 5.
+    pub(super) filtered: bool,
+}
+
+const fn slow_config(
+    id: u8,
+    good_len: usize,
+    max_lazy: usize,
+    nice_len: usize,
+    max_chain: usize,
+    filtered: bool,
+) -> PredictorConfig {
+    PredictorConfig {
+        id,
+        good_len,
+        max_lazy,
+        nice_len,
+        max_chain,
+        parser: ParserKind::Slow,
+        filtered,
+    }
+}
+
+const fn fast_config(
+    id: u8,
+    good_len: usize,
+    max_lazy: usize,
+    nice_len: usize,
+    max_chain: usize,
+) -> PredictorConfig {
+    PredictorConfig {
+        id,
+        good_len,
+        max_lazy,
+        nice_len,
+        max_chain,
+        parser: ParserKind::Fast,
+        filtered: false,
+    }
+}
+
+/// Every predictor configuration, keyed by wire id. The parameter
+/// sets are zlib's `configuration_table` (`deflate.c`) for
+/// `windowBits = 15`, `memLevel = 8`; ids are append-only.
+pub(super) static PREDICTOR_CONFIGS: [PredictorConfig; 15] = [
+    slow_config(PREDICTOR_ZLIB6, 8, 16, 128, 128, false),
+    slow_config(PREDICTOR_ZLIB4, 4, 4, 16, 16, false),
+    slow_config(PREDICTOR_ZLIB5, 8, 16, 32, 32, false),
+    slow_config(PREDICTOR_ZLIB7, 8, 32, 128, 256, false),
+    slow_config(PREDICTOR_ZLIB8, 32, 128, 258, 1024, false),
+    slow_config(PREDICTOR_ZLIB9, 32, 258, 258, 4096, false),
+    fast_config(PREDICTOR_ZLIB1_FAST, 4, 4, 8, 4),
+    fast_config(PREDICTOR_ZLIB2_FAST, 4, 5, 16, 8),
+    fast_config(PREDICTOR_ZLIB3_FAST, 4, 6, 32, 32),
+    slow_config(PREDICTOR_ZLIB4_FILTERED, 4, 4, 16, 16, true),
+    slow_config(PREDICTOR_ZLIB5_FILTERED, 8, 16, 32, 32, true),
+    slow_config(PREDICTOR_ZLIB6_FILTERED, 8, 16, 128, 128, true),
+    slow_config(PREDICTOR_ZLIB7_FILTERED, 8, 32, 128, 256, true),
+    slow_config(PREDICTOR_ZLIB8_FILTERED, 32, 128, 258, 1024, true),
+    slow_config(PREDICTOR_ZLIB9_FILTERED, 32, 258, 258, 4096, true),
+];
+
+/// Order the encoder tries configurations in: the `#614` default
+/// (zlib L6 default strategy) keeps its full evaluation first, then
+/// the common other producers (`libpng`'s L6 `Z_FILTERED`, the cheap
+/// `deflate_fast` levels, then the remaining `deflate_slow` levels in
+/// increasing chain cost) so a zero-deviation match short-circuits the
+/// search before an expensive candidate runs. The default L6 config
+/// stays first so a stream it fully predicts (the `#614` corpus) never
+/// pays for another candidate.
+const PREDICTOR_SEARCH_ORDER: [u8; 15] = [
+    PREDICTOR_ZLIB6,
+    PREDICTOR_ZLIB6_FILTERED,
+    PREDICTOR_ZLIB1_FAST,
+    PREDICTOR_ZLIB2_FAST,
+    PREDICTOR_ZLIB3_FAST,
+    PREDICTOR_ZLIB4,
+    PREDICTOR_ZLIB4_FILTERED,
+    PREDICTOR_ZLIB5,
+    PREDICTOR_ZLIB5_FILTERED,
+    PREDICTOR_ZLIB7,
+    PREDICTOR_ZLIB7_FILTERED,
+    PREDICTOR_ZLIB8,
+    PREDICTOR_ZLIB8_FILTERED,
+    PREDICTOR_ZLIB9,
+    PREDICTOR_ZLIB9_FILTERED,
+];
+
+/// Non-default predictor candidates tolerate a short burst of
+/// deviations before the rate guard applies.
+const MISMATCH_GRACE: u64 = 32;
+/// Rate denominator for the non-default candidate guard: once past
+/// [`MISMATCH_GRACE`], a candidate whose mismatches exceed
+/// `tokens_seen / MISMATCH_RATE_DIVISOR` (≈0.78%) cannot plausibly be
+/// the stream's parser and is abandoned, bounding the multi-config
+/// search on streams from foreign encoders (zlib-ng, libdeflate,
+/// miniz). The default zlib L6 candidate (id 1) keeps the `#614` full
+/// evaluation, so streams it predicts with sparse deviations (e.g.
+/// `zlib-ng` PNG IDATs, ~5% deviations on a 1.5 MiB payload) still get
+/// the predictor layout when that metadata is smaller than exact.
+const MISMATCH_RATE_DIVISOR: u64 = 128;
+
+/// Look up a predictor configuration by wire id.
+pub(super) fn config_by_id(id: u8) -> Option<&'static PredictorConfig> {
+    PREDICTOR_CONFIGS.iter().find(|config| config.id == id)
+}
+
+/// The configuration matching a zlib compression level and strategy.
+/// `Z_FILTERED` only changes `deflate_slow` (levels 4–9); zlib's
+/// `deflate_fast` ignores the strategy, so levels 1–3 return the
+/// default-strategy fast configuration.
+pub(super) fn zlib_config(level: u8, filtered: bool) -> Option<&'static PredictorConfig> {
+    let id = match level {
+        1 => PREDICTOR_ZLIB1_FAST,
+        2 => PREDICTOR_ZLIB2_FAST,
+        3 => PREDICTOR_ZLIB3_FAST,
+        4 if filtered => PREDICTOR_ZLIB4_FILTERED,
+        4 => PREDICTOR_ZLIB4,
+        5 if filtered => PREDICTOR_ZLIB5_FILTERED,
+        5 => PREDICTOR_ZLIB5,
+        6 if filtered => PREDICTOR_ZLIB6_FILTERED,
+        6 => PREDICTOR_ZLIB6,
+        7 if filtered => PREDICTOR_ZLIB7_FILTERED,
+        7 => PREDICTOR_ZLIB7,
+        8 if filtered => PREDICTOR_ZLIB8_FILTERED,
+        8 => PREDICTOR_ZLIB8,
+        9 if filtered => PREDICTOR_ZLIB9_FILTERED,
+        9 => PREDICTOR_ZLIB9,
+        _ => return None,
+    };
+    config_by_id(id)
+}
+
+/// One undo record for a hash-chain insertion, so a mismatch against
+/// an actual token can rewind the positions the predictor inserted at
+/// or past that token's end.
 #[derive(Clone, Copy)]
 struct InsertUndo {
     hash: usize,
@@ -112,16 +311,17 @@ struct InsertUndo {
     pos: usize,
 }
 
-/// Deterministic LZ77 parse predictor: a port of zlib's
-/// `deflate_slow` level-6 parser (see the module docs for the exact
-/// parameters). Positions are absolute payload offsets; `NIL` is `-1`.
+/// Deterministic LZ77 parse predictor: a port of zlib's `deflate_slow`
+/// or `deflate_fast` parser for one [`PredictorConfig`]. Positions are
+/// absolute payload offsets; `NIL` is `-1`.
 pub(super) struct ZlibPredictor<'a> {
+    config: &'static PredictorConfig,
     data: &'a [u8],
     n: usize,
     /// zlib `strstart`: next position the parser loop inspects. After
-    /// a token is emitted the loop can sit one position ahead of the
-    /// token's end (the lazy look-ahead), so `strstart` is not always
-    /// the next token's start; `emitted_start` records that.
+    /// a token is emitted the slow loop can sit one position ahead of
+    /// the token's end (the lazy look-ahead), so `strstart` is not
+    /// always the next token's start; `emitted_start` records that.
     strstart: usize,
     match_length: usize,
     prev_length: usize,
@@ -130,17 +330,33 @@ pub(super) struct ZlibPredictor<'a> {
     match_available: bool,
     head: Vec<i64>,
     prev: Vec<i64>,
-    /// Every position `< inserted_upto` has been inserted into the
-    /// hash chains (when it had three bytes available).
+    /// Slow parser: every position `< inserted_upto` has been inserted
+    /// into the hash chains (when it had three bytes available). The
+    /// fast parser inserts eagerly and leaves holes for matches longer
+    /// than `max_lazy`, exactly as zlib does, so it does not use this.
     inserted_upto: usize,
-    last_insert: Option<InsertUndo>,
+    /// Hash insertions made since the last token boundary, in increasing
+    /// position order; a mismatch rewinds the entries at or past the new
+    /// position.
+    undo: Vec<InsertUndo>,
     emitted_start: usize,
 }
 
 impl<'a> ZlibPredictor<'a> {
+    /// Predictor for the default `#614` configuration (zlib level 6).
     #[must_use]
     pub(super) fn new(data: &'a [u8]) -> Self {
+        Self::with_config(
+            data,
+            config_by_id(PREDICTOR_ZLIB6).expect("zlib6 predictor config is registered"),
+        )
+    }
+
+    /// Predictor for one explicit configuration.
+    #[must_use]
+    pub(super) fn with_config(data: &'a [u8], config: &'static PredictorConfig) -> Self {
         Self {
+            config,
             data,
             n: data.len(),
             strstart: 0,
@@ -152,7 +368,7 @@ impl<'a> ZlibPredictor<'a> {
             head: vec![NIL; HASH_SIZE],
             prev: vec![NIL; HASH_SIZE],
             inserted_upto: 0,
-            last_insert: None,
+            undo: Vec::new(),
             emitted_start: 0,
         }
     }
@@ -172,28 +388,38 @@ impl<'a> ZlibPredictor<'a> {
         ((usize::from(d[p]) << 10) ^ (usize::from(d[p + 1]) << 5) ^ usize::from(d[p + 2])) & W_MASK
     }
 
-    /// Insert positions up to and including `p` into the hash chains,
-    /// in increasing order, and return the chain head that was at
-    /// position `p`'s hash before inserting `p` (zlib's `match_head`).
+    /// zlib's `INSERT_STRING`: insert position `q` at the head of its
+    /// hash chain and return the previous head. The caller guarantees
+    /// `q + MIN_MATCH <= n`.
+    fn insert_one(&mut self, q: usize) -> i64 {
+        debug_assert!(q + MIN_MATCH <= self.n);
+        let hash = self.hash_at(q);
+        let old_head = self.head[hash];
+        let slot = q & W_MASK;
+        let old_prev = self.prev[slot];
+        self.prev[slot] = old_head;
+        self.head[hash] = q as i64;
+        self.undo.push(InsertUndo {
+            hash,
+            old_head,
+            slot,
+            old_prev,
+            pos: q,
+        });
+        old_head
+    }
+
+    /// Slow parser: insert positions up to and including `p` into the
+    /// hash chains, in increasing order, and return the chain head that
+    /// was at position `p`'s hash before inserting `p` (zlib's
+    /// `match_head`).
     fn insert_upto(&mut self, p: usize) -> i64 {
         let mut old_for_p = NIL;
         while self.inserted_upto <= p {
             let q = self.inserted_upto;
             self.inserted_upto += 1;
             if q + MIN_MATCH <= self.n {
-                let hash = self.hash_at(q);
-                let old_head = self.head[hash];
-                let slot = q & W_MASK;
-                let old_prev = self.prev[slot];
-                self.prev[slot] = old_head;
-                self.head[hash] = q as i64;
-                self.last_insert = Some(InsertUndo {
-                    hash,
-                    old_head,
-                    slot,
-                    old_prev,
-                    pos: q,
-                });
+                let old_head = self.insert_one(q);
                 if q == p {
                     old_for_p = old_head;
                 }
@@ -202,41 +428,45 @@ impl<'a> ZlibPredictor<'a> {
         old_for_p
     }
 
-    /// Rewind hash insertions at or after `new_pos`. The caller only
-    /// ever needs to drop one look-ahead position (a predicted match
-    /// versus a one-byte literal); positions past the end of the
-    /// input were never inserted.
+    /// Rewind hash insertions at or past `new_pos` (in reverse insertion
+    /// order so every restored head / `prev` slot is exact). Entries
+    /// before `new_pos` are committed and dropped from the undo log.
     fn rollback_to(&mut self, new_pos: usize) {
-        if self.inserted_upto <= new_pos {
-            return;
-        }
-        debug_assert_eq!(self.inserted_upto, new_pos + 1);
-        if let Some(u) = self.last_insert.take() {
-            if u.pos + 1 == self.inserted_upto {
-                self.head[u.hash] = u.old_head;
-                self.prev[u.slot] = u.old_prev;
+        while let Some(&u) = self.undo.last() {
+            if u.pos < new_pos {
+                break;
             }
+            self.undo.pop();
+            self.head[u.hash] = u.old_head;
+            self.prev[u.slot] = u.old_prev;
+            self.inserted_upto = self.inserted_upto.min(u.pos);
         }
-        self.inserted_upto = new_pos;
+        self.undo.clear();
     }
 
-    /// zlib's `longest_match`: walk the hash chain from `cur_match`
-    /// and return `(match_length, match_start)`, starting from the
-    /// pending `prev_length` so only strictly longer matches count.
-    fn longest_match(&mut self, p: usize, mut cur_match: i64) -> (usize, i64) {
+    /// zlib's `longest_match`: walk the hash chain from `cur_match` and
+    /// return `(match_length, match_start)`, starting from
+    /// `best_len_init` (zlib's `prev_length`) so only strictly longer
+    /// matches count.
+    fn longest_match(
+        &mut self,
+        p: usize,
+        mut cur_match: i64,
+        best_len_init: usize,
+    ) -> (usize, i64) {
         let d = self.data;
         let n = self.n;
-        let mut best_len = self.prev_length;
+        let mut best_len = best_len_init;
         let maxl = MAX_MATCH.min(n - p);
         let mut match_start = self.match_start;
         if best_len >= maxl {
             return (best_len.min(n - p), match_start);
         }
-        let mut chain_length = MAX_CHAIN;
-        if self.prev_length >= GOOD_LEN {
+        let mut chain_length = self.config.max_chain;
+        if best_len_init >= self.config.good_len {
             chain_length >>= 2;
         }
-        let nice_match = NICE_LEN.min(n - p);
+        let nice_match = self.config.nice_len.min(n - p);
         let limit: i64 = if p > MAX_DIST {
             (p - MAX_DIST) as i64
         } else {
@@ -279,15 +509,26 @@ impl<'a> ZlibPredictor<'a> {
     /// Emit the next predicted token starting at the position the
     /// previous call ended at (or the start of the payload). Returns
     /// `None` once the payload is fully tokenized.
-    // The loop body mirrors zlib's `deflate_slow` line by line; the
-    // `as` casts are bounded by the payload length (<= u32::MAX, see
-    // the `deflate` wrapper module) and the return type.
+    // The loop bodies mirror zlib's `deflate_slow` / `deflate_fast`
+    // line by line; the `as` casts are bounded by the payload length
+    // (<= u32::MAX, see the `deflate` wrapper module) and the return
+    // type.
+    pub(super) fn next_token(&mut self) -> Option<Token> {
+        // A token that reached this call matched (a mismatch resyncs
+        // and rolls back first), so pending insertions are committed.
+        self.undo.clear();
+        match self.config.parser {
+            ParserKind::Slow => self.next_token_slow(),
+            ParserKind::Fast => self.next_token_fast(),
+        }
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap
     )]
-    pub(super) fn next_token(&mut self) -> Option<Token> {
+    fn next_token_slow(&mut self) -> Option<Token> {
         let n = self.n;
         loop {
             let p = self.strstart;
@@ -306,18 +547,20 @@ impl<'a> ZlibPredictor<'a> {
             self.prev_length = self.match_length;
             self.prev_match = self.match_start;
             self.match_length = MIN_MATCH - 1;
-            if hash_head > 0 && self.prev_length < MAX_LAZY {
+            if hash_head > 0 && self.prev_length < self.config.max_lazy {
                 let hh = hash_head as usize;
                 if p - hh <= MAX_DIST {
-                    let (len, start) = self.longest_match(p, hash_head);
+                    let (len, start) = self.longest_match(p, hash_head, self.prev_length);
                     self.match_length = len;
                     self.match_start = start;
-                    // zlib TOO_FAR: discard a length-3 match past 4096
-                    // bytes. `match_start` is valid whenever the search
-                    // raised the length above the pending match.
-                    if self.match_length == MIN_MATCH
-                        && self.match_start >= 0
-                        && p - self.match_start as usize > TOO_FAR
+                    // zlib: discard matches of length <= 5 under
+                    // Z_FILTERED; under the default strategy discard a
+                    // length-3 match farther than TOO_FAR.
+                    if self.match_length <= 5
+                        && (self.config.filtered
+                            || (self.match_length == MIN_MATCH
+                                && self.match_start >= 0
+                                && p - self.match_start as usize > TOO_FAR))
                     {
                         self.match_length = MIN_MATCH - 1;
                     }
@@ -351,9 +594,62 @@ impl<'a> ZlibPredictor<'a> {
         }
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )]
+    fn next_token_fast(&mut self) -> Option<Token> {
+        let n = self.n;
+        let p = self.strstart;
+        if p >= n {
+            return None;
+        }
+        // zlib `INSERT_STRING` at `strstart`, then longest match with
+        // `prev_length` fixed at MIN_MATCH-1 in the fast parser.
+        let mut hash_head: i64 = NIL;
+        if n - p >= MIN_MATCH {
+            hash_head = self.insert_one(p);
+        }
+        if hash_head > 0 {
+            let hh = hash_head as usize;
+            if p - hh <= MAX_DIST {
+                let (len, start) = self.longest_match(p, hash_head, MIN_MATCH - 1);
+                self.match_length = len;
+                self.match_start = start;
+            }
+        }
+        if self.match_length >= MIN_MATCH {
+            let length = self.match_length;
+            let distance = p as i64 - self.match_start;
+            debug_assert!(distance > 0 && distance <= MAX_DIST as i64);
+            let lookahead_after = n - p - length;
+            // zlib inserts the strings inside a match only while the
+            // match is at most `max_insert_length` (= `max_lazy_match`)
+            // and at least MIN_MATCH bytes follow it.
+            if length <= self.config.max_lazy && lookahead_after >= MIN_MATCH {
+                for q in (p + 1)..(p + length) {
+                    self.insert_one(q);
+                }
+            }
+            self.match_length = 0;
+            self.strstart = p + length;
+            self.emitted_start = p;
+            Some(Token::Match {
+                length: length as u16,
+                distance: distance as u16,
+            })
+        } else {
+            self.match_length = MIN_MATCH - 1;
+            self.strstart = p + 1;
+            self.emitted_start = p;
+            Some(Token::Literal)
+        }
+    }
+
     /// Resynchronise after an actual token that differs from the
     /// prediction: the predictor continues at `new_pos` with an empty
-    /// lazy state, and the hash chains cover every position before it
+    /// lazy state, and the hash chains cover the positions before it
     /// exactly once.
     pub(super) fn resync(&mut self, new_pos: usize) {
         self.rollback_to(new_pos);
@@ -383,24 +679,34 @@ fn token_len(tok: Token) -> usize {
     }
 }
 
-/// Build the predictor-mode metadata for one parsed stream. Returns
-/// `None` if the predictor cannot reproduce this token sequence, if the
-/// payload is not fully consumed, or once the metadata reaches
-/// `limit` bytes (the caller uses the exact-token metadata as the
-/// fallback).
+/// Predictor-mode metadata for one stream under one configuration.
+pub(super) struct V2Meta {
+    pub(super) bytes: Vec<u8>,
+    /// True when every predicted token matched the recorded stream;
+    /// the metadata is then the minimum possible for its block table.
+    pub(super) zero_deviations: bool,
+}
+
+/// Build the predictor-mode metadata for one parsed stream under
+/// `config`. Returns `None` if the predictor cannot reproduce this
+/// token sequence, if the payload is not fully consumed, or once the
+/// metadata exceeds `limit` bytes.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub(super) fn build_v2_meta(
+pub(super) fn build_v2_meta_with_config(
     payload: &[u8],
     blocks: &[ParsedBlock],
     tail_pad: u8,
+    config: &'static PredictorConfig,
     limit: usize,
-) -> Option<Vec<u8>> {
-    let mut pred = ZlibPredictor::new(payload);
+) -> Option<V2Meta> {
+    let mut pred = ZlibPredictor::with_config(payload, config);
     let mut block_table: Vec<u8> = Vec::new();
     let mut gaps: Vec<u8> = Vec::new();
     let mut kinds: Vec<u8> = Vec::new();
     let mut lens: Vec<u8> = Vec::new();
     let mut dists: Vec<u8> = Vec::new();
+    let mut any_mismatch = false;
+    let mut tokens_seen = 0u64;
     let mut p = 0usize;
     for blk in blocks {
         write_varint(&mut block_table, blk.nbits as u64);
@@ -418,10 +724,21 @@ pub(super) fn build_v2_meta(
             for &tok in &blk.tokens {
                 let predicted = pred.next_token()?;
                 debug_assert_eq!(pred.emitted_start(), p);
+                tokens_seen += 1;
                 if predicted == tok {
                     gap += 1;
                 } else {
+                    any_mismatch = true;
                     n_mismatches += 1;
+                    // Bounded search: non-default candidates whose
+                    // deviations outpace the rate guard are abandoned
+                    // early (see MISMATCH_RATE_DIVISOR).
+                    if config.id != PREDICTOR_ZLIB6
+                        && n_mismatches > MISMATCH_GRACE
+                        && n_mismatches * MISMATCH_RATE_DIVISOR > tokens_seen
+                    {
+                        return None;
+                    }
                     write_varint(&mut gaps, gap);
                     gap = 0;
                     match tok {
@@ -456,7 +773,7 @@ pub(super) fn build_v2_meta(
     let mut meta = Vec::with_capacity(
         block_table.len() + gaps.len() + kinds.len() + lens.len() + dists.len() + 16,
     );
-    meta.push(PREDICTOR_ZLIB6);
+    meta.push(config.id);
     meta.extend_from_slice(&block_table);
     write_varint(&mut meta, gaps.len() as u64);
     write_varint(&mut meta, kinds.len() as u64);
@@ -469,7 +786,41 @@ pub(super) fn build_v2_meta(
     if meta.len() > limit {
         return None;
     }
-    Some(meta)
+    Some(V2Meta {
+        bytes: meta,
+        zero_deviations: !any_mismatch,
+    })
+}
+
+/// Bounded multi-config search: try [`PREDICTOR_SEARCH_ORDER`] and
+/// return the smallest predictor-mode metadata strictly smaller than
+/// `limit` bytes (the exact-token layout size), or `None` when no
+/// configuration fits. A configuration that reproduces the whole token
+/// stream with zero deviations ends the search.
+pub(super) fn build_v2_meta(
+    payload: &[u8],
+    blocks: &[ParsedBlock],
+    tail_pad: u8,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let mut best: Option<Vec<u8>> = None;
+    for &id in &PREDICTOR_SEARCH_ORDER {
+        let config = config_by_id(id).expect("predictor search order id is registered");
+        // Strict improvement only: the incumbent wins ties (and the
+        // exact layout wins when `limit` is the ceiling).
+        let ceiling = best.as_ref().map_or(limit, Vec::len);
+        let Some(bound) = ceiling.checked_sub(1) else {
+            break;
+        };
+        if let Some(found) = build_v2_meta_with_config(payload, blocks, tail_pad, config, bound) {
+            let zero = found.zero_deviations;
+            best = Some(found.bytes);
+            if zero {
+                break;
+            }
+        }
+    }
+    best
 }
 
 /// Rebuild one exact deflate stream from its decoded payload and
@@ -495,11 +846,11 @@ pub(super) fn reconstruct_v2_stream(
     // Phase 1: predictor id and the block table.
     let mut m = Cursor::new(meta);
     let predictor_id = m.read_u8("deflate predictor id")?;
-    if predictor_id != PREDICTOR_ZLIB6 {
+    let Some(config) = config_by_id(predictor_id) else {
         return Err(corrupt(format!(
             "deflate: unknown parse predictor {predictor_id}"
         )));
-    }
+    };
     let mut blocks: Vec<BlockDesc<'_>> = Vec::new();
     let mut total_tokens = 0usize;
     loop {
@@ -579,7 +930,7 @@ pub(super) fn reconstruct_v2_stream(
 
     // Phase 2: emit the stream, replaying the predictor for every
     // Huffman-block token.
-    let mut pred = ZlibPredictor::new(payload);
+    let mut pred = ZlibPredictor::with_config(payload, config);
     let mut bw = BitWriter::new();
     let mut p = 0usize;
     for blk in &blocks {

@@ -1,6 +1,6 @@
 //! Composite-codec helpers — filter + inner-codec pipeline.
 //!
-//! Composite codecs apply a reversible [`Filter`](omnizip_filters::Filter)
+//! Composite codecs apply a reversible [`Filter`](omnizip::filters::Filter)
 //! (byte-shuffle, bit-shuffle, BCJ-x86, BCJ-ARM64, …) to the plaintext
 //! before compressing with an inner codec (LZ4, ZSTD, …). Decompression
 //! is the exact inverse.
@@ -33,7 +33,7 @@
 //! See `limnifs-core/src/codec/bcj_composites.rs` and
 //! `limnifs-core/src/codec/shuffle_lz4.rs` for examples.
 
-use omnizip_filters::Filter;
+use omnizip::filters::Filter;
 
 use crate::codec::{compress, compress_with_tunables, decompress, Codec, CodecTunables, CoreError};
 
@@ -160,7 +160,7 @@ impl<F: Filter> Codec for FilterCodecComposite<F> {
 mod tests {
     use super::*;
     use crate::codec::Codec;
-    use omnizip_filters::shuffle::ByteShuffle;
+    use omnizip::filters::shuffle::ByteShuffle;
 
     #[test]
     fn round_trips_through_any_filter() {

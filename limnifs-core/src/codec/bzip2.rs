@@ -4,7 +4,7 @@
 //! RLE, and Huffman coding internally. Default level is 9 (900 KB
 //! block size).
 
-use omnizip_codecs::{Codec as OmnizipCodec, CompressionLevel};
+use omnizip::codecs::{Codec as OmnizipCodec, CompressionLevel};
 
 use crate::codec::{Codec, CodecTunables, PerCodecTunables, CODEC_BZIP2};
 use crate::error::CoreError;
@@ -68,12 +68,12 @@ impl Codec for Bzip2Codec {
     }
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let codec = omnizip_bzip2::Bzip2Codec::new();
+        let codec = omnizip::bzip2::Bzip2Codec::new();
         OmnizipCodec::compress(&codec, plaintext, self.level).map_err(bzip2_err)
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        let codec = omnizip_bzip2::Bzip2Codec::new();
+        let codec = omnizip::bzip2::Bzip2Codec::new();
         OmnizipCodec::decompress(&codec, compressed, expected_len).map_err(bzip2_err)
     }
 
@@ -91,7 +91,7 @@ impl Codec for Bzip2Codec {
         } else {
             self.level
         };
-        let codec = omnizip_bzip2::Bzip2Codec::new();
+        let codec = omnizip::bzip2::Bzip2Codec::new();
         OmnizipCodec::compress(&codec, plaintext, level).map_err(bzip2_err)
     }
 }
@@ -106,12 +106,12 @@ impl PerCodecTunables for Bzip2Codec {
     ) -> Result<Vec<u8>, CoreError> {
         let kb = t.block_kb.clamp(100, 900);
         let level = CompressionLevel::from(((kb + 99) / 100) as u8);
-        let codec = omnizip_bzip2::Bzip2Codec::new();
+        let codec = omnizip::bzip2::Bzip2Codec::new();
         OmnizipCodec::compress(&codec, plaintext, level).map_err(bzip2_err)
     }
 }
 
-fn bzip2_err(e: omnizip_codecs::OmnizipError) -> CoreError {
+fn bzip2_err(e: omnizip::codecs::OmnizipError) -> CoreError {
     CoreError::Corrupt {
         reason: format!("bzip2: {e}"),
     }

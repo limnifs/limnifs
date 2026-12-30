@@ -5,11 +5,11 @@
 //! (`output[src_start + i % distance]`), which costs ~10 cycles per
 //! decoded byte on match-heavy streams: the 6.8 MiB csv-xform
 //! columnar payload (compressed to 806 KiB) decodes at ~240 MB/s
-//! through `omnizip_zstd::decompress`, and a 25 MiB seekable zstd
+//! through `omnizip::zstd::decompress`, and a 25 MiB seekable zstd
 //! drop (429 KiB window) shows the same behaviour.
 //!
 //! This module drives the same frame → block → literals → sequences
-//! loop as `omnizip_zstd::decompress`, replacing the per-decode hot
+//! loop as `omnizip::zstd::decompress`, replacing the per-decode hot
 //! spots with in-tree equivalents that are pinned byte-for-byte
 //! against the reference decoder:
 //!
@@ -19,14 +19,14 @@
 //!   loop over flat tables; slice-copy match copies (`distance >=
 //!   match_length` is one slice copy, overlapping runs are doubled).
 //! - **Frame checksum**: an unrolled pure-Rust XXH64 (bit-identical to
-//!   `omnizip_zstd::xxhash::zstd_frame_checksum`).
+//!   `omnizip::zstd::xxhash::zstd_frame_checksum`).
 //!
-//! Output is byte-identical to `omnizip_zstd::decompress`; the
+//! Output is byte-identical to `omnizip::zstd::decompress`; the
 //! differential tests pin that across codec levels, checksummed
 //! frames, multi-frame streams and literal/sequence-heavy payloads.
 
-use omnizip_zstd::constants::{MAGIC_NUMBER, SKIPPABLE_MAGIC_BASE, SKIPPABLE_MAGIC_MASK};
-use omnizip_zstd::{BlockHeader, FrameHeader, ZstdError};
+use omnizip::zstd::constants::{MAGIC_NUMBER, SKIPPABLE_MAGIC_BASE, SKIPPABLE_MAGIC_MASK};
+use omnizip::zstd::{BlockHeader, FrameHeader, ZstdError};
 
 use super::zstd_lit::{decode_literals_section, FastHuffman, LiteralScratch};
 use super::zstd_seq::{decode_and_execute, FastSeqState, INITIAL_REPEAT_OFFSETS};
@@ -34,7 +34,7 @@ use super::zstd_seq::{decode_and_execute, FastSeqState, INITIAL_REPEAT_OFFSETS};
 // ── Splitting / finalization primitives for XXH64 ─────────────────────
 //
 // The frame checksum over the decoded payload is a fixed cost on every
-// checksummed frame; `omnizip_codecs::xxhash` reads its words through
+// checksummed frame; `omnizip::codecs::xxhash` reads its words through
 // per-byte closures and costs ~4 instructions per byte. This is a
 // straight-from-the-spec unrolled xxhash64 (RFC-style, same constants
 // as `xxhash.h`) that keeps the four accumulators in registers over
@@ -64,7 +64,7 @@ fn read_u64_le(chunk: &[u8]) -> u64 {
 }
 
 /// XXH64 with an explicit seed — bit-identical to
-/// `omnizip_codecs::xxhash::xxhash64_seeded` (verified by the
+/// `omnizip::codecs::xxhash::xxhash64_seeded` (verified by the
 /// differential test below).
 pub(crate) fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
     let len = data.len();
@@ -136,7 +136,7 @@ pub(crate) fn xxhash64_seeded(data: &[u8], seed: u64) -> u64 {
 }
 
 /// ZSTD frame checksum: the low 32 bits of `XXH64(data, 0)` (same
-/// contract as `omnizip_zstd::xxhash::zstd_frame_checksum`).
+/// contract as `omnizip::zstd::xxhash::zstd_frame_checksum`).
 #[inline]
 pub(crate) fn zstd_frame_checksum(data: &[u8]) -> u32 {
     xxhash64_seeded(data, 0) as u32
@@ -148,7 +148,7 @@ fn corrupt(reason: String) -> ZstdError {
 
 /// Decompress a complete ZSTD stream (one or more concatenated
 /// frames; skippable frames are skipped). Equivalent to
-/// `omnizip_zstd::decompress` with the fast sequence executor.
+/// `omnizip::zstd::decompress` with the fast sequence executor.
 ///
 /// # Errors
 ///
@@ -561,14 +561,14 @@ mod tests {
     fn matches_reference_decoder_across_levels() {
         let data = corpus();
         for level in [
-            omnizip_zstd::ZstdLevel::Fastest,
-            omnizip_zstd::ZstdLevel::Default,
-            omnizip_zstd::ZstdLevel::Best,
+            omnizip::zstd::ZstdLevel::Fastest,
+            omnizip::zstd::ZstdLevel::Default,
+            omnizip::zstd::ZstdLevel::Best,
         ] {
-            let frame = omnizip_zstd::compress(&data, level).expect("compress");
+            let frame = omnizip::zstd::compress(&data, level).expect("compress");
             let fast = decompress(&frame).expect("fast decode");
             let reference =
-                omnizip_zstd::decompress(&frame, data.len() as u32).expect("reference decode");
+                omnizip::zstd::decompress(&frame, data.len() as u32).expect("reference decode");
             assert_eq!(fast, data, "level {level:?}");
             assert_eq!(fast, reference, "differential vs reference at {level:?}");
         }
@@ -578,8 +578,8 @@ mod tests {
     fn decodes_concatenated_and_skippable_frames() {
         let a = b"first frame payload ".repeat(100);
         let b = b"second frame payload ".repeat(100);
-        let fa = omnizip_zstd::compress(&a, omnizip_zstd::ZstdLevel::Fastest).expect("a");
-        let fb = omnizip_zstd::compress(&b, omnizip_zstd::ZstdLevel::Fastest).expect("b");
+        let fa = omnizip::zstd::compress(&a, omnizip::zstd::ZstdLevel::Fastest).expect("a");
+        let fb = omnizip::zstd::compress(&b, omnizip::zstd::ZstdLevel::Fastest).expect("b");
         let mut stream = Vec::new();
         stream.extend_from_slice(&fa);
         // A skippable frame between the two real frames.
@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(out, expect);
         assert_eq!(
             out,
-            omnizip_zstd::decompress(&stream, 0).expect("reference")
+            omnizip::zstd::decompress(&stream, 0).expect("reference")
         );
     }
 
@@ -601,17 +601,17 @@ mod tests {
     fn dict_prefix_back_references_resolve() {
         let dict: Vec<u8> =
             b"dictionary prefix: function test_case_99() { return 99; }\n".repeat(20);
-        let dict_obj = omnizip_zstd::ZstdDictionary::from_raw(0, &dict);
+        let dict_obj = omnizip::zstd::ZstdDictionary::from_raw(0, &dict);
         let plaintext = b"function test_case_99() { return 99; }\n".repeat(30);
-        let frame = omnizip_zstd::compress_with_dict(
+        let frame = omnizip::zstd::compress_with_dict(
             &plaintext,
-            omnizip_zstd::ZstdLevel::Fastest,
+            omnizip::zstd::ZstdLevel::Fastest,
             &dict_obj,
         )
         .expect("compress with dict");
         let fast = decompress_with_prefix(&frame, &dict).expect("fast dict decode");
         assert_eq!(fast, plaintext);
-        let reference = omnizip_zstd::decompress_with_dict(&frame, 0, &dict_obj).expect("ref");
+        let reference = omnizip::zstd::decompress_with_dict(&frame, 0, &dict_obj).expect("ref");
         assert_eq!(fast, reference);
     }
 
@@ -636,15 +636,15 @@ mod tests {
             });
         }
         for level in [
-            omnizip_zstd::ZstdLevel::Fastest,
-            omnizip_zstd::ZstdLevel::Default,
-            omnizip_zstd::ZstdLevel::Best,
+            omnizip::zstd::ZstdLevel::Fastest,
+            omnizip::zstd::ZstdLevel::Default,
+            omnizip::zstd::ZstdLevel::Best,
         ] {
-            let frame = omnizip_zstd::compress(&data, level).expect("compress");
+            let frame = omnizip::zstd::compress(&data, level).expect("compress");
             let fast = decompress(&frame).expect("fast decode");
             assert_eq!(fast, data, "level {level:?}");
             let reference =
-                omnizip_zstd::decompress(&frame, data.len() as u32).expect("reference decode");
+                omnizip::zstd::decompress(&frame, data.len() as u32).expect("reference decode");
             assert_eq!(fast, reference, "differential vs reference at {level:?}");
         }
     }
@@ -665,13 +665,13 @@ mod tests {
             for seed in [0u64, 1, 0x9E37_79B9_7F4A_7C15, u64::MAX] {
                 assert_eq!(
                     xxhash64_seeded(slice, seed),
-                    omnizip_zstd::xxhash::xxhash64_seeded(slice, seed),
+                    omnizip::zstd::xxhash::xxhash64_seeded(slice, seed),
                     "len {len} seed {seed:#x}"
                 );
             }
             assert_eq!(
                 zstd_frame_checksum(slice),
-                omnizip_zstd::xxhash::zstd_frame_checksum(slice),
+                omnizip::zstd::xxhash::zstd_frame_checksum(slice),
                 "frame checksum len {len}"
             );
         }

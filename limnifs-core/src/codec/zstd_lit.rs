@@ -1,6 +1,6 @@
 //! Fast in-tree ZSTD literals-section decoder (RFC 8878 §3.1.1.3.1).
 //!
-//! Replaces `omnizip_zstd::decode_literals_section` inside the
+//! Replaces `omnizip::zstd::decode_literals_section` inside the
 //! [`super::zstd_fast`] frame driver. The reference decoder builds a
 //! `1 << 11`-entry lookup table, decodes each symbol through
 //! `BitStream::peek_bits` (which saves and restores three reader
@@ -17,12 +17,12 @@
 //! remain and the full reload reports `Unfinished`, decode four
 //! symbols between reloads; otherwise decode one symbol per reload.
 //! Output is byte-identical to the reference path (the `zstd_fast`
-//! differential tests pin it against `omnizip_zstd::decompress`).
+//! differential tests pin it against `omnizip::zstd::decompress`).
 
-use omnizip_zstd::constants::{
+use omnizip::zstd::constants::{
     LITERALS_BLOCK_COMPRESSED, LITERALS_BLOCK_RAW, LITERALS_BLOCK_RLE, LITERALS_BLOCK_TREELESS,
 };
-use omnizip_zstd::ZstdError;
+use omnizip::zstd::ZstdError;
 
 use super::zstd_seq::RevBitStream;
 

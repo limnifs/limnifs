@@ -4,7 +4,7 @@
 //! (Deflate64) where the standard Deflate window (32 KB) is too
 //! small for larger files.
 
-use omnizip_codecs::{Codec as OmnizipCodec, CompressionLevel};
+use omnizip::codecs::{Codec as OmnizipCodec, CompressionLevel};
 
 use crate::codec::Codec;
 use crate::codec::CODEC_DEFLATE64;
@@ -54,17 +54,17 @@ impl Codec for Deflate64Codec {
     }
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        let codec = omnizip_deflate64::Deflate64Codec;
+        let codec = omnizip::deflate64::Deflate64Codec;
         OmnizipCodec::compress(&codec, plaintext, self.level).map_err(deflate64_err)
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        let codec = omnizip_deflate64::Deflate64Codec;
+        let codec = omnizip::deflate64::Deflate64Codec;
         OmnizipCodec::decompress(&codec, compressed, expected_len).map_err(deflate64_err)
     }
 }
 
-fn deflate64_err(e: omnizip_codecs::OmnizipError) -> CoreError {
+fn deflate64_err(e: omnizip::codecs::OmnizipError) -> CoreError {
     CoreError::Corrupt {
         reason: format!("deflate64: {e}"),
     }

@@ -417,6 +417,12 @@ locators delegate to an `HttpLocator` with the webpki roots); without
 it they fail to connect — point them at plain-`http://` gateways to
 use `s3:` / `ipfs:` locators.
 
+A caller-supplied locator that claims the `s3` scheme
+(`supports_scheme("s3")`, e.g. a `MultiLocator` carrying a signing
+`S3Locator`, #644) is routed `s3://` slab locators ahead of the
+endpoints-built public one; `ipfs://` still resolves through
+`ipfs_gateway`.
+
 ### S3 request signing (`s3-auth` feature)
 
 Signed requests for private buckets, IAM-role credentials and STS
@@ -452,6 +458,7 @@ unchanged and still fetch public buckets):
 | `S3Locator::with_credentials(access_key, secret_key, session_token, region, endpoint)` | Explicit credentials; `session_token` is `Option<String>` for STS / IAM-role sessions. |
 | `S3Locator::with_credentials_and_locator(credentials, region, endpoint, inner)` | The same, sending through a caller-built `HttpLocator` (e.g. a private CA via `with_extra_trust_anchors_pem`). |
 | `S3Locator::from_env()` | Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, and an optional endpoint override (`AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the AWS default). |
+| `S3Locator::from_env_with_overrides(region, endpoint, inner)` | Like `from_env()` with explicit region / endpoint overrides and a caller-built `HttpLocator`; returns `Ok(None)` when neither `AWS_ACCESS_KEY_ID` nor `AWS_SECRET_ACCESS_KEY` is set (keep the unsigned path), and errors on a half-configured credential pair or a missing region. |
 
 ```rust
 use limnifs_core::s3_locator::S3Locator;
@@ -475,6 +482,32 @@ Credentials, SignRequest}`) and takes a caller-supplied Unix timestamp so
 its canonical request, string-to-sign and signature are deterministic.
 S3 keys in `s3://bucket/key` URIs are treated as raw text and
 percent-encoded once for the request target.
+
+**CLI (`limni --remote`).** The `limni` CLI exposes the same signing
+path behind its own opt-in `s3-auth` feature
+(`limni` feature `s3-auth = ["http", "limnifs-core/s3-auth"]` — enable
+it with `cargo build -p limni --features s3-auth` or `--features http,s3-auth`):
+
+```sh
+AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1 \
+  limni cat image.lim /path --remote --s3-endpoint http://localhost:9000
+```
+
+With the feature compiled in, `s3://` slab locators are signed with
+SigV4 whenever `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set
+in the environment (optional `AWS_SESSION_TOKEN`, optional
+`AWS_REGION` / `AWS_DEFAULT_REGION`); without credentials the
+unsigned public-bucket path is unchanged. `--s3-region <REGION>`
+overrides `AWS_REGION` / `AWS_DEFAULT_REGION` and `--s3-endpoint <URL>`
+overrides `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL` / the AWS default;
+`--ca-cert <PEM>` also applies to signed `s3://` locators. Secrets are
+read from the environment only — there are no secret flags, and
+secrets and signatures are never printed. `--s3-auth` makes signing
+mandatory: without credentials it fails at startup naming
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` instead of falling
+back to an unsigned request. In a build without the `s3-auth` feature,
+`--s3-auth` and `--s3-region` fail at startup with a message naming the
+feature; plain `s3://` stays unsigned as before.
 
 ### TLS: `https://` locators (`http-tls` feature)
 
@@ -530,9 +563,13 @@ let reader = ImageReader::open_manifest_only_with_locator(
 )?;
 ```
 
-(The `s3:` / `ipfs:` locators built by the manifest-only open always
-use the webpki roots; a private-CA object store is reachable today only
-by composing `S3Locator::with_endpoint_and_agent` yourself.)
+(The `ipfs:` locator built by the manifest-only open always uses the
+webpki roots. `s3:` resolves through `endpoints` — those locators use
+the webpki roots too — unless a caller-supplied locator claims `s3`
+via `supports_scheme("s3")`: pass a signing `S3Locator` (built with
+`S3Locator::with_credentials_and_locator` and a private-CA
+`HttpLocator`) to `open_manifest_only_with_locator` / the store
+builder, or use the CLI's `--ca-cert` with `s3-auth`.)
 
 **The aws-lc-rs caveat.** `aws-lc-rs` builds C and assembly (AWS-LC,
 via the `cc` crate — no CMake needed for non-FIPS builds), so enabling
@@ -629,12 +666,24 @@ limni verify image.lim --deep --remote
   requests fail closed before network I/O with an error naming the
   budget (`exceeds per-fetch budget N` / `exceeds lifetime budget N`).
 - **Endpoint overrides** map onto `RemoteLocatorEndpoints`:
-  `--s3-endpoint <URL>` for `s3://` locators and `--ipfs-gateway <URL>`
-  for `ipfs://` locators.
+  `--s3-endpoint <URL>` for `s3://` locators (defaulting to
+  `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the public AWS
+  endpoint) and `--ipfs-gateway <URL>` for `ipfs://` locators.
+- **S3 request signing (`s3-auth` feature, #644).** With `s3-auth`
+  compiled in, `s3://` slab locators are signed with AWS SigV4 when
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (optional
+  `AWS_SESSION_TOKEN`) are in the environment; `--s3-region <REGION>`
+  overrides `AWS_REGION` / `AWS_DEFAULT_REGION`, and `--s3-auth`
+  requires credentials (fails clearly when they are missing). Without
+  credentials `s3://` stays unsigned; without the feature,
+  `--s3-auth` / `--s3-region` are refused at startup with the feature
+  name. Secrets are never accepted on the command line or logged. See
+  [S3 request signing (`s3-auth` feature)](#s3-request-signing-s3-auth-feature).
 - **`--ca-cert <PEM>`** (requires `http-tls`) adds a PEM CA bundle to the
   webpki roots for `https://` slab locators
-  (`HttpLocator::with_extra_trust_anchors_pem`). The `s3:`/`ipfs:`
-  locators still use the default webpki roots.
+  (`HttpLocator::with_extra_trust_anchors_pem`); signed `s3://`
+  locators (`s3-auth`) use the same transport. The `ipfs:` locator
+  still uses the default webpki roots.
 - **`--cache-dir <PATH>`** enables the persistent on-disk cache for
   remote slab ranges (shared by the layer and its `--base` chain);
   **`--cache-max-bytes <BYTES>`** sets its cap (default 256 MiB;
@@ -647,9 +696,10 @@ limni verify image.lim --deep --remote
   is refused with `--remote`: it rewrites local slab sidecars in place.
 - **Feature gating.** The flags compile into every build; default builds
   stay air-gapped. `limni --remote` in a build without the `http` feature
-  fails with "built without the `http` feature", and `--ca-cert` without
-  `http-tls` with the matching `http-tls` message. Budget and endpoint
-  flags require `--remote` (clap-enforced).
+  fails with "built without the `http` feature", `--ca-cert` without
+  `http-tls` with the matching `http-tls` message, and `--s3-auth` /
+  `--s3-region` without `s3-auth` with the matching `s3-auth` message.
+  Budget and endpoint flags require `--remote` (clap-enforced).
 
 **Exporting an existing local image — `limni export-manifest`.** No
 re-pack needed: rewrite the manifest of an image you already have and

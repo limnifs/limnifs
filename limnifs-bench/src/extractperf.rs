@@ -8,7 +8,13 @@
 //! shared decoded-drop cache, the frame-parallel seekable decode, or
 //! the typed-transform decoders shows up here).
 //!
-//! Fixtures (built at the `balanced` profile, like the scorecard):
+//! Fixtures (built at the chunk-path fast-tier config — the `balanced`
+//! profile with solid grouping off, the 40% tournament short-circuit
+//! and ZSTD quality 2 — so the fixture shapes below stay fixed when
+//! profile defaults are tuned; #637 moved `balanced` to 8 MiB solid
+//! groups, which would turn the `mixed-model` and `lz4-chunks`
+//! fixtures into solid-group images and stop gating the per-chunk read
+//! fast paths):
 //!
 //! | fixture        | shape                                    | scorecard row       |
 //! |----------------|------------------------------------------|---------------------|
@@ -213,7 +219,7 @@ fn write_fixture(canary: &Canary, src: &Path) {
             // Model-weights-shaped binary: 32-byte records, mostly
             // noisy float-like bytes with every tenth record drawn
             // from a 64-entry dictionary — classifies Binary, routes
-            // to LZ4 via the balanced profile's binary codec, and
+            // to LZ4 via the fixture profile's binary codec, and
             // FastCDC-cuts into many slices of one file (the
             // whisper-tiny extract shape).
             let mut state = 0x5151_7A7A_3F80u64;
@@ -295,7 +301,15 @@ fn dir_bytes(dir: &Path) -> usize {
 }
 
 fn build_image(src: &Path, work: &Path) -> PathBuf {
-    let config: WriteConfig = limnifs_write::profile::select("balanced").expect("balanced profile");
+    let mut config: WriteConfig =
+        limnifs_write::profile::select("balanced").expect("balanced profile");
+    // Pin the fixture shape to the per-chunk fast-tier encoder: the
+    // canaries gate the read fast paths (STORE + zstd interleaved
+    // chunks, ~64 KiB LZ4 binary slices), not whatever profile tuning
+    // currently selects. #637 moved `balanced` to 8 MiB solid groups.
+    config.solid_group_bytes = 0;
+    config.tournament.short_circuit_threshold = 400;
+    config.codec_tunables.zstd.quality = 2;
     let art = write_directory_with_config(src, &config).expect("pack fixture");
     let dir = work.join("img");
     let _ = std::fs::remove_dir_all(&dir);
