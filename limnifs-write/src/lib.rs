@@ -42,6 +42,7 @@ mod solid_budget;
 pub mod sparse_index;
 pub mod stream;
 pub mod turnover;
+mod warm_gate;
 
 pub use config::{
     profile, CategorizerConfig, ChunkingConfig, CodecRegistry, CodecTunables, Defaults,
@@ -4941,6 +4942,26 @@ impl WriteContext {
         // + 1 (ids 0/1 stay with the trained ZSTD dictionaries) and a
         // version-3 dictionary entry naming the source group drop.
         let warm_enabled = !seekable.solid_groups;
+        // #633: the previous-group warm pass costs a second group
+        // encode, so gate it on a cheap deterministic similarity sketch
+        // of adjacent groups' plaintexts (`warm_gate`): the pass only
+        // runs when the previous group's sampled k-grams suggest enough
+        // shared bytes to pay for it. One sketch is built per group (in
+        // parallel) and reused for both sides of the adjacent pair.
+        // `LIMNIFS_WARM_GATE` forces the pass on (`1`) or off (`0`); the
+        // default `auto` runs the similarity gate.
+        let warm_gate_mode = warm_gate::mode_from_env();
+        let warm_sketches: Vec<warm_gate::Sketch> = if warm_enabled
+            && warm_gate_mode == warm_gate::WarmGateMode::Auto
+            && groups.len() > 1
+        {
+            groups
+                .par_iter()
+                .map(|group| warm_gate::Sketch::build(&group.buf))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // #564: the shared corpus dictionary (a caller-supplied blob,
         // see `write_directory_with_config_and_profile_and_corpus_dictionary`)
         // is an independent warm-start candidate for text-class
@@ -5018,7 +5039,23 @@ impl WriteContext {
                 // dictionary is no useful history for weight-class
                 // binary groups.
                 let prefix_source = if warm_enabled && gi > 0 && gi <= 253 {
-                    Some(groups[gi - 1].buf.as_slice())
+                    let warm_allowed = match warm_gate_mode {
+                        warm_gate::WarmGateMode::Never => false,
+                        warm_gate::WarmGateMode::Always => true,
+                        warm_gate::WarmGateMode::Auto => {
+                            let open =
+                                warm_gate::should_warm(&warm_sketches[gi - 1], &warm_sketches[gi]);
+                            if trace_solid {
+                                let estimated = warm_sketches[gi]
+                                    .estimated_shared_bytes(&warm_sketches[gi - 1]);
+                                eprintln!(
+                                    "[trace] warm gate: group={gi} estimated_shared={estimated} open={open}"
+                                );
+                            }
+                            open
+                        }
+                    };
+                    warm_allowed.then(|| groups[gi - 1].buf.as_slice())
                 } else {
                     None
                 };
