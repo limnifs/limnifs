@@ -90,6 +90,19 @@ pub trait PositionedReader: Send + Sync {
     /// [`crate::slab_store::SlabStore`]): transport failures ride
     /// [`CoreError::Corrupt`] with a `reason` naming the source.
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError>;
+
+    /// Best-effort variant of [`PositionedReader::read_at`] for
+    /// speculative readahead prefetch (#611): `Ok(None)` means a
+    /// caller-enforced budget could not cover the read and nothing was
+    /// fetched (the budget is left untouched). Readers without a budget
+    /// delegate to `read_at`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`PositionedReader::read_at`].
+    fn try_read_at(&self, offset: u64, len: usize) -> Result<Option<Vec<u8>>, CoreError> {
+        self.read_at(offset, len).map(Some)
+    }
 }
 
 impl<F> PositionedReader for F
@@ -206,13 +219,33 @@ impl PagedBytes {
     ///   than requested).
     /// - Propagates the underlying reader's transport errors.
     pub fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
+        self.read_impl(offset, len, false)
+            .map(|bytes| bytes.unwrap_or_default())
+    }
+
+    /// Best-effort [`PagedBytes::read_at`] for speculative prefetch
+    /// (#611): cached pages are served normally, but a missing page
+    /// fetch the underlying reader's budget refuses returns `Ok(None)`
+    /// instead of an error (the budget is left untouched).
+    pub(crate) fn try_read_at(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        self.read_impl(offset, len, true)
+    }
+
+    /// Shared implementation for [`PagedBytes::read_at`] (`soft` =
+    /// false: budget refusals are errors) and [`PagedBytes::try_read_at`]
+    /// (`soft` = true: budget refusals return `None`).
+    fn read_impl(&self, offset: u64, len: usize, soft: bool) -> Result<Option<Vec<u8>>, CoreError> {
         let want_end = offset
             .checked_add(len as u64)
             .ok_or_else(|| CoreError::Corrupt {
                 reason: format!("paged read offset {offset} + length {len} overflows u64"),
             })?;
         if want_end == offset {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         // Clamp at the known end, pread-style.
         let end = match self.len() {
@@ -220,7 +253,7 @@ impl PagedBytes {
             None => want_end,
         };
         if end <= offset {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let first = offset / PAGED_PAGE_SIZE;
         let last = (end - 1) / PAGED_PAGE_SIZE;
@@ -259,7 +292,14 @@ impl PagedBytes {
                 usize::try_from(fetch_end - fetch_offset).map_err(|_| CoreError::Corrupt {
                     reason: format!("paged fetch of {fetch_end} - {fetch_offset} exceeds usize"),
                 })?;
-            let bytes = self.reader.read_at(fetch_offset, expected)?;
+            let bytes = if soft {
+                match self.reader.try_read_at(fetch_offset, expected)? {
+                    Some(bytes) => bytes,
+                    None => return Ok(None),
+                }
+            } else {
+                self.reader.read_at(fetch_offset, expected)?
+            };
             if bytes.len() > expected {
                 return Err(CoreError::Corrupt {
                     reason: format!(
@@ -301,7 +341,7 @@ impl PagedBytes {
                 break;
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
@@ -398,6 +438,25 @@ impl FetchBudget {
         }
         Ok(())
     }
+
+    /// Best-effort [`FetchBudget::charge`] for speculative prefetch
+    /// (#611): charges `len` bytes and returns `true` if both the
+    /// per-request ceiling and the lifetime total allow it, otherwise
+    /// leaves the budget untouched and returns `false`.
+    fn try_charge(&self, len: usize) -> bool {
+        if len > self.max_fetch_bytes {
+            return false;
+        }
+        let Ok(len_u64) = u64::try_from(len) else {
+            return false;
+        };
+        self.fetched_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let next = current.checked_add(len_u64)?;
+                (next <= self.max_total_bytes).then_some(next)
+            })
+            .is_ok()
+    }
 }
 
 /// A [`PositionedReader`] that enforces a [`FetchBudget`] before
@@ -421,11 +480,10 @@ impl BoundedPositionedReader {
     pub fn budget(&self) -> &Arc<FetchBudget> {
         &self.budget
     }
-}
 
-impl PositionedReader for BoundedPositionedReader {
-    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
-        self.budget.charge(offset, len)?;
+    /// Read from the wrapped transport and enforce the over-delivery
+    /// check (the budget is the caller's job).
+    fn inner_read(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
         let bytes = self.inner.read_at(offset, len)?;
         if bytes.len() > len {
             return Err(CoreError::Corrupt {
@@ -436,6 +494,22 @@ impl PositionedReader for BoundedPositionedReader {
             });
         }
         Ok(bytes)
+    }
+}
+
+impl PositionedReader for BoundedPositionedReader {
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
+        self.budget.charge(offset, len)?;
+        self.inner_read(offset, len)
+    }
+
+    /// Soft-budget read for speculative prefetch (#611): an over-budget
+    /// request is skipped (`Ok(None)`, budget untouched), never failed.
+    fn try_read_at(&self, offset: u64, len: usize) -> Result<Option<Vec<u8>>, CoreError> {
+        if !self.budget.try_charge(len) {
+            return Ok(None);
+        }
+        self.inner_read(offset, len).map(Some)
     }
 }
 
@@ -625,6 +699,17 @@ impl PagedSlab {
     /// Inherits errors from [`PagedBytes::read_at`].
     pub fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
         self.paged.read_at(offset, len)
+    }
+
+    /// Best-effort [`PagedSlab::read_at`] for speculative prefetch
+    /// (#611): cached pages serve normally; a page fetch the budget
+    /// refuses returns `Ok(None)`.
+    pub(crate) fn try_read_at(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        self.paged.try_read_at(offset, len)
     }
 
     /// Fetch and decode the plaintext of `drop_id`, or `None` if no
@@ -828,6 +913,70 @@ impl PagedSlabSet {
         let ordinal = *self.drop_index.get(drop_id)?;
         let slab = self.slabs.get(ordinal)?;
         slab.plaintext_for_with_dict_lookup(drop_id, &|id| self.dict_bytes(id))
+    }
+
+    /// Best-effort [`PagedSlabSet::plaintext_for`] for speculative
+    /// readahead prefetch (#611): decodes through soft-budget reads.
+    /// The outer `None` means no slab in the set holds the drop; the
+    /// inner `Ok(None)` means the fetch budget refused a needed read
+    /// (nothing fetched for it, the foreground read is unaffected).
+    #[must_use]
+    pub(crate) fn try_plaintext_for(
+        &self,
+        drop_id: &[u8; 32],
+    ) -> Option<Result<Option<Vec<u8>>, CoreError>> {
+        let ordinal = *self.drop_index.get(drop_id)?;
+        let slab = self.slabs.get(ordinal)?;
+        let record = slab.find_record(drop_id)?;
+        if let Err(e) = check_drop_readable(record) {
+            return Some(Err(e));
+        }
+        let Some(start) = slab
+            .solid_window_offset()
+            .checked_add(u64::from(record.offset_in_window))
+        else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop range start overflows u64 for drop {:02x?}",
+                    &drop_id[..4]
+                ),
+            }));
+        };
+        let Some(end) = start.checked_add(u64::from(record.len_in_window)) else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop range end overflows u64 for drop {:02x?}",
+                    &drop_id[..4]
+                ),
+            }));
+        };
+        if end > slab.byte_len() {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop range [{start}..{end}] extends past slab length {}",
+                    slab.byte_len()
+                ),
+            }));
+        }
+        let Ok(len) = usize::try_from(record.len_in_window) else {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!("drop len_in_window {} exceeds usize", record.len_in_window),
+            }));
+        };
+        let raw = match slab.try_read_at(start, len) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Some(Ok(None)),
+            Err(e) => return Some(Err(e)),
+        };
+        if raw.len() != len {
+            return Some(Err(CoreError::Corrupt {
+                reason: format!(
+                    "drop bytes truncated: {} of {len} bytes at slab offset {start}",
+                    raw.len()
+                ),
+            }));
+        }
+        Some(decode_drop_bytes(record, &raw, &|id| self.dict_bytes(id)).map(Some))
     }
 
     /// Whether `drop_id` is stored as a seekable (`LMSK`) container —
@@ -1557,6 +1706,44 @@ mod tests {
 
         // A request that fits the remaining lifetime budget passes.
         assert_eq!(reader.read_at(16, 8).expect("fits remaining").len(), 8);
+        assert_eq!(budget.fetched_bytes(), 24);
+    }
+
+    #[test]
+    fn bounded_reader_try_read_at_skips_over_budget_reads() {
+        let mock = Arc::new(MockBytes::new(vec![0xCD; 64]));
+        let budget = Arc::new(FetchBudget::new(16, 24));
+        let reader = BoundedPositionedReader::new(
+            Arc::clone(&mock) as Arc<dyn PositionedReader>,
+            Arc::clone(&budget),
+        );
+
+        // Over the per-fetch ceiling: skipped without touching the
+        // transport or the budget.
+        assert!(reader.try_read_at(0, 17).expect("soft budget").is_none());
+        assert_eq!(mock.call_count(), 0);
+        assert_eq!(budget.fetched_bytes(), 0);
+
+        // Within budget: fetched and charged like a hard read.
+        let bytes = reader
+            .try_read_at(0, 16)
+            .expect("within budget")
+            .expect("fetched");
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(mock.call_count(), 1);
+        assert_eq!(budget.fetched_bytes(), 16);
+
+        // Over the remaining lifetime total: skipped, budget untouched.
+        assert!(reader.try_read_at(0, 16).expect("soft budget").is_none());
+        assert_eq!(mock.call_count(), 1);
+        assert_eq!(budget.fetched_bytes(), 16);
+
+        // A soft read fitting the remainder succeeds.
+        let bytes = reader
+            .try_read_at(16, 8)
+            .expect("fits remaining")
+            .expect("fetched");
+        assert_eq!(bytes.len(), 8);
         assert_eq!(budget.fetched_bytes(), 24);
     }
 

@@ -58,14 +58,15 @@ corrupt slabs fail at `open`, never mid-read.
 
 The remote-fetch budgets live in their own `#[non_exhaustive]` struct
 (`limnifs_core::read::RemoteFetchBudget`), passed to the manifest-only
-open — `ReadConfig` is unchanged (and stays exhaustively
-constructible).
+open — `ReadConfig` carries no remote-budget fields (and stays
+exhaustively constructible).
 
 | Field | Default | Meaning |
 |---|---|---|
 | `max_fetch_bytes` | 64 MiB | Per-request ceiling for remote slab range reads (the slab ceiling, `DEFAULT_SLAB_MAX_BYTES`); an over-ceiling request fails closed before network I/O. |
 | `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; charges accrue per attempt (failed and redundant failover attempts included). Once exhausted, further remote reads fail closed. |
 | `max_attempts_per_locator` | 2 | Fetch attempts per locator for one remote range read before failover moves on: `1` tries each locator once, `2` retries a *transient* failure once on the same locator (#612). See [Failover and retry](#failover-and-retry). |
+| `remote_prefetch_frames` | 0 | Readahead for remote (manifest-only) reads: after each file read, prefetch up to this many upcoming frames (seekable drops) or drops (non-seekable drops) of the same file. `0` disables prefetch. See [Readahead prefetch](#readahead-prefetch-remote-reads). |
 
 Construct it with `RemoteFetchBudget::default()`,
 `RemoteFetchBudget::new(max_fetch_bytes, max_total_bytes)`, or a `mut`
@@ -191,8 +192,10 @@ How it works:
    (`HttpLocator`; `https://` too with the `http-tls` feature),
    `s3://bucket/key` (`S3Locator`), `ipfs://cid/path` (`IpfsLocator`),
    or any custom scheme the caller-supplied locator serves — each a
-   `LocatorPositionedReader` over HTTP/1.1 byte ranges,
-   connection-close, one request per coalesced page run. The slab is
+   `LocatorPositionedReader` over HTTP/1.1 byte ranges over persistent
+   connections (each locator keeps a bounded idle pool of keep-alive
+   connections, one request per coalesced page run, reconnecting
+   transparently when the server closes a connection). The slab is
    opened as a `PagedSlab` (`PagedSlabSet` when any slab is remote).
    Each slab's record table is parsed eagerly — header + drop records
    fit in the first 256 KiB page for normal slabs, so that is one
@@ -240,6 +243,60 @@ and embedding the last error (so `classify_remote_error` reports the
 last failure's class). Without the `http-tls` feature an `https://`
 locator is skipped when another supported locator is present and fails
 closed with `UnsupportedFeature` when none is.
+
+### Readahead prefetch (remote reads)
+
+`RemoteFetchBudget::remote_prefetch_frames` (default `0`, off) opts into
+bounded readahead for sequential `FileReader::read_at` / `Read` calls
+(including sequential `extract_file`) on a remote (manifest-only)
+image. After a file read returns, if the store serves remote slabs it
+prefetches up to that many upcoming frames of the same file — 256 KiB
+`LMSK` frames for seekable drops, whole drops for non-seekable ones —
+into the frame/drop caches, so the next windows are cache hits.
+
+- **Within the file's bounds only.** Prefetch walks the file's slice
+  map: only frames intersecting a slice the file actually references
+  are fetched; frames or drops beyond the file's ranges are never
+  touched (a non-seekable drop is only prefetched when the slice covers
+  the whole drop, so a shared solid-group drop is left alone).
+- **Budgeted.** Every prefetched byte is charged against the open's
+  `RemoteFetchBudget` through the same `BoundedPositionedReader`
+  accounting (soft reads). A prefetch that would exceed the per-request
+  ceiling or the lifetime total is skipped and leaves the budget
+  untouched — a tight budget never turns a within-budget foreground
+  read into a failure, and no over-budget request reaches the network.
+- **Best effort.** A failed prefetch (transport error, corrupt frame,
+  budget refusal) is dropped silently; the foreground read has already
+  returned its bytes.
+- **Same results.** Prefetch only warms the caches: output is
+  byte-identical with prefetch on or off, and a repeat read is served
+  from cache with zero fetches.
+
+```rust
+let mut budget = RemoteFetchBudget::default();
+budget.remote_prefetch_frames = 4;
+let reader = ImageReader::open_manifest_only(
+    std::path::Path::new("manifest.lim"),
+    ReadConfig::default(),
+    budget,
+)?;
+```
+
+### Persistent HTTP connections
+
+Each `HttpLocator` (and the `S3Locator` / `IpfsLocator` wrapping one)
+keeps a bounded idle pool of established HTTP/1.1 connections, keyed
+by `(scheme, host, port)`, and reuses them across `fetch` /
+`fetch_range` calls instead of opening a fresh connection per range.
+The response `Content-Length` and `Connection` headers decide reuse:
+`Connection: close`, HTTP/1.0 without `keep-alive`, and length-less
+responses (read to EOF) end the connection. A pooled connection that
+the server closed while idle is dropped and the request transparently
+retries once on a fresh connection. Response parsing semantics are
+unchanged (206 partial content, 200 fallback sliced in memory, 416 →
+empty, truncated `Content-Length` bodies rejected as `UnexpectedEof`,
+default 30 s connect/read/write timeouts overridable with
+`HttpLocator::with_timeout`).
 
 **Custom transports.** A third-party `Locator` for a custom URI scheme
 (`gs:`, `az:`, `mem://`, ...) registers through `MultiLocator::register`
@@ -364,13 +421,21 @@ Deployment models, in order of preference:
    http://127.0.0.1:<port>/slabs`). `http://` locators are cleartext by
    design — only use them on loopback or a trusted network.
 
-What the TLS path does not do (yet): no session resumption (every
-range request performs a full handshake, so HTTPS reads cost more
-latency than HTTP), no client certificates (mTLS), no ALPN, and
-no system root store (`rustls-native-certs`) — pass DER anchors
-explicitly. A server that closes a length-less response without a
-TLS `close_notify` makes that response an `UnexpectedEof` error;
+What the TLS path does not do (yet): no client certificates (mTLS), no
+ALPN, and no system root store (`rustls-native-certs`) — pass DER
+anchors explicitly. A server that closes a length-less response without
+a TLS `close_notify` makes that response an `UnexpectedEof` error;
 servers that send `Content-Length` (all common ones) are unaffected.
+
+**TLS session resumption.** `http-tls` builds one rustls
+`ClientConfig` per locator and shares it across every `https://`
+connection; the config carries an in-memory client session store (32
+server names). A reconnection after a close or pool eviction — or back
+to a second host — offers the stored TLS 1.3 ticket / TLS 1.2 session
+id and resumes the session instead of paying a full handshake. The
+root store (`webpki-roots` or the private `with_root_store` /
+`with_extra_trust_anchors` anchors) and the `aws-lc-rs` provider setup
+are unchanged.
 
 ### Writing a manifest-only image
 

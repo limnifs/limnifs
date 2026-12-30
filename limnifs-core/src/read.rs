@@ -87,8 +87,8 @@ impl Default for ReadConfig {
 /// DoS guard an untrusted manifest is read under. Passed to
 /// [`ImageReader::open_manifest_only`] /
 /// [`ImageReader::from_parts_manifest_only`] instead of living on
-/// [`ReadConfig`] (local-reader configuration stays unchanged and
-/// exhaustively constructible).
+/// [`ReadConfig`] (local-reader configuration keeps no remote-budget
+/// fields and stays exhaustively constructible).
 ///
 /// The struct is `#[non_exhaustive]`: build it with
 /// [`RemoteFetchBudget::default`], [`RemoteFetchBudget::new`], or a
@@ -121,6 +121,16 @@ pub struct RemoteFetchBudget {
     /// [`ReadConfig`]) because this struct is `#[non_exhaustive]` and
     /// `ReadConfig` stays exhaustively constructible.
     pub max_attempts_per_locator: usize,
+    /// Bounded readahead for remote (manifest-only) reads (#611):
+    /// after each file read served by a remote locator, prefetch up to
+    /// this many upcoming frames (seekable `LMSK` drops) or drops
+    /// (non-seekable drops) of the same file into the drop/frame
+    /// caches, within the file's own slices. `0` (default) disables
+    /// prefetch. Every prefetched byte is charged against this budget;
+    /// a prefetch that would exceed it is skipped without failing the
+    /// read. Lives on this `#[non_exhaustive]` struct rather than on
+    /// [`ReadConfig`] so `ReadConfig` stays exhaustively constructible.
+    pub remote_prefetch_frames: usize,
 }
 
 impl RemoteFetchBudget {
@@ -135,6 +145,7 @@ impl RemoteFetchBudget {
             max_fetch_bytes,
             max_total_bytes,
             max_attempts_per_locator: crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR,
+            remote_prefetch_frames: 0,
         }
     }
 }
@@ -145,6 +156,7 @@ impl Default for RemoteFetchBudget {
             max_fetch_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_FETCH_BYTES,
             max_total_bytes: crate::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
             max_attempts_per_locator: crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR,
+            remote_prefetch_frames: 0,
         }
     }
 }
@@ -512,6 +524,7 @@ impl ImageReader {
             config,
             runtime_budget,
             budget.max_attempts_per_locator,
+            budget.remote_prefetch_frames,
             endpoints,
             http,
         )?;
@@ -731,7 +744,9 @@ fn open_local_slab(path: &Path) -> Result<crate::slab_store::SlabSource, CoreErr
 /// caller-supplied `http` locator accepts), composed as a
 /// failover reader in manifest order (#612), behind the shared
 /// runtime fetch `budget`. `max_attempts_per_locator` bounds the
-/// per-locator attempts for transient transport errors (at least 1).
+/// per-locator attempts for transient transport errors (at least 1);
+/// `remote_prefetch_frames` enables bounded readahead on the returned
+/// store (#611).
 ///
 /// This is the slab-source seam behind
 /// [`ImageReader::open_manifest_only`] and the CLI's remote reads: the
@@ -756,6 +771,7 @@ pub fn open_manifest_only_store_with_locator(
     config: ReadConfig,
     budget: std::sync::Arc<crate::paged_slab::FetchBudget>,
     max_attempts_per_locator: usize,
+    remote_prefetch_frames: usize,
     endpoints: &RemoteLocatorEndpoints,
     http: std::sync::Arc<dyn crate::fetch::Locator>,
 ) -> Result<CachedSlabStore, CoreError> {
@@ -911,7 +927,7 @@ pub fn open_manifest_only_store_with_locator(
     } else {
         None
     };
-    Ok(match (local_store, remote_set) {
+    let mut store = match (local_store, remote_set) {
         (Some(local), None) => CachedSlabStore::with_frame_budget(
             local,
             config.cache_entries,
@@ -937,7 +953,9 @@ pub fn open_manifest_only_store_with_locator(
             config.cache_bytes,
             config.frame_cache_bytes,
         ),
-    })
+    };
+    store.set_remote_prefetch_frames(remote_prefetch_frames);
+    Ok(store)
 }
 
 /// Cursor over one regular file's content: random-access windowed
@@ -988,7 +1006,14 @@ impl<'a> FileReader<'a> {
     /// [`CoreError`] when a covering drop is missing or fails to
     /// decode.
     pub fn read_at_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CoreError> {
-        read_window_into(self.inode, Some(self.store), offset, buf)
+        let filled = read_window_into(self.inode, Some(self.store), offset, buf)?;
+        if filled > 0 {
+            // Bounded readahead (#611): a no-op unless the store serves
+            // remote slabs and `RemoteFetchBudget::remote_prefetch_frames`
+            // is non-zero. Best-effort; never fails the foreground read.
+            self.store.prefetch_after_read(self.inode, offset, filled);
+        }
+        Ok(filled)
     }
 }
 

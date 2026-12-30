@@ -3339,6 +3339,7 @@ fn load_remote_slab_chain(
             limnifs_core::read::ReadConfig::default(),
             std::sync::Arc::clone(&budget),
             remote.budget.max_attempts_per_locator,
+            remote.budget.remote_prefetch_frames,
             &remote.endpoints,
             std::sync::Arc::clone(&remote.locator),
         )
