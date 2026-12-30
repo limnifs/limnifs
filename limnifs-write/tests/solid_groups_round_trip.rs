@@ -169,6 +169,41 @@ fn solid_group_off_keeps_one_drop_per_chunk() {
     assert_eq!(art.drop_count, 4, "grouping off: one drop per chunk");
 }
 
+/// #637: the `balanced` profile itself folds chunk drops into 8 MiB
+/// solid-window groups — a small text tree collapses into one group
+/// drop and reads back byte-exact through the windowed read path.
+#[test]
+fn balanced_profile_folds_drops_into_solid_groups_and_round_trips() {
+    let src = scratch("balanced");
+    let mut files = Vec::new();
+    for i in 0..4usize {
+        let data = text_file(i, 120_000);
+        std::fs::write(src.join(format!("f{i}.txt")), &data).expect("write");
+        files.push((format!("/f{i}.txt"), data));
+    }
+    let cfg = limnifs_write::profile::balanced();
+    assert_eq!(cfg.solid_group_bytes, 8 * 1024 * 1024);
+    let art = write_directory_with_config(&src, &cfg).expect("write");
+    assert_eq!(
+        art.drop_count, 1,
+        "four 120 KB text files must fold into one 8 MiB solid group drop, got {}",
+        art.drop_count
+    );
+    let image = materialize(&art);
+    let reader = ImageReader::open(&image, ReadConfig::default()).expect("open");
+    for (path, data) in &files {
+        let mut file = reader.file(path).expect("file");
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut out).expect("read");
+        assert_eq!(&out, data, "{path} full read");
+        let off = 20_001usize;
+        let mut window = vec![0u8; 4096];
+        let file = reader.file(path).expect("file");
+        let n = file.read_at(off as u64, &mut window).expect("read_at");
+        assert_eq!(&window[..n], &data[off..off + n], "{path} window");
+    }
+}
+
 /// A pure sine PCM wave compresses extremely well through a generic
 /// codec yet its byte entropy classifies as Incompressible. Such a
 /// claimed whole-file drop must stay standalone when grouping is on —

@@ -503,13 +503,31 @@ pub fn max_speed() -> WriteConfig {
     }
 }
 
-/// Balanced profile. Good ratio + fast create for general use (#281):
+/// Balanced profile. Good ratio + fast create for general use (#281, #637):
 ///
-/// - Text: ZSTD default behind an LZ4 probe (#453: the trailing Brotli
-///   q4 pass was removed — it only ran on chunks ZSTD did not
-///   short-circuit and won 1.6 KB across the scorecard corpus for 2–3%
-///   of create instructions)
-/// - Binary: LZ4 (fast, skips tournament)
+/// - Solid windows (#637): eligible chunk drops regroup into 8 MiB
+///   shared-window groups (the `max-ratio-fast` / `balanced-solid`
+///   group size) and compress through the group tournament — ZSTD
+///   quality 6 (`Default` band, L6 strategy, 2 MiB window) with LZ4
+///   competing in front. Cross-file long-range redundancy in mixed
+///   trees is what 64 KiB chunks cannot see: silesia 43.96% → 29.88%
+///   (within 0.15 pp of `squashfs-zstd15` 29.74%), php 19.28% →
+///   11.42%, python 35.65% → 24.74%, linux 26.53% → 13.85%, at ~2×
+///   the create CPU of the chunk-only profile (still ~2× faster than
+///   `balanced-solid`'s ZSTD-19). The decode unit becomes one 8 MiB
+///   group drop, as in `max-ratio-fast`; `web` and `embedded` keep
+///   solid grouping off for their smaller decode units.
+/// - Text: ZSTD quality 6 behind an LZ4 probe (#453: the trailing
+///   Brotli q4 pass was removed — it only ran on chunks ZSTD did not
+///   short-circuit and won 1.6 KB across the scorecard corpus for
+///   2–3% of create instructions)
+/// - Binary: LZ4 (fast, skips the chunk tournament); binary chunk
+///   drops still join the solid group pass alongside text chunks
+/// - Tournament short-circuit: off (`0`) — the 40% threshold let LZ4
+///   on a solid group accept and skip ZSTD (php 11.42% → 19.52% when
+///   left at 400); with solid grouping the tournament runs only on
+///   groups (chunk drops ≥ 8 KiB are deferred), so every group
+///   compares LZ4 against ZSTD
 /// - Dictionaries: off (#453) — held-out validation rejected the
 ///   trained dictionary on every measured corpus (php/python/linux
 ///   project 88% / 77% / 49% of the 64 KiB section overhead) while
@@ -545,13 +563,24 @@ pub fn balanced() -> WriteConfig {
             codecs: vec!["store".into(), "lz4".into(), "zstd".into()],
             min_size_threshold: 8192,
             skip_for_binary: true,
-            short_circuit_threshold: 400,
+            // #637: 0 disables the 40% short-circuit. On a solid group
+            // LZ4 reaches ≤40% on source trees and would skip the ZSTD
+            // pass (php 11.42% with the short-circuit off vs 19.52% at
+            // 400). With solid grouping, chunks ≥ 8 KiB are deferred to
+            // the group pass, so the tournament is the group encoder.
+            short_circuit_threshold: 0,
         },
         codec_tunables: CodecTunables {
             brotli: crate::config::BrotliTunables {
                 quality: 4,
                 window: 22,
             },
+            // #637: quality 6 = ZSTD Default band (L6 strategy, 2 MiB
+            // window) — the fast-tier solid-group level: silesia
+            // 29.88% / php 11.42% / python 24.74% / linux 13.85% at
+            // about half the create CPU of `balanced-solid`'s 19
+            // (e.g. php 3.5 s vs 6.2 s, linux 31.7 s vs 66.8 s).
+            zstd: crate::config::ZstdTunables { quality: 6 },
             ..CodecTunables::default()
         },
         encryption: EncryptionConfig {
@@ -568,7 +597,11 @@ pub fn balanced() -> WriteConfig {
         write_codec: "lz4".into(),
         turnover_threshold: 0,
         skip_chunking: false,
-        solid_group_bytes: 0,
+        // #637: 8 MiB solid-window groups (same group size as
+        // `max-ratio-fast` / `balanced-solid`). A 4/8/16 MiB probe
+        // at quality 6 stayed within ±0.1 pp on php/python/silesia;
+        // 8 MiB keeps the established fast-solid group size.
+        solid_group_bytes: 8 * 1024 * 1024,
         csv_segment_bytes: 0,
         pcm_xform_eager: false,
         carry_forward: false,
@@ -590,8 +623,16 @@ pub fn balanced() -> WriteConfig {
 /// - Seekable frames: 64 KiB (`seekable_frame_bytes`) instead of the
 ///   256 KiB default, so a framed whole-file drop decodes one 64 KiB
 ///   frame
-/// - Everything else (codecs, tournament, categorizers, dictionaries)
-///   is `balanced` byte-for-byte: balanced-class ratio, fast-tier
+/// - Solid groups: off (#637) — `balanced`'s 8 MiB solid-window groups
+///   would make a cold window on a chunked asset decode the whole
+///   group, defeating the serving preset's smaller decode unit
+/// - Chunk encoder: ZSTD quality 2 behind the LZ4 probe with the 40%
+///   short-circuit (#637) — the pre-solid fast chunk tier: without
+///   solid groups there is no 8 MiB window for the quality-6 group
+///   setting to amortise over, so the serving preset keeps fast-tier
+///   create CPU
+/// - Everything else (categorizers, dictionaries, defaults) is
+///   `balanced` byte-for-byte: balanced-class ratio, fast-tier
 ///   create CPU
 #[must_use]
 pub fn web() -> WriteConfig {
@@ -600,6 +641,12 @@ pub fn web() -> WriteConfig {
     cfg.chunking.min_chunk_size = 4096;
     cfg.chunking.max_chunk_size = 131_072;
     cfg.defaults.seekable_frame_bytes = Some(64 * 1024);
+    // #637: `balanced` gained 8 MiB solid-window groups at ZSTD
+    // quality 6 with the 40% short-circuit off; the serving preset
+    // keeps its small chunk decode unit and the fast chunk encoder.
+    cfg.solid_group_bytes = 0;
+    cfg.codec_tunables.zstd.quality = 2;
+    cfg.tournament.short_circuit_threshold = 400;
     cfg
 }
 
@@ -631,6 +678,13 @@ pub fn embedded() -> WriteConfig {
     };
     cfg.defaults.max_drop_size = 1024 * 1024;
     cfg.defaults.seekable_frame_bytes = Some(64 * 1024);
+    // #637: `balanced` gained 8 MiB solid-window groups at ZSTD
+    // quality 6 with the 40% short-circuit off; the embedded preset
+    // keeps the chunk path and the low-tier fast encoder so every
+    // decode unit stays bounded by the 64 KiB chunk cap.
+    cfg.solid_group_bytes = 0;
+    cfg.codec_tunables.zstd.quality = 2;
+    cfg.tournament.short_circuit_threshold = 400;
     cfg
 }
 
@@ -1322,13 +1376,31 @@ mod tests {
         // pass was rejected by held-out validation on every measured
         // corpus while costing 26% / 24% / 3% of create CPU
         // (php/python/linux). Both are off in the fast tier.
+        // #637: balanced gains an 8 MiB solid window compressed at
+        // ZSTD quality 6 (Default band, L6 strategy) with the
+        // tournament's 40% short-circuit disabled: on a solid group
+        // LZ4 reaches ≤40% and would skip the ZSTD pass (php 19.52%
+        // at 400 vs 11.42% at 0). ZSTD still competes behind the LZ4
+        // probe, and no Brotli pass is added.
         let config = balanced();
         assert_eq!(
             config.tournament.codecs,
             vec!["store".to_string(), "lz4".to_string(), "zstd".to_string()],
             "balanced runs lz4 then zstd with no trailing brotli pass"
         );
-        assert_eq!(config.tournament.short_circuit_threshold, 400);
+        assert_eq!(
+            config.tournament.short_circuit_threshold, 0,
+            "the 40% short-circuit would let LZ4 on a solid group skip ZSTD"
+        );
+        assert_eq!(
+            config.solid_group_bytes,
+            8 * 1024 * 1024,
+            "balanced compresses 8 MiB solid-window groups"
+        );
+        assert_eq!(
+            config.codec_tunables.zstd.quality, 6,
+            "balanced's solid groups use the ZSTD Default band (L6)"
+        );
         assert!(
             !config.dictionaries.enabled,
             "balanced must not pay dictionary training (never accepted on the corpus)"
@@ -1413,7 +1485,9 @@ mod tests {
         assert_eq!(mr.solid_group_bytes, 64 * 1024 * 1024);
         let mrf = select(MAX_RATIO_FAST).expect("max-ratio-fast exists");
         assert_eq!(mrf.solid_group_bytes, 8 * 1024 * 1024);
-        for name in [MAX_SPEED, BALANCED, COMPETITIVE, MAX_READ, MAX_WRITE] {
+        // `balanced` keeps its fast-tier 8 MiB solid window (#637);
+        // the remaining profiles keep solid grouping off.
+        for name in [MAX_SPEED, COMPETITIVE, MAX_READ, MAX_WRITE] {
             let cfg = select(name).expect("profile exists");
             assert_eq!(
                 cfg.solid_group_bytes, 0,
@@ -1638,12 +1712,27 @@ mod tests {
         assert_eq!(web.chunking.avg_chunk_size, 32 * 1024);
         assert_eq!(web.chunking.min_chunk_size, 4096);
         assert_eq!(web.chunking.max_chunk_size, 131_072);
+        assert_eq!(
+            web.solid_group_bytes, 0,
+            "web keeps solid grouping off: an 8 MiB group would defeat the 64 KiB decode unit"
+        );
+        assert_eq!(
+            web.codec_tunables.zstd.quality, 2,
+            "web keeps the fast chunk encoder without solid groups"
+        );
+        assert_eq!(
+            web.tournament.short_circuit_threshold, 400,
+            "web keeps the 40% chunk short-circuit"
+        );
         let mut stripped = web.clone();
         stripped.defaults.seekable_frame_bytes = base.defaults.seekable_frame_bytes;
         stripped.chunking = base.chunking.clone();
+        stripped.solid_group_bytes = base.solid_group_bytes;
+        stripped.codec_tunables.zstd.quality = base.codec_tunables.zstd.quality;
+        stripped.tournament.short_circuit_threshold = base.tournament.short_circuit_threshold;
         assert_eq!(
             stripped, base,
-            "only the frame-size and chunk-size knobs differ from balanced"
+            "only the frame-size, chunk-size, solid-group and chunk-encoder knobs differ from balanced"
         );
     }
 
@@ -1683,6 +1772,10 @@ mod tests {
         assert_eq!(cfg.defaults.binary_codec, "lz4");
         assert_eq!(cfg.defaults.metadata_codec, "zstd");
         assert_eq!(cfg.codec_tunables.zstd.quality, 2, "ZSTD Fastest tier");
+        assert_eq!(
+            cfg.tournament.short_circuit_threshold, 400,
+            "embedded keeps the chunk fast-tier short-circuit (no solid groups)"
+        );
         assert_eq!(
             cfg.tournament.codecs,
             vec!["store".to_string(), "lz4".to_string(), "zstd".to_string()],

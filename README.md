@@ -224,9 +224,14 @@ layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 | profile | image | ratio | seq read (CPU) | random 8 KiB (CPU) | decode unit |
 |---|---:|---:|---:|---:|---|
 | max-speed | 512.8 MB | 93.56% | 653 MB/s | 72 µs | 4 KiB chunks |
-| balanced | 499.0 MB | 91.04% | 857 MB/s | 30 µs | 64 KiB chunks |
+| balanced | 498.6 MB | 90.97% | 1855 MB/s | 415 µs | 8 MiB zstd-6 group (STORE chunks per-chunk) |
 | max-ratio-fast | 462.0 MB | 84.29% | 186 MB/s | 34 ms | 8 MiB zstd-19 group |
 | max-ratio | 456.8 MB | 83.34% | ~2 MB/s | 1.14 s (python) · 3.3 s (gpt2) | 64 MiB xz group (peak RSS ≈ 1 GB/core — bound it with `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB`) |
+
+The `balanced` row is the #637 solid-window profile re-measured 2026-12-30
+(gpt2 weights are mostly STORE chunks, so the image is nearly unchanged while
+the grouped bands raise the average random 8 KiB read; `web` keeps the 64 KiB
+chunk decode unit).
 
 - **Archive tier with bounded random reads** — `max-ratio-seekable` is `max-ratio` with its
   solid groups emitted as 4 MiB LMSK frames: on the python corpus 21.35% (vs 20.33%) with
@@ -238,8 +243,8 @@ layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
 | Profile | Role | Strategy |
 |---|---|---|
 | `max-speed` | Fastest create | small chunks (avg 4 KiB), LZ4/STORE |
-| `balanced` | Default general use | 64 KiB avg chunks, `{store, lz4, zstd}` tournament, no trained dictionaries |
-| `web` | Static-site / web-asset serving | `balanced` with a smaller decode unit: 32 KiB avg chunks (4–128 KiB), 64 KiB seekable frames |
+| `balanced` | Default general use | 64 KiB avg chunks folded into 8 MiB solid-window groups (ZSTD quality 6 behind an LZ4 probe, no tournament short-circuit), no trained dictionaries |
+| `web` | Static-site / web-asset serving | `balanced` with a smaller decode unit: 32 KiB avg chunks (4–128 KiB), 64 KiB seekable frames, solid groups off, fast chunk encoder (ZSTD q2, 40% short-circuit) |
 | `max-ratio-fast` | Near-max ratio at fast-tier speed | ZSTD-19 over 8 MiB solid-window groups |
 | `max-ratio` | Smallest output | cross-group warm-start (#557: each group after the first also competes warm-started from the previous group's plaintext — LZMA preset dictionary via dictionary section v3; the reader re-derives the prefix from the source group's plaintext), xz preset 5 (nice 64, lc 4, pb 0, greedy 64, stride 2) over 64 MiB solid groups, run through `xml-xform` (#568: `text-xform`'s word transform — frequent words become 2-byte codes — plus frequent `<...>` XML tag tokens as 3-byte codes in a separate dictionary; the encoder compresses the raw, word-only and word+tag payloads and keeps the smallest, and the word-only payload is `text-xform`'s byte for byte — enwik9 21.1822 → 21.1568%, silesia −3 KB, php and python byte-identical, at the cost of a second xz pass, a third when tag tokens are present), with `shuffle+xz` (#568) competing for the weight bands the word form cannot take (gpt2 83.34 → 77.45%, whisper-tiny 45.16 → 43.01%, resnet50 92.31 → 85.11%) — 64 MiB dict for text groups, pb 2 for weight groups; 16 MiB CSV segments; metadata-xform; coalesced incompressible drops; no seekable containers. Peak RSS scales with `cores × dictionary`, so the pass runs at most `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (default: half the installed RAM, 2–8 GiB) worth of concurrent group encoders |
 | `max-ratio-ultra` | Ratio-tier maximum (opt-in, slow) | `max-ratio` with LZMA pushed to the xz `-9e` class: preset 9 (deepest chain the tuning table exposes), nice_match 273, every position inserted (stride 1), lc 4, pb 0, 64 MiB dict — same 64 MiB solid groups and format, same decode path |
