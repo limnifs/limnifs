@@ -128,6 +128,15 @@ fn config_for(profile_name: &str) -> Result<WriteConfig, String> {
             // chunks to ZSTD (text) or LZ4 (binary).
             let mut cfg = profile::balanced();
             cfg.categorizers.clear();
+            // #637: the native `balanced` profile folds chunk drops
+            // into 8 MiB solid-window groups at ZSTD quality 6 with
+            // the tournament short-circuit off; the wasm creator keeps
+            // the chunk path (no host-sized group buffers in the wasm
+            // linear memory — docs/wasm-ops.md documents "no solid
+            // groups run") and the fast-tier chunk encoder.
+            cfg.solid_group_bytes = 0;
+            cfg.codec_tunables.zstd.quality = 2;
+            cfg.tournament.short_circuit_threshold = 400;
             cfg
         }
         other => {

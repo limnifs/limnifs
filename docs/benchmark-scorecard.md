@@ -4556,3 +4556,76 @@ the single-group `mozilla` image above verifies clean as well.
   small multi-config predictor search is not implemented (#635).
 - No PNG corpus measurement was taken with the predictor; PNG `IDAT`
   streams are covered by the split-chunk round-trip tests (#635).
+
+## balanced solid window — 8 MiB ZSTD-6 groups at the fast tier (#637) — 2026-12-30
+
+`balanced` (the default fast tier) now folds eligible chunk drops into
+8 MiB solid-window groups and compresses each group through the
+tournament: the LZ4 probe, then ZSTD quality 6 (`Default` band — L6
+strategy, 2 MiB window), with the 40% short-circuit disabled
+(`short_circuit_threshold: 0`) so LZ4 on a group cannot skip the ZSTD
+pass. The group size matches `max-ratio-fast` / `balanced-solid`.
+Chunking (64 KiB average FastCDC), metadata (`zstd` q3), the LZ4
+binary chunk codec, categorizers and dictionary policy are unchanged;
+`web` and `embedded` pin solid grouping off and keep the pre-#637
+chunk encoder (ZSTD q2, 40% short-circuit). The decode unit becomes
+one 8 MiB group drop (as in `max-ratio-fast`); see
+[read-performance.md](read-performance.md) for the read-side table.
+
+Harness: fresh-process sweep driver calling
+`write_directory_with_config` (accounting = manifest + slabs +
+metadata sidecar, same as `framewrite`), release build, 10-core arm64
+macOS shared dev host, 2026-12-30. The host ran at load average 70–110
+during the sweep, so the wall column is the minimum of 3 fresh-process
+runs and is still host-saturated — the CPU column (minimum user+sys of
+the same runs) is the stable comparison (e.g. python's wall reads
+8.08 s before vs 6.79 s after while CPU rises 2.19 s → 3.54 s). Every
+profile/config produced identical image bytes across all three fresh
+processes.
+
+| corpus (input B) | profile | image B | ratio | min wall | CPU | CPU MB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| php (146,847,088) | balanced (before, chunk only) | 28,308,257 | 19.2774% | 3.13 s | 2.22 s | 63.1 |
+| php | **balanced (after: 8 MiB, q6, no short-circuit)** | 16,774,397 | **11.4230%** | 5.86 s | 3.24 s | 43.2 |
+| php | balanced-solid | 15,045,506 | 10.2457% | 8.21 s | 6.10 s | 23.0 |
+| python (99,829,285) | balanced (before, chunk only) | 35,587,608 | 35.6485% | 8.08 s | 2.19 s | 43.5 |
+| python | **balanced (after)** | 24,699,116 | **24.7414%** | 6.79 s | 3.54 s | 26.9 |
+| python | balanced-solid | 23,755,907 | 23.7965% | 12.58 s | 6.78 s | 14.0 |
+| linux (1,353,499,897) | balanced (before, chunk only) | 359,138,447 | 26.5341% | 13.71 s | 13.83 s | 93.3 |
+| linux | **balanced (after)** | 187,479,867 | **13.8515%** | 35.96 s | 29.28 s | 44.1 |
+| linux | balanced-solid | 174,656,712 | 12.9041% | 53.57 s | 61.80 s | 20.9 |
+| silesia (211,938,580) | balanced (before, chunk only) | 93,167,248 | 43.9596% | 1.28 s | 1.57 s | 128.7 |
+| silesia | **balanced (after)** | 63,332,670 | **29.8826%** | 5.74 s | 5.04 s | 40.1 |
+| silesia | balanced-solid | 59,426,867 | 28.0397% | 11.40 s | 13.99 s | 14.4 |
+
+- **Against the 2026-12-14 scorecard references**: php 11.42% vs
+  `squashfs-zstd15` 11.26% (+0.16 pp; `tar+zstd-1` 14.53%); python
+  24.74% vs 25.00% (−0.26 pp; `tar+zstd-1` 28.58%); linux 13.85% vs
+  14.51% (−0.66 pp; `tar+zstd-1` 17.25%); silesia 29.88% vs 29.7375%
+  (+0.15 pp; `tar+zstd-1` 34.5904%, `squashfs (zstd-1)` 35.6281%,
+  `dwarfs -l6` 25.0963%). All four corpora are within 0.2 pp of or
+  below `squashfs-zstd15` — the #637 acceptance asked for silesia
+  within ~+3 pp of it.
+- **Create CPU cost**: 1.46× (php), 1.62× (python), 2.12× (linux),
+  3.21× (silesia) the chunk-only profile — about 2× on the source
+  trees — and roughly half of `balanced-solid`'s CPU (0.36–0.53×).
+- **Level ladder** (same fresh-process harness, 3 runs each; 8 MiB
+  groups, short-circuit off): quality 3 (`Fast`, L3) gives php
+  12.4251% / python 26.6531% / linux 15.6166% / silesia 32.0001% at
+  2.81 / 2.71 / 20.22 / 3.26 s CPU (13–31% less CPU than q6, silesia
+  +2.27 pp over `squashfs-zstd15`); quality 12 (`Better`, L12 —
+  `balanced-solid`'s ZSTD band without its `metadata-xform` and
+  dictionary) gives 10.8272% / 23.9290% / 13.1557% / 28.7507% at
+  6.74 / 7.91 / 81.16 / 14.10 s CPU (near `balanced-solid`'s ratio at
+  `balanced-solid`'s CPU). Quality 6 is the knee. A 4/8/16 MiB
+  group-size probe at q6 stayed within ±0.1 pp on php/python/silesia;
+  8 MiB keeps the established fast-solid group size.
+- **Recommendation**: keep `balanced` as the default for mixed
+  source/binary trees (now solid-window ratio at fast-tier CPU); use
+  `balanced-solid` when a tighter fast-tier ratio on source trees is
+  worth ~2× the create CPU (ZSTD-19 + `metadata-xform`; php 10.25%,
+  python 23.80%, linux 12.90%, silesia 28.04%); use `web` (32 KiB
+  chunks, 64 KiB frames, solid groups off) or `embedded` when a small
+  random-read decode unit matters; `max-ratio` / `archive` remain the
+  smallest-output tier. The decode-unit trade for `balanced` is one
+  8 MiB group drop per read (as `max-ratio-fast`).

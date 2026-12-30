@@ -31,10 +31,12 @@ vs seekable fixture) and `limnifs-bench readperf` (canaries).
   python sample) a repeat read is a memory hit (~1 µs); for a 548 MB file the
   cache is a small fraction of the working set, so warm ≈ cold.
 - **Decode unit** — what one 8 KiB window has to decompress. The profile sets
-  it: `max-speed` 4 KiB average chunks (LZ4/STORE), `balanced` 64 KiB average
-  chunks (≤ 256 KiB), `max-ratio-fast` 8 MiB zstd-19 solid group, `max-ratio`
-  64 MiB xz solid group (32 MiB until 2026-12-26). A small decode unit is fast
-  to read randomly; a large one buys ratio.
+  it: `max-speed` 4 KiB average chunks (LZ4/STORE), `balanced` 8 MiB zstd-6
+  solid group (#637; 64 KiB average chunks before), `max-ratio-fast` 8 MiB
+  zstd-19 solid group, `max-ratio` 64 MiB xz solid group (32 MiB until
+  2026-12-26), and `web` / `embedded` keep small chunk decode units
+  (32 KiB / 16 KiB average chunks; solid groups off). A small decode unit is
+  fast to read randomly; a large one buys ratio.
 
 ## The profile trade-off — gpt2 `model.safetensors` (548,105,171 B / 522.7 MiB)
 
@@ -45,9 +47,16 @@ Shared host, load ~80–100; disk bytes are exact.
 | profile | image bytes | ratio | create user CPU | seq read (CPU) | 8 KiB random cold (CPU) | decode unit | create peak RSS |
 |---|---:|---:|---:|---:|---:|---|---:|
 | max-speed | 512,811,918 | 93.56% | 4.3 s | 653 MB/s (0.80 s CPU) | 72 µs | 4 KiB chunks | 2.45 GB |
-| balanced | 499,009,115 | 91.04% | 1.7 s | 857 MB/s (0.61 s CPU) | 30 µs | 64 KiB chunks | 2.41 GB |
+| balanced | 498,597,581 | 90.97% | 1.76 s | 1855 MB/s (0.27 s CPU) | 415 µs | 8 MiB zstd-6 group (STORE chunks stay per-chunk) | 2.47 GB |
 | max-ratio-fast | 462,019,589 | 84.29% | 12.5 s | 186 MB/s (2.81 s CPU) | 34 ms | 8 MiB zstd-19 group | 2.48 GB |
 | max-ratio | 456,858,457 | 83.35% | 212.3 s | ~2 MB/s | 0.64 s (python sample; gpt2 wall 5.76 s) | 32 MiB xz group | 3.46 GB |
+
+The `balanced` row was re-measured 2026-12-30 with the #637 solid-window
+profile (8 MiB groups at ZSTD quality 6): the gpt2 weights are mostly
+incompressible STORE chunks that stay per-chunk, so the image and create CPU
+barely move (91.04% → 90.97%, 1.7 → 1.76 s), while the compressible bands
+that now group raise the average cold 8 KiB window from 30 µs to 415 µs CPU.
+The other rows predate #637 and use profiles it did not change.
 
 The `max-ratio` row is the weights worst case, measured at the 32 MiB xz
 groups that were the default until 2026-12-26: near-incompressible groups
@@ -63,13 +72,16 @@ same reads cost 1.14 s CPU on the python sample and 3.3 s CPU on gpt2
 | profile | image bytes | ratio | 8 KiB random cold (CPU) | warm |
 |---|---:|---:|---:|---:|
 | max-speed | 52,460,404 | 52.55% | 9 µs | 2 µs |
-| balanced | 35,572,071 | 35.63% | 634 µs | 1 µs |
+| balanced | 24,699,127 | 24.74% | 23.5 ms | 1 µs |
 | max-ratio-fast | 23,954,046 | 24.00% | 20.9 ms | 1 µs |
 | max-ratio | 20,558,033 | 20.59% | 641 ms | 1 µs |
 
 The 4.3 MB file fits the default 64 MiB drop cache after a sequential pass, so
-warm reads are memory hits. Text codecs in `balanced` decode slower per window
-(634 µs) than the weights sample's mostly-STORE chunks (30 µs).
+warm reads are memory hits. The `balanced` row was re-measured 2026-12-30 with
+the #637 solid-window profile: the file now lives inside an 8 MiB zstd-6 group
+(23.5 ms CPU per cold window, vs 634 µs on the pre-#637 64 KiB chunk path;
+`web` keeps that chunk path). The other rows predate #637 and use profiles it
+did not change.
 
 ## Why seekable frames — `limnifs-bench readcompare`
 
@@ -134,9 +146,14 @@ single-thread probe are in the
 
 ## Picking a profile
 
-- **balanced** (default) — 64 KiB decode unit: 30–630 µs random 8 KiB reads,
-  ratio within a few pp of `max-ratio` on text. Use for images that are
-  mounted / read interactively.
+- **balanced** (default) — 8 MiB zstd-6 solid group decode unit (#637; one
+  group decode per cold random window, ~22 ms CPU on the python sample, most
+  weights chunks stay STORE per-chunk at ~0.5 ms): ratio within ~0.2 pp of
+  `squashfs-zstd15` on silesia/php and below it on python/linux (silesia
+  29.88%, php 11.42%, python 24.74%, linux 13.85%) at fast-tier create CPU.
+  Use for mixed source/binary trees; choose `web` or `embedded` when a small
+  random-read decode unit matters, or `balanced-solid` for a tighter
+  fast-tier ratio (~2× create CPU).
 - **max-ratio** — smallest disk, but a random read decodes a 64 MiB xz solid
   group (1.1 s CPU class; 0.6 s at the 32 MiB groups this table was measured
   at). Archive / cold tier: write fast with `balanced` and `limni deepen`
@@ -146,9 +163,13 @@ single-thread probe are in the
   max-ratio (table above).
 - **max-ratio-fast** — 8 MiB zstd-19 groups, 20–34 ms random reads — in
   between.
+- **balanced-solid** — `max-ratio-fast` (ZSTD-19 over 8 MiB solid groups) with
+  metadata-xform at xz preset 1: fast-tier solid ratio (php 10.25%, python
+  23.80%, linux 12.90%, silesia 28.04%) at ~2× `balanced`'s create CPU.
 - **max-speed** — 4 KiB chunks, fastest create, largest image.
 - **web** — `balanced` with a smaller decode unit (32 KiB avg chunks,
-  4–128 KiB, plus 64 KiB seekable frames): the serving preset for
+  4–128 KiB, plus 64 KiB seekable frames; solid groups off, fast chunk
+  encoder ZSTD q2 / 40% short-circuit): the serving preset for
   static-site / web-asset trees (fast cold windows, fast create).
 - **archive** — the archive tier: `max-ratio-seekable` (smallest output with
   bounded random reads, 4 MiB frames).

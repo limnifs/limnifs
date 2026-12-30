@@ -72,11 +72,13 @@ const { manifest, packedSlabs, merkleRoot } = builder.finish();
   default mtime is the fixed epoch `0`, and no clock, randomness, or
   environment is read.
 - **Profiles**: `max-speed` (default — LZ4 chunks and metadata) and
-  `balanced` (ZSTD text / LZ4 binary chunks, categorizers cleared);
-  `createProfiles()` returns both names as JSON. The metadata codec is
-  pinned to LZ4 in both: ZSTD's ≥4 MiB `compress_mt` spawns threads
-  and Brotli's encoder reads `Instant::now`, neither available on
-  `wasm32-unknown-unknown`.
+  `balanced` (ZSTD text / LZ4 binary chunks, categorizers cleared; the
+  wasm creator pins the chunk fast encoder — ZSTD q2, 40% short-circuit —
+  and solid groups off, because #637's 8 MiB solid-window groups allocate
+  host-sized group buffers); `createProfiles()` returns both names as JSON.
+  The metadata codec is pinned to LZ4 in both: ZSTD's ≥4 MiB `compress_mt`
+  spawns threads and Brotli's encoder reads `Instant::now`, neither
+  available on `wasm32-unknown-unknown`.
 - **Errors** (JS strings): unknown profile, invalid/conflicting paths,
   duplicate file paths, and entry sets whose metadata would externalize
   above the ~1 MiB inline ceiling.

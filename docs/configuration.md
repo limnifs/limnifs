@@ -313,8 +313,8 @@ and the section carries no Merkle slot. `WriteConfig` carries no name
 
 | Profile | Optimizes | Notes |
 |---|---|---|
-| `balanced` (default) | all-round | The v0.1 defaults; 64 KiB average chunks |
-| `web` | serving preset for static-site / web-asset trees | `balanced` with a smaller decode unit: 32 KiB average chunks (4–128 KiB) and 64 KiB seekable frames (`seekable_frame_bytes = 65536`); ZSTD text / LZ4 binary, no trained dictionaries, fast-tier create CPU |
+| `balanced` (default) | all-round | 64 KiB average FastCDC chunks (8–256 KiB) folded into 8 MiB solid-window groups (#637): `{store, lz4, zstd}` tournament at ZSTD quality 6 (`Default` band, L6 strategy, 2 MiB window) with the 40% short-circuit off (`short_circuit_threshold: 0` — LZ4 on a group would otherwise skip the ZSTD pass), LZ4 binary chunk codec, no trained dictionaries, metadata `zstd` q3. Measured (2026-12-30 scorecard): silesia 29.88% (within 0.15 pp of `squashfs-zstd15` 29.74%), php 11.42%, python 24.74%, linux 13.85% at ~2× the chunk-only create CPU and about half of `balanced-solid`'s. The decode unit is one 8 MiB group drop (as in `max-ratio-fast`): use `balanced-solid` for a tighter fast-tier ratio (ZSTD-19 over 8 MiB groups + `metadata-xform`, ~2× create CPU), `web` / `embedded` to keep a small chunk decode unit, and `max-ratio` for the smallest output |
+| `web` | serving preset for static-site / web-asset trees | `balanced` with a smaller decode unit: 32 KiB average chunks (4–128 KiB) and 64 KiB seekable frames (`seekable_frame_bytes = 65536`); ZSTD text / LZ4 binary, no trained dictionaries, fast-tier create CPU; solid groups off (#637 — an 8 MiB group would defeat the 64 KiB decode unit) with the chunk fast encoder (ZSTD q2, 40% short-circuit) |
 | `max-ratio-fast` | near-max ratio at balanced-class speed | ZSTD quality 19 over 8 MiB solid-window groups (deterministic deferred compression) |
 | `max-ratio` | smallest output | cross-group warm-start (#557: each solid group after the first also competes warm-started from the previous group's plaintext via a dictionary-section v3 prefix entry; see "Cross-group warm-start"), `{xml-xform, shuffle+xz, precomp-deflate, precomp-jpeg, zstd-19}` tournament — `shuffle+xz` (0x33: float32 byte-shuffle ahead of the tuned xz stream) competes for the weight bands the first codec cannot take below the short-circuit ratio — gpt2 83.34 → 77.45%, whisper-tiny 45.16 → 43.01%, resnet50 92.31 → 85.11%; text groups short-circuit before it; the precomp transforms (#562/#614: `precomp-deflate` 0x36 decodes ZIP/JAR/GZIP/PNG deflate streams to raw bytes + metadata — `PCD2` stores a zlib-level-6 parse predictor with a deviation stream, per-stream exact columnar token metadata as fallback; legacy `PCD1` payloads still decode — and `precomp-jpeg` 0x37 decodes baseline JPEG scans to DCT coefficient planes — both ahead of the tuned xz stream and byte-exact by verified rebuild, opaque fallback on anything they cannot reproduce) also compete for the STORE-class chunks (incompressible/compressed/media) and whole PNG/JPEG files claimed by the `raw-image` categorizer, and `precomp-*` drops stay standalone rather than folding into mixed solid groups — xz preset 5 with nice_match 64, lc 4, pb 0, greedy_match_len 64 (= nice_match) and skip_insert_stride 2, run through `xml-xform` (#568: `text-xform`'s word transform — the block's frequent `[A-Za-z0-9_]` words as two-byte codes ahead of the same xz stream — plus frequent markup-shaped `<...>` tag tokens as three-byte codes in a separate dictionary; the encoder compresses the raw, word-only and word+tag payloads and keeps the smallest, so prose, word lists and binaries pay only a 13-byte header, the word-only payload is `text-xform`'s byte for byte, and markup-heavy input gains — enwik9 21.1822 → 21.1568%, silesia 49,343,335 → 49,340,307 B, php and python byte-identical — at the cost of a third xz pass when tag tokens are present), ≤40% ratio short-circuits the zstd pass (#380/#386/#440; the precomp container transforms are exempt from the short-circuit, #614), all categorizers, 64 MiB solid-window groups with a 64 MiB xz dictionary for text-class groups (`solid_group_bytes`; chunks compressed once at group time, groups in parallel; decode unit becomes one group — silesia 23.28%, python 20.17%, linux 9.92% on regular-file bytes; a cold random 8 KiB read decodes the group, 1.1 s CPU on python; peak RSS ≈ 1 GB per core, bound it with `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (see "Solid-group memory budget") or `RAYON_NUM_THREADS`; `solid_group_bytes` may not exceed the reader's 64 MiB drop ceiling), metadata blob xz preset 5 compressed on a worker thread alongside the solid-group pass, no seekable containers |
 | `max-ratio-ultra` | ratio-tier maximum (opt-in, slow create) | `max-ratio` with the xz step at the `-9e` class (#569): preset 9 (chain depth 48 — the deepest omnizip's tuning table exposes), `nice_match` 273, `greedy_match_len` 64, `skip_insert_stride` 1 (every skipped position enters the match finder), lc 4, pb 0, 64 MiB dictionary. Same 64 MiB solid groups, transforms and format as `max-ratio`; only the encoder works harder, so decode cost and the memory budget are unchanged. The registered `zpaq`/`glza` codecs stay out of the tournament: `glza` is O(n²) and cannot take a 64 MiB group, and the phase-2 `zpaq` model measures worse than xz on source text |
@@ -323,7 +323,7 @@ and the section carries no Merkle slot. `WriteConfig` carries no name
 | `archive` | archive tier: smallest output with bounded random reads | alias of `max-ratio-seekable`: `max-ratio` with solid groups emitted as 4 MiB LMSK frames — python 21.36%, random 8 KiB 0.14 s CPU, 4.3 MB file read 0.21 s CPU |
 | `max-ratio-seekable` | archive tier with bounded random reads (#481) | `max-ratio` with `seekable_frame_bytes = 4194304` and `seekable_solid_groups = true`: each solid group is an LMSK container of 4 MiB frames — python 21.36% (vs 20.59%) with random 8 KiB 0.14 s CPU (vs 0.79 s) and a 4.3 MB file read at 0.21 s (vs 0.72 s); the group codec is picked on a frame-sized probe (#482) so the group is never encoded monolithically first |
 | `max-speed` | create throughput | Skip chunking, whole-file drops |
-| `embedded` | tiny decode footprint for constrained readers (tebiki/tebako class) | `balanced` codec policy at low tiers (ZSTD Fastest q2 text, LZ4 binary), categorizers off (only store/lz4/zstd emitted), 16 KiB average chunks (2–64 KiB), `max_drop_size = 1048576`, 64 KiB seekable frames, no trained dictionaries, no solid groups |
+| `embedded` | tiny decode footprint for constrained readers (tebiki/tebako class) | `balanced` codec policy at low tiers (ZSTD Fastest q2 text, LZ4 binary, 40% chunk short-circuit), categorizers off (only store/lz4/zstd emitted), 16 KiB average chunks (2–64 KiB), `max_drop_size = 1048576`, 64 KiB seekable frames, no trained dictionaries, no solid groups |
 | `competitive` | benchmark posture | Tournament-first |
 | `max-read` / `max-write` | read / write path | Read: seekable everywhere |
 | `max-write-rw` / `max-read-rw` / `balanced-rw` | RW layer variants | Staging-store tuned |
@@ -396,24 +396,30 @@ rejected with an explicit error rather than rewritten.
 
 `codec_tunables.zstd.quality` maps to omnizip levels. Since omnizip
 0.21.12, **every level ≥ L3 runs the optimal parser** — roughly 16×
-slower at LimniFS chunk sizes for ~4% tighter output. The default
-therefore sits at `quality = 2` (`Fastest`, L1/L2), the only fast
-tier left:
+slower at LimniFS chunk sizes for ~4% tighter output. The
+`ZstdTunables` default (used by `max-speed`, `max-write`, `web`,
+`embedded`, `competitive`, `max-read` and the RW profiles) therefore
+sits at `quality = 2` (`Fastest`, L1/L2), the only fast tier left:
 
 | quality | level | parser band |
 |---|---|---|
-| 0–2 | Fastest (L1/L2) | fast — **default** |
+| 0–2 | Fastest (L1/L2) | fast — **codec default** |
 | 3–5 | Fast (L3/L4) | optimal parser |
 | 6–11 | Default (L6) | optimal parser |
 | 12–21 | Better (L12) | optimal parser |
 | 22+ | Best (L22) | optimal parser |
 
-Raising the default into the parser band is a conscious speed/ratio
-trade — measure with the `createperf` canary
-(`cargo run --release -p limnifs-bench -- createperf`). The
-`max-ratio` profile sets 19 deliberately. Each codec's quality knob
-is independent (`zstd.quality` never reads brotli's scale); a pinned
-test in `limnifs-core/src/codec/zstd.rs` guards the map.
+Profile overrides are deliberate: `balanced` sets `quality = 6`
+(`Default`) for its 8 MiB solid-window groups (#637; with no
+solid groups `web` and `embedded` keep 2 and the 40% short-circuit),
+`balanced-solid` / `max-ratio-fast` set 19 (`Better`), and
+`max-ratio` sets 19 for the binary-band fallback. Raising a default
+into the parser band is a conscious speed/ratio trade — measure with
+the `createperf` canary
+(`cargo run --release -p limnifs-bench -- createperf`). Each codec's
+quality knob is independent (`zstd.quality` never reads brotli's
+scale); a pinned test in `limnifs-core/src/codec/zstd.rs` guards the
+map.
 
 ## Planning a build without writing
 

@@ -6498,6 +6498,10 @@ mod tests {
         let mut config = crate::profile::balanced();
         // Force ZSTD for text so drops go through the dict-eligible path.
         config.defaults.text_codec = "zstd".into();
+        // #637: `balanced` now solid-groups, and the solid-group pass
+        // skips dictionary training; pin grouping off so this test
+        // still exercises the dictionary pipeline.
+        config.solid_group_bytes = 0;
         // omnizip 0.14.40's Brotli encoder emits some streams the
         // in-house decoder rejects on highly repetitive input. Use ZSTD
         // for the metadata blob too so the round-trip parse succeeds.
