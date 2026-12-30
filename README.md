@@ -58,7 +58,11 @@ cargo build --release
   and `https://` (opt-in `http-tls`) — slabs can live anywhere.
   `ImageReader::open_manifest_only` reads a manifest whose slab sidecars
   are absent, fetching only the bytes a read touches, bounded by
-  `RemoteFetchBudget`. Emit the remote locators with `limni limn/layer
+  `RemoteFetchBudget`. The CLI reads manifest-only images directly:
+  `limni ls/stat/tree/cat/cat-multi/extract/diff/verify --deep --remote`
+  resolves the slab locators through the same reader (`--max-fetch-bytes`,
+  `--max-total-bytes`, `--s3-endpoint`, `--ipfs-gateway`, and `--ca-cert
+  <PEM>` with `http-tls`). Emit the remote locators with `limni limn/layer
   --slab-uri-prefix <uri>` (plus `--manifest-only`), rewrite an existing
   local image's manifest with `limni export-manifest <image> --out m.lim
   --slab-uri-prefix <uri>`, or record them in the vault registry through
@@ -280,8 +284,8 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | Flag | Adds | Air-gapped safe? |
 |---|---|---|
 | (default) | BLAKE3, LZ4, ZSTD, Brotli, DEFLATE, Snappy, Ed25519 | yes |
-| `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`) | network required |
-| `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
+| `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`); enables the CLI's `--remote` read commands | network required |
+| `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store` or the CLI's `--ca-cert <PEM>`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
 | `fuse` | FUSE mount | system FUSE required |
 | `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (CLI) | yes |
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |

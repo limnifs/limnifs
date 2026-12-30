@@ -484,7 +484,6 @@ impl ImageReader {
     ///
     /// Same as [`ImageReader::open_manifest_only`].
     #[cfg(feature = "http")]
-    #[allow(clippy::too_many_lines)]
     pub fn from_parts_manifest_only_with_locator(
         manifest: &[u8],
         image_dir: &Path,
@@ -493,14 +492,6 @@ impl ImageReader {
         endpoints: &RemoteLocatorEndpoints,
         http: std::sync::Arc<dyn crate::fetch::Locator>,
     ) -> Result<Self, CoreError> {
-        use crate::fetch::{
-            FailoverPositionedReader, FailoverTarget, Locator, LocatorPositionedReader,
-        };
-        use crate::paged_slab::{
-            BoundedPositionedReader, FetchBudget, PagedSlabSet, PositionedReader,
-        };
-        use std::sync::Arc;
-
         let mut cursor = ManifestCursor::new(manifest);
         parse_manifest_header(&mut cursor)?;
         parse_feature_flags_section(&mut cursor)?;
@@ -510,213 +501,28 @@ impl ImageReader {
             None => read_external_metadata(&meta_ref, &image_dir.join("image.lim"))?,
         };
         let blob = parse_metadata_blob(&mut ManifestCursor::new(&blob_wire))?;
-        let slab_index = parse_slab_index(&mut cursor)?;
 
-        // Order slabs by ordinal and require dense ordinals 0..n (the
-        // slab-index contract). Sorting also bounds all per-slab
-        // bookkeeping by the number of actual entries — a hostile
-        // ordinal cannot force a huge allocation.
-        let mut ordered: Vec<&crate::slab_index::SlabIndexEntry> =
-            slab_index.entries.iter().collect();
-        ordered.sort_by_key(|entry| entry.slab_id.ordinal);
-        for (ordinal, entry) in ordered.iter().enumerate() {
-            let expected = u64::try_from(ordinal).unwrap_or(u64::MAX);
-            if entry.slab_id.ordinal != expected {
-                return Err(CoreError::Corrupt {
-                    reason: format!(
-                        "slab_index ordinals must be dense from 0 in manifest-only mode: expected ordinal {expected}, found {}",
-                        entry.slab_id.ordinal
-                    ),
-                });
-            }
-        }
-
-        // One locator per supported scheme, all sharing the single
-        // fetch budget below. `s3:` / `ipfs:` translate the shorthand
-        // into an HTTP range request against the configured endpoint.
-        let s3: Arc<dyn Locator> = Arc::new(match endpoints.s3_endpoint.as_deref() {
-            Some(endpoint) => crate::s3_locator::S3Locator::with_endpoint(endpoint),
-            None => crate::s3_locator::S3Locator::new(),
-        });
-        let ipfs: Arc<dyn Locator> = Arc::new(match endpoints.ipfs_gateway.as_deref() {
-            Some(gateway) => crate::ipfs_locator::IpfsLocator::with_gateway(gateway),
-            None => crate::ipfs_locator::IpfsLocator::new(),
-        });
-        let max_attempts = budget.max_attempts_per_locator.max(1);
-        let budget = Arc::new(FetchBudget::new(
+        let runtime_budget = std::sync::Arc::new(crate::paged_slab::FetchBudget::new(
             budget.max_fetch_bytes,
             budget.max_total_bytes,
         ));
-        let mut local_sources: Vec<crate::slab_store::SlabSource> = Vec::new();
-        let mut remote_readers: Vec<Arc<dyn PositionedReader>> = Vec::new();
-        for (ordinal, entry) in ordered.iter().enumerate() {
-            // 1. An existing local sidecar wins (same precedence as
-            //    `from_parts`); a `file:` locator naming a missing
-            //    file falls through to the remote locators.
-            let mut loaded_local = false;
-            for locator in &entry.locators {
-                let Ok(name) = crate::locator::local_sidecar_name(&locator.uri) else {
-                    continue;
-                };
-                let path = image_dir.join(name);
-                if path.exists() {
-                    local_sources.push(open_local_slab(&path)?);
-                    loaded_local = true;
-                    break;
-                }
-            }
-            if loaded_local {
-                continue;
-            }
-            // 2. Otherwise every supported remote locator on the entry
-            //    becomes a failover target, in manifest order, each a
-            //    range-read positioned reader behind the shared fetch
-            //    budget (#612). On a read, a transient transport error
-            //    is retried once on the same locator and then advances
-            //    to the next target; not-found advances immediately;
-            //    budget refusals, corrupt responses and unsupported
-            //    schemes stop failover and are reported as-is (the
-            //    policy table lives on
-            //    `crate::fetch::FailoverPositionedReader`).
-            //    `https://` goes to the http(s) locator when it accepts
-            //    TLS (`http-tls` feature, or a caller-supplied TLS
-            //    locator); otherwise it is skipped here and named in
-            //    the error only when no supported locator remains.
-            let mut selected: Vec<(Arc<dyn Locator>, &str)> = Vec::new();
-            let mut https_without_tls: Option<&str> = None;
-            for locator in &entry.locators {
-                match locator.scheme() {
-                    Some("http") => {
-                        selected.push((Arc::clone(&http), locator.uri.as_str()));
-                    }
-                    Some("https") if http.supports_scheme("https") => {
-                        selected.push((Arc::clone(&http), locator.uri.as_str()));
-                    }
-                    Some("s3") => {
-                        selected.push((Arc::clone(&s3), locator.uri.as_str()));
-                    }
-                    Some("ipfs") => {
-                        selected.push((Arc::clone(&ipfs), locator.uri.as_str()));
-                    }
-                    Some("https") => {
-                        https_without_tls.get_or_insert(locator.uri.as_str());
-                    }
-                    // A custom scheme served by the caller-supplied
-                    // locator (a `MultiLocator` over custom transports,
-                    // #594): route by `supports_scheme`.
-                    Some(scheme) if http.supports_scheme(scheme) => {
-                        selected.push((Arc::clone(&http), locator.uri.as_str()));
-                    }
-                    _ => {}
-                }
-            }
-            if selected.is_empty() {
-                if let Some(uri) = https_without_tls {
-                    return Err(CoreError::UnsupportedFeature {
-                        feature: format!(
-                            "slab_index entry {ordinal}: https locator {uri:?} — TLS needs the http-tls feature (rustls + webpki-roots, private CAs via HttpLocator::with_root_store); otherwise use an http:// URL (e.g. a TLS-terminating proxy)"
-                        ),
-                    });
-                }
-                let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
-                return Err(CoreError::Corrupt {
-                    reason: format!(
-                        "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator ({}) among {uris:?} (a custom scheme is served only when the caller-supplied locator's Locator::supports_scheme returns true)",
-                        image_dir.display(),
-                        supported_remote_schemes()
-                    ),
-                });
-            }
-            let targets: Vec<FailoverTarget> = selected
-                .into_iter()
-                .map(|(locator, uri)| {
-                    let positioned: Arc<dyn PositionedReader> =
-                        Arc::new(LocatorPositionedReader::new(locator, uri));
-                    let bounded: Arc<dyn PositionedReader> = Arc::new(
-                        BoundedPositionedReader::new(positioned, Arc::clone(&budget)),
-                    );
-                    FailoverTarget::new(uri, bounded)
-                })
-                .collect();
-            remote_readers.push(Arc::new(FailoverPositionedReader::new(
-                targets,
-                max_attempts,
-            )));
-        }
-
-        let has_local = !local_sources.is_empty();
-        let has_remote = !remote_readers.is_empty();
-        let mut local_store = if has_local {
-            Some(SlabStore::from_sources(local_sources)?)
-        } else {
-            None
-        };
-        let mut remote_set = if has_remote {
-            Some(PagedSlabSet::open(remote_readers)?)
-        } else {
-            None
-        };
+        let mut store = open_manifest_only_store_with_locator(
+            manifest,
+            image_dir,
+            config,
+            runtime_budget,
+            budget.max_attempts_per_locator,
+            endpoints,
+            http,
+        )?;
         // Dictionary section: resolve v2/v3 ZSTD entries through the
-        // loaded local store first, then the remote paged slab set (a
-        // manifest-only open fetches the dictionary drop over the
-        // network once, bounded by the fetch budget), install the
-        // resolved table into both halves of the store, and attach any
-        // v3 warm-start prefix sources (resolved lazily on use, #557).
+        // loaded store (a manifest-only open fetches the dictionary
+        // drop over the network once, bounded by the fetch budget) and
+        // install the dictionary table plus any v3 warm-start prefix
+        // sources (resolved lazily on use, #557).
         if let Some(section) = crate::verify::dictionary_section_from_manifest(manifest)? {
-            let resolved =
-                crate::dictionary_section::resolve_dictionary_section(&section, &|id| {
-                    local_store
-                        .as_ref()
-                        .and_then(|store| store.plaintext_for(id))
-                        .or_else(|| remote_set.as_ref().and_then(|set| set.plaintext_for(id)))
-                })?;
-            let map: std::collections::HashMap<u8, Vec<u8>> = resolved
-                .dictionaries
-                .into_iter()
-                .map(|d| (d.class_id, d.data))
-                .collect();
-            let prefixes: std::collections::HashMap<u8, crate::dictionary_section::PrefixSource> =
-                resolved
-                    .prefix_sources
-                    .into_iter()
-                    .map(|p| (p.class_id, p))
-                    .collect();
-            if let Some(store) = &mut local_store {
-                store.set_dictionaries(map.clone());
-                store.set_prefix_sources(prefixes.clone());
-            }
-            if let Some(set) = &mut remote_set {
-                set.set_dictionaries(map);
-                set.set_prefix_sources(prefixes);
-            }
+            store.install_dictionaries(&section)?;
         }
-        let store = match (local_store, remote_set) {
-            (Some(local), None) => CachedSlabStore::with_frame_budget(
-                local,
-                config.cache_entries,
-                config.cache_bytes,
-                config.frame_cache_bytes,
-            ),
-            (None, Some(remote)) => CachedSlabStore::with_remote_frame_budget(
-                remote,
-                config.cache_entries,
-                config.cache_bytes,
-                config.frame_cache_bytes,
-            ),
-            (Some(local), Some(remote)) => CachedSlabStore::with_local_and_remote_frame_budget(
-                local,
-                remote,
-                config.cache_entries,
-                config.cache_bytes,
-                config.frame_cache_bytes,
-            ),
-            (None, None) => CachedSlabStore::with_frame_budget(
-                SlabStore::default(),
-                config.cache_entries,
-                config.cache_bytes,
-                config.frame_cache_bytes,
-            ),
-        };
 
         let root_inode_number = blob.root_inode_number().ok_or_else(|| CoreError::Corrupt {
             reason: "no unique root directory inode".into(),
@@ -873,6 +679,19 @@ impl ImageReader {
     pub fn decoded(&self, drop_id: &[u8; 32]) -> Option<Result<std::sync::Arc<[u8]>, CoreError>> {
         self.store.decoded(drop_id)
     }
+
+    /// Every drop id held by the image's slab backing (local sidecars
+    /// or remote manifest-only slabs), sorted and deduplicated.
+    #[must_use]
+    pub fn drop_ids(&self) -> Vec<[u8; 32]> {
+        self.store.drop_ids()
+    }
+
+    /// Whether the image's slab backing has a record for `drop_id`.
+    #[must_use]
+    pub fn contains_drop(&self, drop_id: &[u8; 32]) -> bool {
+        self.store.contains(drop_id)
+    }
 }
 
 /// Open one local slab sidecar: mmap on native targets (pages enter
@@ -902,6 +721,223 @@ fn open_local_slab(path: &Path) -> Result<crate::slab_store::SlabSource, CoreErr
         let _ = mmap.advise(memmap2::Advice::Random);
         Ok(crate::slab_store::SlabSource::Mapped(mmap))
     }
+}
+
+/// Build the manifest-only slab store for `manifest`: each slab-index
+/// entry resolves to an existing local sidecar in `image_dir` when one
+/// is present (same precedence as [`ImageReader::open`]), otherwise to
+/// **every** supported remote locator on the entry (`http://`,
+/// `https://` with `http-tls`, `s3://`, `ipfs://`, or a scheme the
+/// caller-supplied `http` locator accepts), composed as a
+/// failover reader in manifest order (#612), behind the shared
+/// runtime fetch `budget`. `max_attempts_per_locator` bounds the
+/// per-locator attempts for transient transport errors (at least 1).
+///
+/// This is the slab-source seam behind
+/// [`ImageReader::open_manifest_only`] and the CLI's remote reads: the
+/// returned [`CachedSlabStore`] implements
+/// [`crate::slab_source::SlabSource`], and one `budget` can be shared
+/// across several stores (e.g. a layer image plus its `--base` images)
+/// so the lifetime byte cap covers the whole invocation. Dictionary
+/// sections are **not** installed here — the caller resolves and
+/// installs the manifest's section through
+/// [`CachedSlabStore::install_dictionaries`] once every store in the
+/// overlay chain exists.
+///
+/// # Errors
+///
+/// Same as [`ImageReader::open_manifest_only`], except external
+/// metadata is not read (the builder needs only the manifest prefix
+/// through the slab index).
+#[cfg(feature = "http")]
+pub fn open_manifest_only_store_with_locator(
+    manifest: &[u8],
+    image_dir: &Path,
+    config: ReadConfig,
+    budget: std::sync::Arc<crate::paged_slab::FetchBudget>,
+    max_attempts_per_locator: usize,
+    endpoints: &RemoteLocatorEndpoints,
+    http: std::sync::Arc<dyn crate::fetch::Locator>,
+) -> Result<CachedSlabStore, CoreError> {
+    use crate::fetch::{
+        FailoverPositionedReader, FailoverTarget, Locator, LocatorPositionedReader,
+    };
+    use crate::paged_slab::{BoundedPositionedReader, PagedSlabSet, PositionedReader};
+    use std::sync::Arc;
+
+    let mut cursor = ManifestCursor::new(manifest);
+    parse_manifest_header(&mut cursor)?;
+    parse_feature_flags_section(&mut cursor)?;
+    let _meta_ref = parse_metadata_reference(&mut cursor)?;
+    let slab_index = parse_slab_index(&mut cursor)?;
+
+    // Order slabs by ordinal and require dense ordinals 0..n (the
+    // slab-index contract). Sorting also bounds all per-slab
+    // bookkeeping by the number of actual entries — a hostile
+    // ordinal cannot force a huge allocation.
+    let mut ordered: Vec<&crate::slab_index::SlabIndexEntry> = slab_index.entries.iter().collect();
+    ordered.sort_by_key(|entry| entry.slab_id.ordinal);
+    for (ordinal, entry) in ordered.iter().enumerate() {
+        let expected = u64::try_from(ordinal).unwrap_or(u64::MAX);
+        if entry.slab_id.ordinal != expected {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "slab_index ordinals must be dense from 0 in manifest-only mode: expected ordinal {expected}, found {}",
+                    entry.slab_id.ordinal
+                ),
+            });
+        }
+    }
+
+    // One locator per supported scheme, all sharing the single fetch
+    // budget. `s3:` / `ipfs:` translate the shorthand into an HTTP
+    // range request against the configured endpoint.
+    let s3: Arc<dyn Locator> = Arc::new(match endpoints.s3_endpoint.as_deref() {
+        Some(endpoint) => crate::s3_locator::S3Locator::with_endpoint(endpoint),
+        None => crate::s3_locator::S3Locator::new(),
+    });
+    let ipfs: Arc<dyn Locator> = Arc::new(match endpoints.ipfs_gateway.as_deref() {
+        Some(gateway) => crate::ipfs_locator::IpfsLocator::with_gateway(gateway),
+        None => crate::ipfs_locator::IpfsLocator::new(),
+    });
+    let max_attempts = max_attempts_per_locator.max(1);
+    let mut local_sources: Vec<crate::slab_store::SlabSource> = Vec::new();
+    let mut remote_readers: Vec<Arc<dyn PositionedReader>> = Vec::new();
+    for (ordinal, entry) in ordered.iter().enumerate() {
+        // 1. An existing local sidecar wins (same precedence as
+        //    `from_parts`); a `file:` locator naming a missing
+        //    file falls through to the remote locators.
+        let mut loaded_local = false;
+        for locator in &entry.locators {
+            let Ok(name) = crate::locator::local_sidecar_name(&locator.uri) else {
+                continue;
+            };
+            let path = image_dir.join(name);
+            if path.exists() {
+                local_sources.push(open_local_slab(&path)?);
+                loaded_local = true;
+                break;
+            }
+        }
+        if loaded_local {
+            continue;
+        }
+        // 2. Otherwise every supported remote locator on the entry
+        //    becomes a failover target, in manifest order, each a
+        //    range-read positioned reader behind the shared fetch
+        //    budget (#612). On a read, a transient transport error
+        //    is retried once on the same locator and then advances
+        //    to the next target; not-found advances immediately;
+        //    budget refusals, corrupt responses and unsupported
+        //    schemes stop failover and are reported as-is (the
+        //    policy table lives on
+        //    `crate::fetch::FailoverPositionedReader`).
+        //    `https://` goes to the http(s) locator when it accepts
+        //    TLS (`http-tls` feature, or a caller-supplied TLS
+        //    locator); otherwise it is skipped here and named in
+        //    the error only when no supported locator remains.
+        let mut selected: Vec<(Arc<dyn Locator>, &str)> = Vec::new();
+        let mut https_without_tls: Option<&str> = None;
+        for locator in &entry.locators {
+            match locator.scheme() {
+                Some("http") => {
+                    selected.push((Arc::clone(&http), locator.uri.as_str()));
+                }
+                Some("https") if http.supports_scheme("https") => {
+                    selected.push((Arc::clone(&http), locator.uri.as_str()));
+                }
+                Some("s3") => {
+                    selected.push((Arc::clone(&s3), locator.uri.as_str()));
+                }
+                Some("ipfs") => {
+                    selected.push((Arc::clone(&ipfs), locator.uri.as_str()));
+                }
+                Some("https") => {
+                    https_without_tls.get_or_insert(locator.uri.as_str());
+                }
+                // A custom scheme served by the caller-supplied
+                // locator (a `MultiLocator` over custom transports,
+                // #594): route by `supports_scheme`.
+                Some(scheme) if http.supports_scheme(scheme) => {
+                    selected.push((Arc::clone(&http), locator.uri.as_str()));
+                }
+                _ => {}
+            }
+        }
+        if selected.is_empty() {
+            if let Some(uri) = https_without_tls {
+                return Err(CoreError::UnsupportedFeature {
+                    feature: format!(
+                        "slab_index entry {ordinal}: https locator {uri:?} — TLS needs the http-tls feature (rustls + webpki-roots, private CAs via HttpLocator::with_root_store); otherwise use an http:// URL (e.g. a TLS-terminating proxy)"
+                    ),
+                });
+            }
+            let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "slab_index entry {ordinal}: no local sidecar in {} and no supported remote locator ({}) among {uris:?} (a custom scheme is served only when the caller-supplied locator's Locator::supports_scheme returns true)",
+                    image_dir.display(),
+                    supported_remote_schemes()
+                ),
+            });
+        }
+        let targets: Vec<FailoverTarget> = selected
+            .into_iter()
+            .map(|(locator, uri)| {
+                let positioned: Arc<dyn PositionedReader> =
+                    Arc::new(LocatorPositionedReader::new(locator, uri));
+                let bounded: Arc<dyn PositionedReader> = Arc::new(BoundedPositionedReader::new(
+                    positioned,
+                    Arc::clone(&budget),
+                ));
+                FailoverTarget::new(uri, bounded)
+            })
+            .collect();
+        remote_readers.push(Arc::new(FailoverPositionedReader::new(
+            targets,
+            max_attempts,
+        )));
+    }
+
+    let has_local = !local_sources.is_empty();
+    let has_remote = !remote_readers.is_empty();
+    let local_store = if has_local {
+        Some(SlabStore::from_sources(local_sources)?)
+    } else {
+        None
+    };
+    let remote_set = if has_remote {
+        Some(PagedSlabSet::open(remote_readers)?)
+    } else {
+        None
+    };
+    Ok(match (local_store, remote_set) {
+        (Some(local), None) => CachedSlabStore::with_frame_budget(
+            local,
+            config.cache_entries,
+            config.cache_bytes,
+            config.frame_cache_bytes,
+        ),
+        (None, Some(remote)) => CachedSlabStore::with_remote_frame_budget(
+            remote,
+            config.cache_entries,
+            config.cache_bytes,
+            config.frame_cache_bytes,
+        ),
+        (Some(local), Some(remote)) => CachedSlabStore::with_local_and_remote_frame_budget(
+            local,
+            remote,
+            config.cache_entries,
+            config.cache_bytes,
+            config.frame_cache_bytes,
+        ),
+        (None, None) => CachedSlabStore::with_frame_budget(
+            SlabStore::default(),
+            config.cache_entries,
+            config.cache_bytes,
+            config.frame_cache_bytes,
+        ),
+    })
 }
 
 /// Cursor over one regular file's content: random-access windowed
@@ -1376,6 +1412,30 @@ mod tests {
         assert!(reader.file("/nope.txt").is_err());
         assert!(reader.file("/sub").is_err());
         assert!(reader.file("/a.txt").is_ok());
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn image_reader_enumerates_stored_drops() {
+        let src = build_src("dropids");
+        std::fs::write(src.join("a.bin"), xorshift_file(128 * 1024)).expect("write a");
+        let fx = Fixture::pack(&src);
+
+        let reader = ImageReader::open(&fx.image(), ReadConfig::default()).expect("open");
+        let ids = reader.drop_ids();
+        assert!(!ids.is_empty(), "fixture should have slab drops");
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "drop_ids must be sorted");
+        for id in &ids {
+            assert!(reader.contains_drop(id));
+            let plaintext = reader
+                .decoded(id)
+                .expect("stored drop is present")
+                .expect("stored drop decodes");
+            assert_eq!(crate::merkle::hash_section(&plaintext), *id);
+        }
+        assert!(!reader.contains_drop(&[0xAB; 32]));
         let _ = std::fs::remove_dir_all(&src);
     }
 
