@@ -116,6 +116,11 @@ http = []
 # (#515, #522). Builds C/assembly via aws-lc-rs — opt-in, never in the
 # default set.
 http-tls = ["http", "dep:rustls", "dep:aws-lc-rs", "dep:webpki-roots"]
+# AWS SigV4 request signing for `s3://` locators — private buckets,
+# IAM-role credentials and STS session tokens (#638). Pure Rust over the
+# existing `sha2` dependency (HMAC-SHA256 per RFC 2104; no `hmac` or
+# `aws-sdk` crate). Opt-in; default builds stay public-bucket only.
+s3-auth = ["http"]
 key-wrap = ["dep:hkdf", "dep:x25519-dalek"]
 # Hybrid X25519 + ML-KEM-768 (FIPS 203) recipient key wrap (#570):
 # envelope version 2. Pure Rust, opt-in, no C dependencies.
