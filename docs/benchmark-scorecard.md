@@ -32,6 +32,33 @@ measurement log.
 | random | 100.0026% | 100.00% | squashfs | within 0.003 pp |
 | repetitive | 0.0023% | 0.01% | tar+zstd-1 | WIN |
 
+## Engine 0.4.9 measurements — latest per corpus (2026-12-30)
+
+> The v0.3.88 snapshot above is kept as the historical baseline. Later
+> profile work (`max-ratio-ultra`, `max-ratio-blocks`,
+> `max-ratio-seekable`, `balanced-solid`, `web`, `archive`, `embedded`)
+> and the v0.4.5–v0.4.9 codec/transform work moved `max-ratio` on every
+> large corpus. The rows below are the latest exact `max-ratio` numbers
+> recorded in the dated sections of this document (each row cites its
+> source section); they are not one same-day re-run.
+
+| Dataset | max-ratio (0.4.9) | Source section | Notes |
+|---|---:|---|---|
+| php | 8.3726% | #557 warm-start (2026-12-29) | 12,294,933 B over 146,847,088 B |
+| python | 20.1440% | #557 warm-start (2026-12-29) | 20,109,609 B over 99,829,285 B |
+| enwik9 | 20.9589% | #557 warm-start (2026-12-29) | 209,588,658 B over 1,000,000,000 B; ahead of `7z -mx9` 21.0644% and `xz -9e` 21.3370% |
+| silesia | 22.6421% | #614 precomp-deflate v2 (2026-12-30) | 47,987,419 B over 211,938,580 B; `verify --deep` clean after #624 (v0.4.8) |
+| gpt2 | 77.4483% | shuffle+xz (2026-12-28) | 424,497,913 B over 548,105,171 B |
+| whisper-tiny | 43.0074% | shuffle+xz (2026-12-28) | 64,967,661 B over 151,061,672 B |
+| resnet50 | 85.1062% | shuffle+xz (2026-12-28) | 86,942,695 B over 102,157,946 B |
+| linux | 9.9167% | xml-xform (2026-12-28) | 134,222,553 B over 1,353,499,897 B regular-file bytes (symlink-target denominator correction in that section) |
+
+Strong-reference context (competitor matrix 2026-12-28: tar stream fed
+to the strongest same-class tool): reference brotli 1.2.1 `-q 11
+--large_window=30` still leads on text (enwik9 19.9103%, linux 9.6155%,
+python 19.8659%, php 8.2849%), and `7z -mx9 -md=256m` leads python
+(19.9454%). Silesia and gpt2 are led by `max-ratio`.
+
 ## Method
 
 | | |
@@ -4512,19 +4539,20 @@ extracts with the original sha256.
 The first group (67,083,287 B, containing the `mozilla` tar) is won by
 `precomp-deflate` at 16,456,837 B (the old image's `text-xform` group
 was 17,790,989 B); the other three groups stay with `xml-xform`.
-Wall time was 651 s on the shared host. **Caveat**: `limni verify
---deep` on this full-silesia image still fails on the last,
-warm-started `xml-xform` group with `xz decompress (prefixed) failed:
-Invalid distance: 449863527` — the same failure already recorded for
-#557's warm silesia image (`.scratch/557/verify-deep-warm-silesia.txt`);
-it is in the warm-start prefix decoder path, not touched by #614, and
-the single-group `mozilla` image above verifies clean.
+Wall time was 651 s on the shared host. **Caveat (fixed in v0.4.8,
+#624)**: `limni verify --deep` on this full-silesia image failed on the
+last, warm-started `xml-xform` group with `xz decompress (prefixed)
+failed: Invalid distance: 449863527` — a warm-start prefix decoder
+defect (the resolved prefix view was derived twice), the same failure
+recorded for #557's warm silesia image. #624 shipped in v0.4.8; the
+warm silesia image now verifies clean (all content hashes match), and
+the single-group `mozilla` image above verifies clean as well.
 
 ### What remains
 
 - The predictor is zlib `deflate_slow` level 6 only; streams from other
   encoders (miniz_oxide, libdeflate, other levels/strategies) fall back
   to the exact token metadata per stream. A byte-exact re-encoder or a
-  small multi-config predictor search is not implemented.
+  small multi-config predictor search is not implemented (#635).
 - No PNG corpus measurement was taken with the predictor; PNG `IDAT`
-  streams are covered by the split-chunk round-trip tests.
+  streams are covered by the split-chunk round-trip tests (#635).

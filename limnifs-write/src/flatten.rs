@@ -21,6 +21,10 @@
 //! - No deepening policy re-run.
 //! - No GC of unreferenced drops (use [`crate::compaction`] or the
 //!   turnover wrapper for that).
+//! - No dictionary-section carry-forward: `dict_id` is image-scoped and
+//!   flatten emits no trailer section, so a layer carrying a non-empty
+//!   dictionary section is refused with `UnsupportedFeature` (#632),
+//!   the same policy as EC/DMS layers.
 //!
 //! ## Identity preservation
 //!
@@ -226,6 +230,25 @@ fn parse_layer(bytes: &[u8]) -> Result<ParsedLayer, CoreError> {
     let slab_index_v = parse_slab_index(&mut cursor)?;
     // History is present but not needed for flatten.
     let _ = parse_history(&mut cursor)?;
+    // Dictionary sections (v1 inline, v2 content-addressed, v3
+    // warm-start prefix entries) number their entries image-scoped:
+    // `dict_id` is resolved against the manifest that carries the
+    // section, and there is no defined union across layers without
+    // rewriting slab drop records. Flatten emits no trailer section, so
+    // a dictionary-bearing layer would produce a manifest whose
+    // `dict_id`-bearing drops can never be decoded. Refuse it by name,
+    // the same policy as EC/DMS above (#632).
+    if let Some(section) = limnifs_core::verify::dictionary_section_from_manifest(bytes)? {
+        if !section.is_empty() {
+            return Err(CoreError::UnsupportedFeature {
+                feature: format!(
+                    "flatten: layer declares a dictionary section ({} entries); \
+                     flatten emits no dictionary section",
+                    section.len()
+                ),
+            });
+        }
+    }
     Ok(ParsedLayer {
         metadata_reference,
         slab_index: slab_index_v.entries,
@@ -637,5 +660,57 @@ mod tests {
             "expected UnsupportedFeature, got {err:?}"
         );
         assert!(err.to_string().contains("ec_params"), "got: {err}");
+    }
+
+    #[test]
+    fn flatten_rejects_layers_with_a_dictionary_section_by_name() {
+        // #632: a layer carrying a dictionary section (v2 dictionary
+        // refs / v3 warm-start prefix entries) cannot be flattened
+        // metadata-only — flatten emits no trailer section and
+        // `dict_id` numbering is image-scoped — so it is refused with a
+        // named `UnsupportedFeature` rather than emitting a manifest
+        // whose `dict_id`-bearing drops could never decode.
+        use limnifs_core::dictionary_section::{
+            encode_dictionary_section_v2, encode_dictionary_section_v3, DictionaryRef,
+        };
+
+        let temp =
+            std::env::temp_dir().join(format!("limnifs-flatten-dict-{}", std::process::id()));
+        make_tree(&temp, &[("a.txt", b"aaa")]);
+        let artifact = write_directory(&temp).expect("write");
+        std::fs::remove_dir_all(&temp).ok();
+
+        let entry = DictionaryRef {
+            codec_id: 0x03,
+            class_id: 1,
+            drop_id: [0x11; 32],
+        };
+        for (label, encode) in [
+            (
+                "v2",
+                encode_dictionary_section_v2 as fn(&[DictionaryRef], &mut Vec<u8>),
+            ),
+            ("v3", encode_dictionary_section_v3),
+        ] {
+            let mut layer = artifact.bytes.clone();
+            encode(&[entry.clone()], &mut layer);
+            let err = flatten(&[&layer]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    FlattenError::Core(CoreError::UnsupportedFeature { .. })
+                ),
+                "{label}: expected UnsupportedFeature, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("dictionary section"),
+                "{label}: got: {err}"
+            );
+        }
+
+        // A layer with no dictionary entries is still accepted.
+        let mut empty_section_layer = artifact.bytes.clone();
+        encode_dictionary_section_v2(&[], &mut empty_section_layer);
+        flatten(&[&empty_section_layer]).expect("empty dictionary section is harmless");
     }
 }

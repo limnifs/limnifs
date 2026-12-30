@@ -5,6 +5,16 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **`flatten` refuses dictionary-bearing layers by name (#632)** — `limnifs_write::flatten` emitted no trailer section but silently accepted layers that carry a dictionary section (v1 inline, v2 content-addressed refs, v3 warm-start prefix entries), producing a manifest whose `dict_id`-bearing drops could never decode. A layer with a non-empty dictionary section is now refused with `UnsupportedFeature` naming the section (the same policy as EC/DMS layers); dictionary-free layers flatten unchanged.
+
+### Documentation
+
+- **Scorecard refreshed for the 0.4.7–0.4.9 measurements (#639)** — `docs/benchmark-scorecard.md` gains an "Engine 0.4.9 measurements" table (latest exact `max-ratio` numbers per corpus with their source sections), and the `precomp-deflate v2` caveat about a warm-start `verify --deep` failure is replaced by the #624 resolution (fixed in v0.4.8, the warm silesia image verifies clean).
+
 ## [0.4.9] — 2026-12-30
 
 **Persistent remote slab cache (#617).** Manifest-only reads can now keep fetched slab bytes on disk: `--cache-dir <PATH>` with `--remote` on the `limni` read commands (or `RemoteFetchBudget::cache_dir` / `cache_max_bytes` for library callers) installs a bounded, content-addressed cache (`limnifs_core::remote_cache::RemoteSlabCache`) in front of the remote positioned readers. Entries are keyed by the manifest `SlabId` plus slab-relative `(offset, len)` and named by a fixed-size BLAKE3 digest, carry a header with a payload checksum (a corrupt or truncated entry is discarded and re-fetched once, never surfaced), are written atomically (temp file + rename) and evicted deterministically by LRU to the configured cap (`--cache-max-bytes`, default 256 MiB). Cache hits cost zero `FetchBudget` bytes — only real network fetches are charged — so repeated `cat`/`extract`/`verify --deep` runs against the same remote image avoid the network entirely. All additions are additive 0.4.x APIs; default profile, `v1_freeze_pin` and MSRV 1.85 untouched.

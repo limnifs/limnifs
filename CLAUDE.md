@@ -223,8 +223,11 @@ signing, FIPS 204; opt-in, pulls `fips204`). Defaults must stay air-gapped: no n
   `VaultSlabSource::for_manifest` (per snapshot — `dict_id` is
   image-scoped) and a vault prune counts a kept snapshot's dictionary
   drops as live (`add_snapshot_with_dictionaries`). `flatten` still
-  carries no dictionary section: flattening a dictionary-bearing chain
-  is an open gap. The profile descriptor (trailer head, no Merkle
+  carries no dictionary section: `dict_id` is image-scoped and flatten
+  emits no trailer, so a dictionary-bearing layer is refused by name
+  (`UnsupportedFeature`, #632) rather than flattened into an
+  undecodable manifest; carrying v2 dictionaries forward is a
+  follow-up. The profile descriptor (trailer head, no Merkle
   slot) is emitted only by the `*_with_profile` writer entry points
   (`write_directory_with_config_and_profile`, `write_layer_with_profile`,
   `StreamWriter::new_with_profile`), which `limni --profile` calls when
