@@ -11,13 +11,14 @@ use crate::codec::CODEC_BITSHUFFLE_LZ4;
 
 /// Bitshuffle+LZ4 composite as an instance of
 /// [`FilterCodecComposite`](crate::codec::composite::FilterCodecComposite).
-pub type BitshuffleLz4Codec = composite::FilterCodecComposite<omnizip_filters::shuffle::BitShuffle>;
+pub type BitshuffleLz4Codec =
+    composite::FilterCodecComposite<omnizip::filters::shuffle::BitShuffle>;
 
 /// BitShuffle (default item_size) + LZ4.
 #[must_use]
 pub fn bitshuffle_lz4() -> BitshuffleLz4Codec {
     BitshuffleLz4Codec::new(
-        omnizip_filters::shuffle::BitShuffle::new(8),
+        omnizip::filters::shuffle::BitShuffle::new(8),
         crate::codec::CODEC_LZ4,
         CODEC_BITSHUFFLE_LZ4,
         "bitshuffle+lz4",

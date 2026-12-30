@@ -9,7 +9,7 @@
 //! concatenated-member walking, and the CRC-32 / ISIZE trailer checks
 //! live here. No external gzip tool or C library is involved.
 
-use omnizip_libdeflate::inflate::inflate_with_consumed;
+use omnizip::libdeflate::inflate::inflate_with_consumed;
 
 /// Fixed part of a gzip member header: ID1 ID2 CM FLG MTIME(4) XFL OS.
 const GZIP_HEADER_LEN: usize = 10;
@@ -165,7 +165,7 @@ mod tests {
     /// encoder, so the tests need no external gzip tool.
     fn gzip_member(data: &[u8], level: u8) -> Vec<u8> {
         let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff];
-        let body = omnizip_libdeflate::compress_raw(data, level).expect("raw deflate");
+        let body = omnizip::libdeflate::compress_raw(data, level).expect("raw deflate");
         out.extend_from_slice(&body);
         out.extend_from_slice(&crc32_iso_hdlc(data).to_le_bytes());
         let isize =
@@ -207,7 +207,7 @@ mod tests {
         gz.extend_from_slice(&[3, 0, b'a', b'b', b'c']);
         // FNAME: NUL-terminated
         gz.extend_from_slice(b"name.tar\0");
-        gz.extend_from_slice(&omnizip_libdeflate::compress_raw(&data, 6).expect("raw deflate"));
+        gz.extend_from_slice(&omnizip::libdeflate::compress_raw(&data, 6).expect("raw deflate"));
         gz.extend_from_slice(&crc32_iso_hdlc(&data).to_le_bytes());
         gz.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_le_bytes());
         assert_eq!(decompress(&gz).expect("decompress"), data);

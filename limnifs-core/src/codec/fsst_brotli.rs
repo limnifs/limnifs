@@ -77,7 +77,7 @@ impl Codec for FsstBrotliCodec {
         // We don't know the FSST-escaped length ahead of time; pass
         // u32::MAX to skip the length check (Brotli stops at stream end).
         let fsst_escaped = brotli::decompress_at_quality(brotli_bytes, u32::MAX)?;
-        let plaintext = omnizip_fsst::decompress(&fsst_escaped).map_err(fsst_err)?;
+        let plaintext = omnizip::fsst::decompress(&fsst_escaped).map_err(fsst_err)?;
         Ok(plaintext)
     }
 }
@@ -91,7 +91,7 @@ fn pack_no_fsst(brotli_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn fsst_err(e: omnizip_codecs::OmnizipError) -> CoreError {
+fn fsst_err(e: omnizip::codecs::OmnizipError) -> CoreError {
     CoreError::Corrupt {
         reason: format!("fsst: {e}"),
     }
@@ -134,7 +134,7 @@ pub fn compress_with_baseline(
 
     // Try FSST + Brotli. If it doesn't beat the plain baseline, fall back.
     let fsst_compressed =
-        crate::codec::codec_call(|| omnizip_fsst::compress(plaintext).map_err(fsst_err))?;
+        crate::codec::codec_call(|| omnizip::fsst::compress(plaintext).map_err(fsst_err))?;
     let brotli_input = &fsst_compressed[..];
     let brotli_compressed =
         crate::codec::codec_call(|| brotli::compress(brotli_input, DEFAULT_QUALITY))?;

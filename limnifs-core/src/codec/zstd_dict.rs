@@ -12,7 +12,7 @@ use crate::error::CoreError;
 #[must_use]
 #[allow(dead_code)]
 pub fn train_dictionary(samples: &[&[u8]], target_size: usize) -> Vec<u8> {
-    omnizip_zstd::train_dictionary(samples, target_size)
+    omnizip::zstd::train_dictionary(samples, target_size)
 }
 
 /// Train using the FastCover algorithm (dmer-frequency scoring).
@@ -20,7 +20,7 @@ pub fn train_dictionary(samples: &[&[u8]], target_size: usize) -> Vec<u8> {
 /// distributed redundancy (mixed JSON, source files, log lines).
 #[must_use]
 pub fn train_dictionary_fastcover(samples: &[&[u8]], target_size: usize) -> Vec<u8> {
-    use omnizip_zstd::dict_trainer::{DictTrainer, FastCoverTrainer};
+    use omnizip::zstd::dict_trainer::{DictTrainer, FastCoverTrainer};
     FastCoverTrainer::default().train(samples, target_size)
 }
 
@@ -30,12 +30,12 @@ pub fn train_dictionary_fastcover(samples: &[&[u8]], target_size: usize) -> Vec<
 /// Returns [`CoreError::Corrupt`] on compression failure.
 #[allow(dead_code)]
 pub fn compress_with_dict(plaintext: &[u8], dict_bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
-    let dict = omnizip_zstd::ZstdDictionary::from_raw(0, dict_bytes);
+    let dict = omnizip::zstd::ZstdDictionary::from_raw(0, dict_bytes);
     // Fastest (L1/L2): omnizip ≥0.21.12 runs the optimal parser at
     // every level ≥ L3, which reprices the old Default(L6) dict pass
     // at ~16x slower for ~4% tighter drops — the dictionary front-
     // loads the matches, so the fast tier keeps most of the dict win.
-    omnizip_zstd::compress_with_dict(plaintext, omnizip_zstd::ZstdLevel::Fastest, &dict).map_err(
+    omnizip::zstd::compress_with_dict(plaintext, omnizip::zstd::ZstdLevel::Fastest, &dict).map_err(
         |e| CoreError::Corrupt {
             reason: format!("zstd compress_with_dict failed: {e}"),
         },

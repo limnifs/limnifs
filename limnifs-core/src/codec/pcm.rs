@@ -6,7 +6,7 @@
 //! container. The header parsers live in `omnizip-flac`; the payload
 //! offset walk lives here so the two codecs cannot drift apart.
 
-use omnizip_flac::pcm_header;
+use omnizip::flac::pcm_header;
 
 /// Byte layout of a PCM payload inside a WAV/AIFF container.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -11,10 +11,12 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
-omnizip-codecs = "0.21.136"
-omnizip-lz4 = "0.21.136"
-omnizip-zstd = "0.21.136"
-omnizip = { version = "0.21.152", default-features = false, features = ["lzma"] }
+omnizip = { version = "0.21.154", default-features = false, features = [
+    "codecs",
+    "lz4",
+    "lzma",
+    "zstd",
+] }
 
 [lints]
 workspace = true

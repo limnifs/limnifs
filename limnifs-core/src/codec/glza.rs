@@ -31,13 +31,13 @@ impl Codec for GlzaCodec {
     }
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        omnizip_glza::compress(plaintext).map_err(|e| CoreError::Corrupt {
+        omnizip::glza::compress(plaintext).map_err(|e| CoreError::Corrupt {
             reason: format!("glza compress: {e}"),
         })
     }
 
     fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        omnizip_glza::decompress(compressed).map_err(|e| CoreError::Corrupt {
+        omnizip::glza::decompress(compressed).map_err(|e| CoreError::Corrupt {
             reason: format!("glza decompress: {e}"),
         })
     }

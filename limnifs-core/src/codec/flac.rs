@@ -1,7 +1,7 @@
-//! FLAC codec (id 0x07): pure Rust via `omnizip-flac` 0.9.1+.
+//! FLAC codec (id 0x07): pure Rust via `omnizip::flac`.
 //!
-//! `omnizip-flac` 0.9.1 ships a real encoder producing valid fLaC
-//! bitstreams: CONSTANT/VERBATIM/FIXED subframe selection by
+//! `omnizip::flac` ships a real encoder producing valid fLaC
+//! bitstreams: CONSTANT/VERBATIM/FIXED/LPC subframe selection by
 //! bit-cost, partitioned Rice residuals with optimal-k, CRC-8 header
 //! + CRC-16 footer, STREAMINFO builder.
 //!
@@ -14,9 +14,14 @@
 //! Categorizer-side: when routing a WAV/AIFF file through this codec,
 //! the categorizer's `process_whole_file_drop` passes the ENTIRE
 //! file (including WAV/AIFF container header) as `plaintext`. We
-//! re-parse the header via `omnizip_flac::pcm_header::parse_wav` /
+//! re-parse the header via `omnizip::flac::pcm_header::parse_wav` /
 //! `parse_aiff` to recover params, then strip the header before
 //! handing PCM samples to the encoder.
+//!
+//! The encoder handles partial final blocks since omnizip 0.21.142
+//! (omnizip-rs#899: partition orders are restricted to divisors of each
+//! block's size), so the PCM is encoded at its exact frame count — the
+//! old pad-to-256-samples workaround for omnizip-rs#831 is gone.
 //!
 //! Round-trips: this codec's compress output wraps the fLaC stream in
 //! a small envelope carrying the original container prefix (RIFF/FORM
@@ -34,14 +39,6 @@ use crate::error::CoreError;
 /// Legacy payloads (before the envelope) start with the fLaC stream
 /// directly and are still decoded as PCM-only.
 const ENVELOPE_MAGIC: &[u8; 4] = b"LFL1";
-
-/// Power-of-two block size for the padded FLAC frames. `omnizip-flac`'s
-/// partition-order picker can choose an order that does not divide a
-/// partial block (block_size % 2^order != 0), producing a stream its
-/// own decoder truncates. Padding the PCM to a multiple of a
-/// power-of-two block keeps every block divisible by every candidate
-/// partition order; `decompress` trims back to `pcm_len`.
-const FLAC_BLOCK_SIZE: usize = 256;
 
 fn envelope(prefix: &[u8], tail: &[u8], pcm_len: usize, flac: &[u8]) -> Result<Vec<u8>, CoreError> {
     let bad = |what: &str| CoreError::Corrupt {
@@ -111,8 +108,8 @@ impl Codec for FlacCodec {
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
         // Try WAV then AIFF header parsing to extract PCM params.
-        let params = omnizip_flac::pcm_header::parse_wav(plaintext)
-            .or_else(|| omnizip_flac::pcm_header::parse_aiff(plaintext))
+        let params = omnizip::flac::pcm_header::parse_wav(plaintext)
+            .or_else(|| omnizip::flac::pcm_header::parse_aiff(plaintext))
             .ok_or_else(|| CoreError::Corrupt {
                 reason: "flac: input is not a recognised WAV/AIFF container".into(),
             })?;
@@ -136,40 +133,21 @@ impl Codec for FlacCodec {
                 reason: "flac: zero bytes per sample frame".into(),
             });
         }
-        // Pad to full power-of-two blocks: the encoder's partition
-        // order picker does not require block_size divisible by
-        // 2^order, which breaks partial blocks (the decoder misparses
-        // the truncated stream). Full 256-sample blocks are always
-        // divisible by every candidate order.
-        let frames = expected / bytes_per_frame;
-        let padded_frames = frames
-            .div_ceil(FLAC_BLOCK_SIZE)
-            .max(1)
-            .saturating_mul(FLAC_BLOCK_SIZE);
-        let padded_len = padded_frames.saturating_mul(bytes_per_frame);
-        let mut padded = Vec::with_capacity(padded_len);
-        padded.extend_from_slice(pcm);
-        padded.resize(padded_len, 0);
-        let enc_params = omnizip_flac::PcmParams {
-            sample_count: u32::try_from(padded_frames).map_err(|_| CoreError::Corrupt {
-                reason: "flac: padded sample count exceeds u32".into(),
-            })?,
-            ..params
-        };
-        let flac = omnizip_flac::encoder::encode_stream_with_block_size(
-            &padded,
-            &enc_params,
-            FLAC_BLOCK_SIZE,
-        )
-        .map_err(|reason| CoreError::Corrupt {
-            reason: format!("flac: {reason}"),
+        // Encode the exact PCM payload: omnizip 0.21.142+ (omnizip-rs#899)
+        // only picks partition orders whose partition count divides the
+        // block size, so a partial final block encodes and decodes
+        // correctly without the old 256-sample padding workaround.
+        let flac = omnizip::flac::encoder::encode_stream(pcm, &params).map_err(|reason| {
+            CoreError::Corrupt {
+                reason: format!("flac: {reason}"),
+            }
         })?;
-        // Self-check: the decoder must reproduce the padded PCM before
-        // the payload is trusted. Drops are content-addressed; a lossy
-        // codec output must surface as an error so callers fall back
-        // to a general codec, never as silent bitrot.
-        let decoded = omnizip_flac::decompress(&flac).map_err(flac_err)?;
-        if decoded.len() != padded_len || &decoded[..expected] != pcm {
+        // Self-check: the decoder must reproduce the PCM before the
+        // payload is trusted. Drops are content-addressed; a lossy codec
+        // output must surface as an error so callers fall back to a
+        // general codec, never as silent bitrot.
+        let decoded = omnizip::flac::decompress(&flac).map_err(flac_err)?;
+        if decoded != pcm {
             return Err(CoreError::Corrupt {
                 reason: "flac: round-trip self-check failed".into(),
             });
@@ -185,7 +163,7 @@ impl Codec for FlacCodec {
     fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
         if compressed.starts_with(ENVELOPE_MAGIC) {
             let (prefix, tail, pcm_len, flac) = parse_envelope(compressed)?;
-            let pcm = omnizip_flac::decompress(flac).map_err(flac_err)?;
+            let pcm = omnizip::flac::decompress(flac).map_err(flac_err)?;
             if pcm.len() < pcm_len {
                 return Err(CoreError::Corrupt {
                     reason: format!(
@@ -201,11 +179,11 @@ impl Codec for FlacCodec {
             return Ok(out);
         }
         // Legacy payloads (pre-envelope) carried only PCM; decode as is.
-        omnizip_flac::decompress(compressed).map_err(flac_err)
+        omnizip::flac::decompress(compressed).map_err(flac_err)
     }
 }
 
-fn flac_err(e: omnizip_codecs::OmnizipError) -> CoreError {
+fn flac_err(e: omnizip::codecs::OmnizipError) -> CoreError {
     CoreError::Corrupt {
         reason: format!("flac: {e}"),
     }
@@ -292,6 +270,36 @@ mod tests {
             recovered, with_list,
             "container bytes (LIST chunk) must round-trip exactly"
         );
+    }
+
+    #[test]
+    fn round_trips_partial_final_blocks() {
+        // Frame counts that are not multiples of the block size used to
+        // mis-encode their partial final block (omnizip-rs#831), which is
+        // why the wrapper padded PCM to 256-sample blocks. omnizip 0.21.142+
+        // fixes the partition-order picker (omnizip-rs#899); exact frame
+        // counts must round-trip through the encoder's own decoder.
+        let c = FlacCodec;
+        for (channels, bits, frames) in [
+            (1u8, 16u8, 0u32),
+            (1, 16, 1),
+            (1, 16, 17),
+            (1, 16, 255),
+            (1, 16, 257),
+            (2, 16, 1000),
+            (2, 8, 4099),
+            (1, 16, 10_000),
+        ] {
+            let wav = make_test_wav(44_100, channels, bits, frames);
+            let compressed = c.compress(&wav).expect("compress");
+            let recovered = c
+                .decompress(&compressed, wav.len() as u32)
+                .expect("decompress");
+            assert_eq!(
+                recovered, wav,
+                "channels={channels} bits={bits} frames={frames}"
+            );
+        }
     }
 
     #[test]

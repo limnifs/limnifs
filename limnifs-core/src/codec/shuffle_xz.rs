@@ -19,8 +19,8 @@
 //! apply to the shuffled payload exactly as they apply to the plain
 //! one.
 
-use omnizip_filters::shuffle::ByteShuffle;
-use omnizip_filters::Filter;
+use omnizip::filters::shuffle::ByteShuffle;
+use omnizip::filters::Filter;
 
 use crate::codec::composite;
 use crate::codec::{Codec, CodecTunables, CoreError, CODEC_SHUFFLE_XZ, CODEC_XZ};

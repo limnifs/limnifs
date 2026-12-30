@@ -31,7 +31,7 @@
 //! See `TODO.impl/04-writer-pipeline/04-bcj-composite-codecs.md` for
 //! the full design and acceptance.
 
-use omnizip_filters::Filter;
+use omnizip::filters::Filter;
 
 use crate::codec::composite;
 use crate::codec::{Codec, CodecTunables, CoreError, CODEC_LZ4, CODEC_ZSTD};
@@ -67,29 +67,30 @@ const MIN_BCJ_SIZE: usize = 1024;
 
 /// BCJ-x86 filter + LZ4 composite (id 0x20) as an instance of
 /// [`FilterCodecComposite`](crate::codec::composite::FilterCodecComposite).
-pub type BcjX86Lz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjX86Filter>;
+pub type BcjX86Lz4Codec = composite::FilterCodecComposite<omnizip::filters::BcjX86Filter>;
 /// BCJ-x86 filter + ZSTD composite (id 0x21).
-pub type BcjX86ZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjX86Filter>;
+pub type BcjX86ZstdCodec = composite::FilterCodecComposite<omnizip::filters::BcjX86Filter>;
 /// BCJ-ARM64 filter + LZ4 composite (id 0x23).
-pub type BcjArm64Lz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjArm64Filter>;
+pub type BcjArm64Lz4Codec = composite::FilterCodecComposite<omnizip::filters::BcjArm64Filter>;
 /// BCJ-ARM64 filter + ZSTD composite (id 0x24).
-pub type BcjArm64ZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjArm64Filter>;
+pub type BcjArm64ZstdCodec = composite::FilterCodecComposite<omnizip::filters::BcjArm64Filter>;
 /// BCJ-ARM filter + LZ4 composite (id 0x2A).
-pub type BcjArmLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjArmFilter>;
+pub type BcjArmLz4Codec = composite::FilterCodecComposite<omnizip::filters::BcjArmFilter>;
 /// BCJ-ARM filter + ZSTD composite (id 0x2B).
-pub type BcjArmZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjArmFilter>;
+pub type BcjArmZstdCodec = composite::FilterCodecComposite<omnizip::filters::BcjArmFilter>;
 /// BCJ-ARM-Thumb filter + LZ4 composite (id 0x2C).
-pub type BcjArmThumbLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjArmThumbFilter>;
+pub type BcjArmThumbLz4Codec = composite::FilterCodecComposite<omnizip::filters::BcjArmThumbFilter>;
 /// BCJ-ARM-Thumb filter + ZSTD composite (id 0x2D).
-pub type BcjArmThumbZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjArmThumbFilter>;
+pub type BcjArmThumbZstdCodec =
+    composite::FilterCodecComposite<omnizip::filters::BcjArmThumbFilter>;
 /// BCJ-PowerPC filter + LZ4 composite (id 0x2E).
-pub type BcjPowerPcLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjPowerPcFilter>;
+pub type BcjPowerPcLz4Codec = composite::FilterCodecComposite<omnizip::filters::BcjPowerPcFilter>;
 /// BCJ-PowerPC filter + ZSTD composite (id 0x2F).
-pub type BcjPowerPcZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjPowerPcFilter>;
+pub type BcjPowerPcZstdCodec = composite::FilterCodecComposite<omnizip::filters::BcjPowerPcFilter>;
 /// BCJ-SPARC filter + LZ4 composite (id 0x30).
-pub type BcjSparcLz4Codec = composite::FilterCodecComposite<omnizip_filters::BcjSparcFilter>;
+pub type BcjSparcLz4Codec = composite::FilterCodecComposite<omnizip::filters::BcjSparcFilter>;
 /// BCJ-SPARC filter + ZSTD composite (id 0x31).
-pub type BcjSparcZstdCodec = composite::FilterCodecComposite<omnizip_filters::BcjSparcFilter>;
+pub type BcjSparcZstdCodec = composite::FilterCodecComposite<omnizip::filters::BcjSparcFilter>;
 
 /// Minimum input size worth running through BCJ: the filter has no
 /// effect on tiny inputs (no relative calls to convert) and adds
@@ -99,7 +100,7 @@ pub type BcjSparcZstdCodec = composite::FilterCodecComposite<omnizip_filters::Bc
 #[must_use]
 pub fn bcj_x86_lz4() -> BcjX86Lz4Codec {
     BcjX86Lz4Codec::new(
-        omnizip_filters::BcjX86Filter,
+        omnizip::filters::BcjX86Filter,
         crate::codec::CODEC_LZ4,
         CODEC_BCJ_X86_LZ4,
         "bcj-x86-lz4",
@@ -111,7 +112,7 @@ pub fn bcj_x86_lz4() -> BcjX86Lz4Codec {
 #[must_use]
 pub fn bcj_x86_zstd() -> BcjX86ZstdCodec {
     BcjX86ZstdCodec::new(
-        omnizip_filters::BcjX86Filter,
+        omnizip::filters::BcjX86Filter,
         crate::codec::CODEC_ZSTD,
         CODEC_BCJ_X86_ZSTD,
         "bcj-x86-zstd",
@@ -123,7 +124,7 @@ pub fn bcj_x86_zstd() -> BcjX86ZstdCodec {
 #[must_use]
 pub fn bcj_arm64_lz4() -> BcjArm64Lz4Codec {
     BcjArm64Lz4Codec::new(
-        omnizip_filters::BcjArm64Filter,
+        omnizip::filters::BcjArm64Filter,
         crate::codec::CODEC_LZ4,
         CODEC_BCJ_ARM64_LZ4,
         "bcj-arm64-lz4",
@@ -135,7 +136,7 @@ pub fn bcj_arm64_lz4() -> BcjArm64Lz4Codec {
 #[must_use]
 pub fn bcj_arm64_zstd() -> BcjArm64ZstdCodec {
     BcjArm64ZstdCodec::new(
-        omnizip_filters::BcjArm64Filter,
+        omnizip::filters::BcjArm64Filter,
         crate::codec::CODEC_ZSTD,
         CODEC_BCJ_ARM64_ZSTD,
         "bcj-arm64-zstd",
@@ -147,7 +148,7 @@ pub fn bcj_arm64_zstd() -> BcjArm64ZstdCodec {
 #[must_use]
 pub fn bcj_arm_lz4() -> BcjArmLz4Codec {
     BcjArmLz4Codec::new(
-        omnizip_filters::BcjArmFilter,
+        omnizip::filters::BcjArmFilter,
         crate::codec::CODEC_LZ4,
         CODEC_BCJ_ARM_LZ4,
         "bcj-ARM-lz4",
@@ -159,7 +160,7 @@ pub fn bcj_arm_lz4() -> BcjArmLz4Codec {
 #[must_use]
 pub fn bcj_arm_zstd() -> BcjArmZstdCodec {
     BcjArmZstdCodec::new(
-        omnizip_filters::BcjArmFilter,
+        omnizip::filters::BcjArmFilter,
         crate::codec::CODEC_ZSTD,
         CODEC_BCJ_ARM_ZSTD,
         "bcj-ARM-zstd",
@@ -171,7 +172,7 @@ pub fn bcj_arm_zstd() -> BcjArmZstdCodec {
 #[must_use]
 pub fn bcj_arm_thumb_lz4() -> BcjArmThumbLz4Codec {
     BcjArmThumbLz4Codec::new(
-        omnizip_filters::BcjArmThumbFilter,
+        omnizip::filters::BcjArmThumbFilter,
         crate::codec::CODEC_LZ4,
         CODEC_BCJ_ARM_THUMB_LZ4,
         "bcj-ARM-Thumb-lz4",
@@ -183,7 +184,7 @@ pub fn bcj_arm_thumb_lz4() -> BcjArmThumbLz4Codec {
 #[must_use]
 pub fn bcj_arm_thumb_zstd() -> BcjArmThumbZstdCodec {
     BcjArmThumbZstdCodec::new(
-        omnizip_filters::BcjArmThumbFilter,
+        omnizip::filters::BcjArmThumbFilter,
         crate::codec::CODEC_ZSTD,
         CODEC_BCJ_ARM_THUMB_ZSTD,
         "bcj-ARM-Thumb-zstd",
@@ -195,7 +196,7 @@ pub fn bcj_arm_thumb_zstd() -> BcjArmThumbZstdCodec {
 #[must_use]
 pub fn bcj_powerpc_lz4() -> BcjPowerPcLz4Codec {
     BcjPowerPcLz4Codec::new(
-        omnizip_filters::BcjPowerPcFilter,
+        omnizip::filters::BcjPowerPcFilter,
         crate::codec::CODEC_LZ4,
         CODEC_BCJ_POWERPC_LZ4,
         "bcj-PowerPC-lz4",
@@ -207,7 +208,7 @@ pub fn bcj_powerpc_lz4() -> BcjPowerPcLz4Codec {
 #[must_use]
 pub fn bcj_powerpc_zstd() -> BcjPowerPcZstdCodec {
     BcjPowerPcZstdCodec::new(
-        omnizip_filters::BcjPowerPcFilter,
+        omnizip::filters::BcjPowerPcFilter,
         crate::codec::CODEC_ZSTD,
         CODEC_BCJ_POWERPC_ZSTD,
         "bcj-PowerPC-zstd",
@@ -219,7 +220,7 @@ pub fn bcj_powerpc_zstd() -> BcjPowerPcZstdCodec {
 #[must_use]
 pub fn bcj_sparc_lz4() -> BcjSparcLz4Codec {
     BcjSparcLz4Codec::new(
-        omnizip_filters::BcjSparcFilter,
+        omnizip::filters::BcjSparcFilter,
         crate::codec::CODEC_LZ4,
         CODEC_BCJ_SPARC_LZ4,
         "bcj-SPARC-lz4",
@@ -231,7 +232,7 @@ pub fn bcj_sparc_lz4() -> BcjSparcLz4Codec {
 #[must_use]
 pub fn bcj_sparc_zstd() -> BcjSparcZstdCodec {
     BcjSparcZstdCodec::new(
-        omnizip_filters::BcjSparcFilter,
+        omnizip::filters::BcjSparcFilter,
         crate::codec::CODEC_ZSTD,
         CODEC_BCJ_SPARC_ZSTD,
         "bcj-SPARC-zstd",

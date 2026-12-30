@@ -28,7 +28,7 @@ use crate::codec::CODEC_BLOSC2_SHUFFLE_LZ4;
 
 /// Shuffle+LZ4 composite (id 0x0A) as an instance of
 /// [`FilterCodecComposite`](crate::codec::composite::FilterCodecComposite).
-pub type ShuffleLz4Codec = composite::FilterCodecComposite<omnizip_filters::shuffle::ByteShuffle>;
+pub type ShuffleLz4Codec = composite::FilterCodecComposite<omnizip::filters::shuffle::ByteShuffle>;
 
 /// Minimum input worth shuffling: below this the filter pass costs
 /// more than LZ4 saves.
@@ -43,7 +43,7 @@ pub fn shuffle_lz4(item_size: usize) -> ShuffleLz4Codec {
         4
     };
     ShuffleLz4Codec::new(
-        omnizip_filters::shuffle::ByteShuffle::new(item_size),
+        omnizip::filters::shuffle::ByteShuffle::new(item_size),
         crate::codec::CODEC_LZ4,
         CODEC_BLOSC2_SHUFFLE_LZ4,
         "shuffle+lz4",

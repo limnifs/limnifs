@@ -26,7 +26,9 @@ rayon.workspace = true
 tar = { version = "0.4.47", optional = true, default-features = false }
 sha2 = { workspace = true, optional = true }
 memmap2 = { workspace = true, optional = true }
-omnizip-libdeflate = { version = "0.21.136", optional = true }
+omnizip = { version = "0.21.154", default-features = false, features = [
+    "libdeflate",
+], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # FUSE is Unix-only: fuser's build script pkg-config-probes libfuse
@@ -41,7 +43,7 @@ fuser = { version = "0.18", optional = true, default-features = false, features 
 [features]
 default = []
 fuse = ["dep:fuser"]
-tar = ["dep:tar", "dep:memmap2", "dep:sha2", "dep:omnizip-libdeflate"]
+tar = ["dep:tar", "dep:memmap2", "dep:sha2", "dep:omnizip"]
 xattr = ["limnifs-write/xattr", "dep:xattr"]
 sparse-index = ["limnifs-write/sparse-index"]
 signing-mldsa = ["limnifs-core/signing-mldsa"]

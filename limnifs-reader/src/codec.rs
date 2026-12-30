@@ -14,12 +14,12 @@ pub(crate) fn decode(codec_id: u8, compressed: &[u8], expected_len: u32) -> Resu
     let out = match codec_id {
         0x00 => compressed.to_vec(),
         0x01 => {
-            use omnizip_codecs::Codec as _;
-            omnizip_lz4::Lz4FastCodec
+            use omnizip::codecs::Codec as _;
+            omnizip::lz4::Lz4FastCodec
                 .decompress(compressed, expected_len)
                 .map_err(|e| corrupt(format!("lz4 decode failed: {e}")))?
         }
-        0x02 => omnizip_zstd::decompress(compressed, expected_len)
+        0x02 => omnizip::zstd::decompress(compressed, expected_len)
             .map_err(|e| corrupt(format!("zstd decode failed: {e}")))?,
         0x03 => omnizip::lzma::xz_decompress(compressed)
             .map_err(|e| corrupt(format!("xz decode failed: {e}")))?,
