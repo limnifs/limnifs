@@ -843,11 +843,15 @@ pub fn decompress_with_prefix(
 }
 
 /// Decode a drop whose record names a dictionary (`dict_id !=
-/// NO_DICT`) with the resolved dictionary entry bytes: ZSTD uses the
-/// trained-dictionary path (`zstd_dict::decompress_with_dict`); the
-/// prefix-capable codecs treat the bytes as the *source drop's
-/// plaintext* and decode with the preset dictionary derived from it
-/// ([`decompress_with_prefix`], #557).
+/// NO_DICT`) with the source drop's plaintext: ZSTD uses the
+/// trained-dictionary path (`zstd_dict::decompress_with_dict`) with
+/// the bytes as the dictionary; the prefix-capable codecs treat the
+/// bytes as the *source drop's plaintext* and decode with the preset
+/// dictionary derived from it ([`decompress_with_prefix`], #557).
+///
+/// Store decode paths hold a *resolved* dictionary entry (a trained
+/// ZSTD dictionary or an already-derived prefix view) and call
+/// [`decompress_with_resolved_dictionary`] instead (#624).
 ///
 /// # Errors
 /// [`CoreError::UnsupportedFeature`] for a `dict_id`-bearing drop
@@ -863,6 +867,43 @@ pub fn decompress_with_dictionary(
         CODEC_ZSTD => zstd_dict::decompress_with_dict(compressed, expected_len, dictionary),
         codec if supports_prefix(codec) => {
             decompress_with_prefix(codec, compressed, expected_len, dictionary)
+        }
+        other => Err(CoreError::UnsupportedFeature {
+            feature: format!("codec 0x{other:02X} has no dictionary decode path"),
+        }),
+    }
+}
+
+/// Decode a drop whose record names a dictionary (`dict_id !=
+/// NO_DICT`) with a **resolved** dictionary entry — the bytes a
+/// store's dictionary lookup returns: a trained ZSTD dictionary for
+/// [`CODEC_ZSTD`], or the canonical prefix view for a prefix-capable
+/// codec (`derive_prefix(codec_id, source_plaintext)`, derived once
+/// by the store and cached). Unlike [`decompress_with_dictionary`],
+/// the prefix view is consumed as-is and not derived a second time
+/// (#624).
+///
+/// # Errors
+/// [`CoreError::UnsupportedFeature`] for a `dict_id`-bearing drop
+/// whose codec has no dictionary decode path, [`CoreError::Corrupt`]
+/// on decode failure.
+pub(crate) fn decompress_with_resolved_dictionary(
+    codec_id: u8,
+    compressed: &[u8],
+    expected_len: u32,
+    resolved: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    match codec_id {
+        CODEC_ZSTD => zstd_dict::decompress_with_dict(compressed, expected_len, resolved),
+        CODEC_XZ => xz::decompress_with_prefix(compressed, expected_len, resolved),
+        CODEC_TEXT_XFORM => {
+            transform_text::decompress_with_prefix_view(compressed, expected_len, resolved)
+        }
+        CODEC_SHUFFLE_XZ => {
+            shuffle_xz::decompress_with_prefix_view(compressed, expected_len, resolved)
+        }
+        CODEC_XML_XFORM => {
+            transform_xml::decompress_with_prefix_view(compressed, expected_len, resolved)
         }
         other => Err(CoreError::UnsupportedFeature {
             feature: format!("codec 0x{other:02X} has no dictionary decode path"),

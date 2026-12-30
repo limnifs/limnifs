@@ -276,7 +276,7 @@ pub(crate) fn decode_drop_bytes(
                 ),
             });
         };
-        crate::codec::decompress_with_dictionary(
+        crate::codec::decompress_with_resolved_dictionary(
             record.representation.codec,
             raw,
             record.plaintext_len,
@@ -505,5 +505,83 @@ mod tests {
                 .expect("ok"),
             &p2[..]
         );
+    }
+
+    /// #624: a warm-started drop decodes through the store-resolved
+    /// prefix view exactly once. When a source's candidate-word set
+    /// exceeds `MAX_WORDS`, the truncated words stay literal in the
+    /// first view and become the second derivation's dictionary —
+    /// `derive_prefix(xml-xform, view) != view`. Passing the derived
+    /// view to `decompress_with_dictionary` (which derives again)
+    /// produced a different preset dictionary and a corrupt-stream
+    /// error; the resolved-entry path consumes the view as-is.
+    #[test]
+    fn warm_started_drop_decodes_with_resolved_prefix_view() {
+        use crate::codec::{
+            compress_with_prefix, decompress, derive_prefix, CodecTunables, CODEC_XML_XFORM,
+        };
+        // 20 000 distinct candidate words, each twice: the first
+        // derivation keeps 16 384 (MAX_WORDS), the rest stay literal.
+        let mut source = String::new();
+        for i in 0..20_000u32 {
+            let w = format!("w{i:07}");
+            source.push_str(&w);
+            source.push(' ');
+            source.push_str(&w);
+            source.push('\n');
+        }
+        let source = source.into_bytes();
+        let view = derive_prefix(CODEC_XML_XFORM, &source).expect("xml view");
+        assert_ne!(view, source);
+        assert_ne!(
+            derive_prefix(CODEC_XML_XFORM, &view).expect("second view"),
+            view,
+            "fixture must have a non-idempotent prefix view"
+        );
+
+        // A second group sharing the source's vocabulary and order,
+        // with every 100th line perturbed: the prefix dictionary covers
+        // almost all of the payload, so the warm-stream candidate wins
+        // over the cold stream.
+        let mut plain = String::new();
+        for i in 0..20_000u32 {
+            let w = format!("w{i:07}");
+            plain.push_str(&w);
+            if i % 100 == 0 {
+                plain.push_str(" pad");
+            }
+            plain.push(' ');
+            plain.push_str(&w);
+            plain.push('\n');
+        }
+        let plain = plain.into_bytes();
+        assert_ne!(plain, source);
+        let tunables = CodecTunables {
+            xz_level: 1,
+            xz_dict_mb: 16,
+            ..CodecTunables::default()
+        };
+        let compressed = compress_with_prefix(CODEC_XML_XFORM, &plain, &tunables, &source)
+            .expect("warm compress");
+        let plain_len = u32::try_from(plain.len()).expect("fits u32");
+        assert!(
+            decompress(CODEC_XML_XFORM, &compressed, plain_len).is_err(),
+            "the fixture must select the warm (prefixed) stream candidate"
+        );
+
+        let record = DropRecord {
+            drop_id: DropId::from_bytes([0x42; 32]),
+            plaintext_len: plain_len,
+            representation: limnifs_format::Representation::new(CODEC_XML_XFORM, 0, 0),
+            solid_window_index: 0,
+            offset_in_window: 0,
+            len_in_window: u32::try_from(compressed.len()).expect("fits u32"),
+            dict_id: 2,
+            flags: 0,
+        };
+        let decoded =
+            decode_drop_bytes(&record, &compressed, &|id| (id == 2).then(|| view.clone()))
+                .expect("warm drop decodes through the resolved prefix view");
+        assert_eq!(decoded, plain);
     }
 }
