@@ -1,8 +1,8 @@
 //! Issue #562 — precomp transforms in the writer: `precomp-deflate`
 //! (`0x36`) rescues ZIP and PNG deflate streams, `precomp-jpeg`
-//! (`0x37`) transforms baseline JPEG files, and unsupported JPEG
-//! variants (progressive) fall back to opaque bytes through the
-//! general codecs. Everything reads back byte-exact through
+//! (`0x37`) transforms baseline and progressive JPEG files (#636),
+//! and unsupported JPEG variants fall back to opaque bytes through
+//! the general codecs. Everything reads back byte-exact through
 //! `ImageReader`, and the choice is reproducible.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -519,14 +519,14 @@ fn max_ratio_uses_precomp_transforms_and_reads_back_byte_exact() {
             .any(|&(c, len)| c == CODEC_PRECOMP_DEFLATE && len >= jar.len() as u64),
         "jar bytes go through precomp-deflate: {codecs:?}"
     );
-    // The progressive file was claimed but rejected by the codec and
-    // falls back to a general codec: no precomp-jpeg drop of its size.
-    assert!(
-        !codecs
-            .iter()
-            .any(|&(c, len)| c == CODEC_PRECOMP_JPEG && len == progressive.len() as u64),
-        "progressive jpeg must fall back: {codecs:?}"
-    );
+    // Progressive JPEGs are accepted by precomp-jpeg (#636) as a PCJ3
+    // container; on this tiny synthetic fixture the generic codecs
+    // still win the whole-file tournament (the file may be folded into
+    // a solid group), and the read-back loop below checks it is
+    // byte-exact either way.
+    let pcj_progressive =
+        compress(CODEC_PRECOMP_JPEG, &progressive).expect("precomp-jpeg accepts progressive JPEG");
+    assert_eq!(&pcj_progressive[..4], b"PCJ3");
 
     let image = materialize(&temp.join("image"), &art);
     let reader = ImageReader::open(&image, ReadConfig::default()).expect("open");

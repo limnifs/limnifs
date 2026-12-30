@@ -12,13 +12,14 @@
 //! stays in competition and the smallest encoding wins).
 //!
 //! The claim is pure magic-byte detection — the codecs reject any
-//! variant they cannot rebuild byte-exactly (progressive JPEGs,
-//! arithmetic-coded scans, 12-bit PNGs, …) and the general codec wins
-//! for those files, so the categorizer never has to parse deeply.
+//! variant they cannot rebuild byte-exactly (arithmetic-coded scans,
+//! 12-bit PNGs, …) and the general codec wins for those files, so the
+//! categorizer never has to parse deeply.
 //!
 //! Detection:
 //! - PNG (`\x89PNG\r\n\x1a\n`) → `precomp-deflate` (`IDAT` stream);
-//! - JPEG (`FF D8 FF`) → `precomp-jpeg` (baseline Huffman scans).
+//! - JPEG (`FF D8 FF`) → `precomp-jpeg` (baseline and progressive
+//!   Huffman scans).
 
 use std::path::Path;
 
