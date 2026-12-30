@@ -1,6 +1,6 @@
 //! Fast in-tree ZSTD sequences-section decoder (fused decode + execute).
 //!
-//! `omnizip-zstd`'s [`omnizip_zstd::sequences::decode_sequences_section`]
+//! `omnizip-zstd`'s [`omnizip::zstd::sequences::decode_sequences_section`]
 //! favours clarity over per-sequence cost: three enum-matched table
 //! lookups with clamped indexing, non-inlined `BitStream::reload` /
 //! `load_container` calls, and a materialized `Vec<Sequence>` that the
@@ -26,15 +26,15 @@
 //! short literals and matches instead of a `memmove` call per sequence.
 //!
 //! Output is byte-identical to the reference path (`zstd_fast`'s
-//! differential tests pin it against `omnizip_zstd::decompress`).
+//! differential tests pin it against `omnizip::zstd::decompress`).
 
-use omnizip_zstd::constants::{
+use omnizip::zstd::constants::{
     DEFAULT_REPEAT_OFFSETS, MODE_FSE, MODE_PREDEFINED, MODE_REPEAT, MODE_RLE,
 };
-use omnizip_zstd::predef_tables::{
+use omnizip::zstd::predef_tables::{
     PredefEntry, LL_ACCURACY_LOG, LL_PREDEF, ML_ACCURACY_LOG, ML_PREDEF, OF_ACCURACY_LOG, OF_PREDEF,
 };
-use omnizip_zstd::ZstdError;
+use omnizip::zstd::ZstdError;
 
 /// RFC 8878 literal-length code → base value.
 const LL_BASE: [u32; 36] = [
@@ -156,7 +156,7 @@ pub(crate) struct FseDecodedEntry {
 /// `map(symbol, baseline, num_bits)` turns each table cell into the
 /// caller's entry type in table order.
 ///
-/// Same algorithm and error contract as `omnizip_zstd::fse::read_fse_table`
+/// Same algorithm and error contract as `omnizip::zstd::fse::read_fse_table`
 /// + `Table::build`, but with stack scratch arrays and a single output
 /// buffer instead of intermediate `counts` / `table_symbol` /
 /// `states` vectors, so the per-block fixed cost on small frames drops
@@ -791,7 +791,7 @@ impl<'a> RevBitStream<'a> {
 
     /// Full reload returning whether the reference `BIT_reloadDStream`
     /// status is `Unfinished` (i.e. at least 57 fresh bits remain in
-    /// the container). Mirrors `omnizip_zstd::BitStream::reload_status`
+    /// the container). Mirrors `omnizip::zstd::BitStream::reload_status`
     /// for the `Unfinished` / non-`Unfinished` split used by the
     /// literals decoder.
     #[inline]

@@ -15,7 +15,7 @@ use crate::error::CoreError;
 /// Strongly-typed ZSTD tunables.
 #[derive(Clone, Debug)]
 pub struct ZstdTunables {
-    /// ZSTD compression level (mapped to omnizip_zstd::ZstdLevel).
+    /// ZSTD compression level (mapped to omnizip::zstd::ZstdLevel).
     pub quality: u8,
 }
 
@@ -32,14 +32,14 @@ impl Default for ZstdTunables {
     }
 }
 
-/// Map a per-codec quality value to an `omnizip_zstd::ZstdLevel`.
-fn level_for_quality(quality: u8) -> omnizip_zstd::ZstdLevel {
+/// Map a per-codec quality value to an `omnizip::zstd::ZstdLevel`.
+fn level_for_quality(quality: u8) -> omnizip::zstd::ZstdLevel {
     match quality {
-        0..=2 => omnizip_zstd::ZstdLevel::Fastest,
-        3..=5 => omnizip_zstd::ZstdLevel::Fast,
-        6..=11 => omnizip_zstd::ZstdLevel::Default,
-        12..=21 => omnizip_zstd::ZstdLevel::Better,
-        _ => omnizip_zstd::ZstdLevel::Best,
+        0..=2 => omnizip::zstd::ZstdLevel::Fastest,
+        3..=5 => omnizip::zstd::ZstdLevel::Fast,
+        6..=11 => omnizip::zstd::ZstdLevel::Default,
+        12..=21 => omnizip::zstd::ZstdLevel::Better,
+        _ => omnizip::zstd::ZstdLevel::Best,
     }
 }
 
@@ -62,14 +62,14 @@ const MT_WHOLE_FILE_THRESHOLD: usize = 4 * 1024 * 1024;
 /// "match distance exceeds output length" on decode, single- and
 /// multi-thread alike). A corrupt frame must surface as an error so
 /// callers' degradation ladders run, never as silent bitrot.
-const SELF_CHECK_LEVELS: &[omnizip_zstd::ZstdLevel] = &[
-    omnizip_zstd::ZstdLevel::Better,
-    omnizip_zstd::ZstdLevel::Best,
+const SELF_CHECK_LEVELS: &[omnizip::zstd::ZstdLevel] = &[
+    omnizip::zstd::ZstdLevel::Better,
+    omnizip::zstd::ZstdLevel::Best,
 ];
 
 fn compress_verified(
     plaintext: &[u8],
-    level: omnizip_zstd::ZstdLevel,
+    level: omnizip::zstd::ZstdLevel,
 ) -> Result<Vec<u8>, CoreError> {
     let out = if plaintext.len() >= MT_WHOLE_FILE_THRESHOLD {
         // Floor at 2: omnizip maps threads == 1 to the SINGLE-frame
@@ -78,9 +78,9 @@ fn compress_verified(
         // boundaries depend only on input length), so the floor
         // keeps output machine-independent even on one core.
         let threads = std::thread::available_parallelism().map_or(2, |n| std::cmp::max(2, n.get()));
-        omnizip_zstd::compress_mt(plaintext, level, threads)
+        omnizip::zstd::compress_mt(plaintext, level, threads)
     } else {
-        omnizip_zstd::compress(plaintext, level)
+        omnizip::zstd::compress(plaintext, level)
     };
     let out = out.map_err(|e| CoreError::Corrupt {
         reason: format!("zstd compress (level {level}) failed: {e}"),
@@ -91,8 +91,8 @@ fn compress_verified(
             // Inputs beyond u32 never enter the chunk pipeline; skip.
             Err(_) => return Ok(out),
         };
-        let codec = omnizip_zstd::ZstdCodec;
-        let back = omnizip_codecs::Codec::decompress(&codec, &out, expected).map_err(|e| {
+        let codec = omnizip::zstd::ZstdCodec;
+        let back = omnizip::codecs::Codec::decompress(&codec, &out, expected).map_err(|e| {
             CoreError::Corrupt {
                 reason: format!("zstd {level} frame failed decode-back self-check: {e}"),
             }
@@ -193,14 +193,14 @@ impl PerCodecTunables for ZstdCodec {
 /// Returns [`CoreError::Corrupt`] on encoder failure or when the
 /// frame fails the omnizip#315 round-trip self-check.
 pub(crate) fn compress(plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-    compress_verified(plaintext, omnizip_zstd::ZstdLevel::Fastest)
+    compress_verified(plaintext, omnizip::zstd::ZstdLevel::Fastest)
 }
 
 /// Compress at an explicit level. Used by callers that want a
 /// different speed/ratio tradeoff than the default Fastest.
 pub(crate) fn compress_at_level(
     plaintext: &[u8],
-    level: omnizip_zstd::ZstdLevel,
+    level: omnizip::zstd::ZstdLevel,
 ) -> Result<Vec<u8>, CoreError> {
     compress_verified(plaintext, level)
 }
@@ -232,7 +232,7 @@ mod tests {
         // the only fast tier left. Raising a default into the
         // optimal-parser band is a conscious trade: update this pin
         // and the defaults together, with a createperf reading.
-        use omnizip_zstd::ZstdLevel;
+        use omnizip::zstd::ZstdLevel;
         assert_eq!(
             level_for_quality(ZstdTunables::default().quality),
             ZstdLevel::Fastest
@@ -260,15 +260,15 @@ mod tests {
         let blob = b64(B64);
         assert_eq!(blob.len(), 318);
         for level in [
-            omnizip_zstd::ZstdLevel::Fastest,
-            omnizip_zstd::ZstdLevel::Fast,
-            omnizip_zstd::ZstdLevel::Default,
-            omnizip_zstd::ZstdLevel::Better,
-            omnizip_zstd::ZstdLevel::Best,
+            omnizip::zstd::ZstdLevel::Fastest,
+            omnizip::zstd::ZstdLevel::Fast,
+            omnizip::zstd::ZstdLevel::Default,
+            omnizip::zstd::ZstdLevel::Better,
+            omnizip::zstd::ZstdLevel::Best,
         ] {
             let frame =
                 compress_verified(&blob, level).unwrap_or_else(|e| panic!("{level:?}: {e}"));
-            let back = omnizip_zstd::decompress(&frame, 318)
+            let back = omnizip::zstd::decompress(&frame, 318)
                 .unwrap_or_else(|e| panic!("{level:?} decode: {e}"));
             assert_eq!(back, blob, "{level:?} must round-trip");
         }
@@ -291,7 +291,7 @@ mod tests {
             if data.is_empty() || frame.len() >= data.len() {
                 continue; // STORE candidate wins; nothing to verify
             }
-            let back = omnizip_zstd::decompress(&frame, data.len() as u32).expect("decode");
+            let back = omnizip::zstd::decompress(&frame, data.len() as u32).expect("decode");
             assert_eq!(back, data, "len {len} must round-trip");
         }
     }
@@ -337,14 +337,14 @@ mod mt_tests {
             payload.extend_from_slice(b"mt-frame filler line\n");
         }
         let a =
-            compress_verified(&payload, omnizip_zstd::ZstdLevel::Fastest).expect("mt compress a");
-        let b = omnizip_zstd::compress_mt(&payload, omnizip_zstd::ZstdLevel::Fastest, 2)
+            compress_verified(&payload, omnizip::zstd::ZstdLevel::Fastest).expect("mt compress a");
+        let b = omnizip::zstd::compress_mt(&payload, omnizip::zstd::ZstdLevel::Fastest, 2)
             .expect("two threads");
-        let c = omnizip_zstd::compress_mt(&payload, omnizip_zstd::ZstdLevel::Fastest, 8)
+        let c = omnizip::zstd::compress_mt(&payload, omnizip::zstd::ZstdLevel::Fastest, 8)
             .expect("eight threads");
         assert_eq!(a, b, "registry path matches explicit 2 threads");
         assert_eq!(b, c, "output must not depend on thread count (>= 2)");
-        let back = omnizip_zstd::decompress(&a, payload.len() as u32).expect("decode mt");
+        let back = omnizip::zstd::decompress(&a, payload.len() as u32).expect("decode mt");
         assert_eq!(back, payload, "mt frames round-trip");
     }
 }

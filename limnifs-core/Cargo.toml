@@ -18,39 +18,47 @@ fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 getrandom.workspace = true
 hkdf = { workspace = true, optional = true }
-omnizip-blosc = "0.21.136"
-# Held at 0.21.117: 0.21.136 changes the encoder output (the v1 default-output
-# freeze pin fails) and makes q5 10-30x slower (though the ratio is better).
-# omnizip/omnizip-rs#919.
-omnizip-brotli = "0.21.117"
-omnizip-bzip2 = "0.21.136"
-omnizip-codecs = "0.21.136"
-omnizip-deflate = "0.21.136"
-omnizip-deflate64 = "0.21.136"
-omnizip-filters = "0.21.136"
-omnizip-flac = "0.21.136"
-omnizip-fsst = "0.21.136"
-omnizip-glza = "0.21.136"
-omnizip-libdeflate = "0.21.136"
-omnizip-lz4 = "0.21.136"
-# XZ/LZMA2 (#525). Upstream merged the per-module crates into one
-# `omnizip` crate with flat modules at 0.21.137 (`omnizip-lzma` stops at
-# 0.21.136), so the omnizip-rs#884/#890 fixes — the decoder honouring
-# the xz block-header dictionary property and the inlined optimal-parser
-# hot paths — ship only as `omnizip::lzma` (0.21.139+). Only the `lzma`
-# module is taken from the merged crate (`default-features = false`):
-# every other codec stays on its per-module crate — raised to 0.21.136,
-# the final per-module release — so their output is untouched. The
-# merged crate's unconditional `flate2`/container-crypto deps are
-# omnizip-rs#917; full single-crate migration is tracked separately.
-omnizip = { version = "0.21.152", default-features = false, features = [
+# Unified omnizip crate, per-codec features (#631). The per-module
+# `omnizip-*` crates stopped at 0.21.136; every codec module now ships
+# inside `omnizip` behind its own feature, so the 0.21.137+ fixes
+# (PPMd7/FLAC/Deflate64/GLZA/libdeflate, RustCrypto 0.11 line) arrive
+# through this one pin. `default-features = false` keeps the
+# archive/container crypto and flate2 deps out (omnizip-rs#917).
+#
+# `brotli` is deliberately NOT enabled: the 0.21.136+ encoder changed
+# output and the v1 default-output freeze pin fails (omnizip-rs#919).
+# Codec 0x04 stays on the frozen `omnizip-brotli = "=0.21.117"` crate,
+# which pulls the per-module `omnizip-codecs` 0.21.136 for its `Codec`
+# trait — the same trait crate the frozen LZ4 wrapper uses; that is why
+# `omnizip-codecs` remains a direct dependency.
+omnizip = { version = "0.21.154", default-features = false, features = [
+    "bzip2",
+    "codecs",
+    "deflate",
+    "deflate64",
+    "filters",
+    "flac",
+    "fsst",
+    "glza",
+    "libdeflate",
     "lzma",
+    "ppmd",
+    "ricepp",
+    "snappy",
+    "zpaq",
+    "zstd",
 ] }
-omnizip-ppmd = "0.21.136"
-omnizip-ricepp = "0.21.136"
-omnizip-snappy = "0.21.136"
-omnizip-zpaq = "0.21.136"
-omnizip-zstd = "0.21.136"
+# Held at 0.21.136: the 0.21.154 LZ4 encoder changed its output on
+# periodic text (`lz4/block.rs` v1.11 resume heuristic, omnizip-rs#898),
+# which changes the default writer's LZ4-compressed drops and breaks the
+# v1 freeze pin (`v1_freeze_pin.rs`). Keep the LZ4 encoder on the frozen
+# per-module crate until a major-version/format change can refresh the
+# pin. The unified crate's `lz4` module compiles anyway (the `filters`
+# and `lzma` features pull it in) but the LZ4 codec wrapper does not use
+# it. Same `omnizip-codecs` 0.21.136 trait crate as `omnizip-brotli`.
+omnizip-lz4 = "=0.21.136"
+omnizip-brotli = "=0.21.117"
+omnizip-codecs = "=0.21.136"
 rayon.workspace = true
 # `http-tls` (#515, #522): TLS for network-first reads. rustls is the
 # protocol; `aws-lc-rs` is its crypto provider (the explicit provider

@@ -26,12 +26,12 @@ const RICEPP_CODEC_ID: u16 = 0x08;
 
 /// Rice++ codec with default 16-bit big-endian pixels (FITS default).
 pub struct RiceppCodec {
-    config: omnizip_ricepp::CodecConfig,
+    config: omnizip::ricepp::CodecConfig,
 }
 
 impl RiceppCodec {
     #[must_use]
-    pub fn new(config: omnizip_ricepp::CodecConfig) -> Self {
+    pub fn new(config: omnizip::ricepp::CodecConfig) -> Self {
         Self { config }
     }
 
@@ -39,7 +39,7 @@ impl RiceppCodec {
     /// Matches the most common FITS image type (BITPIX = 16).
     #[must_use]
     pub fn fits_default() -> Self {
-        Self::new(omnizip_ricepp::CodecConfig::default())
+        Self::new(omnizip::ricepp::CodecConfig::default())
     }
 }
 
@@ -62,15 +62,15 @@ impl Codec for RiceppCodec {
     }
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        omnizip_ricepp::compress(plaintext, self.config).map_err(ricepp_err)
+        omnizip::ricepp::compress(plaintext, self.config).map_err(ricepp_err)
     }
 
     fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        omnizip_ricepp::decompress(compressed).map_err(ricepp_err)
+        omnizip::ricepp::decompress(compressed).map_err(ricepp_err)
     }
 }
 
-fn ricepp_err(e: omnizip_codecs::OmnizipError) -> CoreError {
+fn ricepp_err(e: omnizip::codecs::OmnizipError) -> CoreError {
     let _ = RICEPP_CODEC_ID;
     CoreError::Corrupt {
         reason: format!("ricepp: {e}"),

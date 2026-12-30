@@ -12,13 +12,13 @@ use crate::codec::CODEC_SHUFFLE_ZSTD;
 
 /// Shuffle+ZSTD composite as an instance of
 /// [`FilterCodecComposite`](crate::codec::composite::FilterCodecComposite).
-pub type ShuffleZstdCodec = composite::FilterCodecComposite<omnizip_filters::shuffle::ByteShuffle>;
+pub type ShuffleZstdCodec = composite::FilterCodecComposite<omnizip::filters::shuffle::ByteShuffle>;
 
 /// ByteShuffle (default item_size) + ZSTD.
 #[must_use]
 pub fn shuffle_zstd() -> ShuffleZstdCodec {
     ShuffleZstdCodec::new(
-        omnizip_filters::shuffle::ByteShuffle::new(4),
+        omnizip::filters::shuffle::ByteShuffle::new(4),
         crate::codec::CODEC_ZSTD,
         CODEC_SHUFFLE_ZSTD,
         "shuffle+zstd",

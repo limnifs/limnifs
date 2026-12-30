@@ -80,16 +80,16 @@ impl Codec for Ppmd8Codec {
     }
 
     fn compress(&self, plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        omnizip_ppmd::ppmd8::compress_with_budget(plaintext, self.order, self.budget).map_err(|e| {
-            CoreError::Corrupt {
+        omnizip::ppmd::ppmd8::compress_with_budget(plaintext, self.order, self.budget).map_err(
+            |e| CoreError::Corrupt {
                 reason: format!("ppmd8 compress: {e}"),
-            }
-        })
+            },
+        )
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         let expected = usize::try_from(expected_len).unwrap_or(usize::MAX);
-        omnizip_ppmd::ppmd8::decompress(compressed, expected).map_err(|e| CoreError::Corrupt {
+        omnizip::ppmd::ppmd8::decompress(compressed, expected).map_err(|e| CoreError::Corrupt {
             reason: format!("ppmd8 decompress: {e}"),
         })
     }
@@ -109,7 +109,7 @@ impl Codec for Ppmd8Codec {
         } else {
             self.budget
         };
-        omnizip_ppmd::ppmd8::compress_with_budget(plaintext, order, budget).map_err(|e| {
+        omnizip::ppmd::ppmd8::compress_with_budget(plaintext, order, budget).map_err(|e| {
             CoreError::Corrupt {
                 reason: format!("ppmd8 compress: {e}"),
             }
@@ -125,7 +125,7 @@ impl PerCodecTunables for Ppmd8Codec {
         plaintext: &[u8],
         t: &Self::Tunables,
     ) -> Result<Vec<u8>, CoreError> {
-        omnizip_ppmd::ppmd8::compress_with_budget(plaintext, t.order, t.budget).map_err(|e| {
+        omnizip::ppmd::ppmd8::compress_with_budget(plaintext, t.order, t.budget).map_err(|e| {
             CoreError::Corrupt {
                 reason: format!("ppmd8 compress: {e}"),
             }

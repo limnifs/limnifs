@@ -87,8 +87,8 @@ impl FileCategorizer for PcmAudioCategorizer {
         // the codec and handle WAV/AIFF edge cases the same way the
         // encoder does. Local parser kept as a fallback if the dep
         // isn't desired; uncomment to use it instead.
-        let params = omnizip_flac::pcm_header::parse_wav(data)
-            .or_else(|| omnizip_flac::pcm_header::parse_aiff(data))?;
+        let params = omnizip::flac::pcm_header::parse_wav(data)
+            .or_else(|| omnizip::flac::pcm_header::parse_aiff(data))?;
         Some(Categorization {
             codec_id: CODEC_PCM_XFORM,
             codec_params: encode_pcm_params(params).to_vec(),
@@ -99,14 +99,14 @@ impl FileCategorizer for PcmAudioCategorizer {
 
 /// Encode omnizip-flac's `PcmParams` into the compact 6-byte prefix
 /// the `LimniFS` drop record expects.
-fn encode_pcm_params(p: omnizip_flac::PcmParams) -> [u8; 6] {
+fn encode_pcm_params(p: omnizip::flac::PcmParams) -> [u8; 6] {
     let mut out = [0u8; 6];
     out[0..4].copy_from_slice(&p.sample_rate.to_le_bytes());
     out[4] = p.channels;
     out[5] = (p.bits_per_sample << 1)
         | match p.endianness {
-            omnizip_flac::Endianness::LittleEndian => 0,
-            omnizip_flac::Endianness::BigEndian => 1,
+            omnizip::flac::Endianness::LittleEndian => 0,
+            omnizip::flac::Endianness::BigEndian => 1,
         };
     out
 }
