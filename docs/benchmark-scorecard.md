@@ -4550,9 +4550,134 @@ the single-group `mozilla` image above verifies clean as well.
 
 ### What remains
 
-- The predictor is zlib `deflate_slow` level 6 only; streams from other
-  encoders (miniz_oxide, libdeflate, other levels/strategies) fall back
-  to the exact token metadata per stream. A byte-exact re-encoder or a
-  small multi-config predictor search is not implemented (#635).
-- No PNG corpus measurement was taken with the predictor; PNG `IDAT`
-  streams are covered by the split-chunk round-trip tests (#635).
+- Resolved by #635 (15 zlib configurations: levels 1–9 default and
+  levels 4–9 `Z_FILTERED`; see the #635 section below). A byte-exact
+  re-encoder and libdeflate/miniz_oxide/zlib-ng parsers remain out of
+  scope.
+- Resolved by #635: PNG `IDAT` corpus tables are in the #635 section
+  below.
+
+## precomp-deflate predictor coverage — zlib levels 1–9, `Z_FILTERED`, PNG `IDAT` corpus — 2026-12-30 (#635)
+
+`precomp-deflate` (`PCD2` meta mode 1) now selects among 15 zlib parse
+predictors per stream instead of zlib `deflate_slow` level 6 only. The
+`predictor_id` byte that already started the `PCD2` mode-1 metadata is
+extended additively — id 1 stays zlib L6 so existing `PCD2` payloads
+decode unchanged, and `PCD1` is untouched:
+
+| id | zlib configuration | id | zlib configuration |
+|---|---|---|---|
+| 1 | L6 `deflate_slow` default (legacy) | 9 | L3 `deflate_fast` |
+| 2 | L4 `deflate_slow` default | 10 | L4 `Z_FILTERED` |
+| 3 | L5 `deflate_slow` default | 11 | L5 `Z_FILTERED` |
+| 4 | L7 `deflate_slow` default | 12 | L6 `Z_FILTERED` (`libpng` default) |
+| 5 | L8 `deflate_slow` default | 13 | L7 `Z_FILTERED` |
+| 6 | L9 `deflate_slow` default | 14 | L8 `Z_FILTERED` |
+| 7 | L1 `deflate_fast` | 15 | L9 `Z_FILTERED` |
+| 8 | L2 `deflate_fast` | | |
+
+The encoder tries the configurations in cost order with the `#614` L6
+default first (a zero-deviation match short-circuits the search, so
+streams it fully predicts produce identical metadata to #614). It keeps
+the smallest metadata strictly below the exact layout, prunes each
+candidate at the current byte bound, and abandons non-default
+candidates once more than 32 deviations exceed `tokens_seen / 128`
+(≈0.78 %), so a foreign encoder does not pay for fifteen full chain
+searches. The byte-exact rebuild gate is unchanged. Python-`zlib`
+raw-deflate fixtures (levels 1–9 default for two payloads; `Z_FILTERED`
+levels 4–9 for the text payload and levels 6/9 for the mixed payload)
+pin every configuration to zero deviations, predictor-mode selection
+and byte-exact round-trip; Python's zlib streams match bundled zlib
+1.4 byte-for-byte.
+
+| | |
+|---|---|
+| Harness | codec-level: `compress_with_tunables` with `max-ratio`'s tunables (xz preset 5, nice 64, lc 4, pb 0, greedy 64, stride 2, 64 MiB dict) vs plain `xz` under the same tunables |
+| Machine | macOS 14, arm64 (Apple Silicon, shared dev machine); timings are single-shot |
+
+### Generated PNG corpus (Python `zlib`, `memLevel = 8`)
+
+PNGs are 320×240 RGB with adaptive scanline filters and two `IDAT`
+chunks: three images × {level 6, level 9, level 6 `Z_FILTERED`} plus
+three more distinct images (grid level 9, UI level 6 filtered, photo2
+level 6). Every stream selects predictor mode with zero deviations.
+
+| png | orig | xz | precomp-deflate | Δ vs xz | predictor id |
+|---|---:|---:|---:|---:|---:|
+| gen_gradient_l6.png | 1,521 | 896 | 549 | **−38.73%** | 1 (L6) |
+| gen_gradient_l9.png | 1,322 | 920 | 553 | **−39.89%** | 6 (L9) |
+| gen_gradient_l6_filtered.png | 1,522 | 876 | 553 | **−36.87%** | 12 (L6 filtered) |
+| gen_shapes_l6.png | 984 | 460 | 437 | **−5.00%** | 1 (L6) |
+| gen_shapes_l9.png | 783 | 420 | 433 | +3.10% (kept as xz) | 6 (L9) |
+| gen_shapes_l6_filtered.png | 984 | 460 | 437 | **−5.00%** | 1 (L6) |
+| gen_photo_l6.png | 135,376 | 136,840 | 122,485 | **−10.49%** | 1 (L6) |
+| gen_photo_l9.png | 135,376 | 136,840 | 122,485 | **−10.49%** | 1 (L6; same parse as L9) |
+| gen_photo_l6_filtered.png | 143,326 | 141,104 | 122,973 | **−12.85%** | 12 (L6 filtered) |
+| gen_grid_l9.png | 5,317 | 5,172 | 4,497 | **−13.05%** | 6 (L9) |
+| gen_ui_l6_filtered.png | 1,241 | 780 | 549 | **−29.62%** | 1 (L6; same stream) |
+| gen_photo2_l6.png | 128,386 | 129,896 | 117,021 | **−9.91%** | 1 (L6) |
+
+- **Distinct-image concatenation** (6 PNGs, one encoding each:
+  gradient L6, shapes L6, photo L6, grid L9, UI L6 filtered, photo2
+  L6): 272,825 B → plain xz 273,676 B vs precomp-deflate **244,453 B
+  (−10.68%)**; round-trip byte-exact, all 6 streams predictor mode
+  with zero deviations (ids: 1×5, 6×1); encode 1.18 s, decode 0.44 s.
+  Per-file sum over the same 6: xz 274,044 → precomp 245,538
+  (−10.40%).
+- 12-file matrix total: per-file sum 554,664 → 492,972 (−11.12%);
+  concatenated 416,276 → 244,809 (−41.19%) is skewed by cross-file
+  dedup because the corpus repeats the same pixels at L6/L9/filtered.
+  Encode 14–141 ms per synthetic image.
+
+### Existing PNGs on disk (PIL / zlib-ng)
+
+8 PNGs from local scratch corpora (read-only): 1200×675 photo PNGs
+and UI screenshots, produced by PIL which links zlib-ng 1.3.1 rather
+than vanilla zlib. The zlib parse predictors either deviate from those
+streams or the #562 anti-bomb bounds reject high-expansion images.
+
+| png | orig | xz | precomp-deflate | Δ vs xz | result |
+|---|---:|---:|---:|---:|---|
+| photo_0.png | 785,804 | 794,084 | 950,341 | +19.68% | id 1, 115,902 deviations; writer keeps xz |
+| photo_1.png | 745,640 | 754,664 | 1,016,593 | +34.71% | id 1, 142,070 deviations; writer keeps xz |
+| photo_2.png | 1,216,800 | 1,230,352 | 1,446,309 | +17.55% | id 1, 159,995 deviations; writer keeps xz |
+| shot-fixture.png | 175,182 | 171,000 | 114,329 | **−33.14%** | id 1, 6,022 deviations; 396 ms |
+| shot-weight.png | 100,696 | 98,840 | 74,373 | **−24.75%** | id 1, 4,174 deviations; 234 ms |
+| shot-ops.png | 219,653 | 209,760 | — | — | rejected: transformed payload 2,828,414 > 1,927,188 bound |
+| wasm-demo-console-card.png | 56,228 | 52,568 | — | — | rejected: 2.41 MB raw > 1.50 MB scan raw budget |
+| wasm-demo-verify-top.png | 330,535 | 326,212 | — | — | rejected: 3.84 MB raw > 3.69 MB scan raw budget |
+
+- **Acceptance met**: two real screenshot PNGs beat plain `max-ratio`
+  xz (**−33.14%** and **−24.75%**). Both are streams the default L6
+  predictor reproduces with sparse deviations; the decoded pixels
+  compress far better through xz than the deflate stream, and the
+  deviating metadata (~15–23 KB) is small. Photos lose because their
+  deviating metadata (544–704 KB) outweighs the xz gain on 2.43 MB raw
+  (`max-ratio` keeps xz — no regression). The three rejected PNGs hit
+  the existing #562 anti-bomb limits (4× plaintext + 1 MiB transformed
+  payload; 8× + 1 MiB scan raw budget), not the predictor. The existing
+  PNGs were left read-only in `.scratch/`.
+
+### Mozilla JAR regression (19 jars)
+
+Codec-level on the 19 silesia `mozilla` jars (3,754,400 B): plain xz
+3,306,164 B, precomp-deflate **2,040,211 B (−38.29%)** — #614 recorded
+2,045,863 B. All 2,354 accepted streams round-trip byte-exact; 2,347
+use predictor mode (2,303 id 1, 42 id 12, 2 id 5) and 7 keep the exact
+layout. Only three jars differ from the #614 table: venkman.jar
+104,185 → 98,473 B (42 stored-PNG `IDAT` streams now predicted by the
+`Z_FILTERED` L6 id 12), classic.jar 138,073 → 138,037 B, and
+modern.jar 353,985 → 354,081 B; the other 16 jars are unchanged.
+Encode 7–910 ms per jar on the shared host.
+
+### What remains
+
+- libdeflate, miniz_oxide and zlib-ng parse algorithms are still not
+  modelled; streams from those encoders fall back to exact metadata or,
+  where the default L6 predictor deviates sparsely, keep the id-1
+  deviation layout.
+- No new container mode was needed: the configuration id fits in the
+  existing metadata's leading `predictor_id` byte additively.
+- High-expansion PNG corpora still hit the #562 intermediate-payload
+  and scan-raw bounds; per-file grouping avoids this, while multi-PNG
+  solid groups containing such images fall back to the general codec.

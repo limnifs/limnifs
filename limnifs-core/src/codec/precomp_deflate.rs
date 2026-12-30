@@ -22,12 +22,16 @@
 //!    Two metadata layouts exist, selected per stream:
 //!    - **exact** (`PCD1`, and `PCD2` meta mode 0): the columnar token
 //!      streams described below;
-//!    - **predictor** (`PCD2` meta mode 1, #614): a deterministic
-//!      zlib-level-6 parse predictor replays over the decoded bytes
-//!      and only the deviations from its token stream are stored. On
-//!      zlib/Java `Deflater` streams this is typically a complete match
-//!      and the metadata collapses to the verbatim block headers. See
-//!      [`super::precomp_deflate_v2`] for the predictor and layout.
+//!    - **predictor** (`PCD2` meta mode 1, #614/#635): a deterministic
+//!      zlib parse predictor replays over the decoded bytes and only
+//!      the deviations from its token stream are stored. The encoder
+//!      searches a bounded set of zlib configurations (levels 1–9,
+//!      `deflate_fast` for 1–3 and `deflate_slow` for 4–9, plus
+//!      `Z_FILTERED` for 4–9) and records the winning configuration
+//!      id in the metadata's first byte. On zlib/Java `Deflater`
+//!      streams this is typically a complete match and the metadata
+//!      collapses to the verbatim block headers. See
+//!      [`super::precomp_deflate_v2`] for the predictors and layout.
 //!
 //! 3. **Verify**: before a stream is accepted, the parser re-encodes
 //!    its own description and requires the result to equal the
@@ -366,14 +370,19 @@ fn parse_deflate_stream(stream: &[u8], max_raw: usize) -> Result<ParsedStream, C
     parse_deflate_stream_inner(stream, max_raw, true)
 }
 
-/// Parse core: `allow_predictor` selects whether the predictor-mode
-/// metadata is built and considered for each stream (the encoder);
-/// `false` forces the exact-token layout (`PCD1` compatibility tests).
-fn parse_deflate_stream_inner(
-    stream: &[u8],
-    max_raw: usize,
-    allow_predictor: bool,
-) -> Result<ParsedStream, CoreError> {
+/// Block structure parsed from one raw deflate stream.
+struct ParsedBlocks {
+    /// Decoded payload bytes.
+    payload: Vec<u8>,
+    blocks: Vec<ParsedBlock>,
+    /// Bytes of `stream` consumed by this deflate stream.
+    consumed: usize,
+    /// Unused high bits of the final stream byte.
+    tail_pad: u8,
+}
+
+/// Parse one raw deflate stream down to its block/token structure.
+fn parse_deflate_blocks(stream: &[u8], max_raw: usize) -> Result<ParsedBlocks, CoreError> {
     let mut br = BitReader::new(stream);
     let mut payload: Vec<u8> = Vec::new();
     let mut blocks: Vec<ParsedBlock> = Vec::new();
@@ -556,10 +565,33 @@ fn parse_deflate_stream_inner(
     } else {
         stream[consumed - 1] & !((1u8 << tail_used) - 1)
     };
+    Ok(ParsedBlocks {
+        payload,
+        blocks,
+        consumed,
+        tail_pad,
+    })
+}
+
+/// Parse core: `allow_predictor` selects whether the predictor-mode
+/// metadata is built and considered for each stream (the encoder);
+/// `false` forces the exact-token layout (`PCD1` compatibility tests).
+fn parse_deflate_stream_inner(
+    stream: &[u8],
+    max_raw: usize,
+    allow_predictor: bool,
+) -> Result<ParsedStream, CoreError> {
+    let ParsedBlocks {
+        payload,
+        blocks,
+        consumed,
+        tail_pad,
+    } = parse_deflate_blocks(stream, max_raw)?;
     let v1_meta = build_v1_meta(&blocks, tail_pad)?;
     let (meta, meta_mode) = if allow_predictor {
-        // #614: try the parse-predictor layout; keep it only when it
-        // is strictly smaller in raw bytes than the exact token layout.
+        // #614/#635: try the parse-predictor configurations; keep the
+        // smallest one only when it is strictly smaller in raw bytes
+        // than the exact token layout.
         match precomp_deflate_v2::build_v2_meta(&payload, &blocks, tail_pad, v1_meta.len()) {
             Some(v2_meta) if v2_meta.len() < v1_meta.len() => (v2_meta, META_MODE_PREDICTOR),
             _ => (v1_meta, META_MODE_EXACT),
@@ -1889,6 +1921,7 @@ mod tests {
 mod predictor_tests {
     use super::*;
     use crate::codec::precomp_common::{adler32, crc32, CanonicalEncoder};
+    use crate::codec::precomp_deflate_fixtures::*;
     use crate::codec::precomp_deflate_v2::ZlibPredictor;
     use crate::codec::{compress, decompress, CODEC_PRECOMP_DEFLATE};
 
@@ -2070,9 +2103,14 @@ mod predictor_tests {
         lit.write_lsb(bw, 256, "eob").expect("eob");
     }
 
+    fn v2_predictor_id(meta: &[u8]) -> u8 {
+        let mut m = Cursor::new(meta);
+        m.read_u8("predictor id").expect("id")
+    }
+
     fn v2_mismatch_count(meta: &[u8]) -> usize {
         let mut m = Cursor::new(meta);
-        assert_eq!(m.read_u8("predictor id").expect("id"), 1);
+        let _ = m.read_u8("predictor id").expect("id");
         let mut total = 0usize;
         loop {
             let nbits = m.read_varint_usize("header bits").expect("nbits");
@@ -2147,6 +2185,11 @@ mod predictor_tests {
         let parsed = parse_deflate_stream(ZLIB_L6_RAW, usize::MAX).expect("parse");
         assert_eq!(parsed.payload, plain);
         assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
+        assert_eq!(
+            v2_predictor_id(&parsed.meta),
+            precomp_deflate_v2::PREDICTOR_ZLIB6,
+            "level-6 streams keep the original predictor id"
+        );
         assert_eq!(v2_mismatch_count(&parsed.meta), 0, "zero deviations");
         let rebuilt = reconstruct_stream(
             parsed.consumed,
@@ -2461,5 +2504,290 @@ mod predictor_tests {
         )
         .expect("decode legacy");
         assert_eq!(back, buf);
+    }
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0, "even hex length");
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+            .collect()
+    }
+
+    const TEXT_LEVELS: [&str; 9] = [
+        TEXT_L1, TEXT_L2, TEXT_L3, TEXT_L4, TEXT_L5, TEXT_L6, TEXT_L7, TEXT_L8, TEXT_L9,
+    ];
+    const MIXED_LEVELS: [&str; 9] = [
+        MIXED_L1, MIXED_L2, MIXED_L3, MIXED_L4, MIXED_L5, MIXED_L6, MIXED_L7, MIXED_L8, MIXED_L9,
+    ];
+    const TEXT_FILTERED: [(u8, &str); 6] = [
+        (4, TEXT_L4_FILTERED),
+        (5, TEXT_L5_FILTERED),
+        (6, TEXT_L6_FILTERED),
+        (7, TEXT_L7_FILTERED),
+        (8, TEXT_L8_FILTERED),
+        (9, TEXT_L9_FILTERED),
+    ];
+    const MIXED_FILTERED: [(u8, &str); 2] = [(6, MIXED_L6_FILTERED), (9, MIXED_L9_FILTERED)];
+
+    #[test]
+    fn every_zlib_level_config_reproduces_real_zlib_streams() {
+        let cases: [(&str, &[&str]); 2] =
+            [(TEXT_PLAIN, &TEXT_LEVELS), (MIXED_PLAIN, &MIXED_LEVELS)];
+        for (plain_hex, fixtures) in cases {
+            let plain = unhex(plain_hex);
+            for (i, raw_hex) in fixtures.iter().enumerate() {
+                let level = u8::try_from(i + 1).expect("level fits u8");
+                let raw = unhex(raw_hex);
+                let parsed = parse_deflate_blocks(&raw, usize::MAX).expect("parse blocks");
+                assert_eq!(parsed.payload, plain, "level {level} payload");
+                assert_eq!(parsed.consumed, raw.len(), "level {level} consumed");
+                let config = precomp_deflate_v2::zlib_config(level, false).expect("config");
+                let built = precomp_deflate_v2::build_v2_meta_with_config(
+                    &parsed.payload,
+                    &parsed.blocks,
+                    parsed.tail_pad,
+                    config,
+                    usize::MAX,
+                )
+                .expect("predictor metadata");
+                assert!(
+                    built.zero_deviations,
+                    "zlib level {level} (predictor id {}) must reproduce the real zlib parse with zero deviations",
+                    config.id
+                );
+                let rebuilt = precomp_deflate_v2::reconstruct_v2_stream(
+                    raw.len(),
+                    &parsed.payload,
+                    &built.bytes,
+                )
+                .expect("reconstruct");
+                assert_eq!(rebuilt, raw, "level {level} byte-exact rebuild");
+            }
+        }
+    }
+
+    #[test]
+    fn zlib_levels_select_predictor_mode_and_shrink_metadata() {
+        let cases: [(&str, &[&str]); 2] =
+            [(TEXT_PLAIN, &TEXT_LEVELS), (MIXED_PLAIN, &MIXED_LEVELS)];
+        for (plain_hex, fixtures) in cases {
+            let plain = unhex(plain_hex);
+            for (i, raw_hex) in fixtures.iter().enumerate() {
+                let level = i + 1;
+                let raw = unhex(raw_hex);
+                let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+                assert_eq!(parsed.payload, plain);
+                assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR, "level {level}");
+                let exact =
+                    parse_deflate_stream_inner(&raw, usize::MAX, false).expect("exact parse");
+                assert_eq!(exact.meta_mode, META_MODE_EXACT);
+                assert!(
+                    parsed.meta.len() < exact.meta.len(),
+                    "level {level}: predictor meta {} vs exact {}",
+                    parsed.meta.len(),
+                    exact.meta.len()
+                );
+                let id = v2_predictor_id(&parsed.meta);
+                assert!(
+                    precomp_deflate_v2::config_by_id(id).is_some(),
+                    "predictor id {id} must be registered"
+                );
+                assert_eq!(
+                    v2_mismatch_count(&parsed.meta),
+                    0,
+                    "level {level} must be fully predicted"
+                );
+                let rebuilt = reconstruct_stream(
+                    parsed.consumed,
+                    &parsed.payload,
+                    &parsed.meta,
+                    parsed.meta_mode,
+                )
+                .expect("reconstruct");
+                assert_eq!(rebuilt, raw, "level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn zlib_filtered_predictor_reproduces_real_filtered_streams() {
+        let cases: [(&str, &[(u8, &str)]); 2] =
+            [(TEXT_PLAIN, &TEXT_FILTERED), (MIXED_PLAIN, &MIXED_FILTERED)];
+        for (plain_hex, fixtures) in cases {
+            let plain = unhex(plain_hex);
+            for &(level, raw_hex) in fixtures {
+                let raw = unhex(raw_hex);
+                let parsed = parse_deflate_blocks(&raw, usize::MAX).expect("parse blocks");
+                assert_eq!(parsed.payload, plain);
+                let config = precomp_deflate_v2::zlib_config(level, true).expect("config");
+                assert!(config.filtered);
+                let built = precomp_deflate_v2::build_v2_meta_with_config(
+                    &parsed.payload,
+                    &parsed.blocks,
+                    parsed.tail_pad,
+                    config,
+                    usize::MAX,
+                )
+                .expect("predictor metadata");
+                assert!(
+                    built.zero_deviations,
+                    "filtered level {level} zero deviations"
+                );
+                let rebuilt = precomp_deflate_v2::reconstruct_v2_stream(
+                    raw.len(),
+                    &parsed.payload,
+                    &built.bytes,
+                )
+                .expect("reconstruct");
+                assert_eq!(rebuilt, raw, "filtered level {level} byte-exact rebuild");
+
+                // The per-stream search keeps a Z_FILTERED configuration:
+                // the default-strategy predictor finds short matches the
+                // filtered encoder discarded, so it cannot reach zero
+                // deviations. (Adjacent filtered levels can share the
+                // same token stream on one payload, so the winner need
+                // not be the same level's id.)
+                let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+                assert_eq!(
+                    parsed.meta_mode, META_MODE_PREDICTOR,
+                    "filtered level {level}"
+                );
+                let chosen_id = v2_predictor_id(&parsed.meta);
+                let chosen = precomp_deflate_v2::config_by_id(chosen_id).expect("registered id");
+                assert!(
+                    chosen.filtered,
+                    "filtered level {level} must choose a Z_FILTERED predictor, got id {chosen_id}"
+                );
+                assert_eq!(v2_mismatch_count(&parsed.meta), 0);
+                let rebuilt = reconstruct_stream(
+                    parsed.consumed,
+                    &parsed.payload,
+                    &parsed.meta,
+                    parsed.meta_mode,
+                )
+                .expect("reconstruct stream");
+                assert_eq!(rebuilt, raw);
+            }
+        }
+    }
+
+    #[test]
+    fn png_idat_streams_from_other_zlib_configs_round_trip() {
+        let cases = [
+            (TEXT_PLAIN, TEXT_L9),
+            (TEXT_PLAIN, TEXT_L6_FILTERED),
+            (MIXED_PLAIN, MIXED_L1),
+        ];
+        for (plain_hex, raw_hex) in cases {
+            let plain = unhex(plain_hex);
+            let raw = unhex(raw_hex);
+            let png = png_with_raw_deflate(&plain, &raw, 3);
+            let streams = find_deflate_streams(&png);
+            assert_eq!(streams.len(), 1);
+            assert_eq!(streams[0].meta_mode, META_MODE_PREDICTOR);
+            let compressed = compress(CODEC_PRECOMP_DEFLATE, &png).expect("compress");
+            let back = decompress(
+                CODEC_PRECOMP_DEFLATE,
+                &compressed,
+                u32::try_from(png.len()).expect("fits u32"),
+            )
+            .expect("decompress");
+            assert_eq!(back, png);
+        }
+    }
+
+    #[test]
+    fn predictor_meta_fails_closed_on_unknown_ids_and_truncation() {
+        let raw = unhex(TEXT_L9);
+        let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+        assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
+        let meta = &parsed.meta;
+        for bad in [0u8, 16, 17, 99, 255] {
+            let mut mutated = meta.clone();
+            mutated[0] = bad;
+            let r = precomp_deflate_v2::reconstruct_v2_stream(
+                parsed.consumed,
+                &parsed.payload,
+                &mutated,
+            );
+            assert!(r.is_err(), "predictor id {bad} must be rejected");
+        }
+        // Every strict prefix of a valid metadata blob must error, never panic.
+        for cut in 0..meta.len() {
+            let r = precomp_deflate_v2::reconstruct_v2_stream(
+                parsed.consumed,
+                &parsed.payload,
+                &meta[..cut],
+            );
+            assert!(r.is_err(), "metadata prefix {cut} must fail");
+        }
+        // Swapping in any other registered predictor id cannot panic.
+        for config in precomp_deflate_v2::PREDICTOR_CONFIGS {
+            let mut mutated = meta.clone();
+            mutated[0] = config.id;
+            let _ = precomp_deflate_v2::reconstruct_v2_stream(
+                parsed.consumed,
+                &parsed.payload,
+                &mutated,
+            );
+        }
+    }
+
+    #[test]
+    fn non_default_candidates_abort_on_dense_deviations() {
+        // Literals-only stream: every predictor deviates on nearly every
+        // token. The default L6 candidate keeps the #614 full evaluation;
+        // the additional candidates abort through the mismatch-rate guard.
+        let payload = sample_text();
+        let tokens = vec![Token::Literal; payload.len()];
+        let (lit, dist) = fixed_encoders();
+        let mut bw = BitWriter::new();
+        let mut p = 0usize;
+        write_fixed_block(&mut bw, &payload, &mut p, &tokens, true, &lit, &dist);
+        assert_eq!(p, payload.len());
+        let raw = bw.finish_with_tail_pad(0).expect("finish");
+        let parsed = parse_deflate_blocks(&raw, usize::MAX).expect("blocks");
+        let zlib6 = precomp_deflate_v2::zlib_config(6, false).expect("zlib6 config");
+        let zlib4 = precomp_deflate_v2::zlib_config(4, false).expect("zlib4 config");
+        let dense = precomp_deflate_v2::build_v2_meta_with_config(
+            &parsed.payload,
+            &parsed.blocks,
+            parsed.tail_pad,
+            zlib6,
+            usize::MAX,
+        )
+        .expect("default candidate keeps the full evaluation");
+        assert!(!dense.zero_deviations);
+        let aborted = precomp_deflate_v2::build_v2_meta_with_config(
+            &parsed.payload,
+            &parsed.blocks,
+            parsed.tail_pad,
+            zlib4,
+            usize::MAX,
+        );
+        assert!(
+            aborted.is_none(),
+            "non-default candidates must abort on dense deviations"
+        );
+    }
+
+    #[test]
+    fn predictor_search_is_deterministic() {
+        let plain = unhex(MIXED_PLAIN);
+        let raw = unhex(MIXED_L9);
+        let zip = zip_entry(
+            "det.js",
+            &raw,
+            crc32(&plain),
+            u32::try_from(plain.len()).expect("fits u32"),
+        );
+        let a = compress(CODEC_PRECOMP_DEFLATE, &zip).expect("compress a");
+        let b = compress(CODEC_PRECOMP_DEFLATE, &zip).expect("compress b");
+        assert_eq!(a, b);
+        let parsed = parse_deflate_stream(&raw, usize::MAX).expect("parse");
+        let reparsed = parse_deflate_stream(&raw, usize::MAX).expect("reparse");
+        assert_eq!(parsed.meta, reparsed.meta);
+        assert_eq!(parsed.meta_mode, META_MODE_PREDICTOR);
     }
 }
