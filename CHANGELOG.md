@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.8] — 2026-12-30
+
+A correctness and remote-read release. **Warm-started solid-group decode uses the resolved prefix view once** (#624): the reader stores resolve a version-3 prefix entry to the codec's canonical prefix view, and the drop decode path derived that view a second time, so `xml-xform`/`text-xform`/`shuffle+xz` warm groups whose view is not idempotent (candidate words truncated at `MAX_WORDS`, e.g. the silesia `max-ratio` image) failed with `Invalid distance` — the silesia warm image now deep-verifies clean. **Precomp transforms v2**: `precomp-jpeg` (codec `0x37`) replaces zigzag-varint coefficient planes with a context-modelled binary arithmetic stream (`PCJ2`; 9/9 baseline photos beat xz, −17.9% aggregate vs xz / −19.5% vs original JPEG), and `precomp-deflate` (codec `0x36`) adds a zlib-level-6 parse predictor with a deviation stream (`PCD2`; silesia `mozilla` `max-ratio` image 13,474,766 → 12,171,130 B, −9.67%). **Remote reads**: manifest-only multi-locator failover with bounded retry and `RemoteErrorClass` routing (#612), HTTP/1.1 keep-alive connections + TLS session resumption + bounded readahead prefetch on `RemoteFetchBudget` (#611), and `limni` network-first reads — `--remote` with fetch budgets, endpoints and `--ca-cert` on `ls`/`stat`/`tree`/`diff`/`cat`/`cat-multi`/`extract`/`verify --deep` under the new `http` feature (#613). **WASM in-memory deterministic image creator** (#616): `limnifs-wasm` packs `.lim` images from in-memory entries (browser/Node round trip). `balanced_claims_small_checkpoints_with_ml_xform` pins its whole-file baseline qualities so the routing assertion is independent of the brotli encoder version (#610). All additions are additive 0.4.x APIs; default profile, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
