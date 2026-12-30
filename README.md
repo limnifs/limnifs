@@ -61,8 +61,10 @@ cargo build --release
   `RemoteFetchBudget`. The CLI reads manifest-only images directly:
   `limni ls/stat/tree/cat/cat-multi/extract/diff/verify --deep --remote`
   resolves the slab locators through the same reader (`--max-fetch-bytes`,
-  `--max-total-bytes`, `--s3-endpoint`, `--ipfs-gateway`, and `--ca-cert
-  <PEM>` with `http-tls`). Emit the remote locators with `limni limn/layer
+  `--max-total-bytes`, `--s3-endpoint`, `--ipfs-gateway`, `--cache-dir`
+  with `--cache-max-bytes` for a persistent on-disk cache of fetched
+  remote slab ranges, and `--ca-cert <PEM>` with `http-tls`). Emit the
+  remote locators with `limni limn/layer
   --slab-uri-prefix <uri>` (plus `--manifest-only`), rewrite an existing
   local image's manifest with `limni export-manifest <image> --out m.lim
   --slab-uri-prefix <uri>`, or record them in the vault registry through

@@ -29,6 +29,7 @@
 //! | [`slab`] | [`SlabHeader`] + [`parse_slab_header`] |
 //! | [`slab_reader`] | [`SlabView`] + [`parse_slab`] — locate and read drop plaintexts |
 //! | [`paged_slab`] | [`PagedSlab`], [`PagedSlabSet`], [`PositionedReader`] + [`parse_slab_record_table`] — slabs over positioned (remote) byte sources |
+//! | `remote_cache` (`http` feature) | `RemoteSlabCache` + `CachingPositionedReader` — bounded persistent disk cache for remote slab ranges |
 //! | [`drop_record`] | [`DropRecord`] + [`parse_drop_record`] |
 //! | [`locator`] | [`LocatorEntry`] + [`parse_locator_entry`] |
 
@@ -89,6 +90,8 @@ pub mod prove;
 pub mod query;
 pub mod read;
 pub mod reed_solomon;
+#[cfg(feature = "http")]
+pub mod remote_cache;
 #[cfg(feature = "http")]
 pub mod s3_locator;
 pub mod seekable;

@@ -33,6 +33,8 @@ corrupt slabs fail at `open`, never mid-read.
 | `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
 | `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
 | `open_manifest_only_store_with_locator(manifest, dir, config, budget, endpoints, locator)` | The slab-source seam behind the manifest-only opens: builds the `CachedSlabStore` without installing dictionaries; takes a shared `Arc<FetchBudget>` so one lifetime byte cap can cover several stores (the CLI's layer + `--base` chains). |
+| `open_manifest_only_store_with_locator_and_cache(manifest, dir, config, budget, endpoints, locator, cache)` | The same seam with an optional shared `Arc<RemoteSlabCache>`: installs the persistent disk cache per remote slab. See [Persistent remote slab cache](#persistent-remote-slab-cache-cache_dir). |
+| `limnifs_core::remote_cache::{RemoteSlabCache, CachingPositionedReader}` | The bounded on-disk cache for remote slab ranges (`RemoteSlabCache::new(dir, max_bytes)`) and the `PositionedReader` wrapper that consults it before fetching (`http` feature). |
 | `CachedSlabStore::install_dictionaries(section)` | Resolve a manifest's dictionary section through the store (local or remote) and install the table + v3 prefix sources. |
 | `reader.drop_ids()` / `reader.contains_drop(id)` | Enumerate the stored drop ids (sorted, deduplicated) and test membership — the `verify --deep --remote` surface. |
 | `WriteArtifact::with_slab_uri_prefix(prefix)` | Append a remote slab locator `<prefix>/<sidecar-name>` to every slab-index entry (keeps the local `file:` locator) and recompute the `ManifestRoot`. |
@@ -67,6 +69,8 @@ exhaustively constructible).
 | `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; charges accrue per attempt (failed and redundant failover attempts included). Once exhausted, further remote reads fail closed. |
 | `max_attempts_per_locator` | 2 | Fetch attempts per locator for one remote range read before failover moves on: `1` tries each locator once, `2` retries a *transient* failure once on the same locator (#612). See [Failover and retry](#failover-and-retry). |
 | `remote_prefetch_frames` | 0 | Readahead for remote (manifest-only) reads: after each file read, prefetch up to this many upcoming frames (seekable drops) or drops (non-seekable drops) of the same file. `0` disables prefetch. See [Readahead prefetch](#readahead-prefetch-remote-reads). |
+| `cache_dir` | `None` | Directory of the persistent on-disk cache for remote slab ranges (#617); `None` keeps remote reads in-memory only. Cache hits are served from disk and are **not** charged to this budget. See [Persistent remote slab cache](#persistent-remote-slab-cache-cache_dir). |
+| `cache_max_bytes` | 256 MiB | Byte cap for the `cache_dir` cache — total size of cached entry files (header + payload). Least-recently-used entries are evicted above the cap; an entry larger than the cap is not stored. |
 
 Construct it with `RemoteFetchBudget::default()`,
 `RemoteFetchBudget::new(max_fetch_bytes, max_total_bytes)`, or a `mut`
@@ -282,6 +286,84 @@ let reader = ImageReader::open_manifest_only(
 )?;
 ```
 
+### Persistent remote slab cache (`cache_dir`)
+
+`RemoteFetchBudget::cache_dir` (CLI: `--cache-dir <PATH>`, #617) opts
+into a bounded persistent disk cache for fetched remote slab bytes.
+Without it every manifest-only read is in-memory only: the drop/frame
+SIEVE caches are lost on eviction and on process exit, so re-running
+`limni cat` / `extract` / `verify --deep` against the same remote
+image re-fetches the same ranges.
+
+```rust
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget};
+
+let mut budget = RemoteFetchBudget::default();
+budget.cache_dir = Some(std::path::PathBuf::from("/var/cache/limni"));
+budget.cache_max_bytes = 256 * 1024 * 1024;   // default
+let reader = ImageReader::open_manifest_only(
+    std::path::Path::new("manifest.lim"),
+    ReadConfig::default(),
+    budget,
+)?;
+```
+
+- **What is cached.** Every range read through a remote slab's
+  positioned reader — the record-table page fetched at open, drop
+  payload page runs, and seekable `LMSK` per-frame fetches (including
+  prefetch reads). A second open of the same image with the same
+  `cache_dir` serves those ranges from disk: zero HTTP requests, and
+  since cache hits never reach the budget-bounded reader they are
+  **not charged** against `RemoteFetchBudget` (`max_total_bytes` /
+  `max_fetch_bytes` count real network fetches only).
+- **Key.** The manifest's slab identity — the slab-index entry's
+  `SlabId` (ordinal + 32-byte slab hash), never a locator URI or
+  caller path — plus the slab-relative byte offset and requested
+  length. An entry can never be served for another slab. The entry
+  filename is the lowercase hex BLAKE3 digest of the key plus `.rmc`
+  (fixed 68 characters), so no manifest or locator string ever
+  becomes a path component and a tampered slab hash cannot escape
+  the cache directory.
+- **Integrity.** Each entry file is a fixed header (magic, format
+  version, the key fields, payload length, BLAKE3 checksum of the
+  payload) followed by the exact fetched bytes. A missing, unreadable,
+  truncated, or checksum-mismatched entry — or one whose header key
+  disagrees with the lookup — is a miss: the entry is discarded and
+  the range is fetched again once. Cache corruption is never
+  surfaced as a read error.
+- **Bounded with deterministic eviction.** `cache_max_bytes` (default
+  256 MiB, `DEFAULT_REMOTE_CACHE_MAX_BYTES`) caps the total size of
+  the entry files in `cache_dir` (header + payload). A cache hit
+  refreshes the entry's modification time; when a store pushes the
+  directory over the cap, least-recently-used entries are evicted
+  (modification time, filename tiebreak). A single entry larger than
+  the cap is not stored. Unrelated files in the directory are never
+  counted or removed.
+- **Atomic and concurrency-safe.** Entries are written to a unique
+  temp file in the cache directory and renamed into place; stale
+  abandoned temp files are swept. In-process state is mutex-guarded
+  for parallel readers, and every mutation tolerates a concurrent
+  process touching the same directory. Caching is best effort: a
+  failed write or eviction never fails a read.
+- **Sharing one cache across a chain.** `ImageReader::open_manifest_only*`
+  builds one cache per open. The shared-store seam
+  `open_manifest_only_store_with_locator_and_cache` takes an
+  `Option<Arc<RemoteSlabCache>>` so a layer image and its `--base`
+  images share one cache instance and one size cap (the CLI does
+  this). `RemoteSlabCache::new(dir, max_bytes)` constructs the cache
+  directly, and `CachingPositionedReader::new(slab_id, inner, cache)`
+  wraps any `PositionedReader` with it.
+- **Feature gating.** `limnifs_core::remote_cache` is behind the
+  `http` feature; default builds stay air-gapped. Without `cache_dir`
+  the manifest-only path is unchanged.
+
+```sh
+# First run fetches and populates the cache directory…
+limni cat image.lim /big.bin --remote --cache-dir ~/.cache/limni
+# …the second run makes zero HTTP requests.
+limni cat image.lim /big.bin --remote --cache-dir ~/.cache/limni --cache-max-bytes 67108864
+```
+
 ### Persistent HTTP connections
 
 Each `HttpLocator` (and the `S3Locator` / `IpfsLocator` wrapping one)
@@ -494,6 +576,12 @@ limni verify image.lim --deep --remote
   webpki roots for `https://` slab locators
   (`HttpLocator::with_extra_trust_anchors_pem`). The `s3:`/`ipfs:`
   locators still use the default webpki roots.
+- **`--cache-dir <PATH>`** enables the persistent on-disk cache for
+  remote slab ranges (shared by the layer and its `--base` chain);
+  **`--cache-max-bytes <BYTES>`** sets its cap (default 256 MiB;
+  requires `--cache-dir`). Re-running a read against the same cache
+  directory serves cached ranges from disk with zero network requests.
+  See [Persistent remote slab cache](#persistent-remote-slab-cache-cache_dir).
 - **`verify --deep --remote`** enumerates the remote slabs' drops
   (`ImageReader::drop_ids`), checks every metadata-referenced drop is
   present, and fetches + hashes each drop under the budget. `--repair`
