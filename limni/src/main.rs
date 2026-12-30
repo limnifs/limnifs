@@ -19,6 +19,9 @@ pub mod vfs;
 mod convert;
 #[cfg(feature = "tar")]
 mod gzip;
+mod remote;
+
+use remote::{RemoteReadArgs, RemoteRuntime};
 
 #[cfg(all(feature = "fuse", unix))]
 pub mod fuse_vfs;
@@ -201,6 +204,8 @@ enum Command {
         /// this flag `verify --deep` is strictly read-only.
         #[arg(long, requires = "deep")]
         repair: bool,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Build a `.lim` image from a directory tree.
     ///
@@ -298,6 +303,8 @@ enum Command {
         /// or pass nothing to list the root directory.
         #[arg(default_value = "/")]
         path: String,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Write a file's contents from a `.lim` image to stdout.
     ///
@@ -320,6 +327,8 @@ enum Command {
         /// Maximum number of bytes to read (default: all).
         #[arg(long)]
         length: Option<u64>,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Write multiple files' contents from a `.lim` image to stdout,
     /// each preceded by a `==> <path> ==>` header line.
@@ -338,14 +347,23 @@ enum Command {
         /// One or more slash-separated paths inside the image.
         #[arg(num_args = 1.., required = true)]
         paths: Vec<String>,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Print an inode's metadata (number, mode, sizes, content handle).
-    Stat { image: PathBuf, path: String },
+    Stat {
+        image: PathBuf,
+        path: String,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
+    },
     /// Print the directory tree recursively (like the `tree` command).
     Tree {
         image: PathBuf,
         #[arg(default_value = "/")]
         path: String,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Build a layer image on top of a base: chunks already in the
     /// base are referenced (no slab bytes re-emitted), new chunks
@@ -462,6 +480,8 @@ enum Command {
         /// Rate-limited extraction progress on stderr (files, bytes).
         #[arg(long)]
         verbose: bool,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Add a file to an existing image (RW).
     Add {
@@ -503,6 +523,8 @@ enum Command {
         /// Emit machine-readable JSON instead of human text.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Print a comprehensive overview of an image: manifest summary,
     /// metadata blob stats, slab stats, and per-class drop counts.
@@ -993,10 +1015,12 @@ fn run() -> Result<(), CliError> {
             json,
             deep,
             repair,
+            remote,
         } => {
             verify(&image, json)?;
+            let remote = remote.resolve()?;
             if deep {
-                verify_deep(&image, repair)?;
+                verify_deep(&image, repair, remote.as_ref())?;
             }
             Ok(())
         }
@@ -1135,21 +1159,50 @@ fn run() -> Result<(), CliError> {
             result
         }
         Command::Tar { image, bases } => tar_stream(&image, &bases),
-        Command::Ls { image, path } => ls(&image, &path),
+        Command::Ls {
+            image,
+            path,
+            remote,
+        } => {
+            let _ = remote.resolve()?;
+            ls(&image, &path)
+        }
         Command::Cat {
             image,
             path,
             bases,
             offset,
             length,
-        } => cat(&image, &path, offset, length, &bases),
+            remote,
+        } => {
+            let remote = remote.resolve()?;
+            cat(&image, &path, offset, length, &bases, remote.as_ref())
+        }
         Command::CatMulti {
             image,
             bases,
             paths,
-        } => cat_multi(&image, &paths, &bases),
-        Command::Stat { image, path } => stat(&image, &path),
-        Command::Tree { image, path } => tree(&image, &path),
+            remote,
+        } => {
+            let remote = remote.resolve()?;
+            cat_multi(&image, &paths, &bases, remote.as_ref())
+        }
+        Command::Stat {
+            image,
+            path,
+            remote,
+        } => {
+            let _ = remote.resolve()?;
+            stat(&image, &path)
+        }
+        Command::Tree {
+            image,
+            path,
+            remote,
+        } => {
+            let _ = remote.resolve()?;
+            tree(&image, &path)
+        }
         Command::ExportOci { image, dest } => export_oci(&image, &dest),
         Command::ExportErofs { image, out } => export_erofs(&image, &out),
         Command::ExportManifest {
@@ -1164,7 +1217,18 @@ fn run() -> Result<(), CliError> {
             bases,
             verify_key,
             verbose,
-        } => extract(&image, &dest, &bases, verify_key.as_deref(), verbose),
+            remote,
+        } => {
+            let remote = remote.resolve()?;
+            extract(
+                &image,
+                &dest,
+                &bases,
+                verify_key.as_deref(),
+                verbose,
+                remote.as_ref(),
+            )
+        }
         Command::Add {
             image,
             dest,
@@ -1182,7 +1246,11 @@ fn run() -> Result<(), CliError> {
             parent,
             child,
             json,
-        } => diff(&parent, &child, json),
+            remote,
+        } => {
+            let _ = remote.resolve()?;
+            diff(&parent, &child, json)
+        }
         Command::Inspect { image, json, dedup } => {
             inspect(&image, json)?;
             if dedup {
@@ -1938,7 +2006,7 @@ impl limnifs_write::progress::ProgressSink for RateLimitedReporter {
 /// on each failing slab from its `.ec` parity sidecar, atomically
 /// replaces the slab and parity sidecars, and re-verifies. Images
 /// without EC params/parity still report the corruption and fail.
-fn verify_deep(image: &Path, repair: bool) -> Result<(), CliError> {
+fn verify_deep(image: &Path, repair: bool, remote: Option<&RemoteRuntime>) -> Result<(), CliError> {
     use rayon::prelude::*;
 
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
@@ -1955,6 +2023,15 @@ fn verify_deep(image: &Path, repair: bool) -> Result<(), CliError> {
         println!("verify --deep: no slabs (inline-only image) — nothing to hash");
         return Ok(());
     }
+
+    // `--remote`: verify every drop through the manifest-only slab
+    // path, fetching each slab's bytes under the fetch budget.
+    #[cfg(feature = "http")]
+    if let Some(remote) = remote {
+        return verify_deep_remote(image, &manifest_bytes, &blob, repair, remote);
+    }
+    #[cfg(not(feature = "http"))]
+    let _ = remote;
 
     // Deep verification hashes every drop, so it needs the slab bytes.
     // A manifest-only (network-first) image has no local sidecars: say
@@ -1976,7 +2053,7 @@ fn verify_deep(image: &Path, repair: bool) -> Result<(), CliError> {
         let uris: Vec<&str> = entry.locators.iter().map(|l| l.uri.as_str()).collect();
         return Err(CliError::Unsupported {
             reason: format!(
-                "verify --deep needs the slab bytes: slab[{i}] is remote ({}) and has no local sidecar in {} — fetch the slabs next to the manifest or verify a local copy; plain `limni verify` works on the manifest alone",
+                "verify --deep needs the slab bytes: slab[{i}] is remote ({}) and has no local sidecar in {} — fetch the slabs next to the manifest, pass --remote to fetch them through the manifest's locators, or verify a local copy; plain `limni verify` works on the manifest alone",
                 uris.join(", "),
                 parent.display()
             ),
@@ -2148,6 +2225,110 @@ fn verify_deep(image: &Path, repair: bool) -> Result<(), CliError> {
             },
         });
     }
+}
+
+/// `verify --deep --remote`: hash every drop through the manifest-only
+/// (network-first) slab path. Each slab's bytes are fetched on demand
+/// under the invocation's fetch budget; `--repair` is refused because
+/// it rewrites local slab sidecars in place.
+#[cfg(feature = "http")]
+fn verify_deep_remote(
+    image: &Path,
+    manifest_bytes: &[u8],
+    blob: &limnifs_core::MetadataBlob,
+    repair: bool,
+    remote: &RemoteRuntime,
+) -> Result<(), CliError> {
+    use rayon::prelude::*;
+
+    if repair {
+        return Err(CliError::Unsupported {
+            reason: "verify --deep --repair rewrites slab sidecars in place and needs local slabs; it cannot repair remote (--remote) slabs — fetch the slabs next to the manifest and verify without --remote".to_owned(),
+        });
+    }
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let image_dir = image.parent().unwrap_or_else(|| Path::new("."));
+    let reader = limnifs_core::read::ImageReader::from_parts_manifest_only_with_locator(
+        manifest_bytes,
+        image_dir,
+        limnifs_core::read::ReadConfig::default(),
+        remote.budget.clone(),
+        &remote.endpoints,
+        std::sync::Arc::clone(&remote.locator),
+    )
+    .map_err(map_err)?;
+
+    // (1) Referenced drops must exist in the remote slabs.
+    let mut missing: Vec<String> = Vec::new();
+    for inode in &blob.inodes {
+        if let limnifs_core::ContentHandle::SliceMap(slices) = &inode.content_handle {
+            for s in slices {
+                if !reader.contains_drop(s.drop_id.as_bytes()) {
+                    missing.push(format!(
+                        "inode {} references drop {:02x?} missing from every slab",
+                        inode.number,
+                        &s.drop_id.as_bytes()[..4]
+                    ));
+                }
+            }
+        }
+    }
+    if !missing.is_empty() {
+        for m in &missing {
+            eprintln!("verify --deep: {m}");
+        }
+        return Err(CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source: CoreError::Corrupt {
+                reason: format!("{} referenced drops missing from slabs", missing.len()),
+            },
+        });
+    }
+
+    // (2) Every stored drop must fetch and hash to its id.
+    let ids = reader.drop_ids();
+    let total = ids.len();
+    let failures: Vec<String> = ids
+        .par_iter()
+        .filter_map(|id| match reader.decoded(id) {
+            None => Some(format!(
+                "drop {:02x?}: index entry has no slab record",
+                &id[..4]
+            )),
+            Some(Err(e)) => Some(format!("drop {:02x?}: decompress: {e}", &id[..4])),
+            Some(Ok(plaintext)) => {
+                if limnifs_core::merkle::hash_section(&plaintext) != *id {
+                    Some(format!("drop {:02x?}: content hash mismatch", &id[..4]))
+                } else {
+                    None
+                }
+            }
+        })
+        .collect();
+    if failures.is_empty() {
+        println!("verify --deep: {total} drops — all content hashes match");
+        return Ok(());
+    }
+    for f in failures.iter().take(8) {
+        eprintln!("verify --deep: {f}");
+    }
+    if failures.len() > 8 {
+        eprintln!("verify --deep: … and {} more", failures.len() - 8);
+    }
+    Err(CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source: CoreError::Corrupt {
+            reason: format!(
+                "{}/{} drops failed deep verification: {}",
+                failures.len(),
+                total,
+                failures[0]
+            ),
+        },
+    })
 }
 
 /// Parse a manifest up to the EC params section and return them when
@@ -3105,6 +3286,153 @@ fn load_slab_chain_with_cache(
             sources,
         )))
     }
+}
+
+/// Load a slab-source chain for a read command: local sidecars when
+/// `remote` is `None`, otherwise the manifest-only (network-first)
+/// chain built from `manifest_bytes` and the bases' manifests.
+fn load_chain_for_read(
+    image: &Path,
+    manifest_bytes: &[u8],
+    slab_index: &limnifs_core::SlabIndex,
+    dict_section: Option<&limnifs_core::dictionary_section::ParsedDictionarySection>,
+    bases: &[PathBuf],
+    cached: bool,
+    remote: Option<&RemoteRuntime>,
+) -> Result<Option<limnifs_core::slab_source::OwnedSlabChain>, CliError> {
+    #[cfg(feature = "http")]
+    if let Some(remote) = remote {
+        let _ = (dict_section, cached);
+        return load_remote_slab_chain(image, manifest_bytes, slab_index, bases, remote);
+    }
+    #[cfg(not(feature = "http"))]
+    let _ = (manifest_bytes, remote);
+    load_slab_chain_with_cache(image, slab_index, dict_section, bases, cached)
+}
+
+/// Build the network-first slab-source chain for a read command: the
+/// image's own slabs first, then each `--base` (innermost first). Each
+/// store resolves existing local sidecars first (same precedence as
+/// the local chain) and otherwise fetches from the manifest's remote
+/// locators under one fetch budget shared by the whole chain.
+/// Dictionary sections resolve through the overlay chain (own store
+/// first, then bases), mirroring the local chain.
+#[cfg(feature = "http")]
+fn load_remote_slab_chain(
+    image: &Path,
+    manifest_bytes: &[u8],
+    slab_index: &limnifs_core::SlabIndex,
+    bases: &[PathBuf],
+    remote: &RemoteRuntime,
+) -> Result<Option<limnifs_core::slab_source::OwnedSlabChain>, CliError> {
+    use limnifs_core::slab_cache::CachedSlabStore;
+
+    let budget = std::sync::Arc::new(limnifs_core::paged_slab::FetchBudget::new(
+        remote.budget.max_fetch_bytes,
+        remote.budget.max_total_bytes,
+    ));
+    let open_store = |path: &Path, bytes: &[u8]| -> Result<CachedSlabStore, CliError> {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        limnifs_core::read::open_manifest_only_store_with_locator(
+            bytes,
+            dir,
+            limnifs_core::read::ReadConfig::default(),
+            std::sync::Arc::clone(&budget),
+            remote.budget.max_attempts_per_locator,
+            remote.budget.remote_prefetch_frames,
+            &remote.endpoints,
+            std::sync::Arc::clone(&remote.locator),
+        )
+        .map_err(|source| CliError::FormatFailed {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+
+    let mut stores: Vec<CachedSlabStore> = Vec::new();
+    let mut sections: Vec<Option<limnifs_core::dictionary_section::ParsedDictionarySection>> =
+        Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    if !slab_index.is_empty() {
+        stores.push(open_store(image, manifest_bytes)?);
+        let dict = limnifs_core::verify::dictionary_section_from_manifest(manifest_bytes).map_err(
+            |source| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source,
+            },
+        )?;
+        sections.push(dict);
+        paths.push(image.to_path_buf());
+    }
+    for base in bases {
+        let base_bytes = std::fs::read(base).map_err(|source| CliError::ReadFailed {
+            path: base.clone(),
+            source,
+        })?;
+        let base_err = |source: CoreError| CliError::FormatFailed {
+            path: base.clone(),
+            source,
+        };
+        let mut cursor = ManifestCursor::new(&base_bytes);
+        let _ = parse_manifest_header(&mut cursor).map_err(&base_err)?;
+        let _ = parse_feature_flags_section(&mut cursor).map_err(&base_err)?;
+        let _ = parse_metadata_reference(&mut cursor).map_err(&base_err)?;
+        let base_slab_index = parse_slab_index(&mut cursor).map_err(&base_err)?;
+        if base_slab_index.is_empty() {
+            continue;
+        }
+        stores.push(open_store(base, &base_bytes)?);
+        let base_dicts = limnifs_core::verify::dictionary_section_from_manifest(&base_bytes)
+            .map_err(&base_err)?;
+        sections.push(base_dicts);
+        paths.push(base.clone());
+    }
+
+    // Resolve each source's dictionary section through its overlay
+    // chain (its own store first, then the bases after it) and install
+    // the resolved table + v3 prefix sources into that store only.
+    for i in 0..stores.len() {
+        let Some(section) = &sections[i] else {
+            continue;
+        };
+        let resolved =
+            limnifs_core::dictionary_section::resolve_dictionary_section(section, &|drop_id| {
+                stores[i..]
+                    .iter()
+                    .find_map(|store| store.plaintext_for(drop_id))
+            })
+            .map_err(|source| CliError::FormatFailed {
+                path: paths[i].clone(),
+                source,
+            })?;
+        let map: std::collections::HashMap<u8, Vec<u8>> = resolved
+            .dictionaries
+            .into_iter()
+            .map(|d| (d.class_id, d.data))
+            .collect();
+        let prefixes: std::collections::HashMap<
+            u8,
+            limnifs_core::dictionary_section::PrefixSource,
+        > = resolved
+            .prefix_sources
+            .into_iter()
+            .map(|p| (p.class_id, p))
+            .collect();
+        stores[i].set_dictionaries(map);
+        stores[i].set_prefix_sources(prefixes);
+    }
+
+    if stores.is_empty() {
+        return Ok(None);
+    }
+    let sources: Vec<Box<dyn limnifs_core::slab_source::SlabSource>> = stores
+        .into_iter()
+        .map(|store| Box::new(store) as Box<dyn limnifs_core::slab_source::SlabSource>)
+        .collect();
+    Ok(Some(limnifs_core::slab_source::OwnedSlabChain::new(
+        sources,
+    )))
 }
 
 /// Write an artifact's manifest, slabs, and metadata sidecar next to
@@ -4389,7 +4717,7 @@ fn rw_add(
     let staging = std::env::temp_dir().join(format!("limnifs-rw-add-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     if image.exists() {
-        extract(image, &staging, &[], None, false)?;
+        extract(image, &staging, &[], None, false, None)?;
     } else {
         std::fs::create_dir_all(&staging).map_err(|e| CliError::ReadFailed {
             path: staging.clone(),
@@ -4465,7 +4793,7 @@ fn rw_delete(image: &Path, path: &str, profile: Option<String>) -> Result<(), Cl
     };
     let staging = std::env::temp_dir().join(format!("limnifs-rw-del-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
-    extract(image, &staging, &[], None, false)?;
+    extract(image, &staging, &[], None, false, None)?;
     let target = staging.join(path);
     std::fs::remove_file(&target).map_err(|e| CliError::ReadFailed {
         path: target.clone(),
@@ -4655,7 +4983,7 @@ fn turnover_cmd(image: &Path, profile_name: &str) -> Result<(), CliError> {
 
     let staging = std::env::temp_dir().join(format!("limnifs-turnover-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
-    extract(image, &staging, &[], None, false)?;
+    extract(image, &staging, &[], None, false, None)?;
 
     let config = limnifs_write::WriteConfig::from_profile(profile_name).unwrap_or_else(|| {
         eprintln!("warning: unknown profile '{profile_name}', using max-ratio");
@@ -4731,6 +5059,7 @@ fn cat(
     offset: Option<u64>,
     length: Option<u64>,
     bases: &[PathBuf],
+    remote: Option<&RemoteRuntime>,
 ) -> Result<(), CliError> {
     use std::io::Write;
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
@@ -4779,7 +5108,15 @@ fn cat(
     let start = offset.unwrap_or(0).min(total_len);
     let remaining = total_len - start;
     let take = length.unwrap_or(remaining).min(remaining);
-    let chain = load_slab_chain(image, &slab_index, _dict_section.as_ref(), bases)?;
+    let chain = load_chain_for_read(
+        image,
+        &manifest_bytes,
+        &slab_index,
+        _dict_section.as_ref(),
+        bases,
+        true,
+        remote,
+    )?;
     let store: Option<&dyn limnifs_core::slab_source::SlabSource> = chain
         .as_ref()
         .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
@@ -4819,7 +5156,12 @@ fn cat(
 /// one `limni cat` process per file, because the per-invocation cost
 /// (manifest read + parse + slab load) is amortized.
 #[allow(clippy::too_many_lines)]
-fn cat_multi(image: &Path, paths: &[String], bases: &[PathBuf]) -> Result<(), CliError> {
+fn cat_multi(
+    image: &Path,
+    paths: &[String],
+    bases: &[PathBuf],
+    remote: Option<&RemoteRuntime>,
+) -> Result<(), CliError> {
     use std::io::Write;
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
         path: image.to_path_buf(),
@@ -4841,10 +5183,18 @@ fn cat_multi(image: &Path, paths: &[String], bases: &[PathBuf]) -> Result<(), Cl
     let inode_index: std::collections::HashMap<u64, &limnifs_core::Inode> =
         blob.inodes.iter().map(|i| (i.number, i)).collect();
 
-    // One chain for every path: the local slabs behind the LRU
+    // One chain for every path: the slabs behind the LRU
     // drop cache (TODO.perf/02 — files sharing drops decode each
     // once), then any --base overlays for layer-referenced drops.
-    let chain = load_slab_chain(image, &slab_index, _dict_section.as_ref(), bases)?;
+    let chain = load_chain_for_read(
+        image,
+        &manifest_bytes,
+        &slab_index,
+        _dict_section.as_ref(),
+        bases,
+        true,
+        remote,
+    )?;
     let slab_store: Option<&dyn limnifs_core::slab_source::SlabSource> = chain
         .as_ref()
         .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
@@ -5921,6 +6271,7 @@ fn extract(
     bases: &[PathBuf],
     verify_key: Option<&Path>,
     verbose: bool,
+    remote: Option<&RemoteRuntime>,
 ) -> Result<(), CliError> {
     use rayon::prelude::*;
     let timing = std::env::var_os("LIMNI_TIMING").is_some();
@@ -5991,19 +6342,41 @@ fn extract(
         }
     }
     drop(seen_drops);
-    let raw_chain =
-        load_slab_chain_with_cache(image, &slab_index, _dict_section.as_ref(), bases, false)?;
-    let cached_chain = if shared_drops.is_empty() {
+    let raw_chain = load_chain_for_read(
+        image,
+        &manifest_bytes,
+        &slab_index,
+        _dict_section.as_ref(),
+        bases,
+        false,
+        remote,
+    )?;
+    // Local mode builds a separate cached chain only when some drop is
+    // shared across slices; the remote chain already runs through the
+    // decoded-drop cache, so one chain serves both paths.
+    let cached_chain = if remote.is_some() || shared_drops.is_empty() {
         None
     } else {
-        load_slab_chain_with_cache(image, &slab_index, _dict_section.as_ref(), bases, true)?
+        load_chain_for_read(
+            image,
+            &manifest_bytes,
+            &slab_index,
+            _dict_section.as_ref(),
+            bases,
+            true,
+            remote,
+        )?
     };
     let raw_ref: Option<&dyn limnifs_core::slab_source::SlabSource> = raw_chain
         .as_ref()
         .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
-    let cached_ref: Option<&dyn limnifs_core::slab_source::SlabSource> = cached_chain
-        .as_ref()
-        .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
+    let cached_ref: Option<&dyn limnifs_core::slab_source::SlabSource> = if remote.is_some() {
+        raw_ref
+    } else {
+        cached_chain
+            .as_ref()
+            .map(|c| c as &dyn limnifs_core::slab_source::SlabSource)
+    };
 
     let file_count = sink.tasks.len();
     let dir_count = sink.dir_count;
@@ -7078,7 +7451,7 @@ fn compact(source: &Path, output: &Path) -> Result<(), CliError> {
             .map_or(0u128, |d| d.as_nanos()),
     ));
 
-    extract(source, &temp_dir, &[], None, false)?;
+    extract(source, &temp_dir, &[], None, false, None)?;
 
     let artifact = limnifs_write::write_directory(&temp_dir)
         .map_err(|e| CliError::WriteFailed { source: e })?;
@@ -7757,7 +8130,7 @@ fn benchmark() -> Result<(), CliError> {
 
     // Extract benchmark.
     let t2 = Instant::now();
-    extract(&img, &dest, &[], None, false).expect("extract");
+    extract(&img, &dest, &[], None, false, None).expect("extract");
     let extract_ms = t2.elapsed().as_millis();
 
     let write_throughput = if write_ms > 0 {
@@ -9204,7 +9577,7 @@ mod tests {
         limn(&src, &image).expect("pack");
 
         let dest = workdir.join("out");
-        extract(&image, &dest, &[], None, false).expect("extract");
+        extract(&image, &dest, &[], None, false, None).expect("extract");
         let back = xattr::get(dest.join("tagged.txt"), "user.limni.test")
             .expect("get xattr")
             .expect("xattr present after extract");
@@ -9253,7 +9626,7 @@ mod tests {
         limn(&src, &image).expect("pack");
 
         let dest = workdir.join("out");
-        extract(&image, &dest, &[], None, false).expect("extract");
+        extract(&image, &dest, &[], None, false, None).expect("extract");
 
         use std::os::unix::fs::MetadataExt as _;
         let data = std::fs::metadata(dest.join("data.bin")).expect("data.bin");
@@ -9301,7 +9674,7 @@ mod tests {
         limn(&src, &image).expect("pack");
 
         let dest = workdir.join("out");
-        extract(&image, &dest, &[], None, false).expect("extract");
+        extract(&image, &dest, &[], None, false, None).expect("extract");
 
         let run = std::fs::metadata(dest.join("run.sh")).expect("run.sh");
         assert_eq!(
@@ -9370,18 +9743,33 @@ mod tests {
             None,
             None,
             &[base_image.clone()],
+            None,
         )
         .expect("cat resolves referenced drops through base");
-        cat(&layer_image, "/new.txt", None, None, &[base_image.clone()])
-            .expect("cat resolves local drops");
-        match cat(&layer_image, "/shared.bin", None, None, &[]) {
+        cat(
+            &layer_image,
+            "/new.txt",
+            None,
+            None,
+            &[base_image.clone()],
+            None,
+        )
+        .expect("cat resolves local drops");
+        match cat(&layer_image, "/shared.bin", None, None, &[], None) {
             Err(CliError::FormatFailed { .. }) => {}
             other => panic!("expected FormatFailed without --base, got {other:?}"),
         }
 
         let dest = workdir.join("out");
-        extract(&layer_image, &dest, &[base_image.clone()], None, false)
-            .expect("extract through base");
+        extract(
+            &layer_image,
+            &dest,
+            &[base_image.clone()],
+            None,
+            false,
+            None,
+        )
+        .expect("extract through base");
         let extracted = std::fs::read(dest.join("shared.bin")).expect("extracted shared");
         assert_eq!(extracted, shared);
         let _ = std::fs::remove_dir_all(&workdir);
@@ -9439,7 +9827,7 @@ mod tests {
         // The ls-e2e tree has a.txt with content "aaa". Redirecting
         // stdout from cat() directly is hard inside a unit test; the
         // absence of an Err proves end-to-end success.
-        cat(&image, "/a.txt", None, None, &[]).expect("cat inline file succeeds");
+        cat(&image, "/a.txt", None, None, &[], None).expect("cat inline file succeeds");
         let _ = std::fs::remove_file(&image);
     }
 
@@ -9450,7 +9838,7 @@ mod tests {
         std::fs::remove_file(&image).ok();
         limn(&source, &image).expect("write image");
         std::fs::remove_dir_all(&source).ok();
-        match cat(&image, "/does-not-exist", None, None, &[]) {
+        match cat(&image, "/does-not-exist", None, None, &[], None) {
             Err(CliError::FormatFailed { source, .. }) => {
                 assert!(matches!(source, CoreError::Corrupt { .. }));
             }
@@ -9466,7 +9854,7 @@ mod tests {
         std::fs::remove_file(&image).ok();
         limn(&source, &image).expect("write image");
         std::fs::remove_dir_all(&source).ok();
-        match cat(&image, "/sub", None, None, &[]) {
+        match cat(&image, "/sub", None, None, &[], None) {
             Err(CliError::FormatFailed { source, .. }) => {
                 assert!(matches!(source, CoreError::Corrupt { .. }));
             }
@@ -9484,11 +9872,11 @@ mod tests {
         std::fs::remove_dir_all(&source).ok();
 
         // offset beyond EOF should clamp to empty, not error.
-        cat(&image, "/a.txt", Some(1_000_000), None, &[]).expect("offset past EOF clamps");
+        cat(&image, "/a.txt", Some(1_000_000), None, &[], None).expect("offset past EOF clamps");
         // length past remaining should clamp to remaining.
-        cat(&image, "/a.txt", Some(0), Some(1_000_000), &[]).expect("length past EOF clamps");
+        cat(&image, "/a.txt", Some(0), Some(1_000_000), &[], None).expect("length past EOF clamps");
         // both set should slice the inline bytes without erroring.
-        cat(&image, "/a.txt", Some(1), Some(1), &[]).expect("subrange reads succeed");
+        cat(&image, "/a.txt", Some(1), Some(1), &[], None).expect("subrange reads succeed");
         let _ = std::fs::remove_file(&image);
     }
 
@@ -9508,11 +9896,11 @@ mod tests {
             "/b.txt".to_owned(),
             "/sub/c.txt".to_owned(),
         ];
-        cat_multi(&image, &paths, &[]).expect("cat-multi succeeds");
+        cat_multi(&image, &paths, &[], None).expect("cat-multi succeeds");
 
         // Missing path surfaces as an error.
         let bad_paths = vec!["/does-not-exist".to_owned()];
-        let err = cat_multi(&image, &bad_paths, &[]).unwrap_err();
+        let err = cat_multi(&image, &bad_paths, &[], None).unwrap_err();
         match err {
             CliError::FormatFailed { source, .. } => {
                 assert!(format!("{source}").contains("not found in tree"));
@@ -9552,7 +9940,7 @@ mod tests {
         ls(&img, "/").expect("ls succeeds");
 
         // Cat a file.
-        cat(&img, "/small.txt", None, None, &[]).expect("cat succeeds");
+        cat(&img, "/small.txt", None, None, &[], None).expect("cat succeeds");
 
         // Tree.
         tree(&img, "/").expect("tree succeeds");
@@ -9561,7 +9949,7 @@ mod tests {
         stat(&img, "/small.txt").expect("stat succeeds");
 
         // Extract and verify round-trip.
-        extract(&img, &dest, &[], None, false).expect("extract succeeds");
+        extract(&img, &dest, &[], None, false, None).expect("extract succeeds");
         let orig = std::fs::read(src.join("small.txt")).expect("read orig");
         let extracted = std::fs::read(dest.join("small.txt")).expect("read extracted");
         assert_eq!(orig, extracted, "small.txt round-trip mismatch");

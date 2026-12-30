@@ -277,7 +277,7 @@ fn decode_drop(
                 ),
             });
         };
-        crate::codec::decompress_with_dictionary(
+        crate::codec::decompress_with_resolved_dictionary(
             record.representation.codec,
             raw,
             record.plaintext_len,

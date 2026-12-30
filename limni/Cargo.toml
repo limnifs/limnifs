@@ -48,9 +48,13 @@ signing-mldsa = ["limnifs-core/signing-mldsa"]
 # Hybrid X25519 + ML-KEM-768 vault key envelopes (`wrap --pq` /
 # `rotate --pq`, envelope version 2) — #570.
 key-wrap-pq = ["limnifs-write/key-wrap-pq", "limnifs-core/key-wrap-pq"]
+# Network-first reads for manifest-only images (`--remote` on the read
+# commands: `http://`, `s3://`, `ipfs://` slab locators; see
+# limnifs-core `http`). Opt-in — default builds stay air-gapped.
+http = ["limnifs-core/http"]
 # TLS for network-first `https://` slab locators (rustls + aws-lc-rs;
-# see limnifs-core `http-tls`).
-http-tls = ["limnifs-core/http-tls"]
+# see limnifs-core `http-tls`); implies the CLI `http` gate.
+http-tls = ["http", "limnifs-core/http-tls"]
 
 [dev-dependencies]
 # Integration tests build per-drop-key sealed vaults (#498), which need
