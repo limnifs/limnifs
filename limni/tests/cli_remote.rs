@@ -723,8 +723,8 @@ fn limni() -> String {
 }
 
 /// AWS environment variables cleared from every child process so tests
-/// stay hermetic on machines with ambient credentials (#644).
-const AWS_ENV_VARS: [&str; 7] = [
+/// stay hermetic on machines with ambient credentials (#644, #660).
+const AWS_ENV_VARS: [&str; 16] = [
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
@@ -732,6 +732,15 @@ const AWS_ENV_VARS: [&str; 7] = [
     "AWS_DEFAULT_REGION",
     "AWS_ENDPOINT_URL",
     "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
 ];
 
 fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
@@ -740,6 +749,14 @@ fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     for name in AWS_ENV_VARS {
         command.env_remove(name);
     }
+    // The AWS credential chain (#660) falls back to shared profile
+    // files and IMDSv2: point profile files at a path that does not
+    // exist and disable the metadata probe so no ambient host state
+    // can sign requests or stall the test.
+    let no_such_file = std::env::temp_dir().join("limnifs-test-no-such-aws-file");
+    command.env("AWS_SHARED_CREDENTIALS_FILE", &no_such_file);
+    command.env("AWS_CONFIG_FILE", &no_such_file);
+    command.env("AWS_EC2_METADATA_DISABLED", "true");
     for (name, value) in env {
         command.env(name, value);
     }
@@ -838,6 +855,34 @@ fn cat_and_cat_multi_read_slabs_through_remote_locators() {
     expected.extend_from_slice(fx.file("text.txt"));
     expected.extend_from_slice(b"\n");
     assert_eq!(multi.stdout, expected);
+}
+
+/// The readahead / retry tuning flags (#660) parse, plumb into
+/// `RemoteFetchBudget`, and the remote read stays byte-exact.
+#[test]
+fn prefetch_and_retry_flags_read_byte_exact() {
+    let fx = build_fixture("prefetch-flags", LocatorStyle::Http, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let out = run(&[
+        "cat",
+        img,
+        "/big.bin",
+        "--remote",
+        "--prefetch-frames",
+        "8",
+        "--prefetch-concurrency",
+        "4",
+        "--retry-base-delay-ms",
+        "1",
+        "--retry-max-delay-ms",
+        "5",
+    ]);
+    assert_success(&out, "cat with prefetch/retry flags");
+    assert_eq!(out.stdout, fx.file("big.bin"));
+    assert!(
+        fx.server.requests() >= 1,
+        "the tuned remote path must still fetch the slab"
+    );
 }
 
 #[test]

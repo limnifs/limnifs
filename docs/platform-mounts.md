@@ -1,0 +1,189 @@
+# Platform mount paths
+
+LimniFS ships `limni` for Linux, macOS, and Windows. Read-only browsing
+of a `.lim` image is available on every target through two additive,
+opt-in frontends that share one platform-neutral adapter
+(`limni/src/mount_core.rs`):
+
+| Path | Command | Feature | Needs |
+|---|---|---|---|
+| Unix FUSE | `limni mount <image> <dir>` | `fuse` | libfuse (Linux) / macFUSE (macOS) |
+| Windows ProjFS | `limni mount <image> <dir>` | `mount-windows` | Windows 10 1809+ / Server 2019+ (built in, no driver) |
+| WebDAV (all OSes) | `limni serve <image> [--bind ADDR]` | none (std only) | an OS WebDAV client |
+
+The default `cargo build` gains no dependency and stays air-gapped:
+`fuse` and `mount-windows` are opt-in features, and `limni serve`
+binds a loopback socket only when the user runs it.
+
+## Shared adapter: `mount_core`
+
+`limni/src/mount_core.rs` is the single definition of the read-only
+VFS-to-OS contract: inode mapping (root = host inode `1`), attribute
+normalization, paginated `readdir`, `read` clamping, `xattr` and error
+classification (`MountError`: not found, not a directory, is a
+directory, invalid input, name too long, no xattr, I/O). Every frontend
+(FUSE, ProjFS, WebDAV) calls it, so parity is structural rather than
+per-backend reimplementation, and its tests run on every host.
+
+For images whose root inode is not `1` (the streaming writer allocates
+file inodes before directory inodes), `MountFs` builds a collision-free
+bijection: the root stays host inode `1` and any non-root inode that
+occupied number `1` moves to a synthetic id above the image's highest
+inode number.
+
+## Unix FUSE (`fuse` feature)
+
+```sh
+cargo build --release -p limni --features fuse
+limni mount image.lim /mnt/limnifs
+```
+
+Read-only; `create`/`write`/`unlink` answer `ENOSYS`. Serves modes,
+nlink, mtime, xattrs (stored keys verbatim), directory pagination, and
+windowed reads through the shared adapter. Identical behavior to the
+pre-#662 FUSE frontend.
+
+## Windows ProjFS (`mount-windows` feature)
+
+```powershell
+cargo build --release -p limni --features mount-windows
+limni mount image.lim C:\mnt\limnifs
+```
+
+The Windows backend uses the built-in **Projected File System**
+(`ProjectedFSLib.dll`), not a kernel driver and not a third-party
+dependency:
+
+- `limni/src/projfs.rs` (`cfg(all(windows, feature = "mount-windows"))`)
+  declares the handful of `ProjectedFSLib` entry points and
+  `#[repr(C)]` structures from the Windows 10 RS5 SDK header
+  `projectedfslib.h`, and installs seven callback trampolines. Every
+  `unsafe` block has a SAFETY comment; the crate's `unsafe_code` deny
+  is overridden only on those audited items.
+- `limni/src/projfs_core.rs` (pure Rust, compiled and tested on every
+  host including the Windows CI runner) implements the projection
+  semantics: Windows path parsing (`\dir\file`, rejecting `.`/`..`,
+  NUL, control characters, `<>:"/\|?*`, trailing dots/spaces, reserved
+  DOS device names), ASCII case-insensitive lookup fallback, Windows
+  `FILETIME` conversion, placeholder metadata, directory enumeration
+  sessions with `PrjFileNameMatch`-style `*`/`?` filtering and
+  retry-without-loss paging, file data reads, a minimal read-only
+  security descriptor (owner/group `SYSTEM`, one `Everyone`
+  `FILE_GENERIC_READ` ACE), and HRESULT mapping.
+
+Requirements: Windows 10 version 1809+ or Windows Server 2019+ (ProjFS
+is an OS component; on older builds enable it with
+`Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS`).
+The mount point must be an existing empty directory. The process stays
+in the foreground — `Ctrl-C` exits and ProjFS inactivates the instance.
+
+Read-only enforcement: placeholders are marked
+`FILE_ATTRIBUTE_READONLY`; the instance registers the four
+pre-operation notifications ProjFS exposes (`PRE_DELETE`,
+`PRE_RENAME`, `PRE_SET_HARDLINK`, `FILE_PRE_CONVERT_TO_FULL`) and the
+notification callback denies each with `ERROR_ACCESS_DENIED`; mutations
+the provider does not register for (create, overwrite) are refused by
+ProjFS.
+
+### What is preserved on Windows
+
+- Directory structure and names representable on Windows. Names
+  Windows cannot name (`<>:"/\|?*`, control characters, trailing dot
+  or space, reserved device names such as `CON`/`NUL`/`COM1`) are
+  omitted from the projected directory listing and cannot be looked up.
+- Regular file content, byte-exact, random access by offset (windowed
+  reads, per-file sizes from placeholder info).
+- The read-only attribute on files and the directory attribute on
+  directories.
+- Timestamps: the image's `mtime` is exposed as creation, access,
+  write and change time (LimniFS carries no separate atime/ctime).
+- Symlinks project as read-only regular files whose content is the
+  link target. Native reparse-point projection
+  (`PrjWritePlaceholderInfo2` + `PRJ_EXT_INFO_TYPE_SYMLINK`) is a
+  follow-up.
+
+### What is not preserved on Windows
+
+- POSIX permission bits beyond the read-only attribute.
+- Ownership (`uid`/`gid`).
+- Extended attributes, including NTFS alternate data streams and
+  security descriptors (#375); the projected security descriptor is
+  the constant read-only one above, not any captured Windows SD.
+- Hard-link identity (`nlink` is not surfaced; each name is its own
+  placeholder).
+- Unicode case folding: lookup falls back to ASCII case-insensitive
+  matching only.
+
+## macFUSE-free path: `limni serve` (WebDAV)
+
+```sh
+limni serve image.lim                      # http://127.0.0.1:8080/
+limni serve image.lim --bind 127.0.0.1:9000
+```
+
+`limni/src/webdav.rs` is a small read-only WebDAV server built on
+`std::net` alone — no dependency, no FUSE, no kernel extension, no
+mount helper. It is not a mount syscall: the user's operating-system
+WebDAV client connects to the loopback URL, which is why no subprocess
+or helper is invoked from `limni` at all.
+
+| Method | Result |
+|---|---|
+| `OPTIONS` | `200`, `DAV: 1`, `MS-Author-Via: DAV`, `Allow: OPTIONS, GET, HEAD, PROPFIND` |
+| `PROPFIND` | `207 Multi-Status` XML (`Depth: 0` or `1`; deeper requests are capped at depth 1) |
+| `GET` / `HEAD` | file bytes with `Content-Type`, `Content-Length`, `Last-Modified` (IMF-fixdate), `ETag`, `Accept-Ranges: bytes`; single `Range` → `206`/`416`; directories render an HTML index |
+| everything else (`PUT`, `DELETE`, `MKCOL`, `MOVE`, `COPY`, `PROPPATCH`, `LOCK`, `UNLOCK`, …) | `405 Method Not Allowed` with `Allow` |
+
+Paths are percent-decoded and validated per component; `..`, `%2F`,
+NUL and non-UTF-8 names are rejected with `400`, so request paths
+cannot escape the image.
+
+Mounting with the OS client (the user runs these, never `limni`):
+
+- **macOS:** Finder → Go → Connect to Server → `http://127.0.0.1:8080/`,
+  or `mount_webdav http://127.0.0.1:8080/ /mnt/limnifs` (requires admin
+  for the mount helper, like any OS mount).
+- **Windows:** Explorer → Map network drive (WebDAV) with the printed
+  URL, or `net use` (WebClient service enabled).
+- **Linux:** `mount -t davfs http://127.0.0.1:8080/ /mnt` (davfs2) or
+  GVfs.
+
+Security: there is no authentication. The default bind is loopback;
+`--bind 0.0.0.0:8080` exposes the image read-only to anyone who can
+reach the port.
+
+## Why not FSKit or NFS on macOS?
+
+- **FSKit** (macOS 15.4+) is Apple's user-space filesystem framework,
+  but a filesystem is an app extension: a signed bundle built with
+  Xcode/Swift, installed and enabled in System Settings. It is not a
+  userspace mount API a standalone Rust CLI can call; a future
+  signed-extension target could wrap the same VFS, but it is not part
+  of `limni serve`/`limni mount`.
+- **NFSv3/NFSv4 server** was evaluated and not chosen: a real OS mount
+  needs privileged ports (`111` rpcbind and `2049`) or an explicit
+  port map, and mounting from `limni mount` would mean spawning the OS
+  mount helper — forbidden by the repository's no-subprocess rule.
+  A pure-Rust NFS server would still only expose a URL for the user to
+  mount, which WebDAV does with a smaller, std-only implementation and
+  first-class OS clients on all three platforms.
+- **`limni mount` without FUSE on macOS:** there is no public
+  userspace kernel-mount API for a plain CLI binary, so the supported
+  macFUSE-free path is `limni serve` + the OS WebDAV client. Building
+  with `--features fuse` keeps using macFUSE as before.
+
+## CI coverage
+
+- `cargo test --workspace` (Linux, macOS, and the Windows runner) runs
+  the `mount_core`, `projfs_core`, and `webdav` unit tests and
+  `limni/tests/webdav_smoke.rs`, which spawns `limni serve` on
+  `127.0.0.1:0` and performs list/cat/stat/range/refused-write checks
+  over TCP.
+- The Windows "all features except fuse" check compiles
+  `limni/mount-windows`, so the `ProjectedFSLib` FFI layer is built on
+  both Windows CI architectures (x86_64 and ARM64).
+- **Not yet automated:** a live ProjFS mount on the Windows runner.
+  ProjFS requires Windows 10 1809+/Server 2019+ with the
+  `Client-ProjFS` optional feature enabled. Once a runner has it, a
+  smoke test (`limni mount` → `dir`/`type`/`more`) should be added as
+  an opt-in CI step.

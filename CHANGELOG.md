@@ -5,6 +5,127 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Provenance: Sigstore-format bundles, in-toto/SLSA predicates, OCI referrers, reproducible-build attestation (#661)** — `limnifs_core::provenance` (feature `signing`, ML-DSA via `signing-mldsa`) emits and verifies Sigstore bundle JSON v0.3 (v0.1/v0.2 accepted on read) carrying a DSSE envelope (`application/vnd.in-toto+json`) over an in-toto Statement v1, signed offline with the existing Ed25519 / ML-DSA-65/87 PEM keys (`sign_statement_with_key_pem` / `verify_dsse_bundle`, deterministic bytes, PAE per the DSSE spec). Predicates: LimniFS image provenance (`https://limnifs.org/attestation/image-provenance/v1`: `manifestRoot`, `manifestSha256`, `manifestSize`, counts, `reproducibleBuild`, `sourceInputs`), SLSA Provenance v1 (`https://slsa.dev/provenance/v1`) for `limni limn` image builds and release artifacts (`buildType`, `externalParameters`, `resolvedDependencies`, `runDetails.builder`), and a reproducible-build attestation (`https://limnifs.org/attestation/reproducible-build/v1`) whose recipe records `sourceDateEpoch` (`SOURCE_DATE_EPOCH`), `metadataNormalized`, profile, tool and command. Key-based only: keyless/Fulcio certificate material (`certificate`, `x509CertificateChain`), `messageSignature` bundles, and `require_tlog` fail closed with explicit `unsupported` errors; `tlogEntries` are parsed/preserved but never verified offline (`tlogVerified` is always false). CLI: `limni limn --sign-bundle <PEM>` (writes `<output>.sigstore.json`; `--bundle-predicate image|slsa`), `limni provenance <IMAGE>` / `limni verify-provenance`, `limni verify-sig --bundle <sigstore.json> --pubkey <PEM>` (auto-detected from the JSON prefix; the #268 binary `.limbundle` flow is unchanged), `limni attest-release --dist <DIR>` (SLSA v1 over every release file, sorted, deterministic), and `limni export-oci --bundle <FILE>` attaching the bundle as an OCI 1.1 referrer of the exported image manifest via `limnifs_core::oci_referrer` (descriptor/referrer-manifest/referrers-index helpers + layout attachment; registry push is #659). Release workflow emits a signed SLSA attestation for the release assets (secret `LIMNIFS_RELEASE_SIGNING_KEY` or an ephemeral Ed25519 key published with it); `scripts/attest-release.sh` and `scripts/check-reproducible-release.sh` (two clean rebuilds compared) accompany it. Committed vector `limnifs-conformance/vectors/provenance-bundle.json` (independent RFC 8032 generator). An emitted `limni limn --sign-bundle` bundle was verified offline with `cosign` v3.1.3 (`cosign verify-blob-attestation --key <pub.pem> --bundle <bundle> --insecure-ignore-tlog --type <predicateType> <image>` reports `Verified OK`). Docs: `docs/provenance.md` (scope, formats, CLI, honest limits, crypto-agility statement) and a crypto-agility section in `docs/format-spec.md`. No wire-format change; default output, `v1_freeze_pin` and MSRV 1.85 untouched.
+
+- **Platform mount parity and a macFUSE-free macOS path (#662)** — one
+  platform-neutral read-only adapter (`limni/src/mount_core.rs`) now
+  defines lookup, attributes, paginated readdir, read clamping, xattr
+  and error classification for every mount frontend, with host-inode
+  mapping that keeps the root at inode `1` even when the image's root
+  is not inode `1` (streaming-writer images). Unix FUSE is refactored
+  onto it with unchanged reply behavior. Windows gains a ProjFS
+  backend behind the opt-in `mount-windows` feature
+  (`limni/src/projfs_core.rs` pure projection primitives — path
+  validation, case-insensitive lookup fallback, FILETIME conversion,
+  placeholder info, enumeration sessions with wildcard filtering, file
+  data, read-only security descriptor, HRESULT mapping — plus the
+  `ProjectedFSLib.dll` FFI layer in `limni/src/projfs.rs`, no new
+  dependency; the Windows CI feature check compiles it on x86_64 and
+  ARM64). All platforms gain `limni serve <image> [--bind ADDR]`, a
+  std-only read-only WebDAV server on localhost (OPTIONS/PROPFIND/
+  GET/HEAD/Range; mutating and locking methods refused with `405`;
+  path traversal rejected) so macOS can mount an image without macFUSE
+  via the OS WebDAV client. Default builds stay minimal and air-gapped
+  (no new dependency; `serve` binds only when invoked). Docs:
+  `docs/platform-mounts.md`. Tests: `mount_core`, `projfs_core` and
+  `webdav` unit tests plus `limni/tests/webdav_smoke.rs` (spawns
+  `limni serve` on `127.0.0.1:0` and exercises list/cat/stat/range/
+  refused writes), all run on the Linux, macOS and Windows runners.
+  Not yet automated: a live ProjFS mount on the Windows runner
+  (`Client-ProjFS` optional feature); native ProjFS reparse-point
+  symlinks and FSKit remain follow-ups.
+
+- **Parallel readahead prefetch (`RemoteFetchBudget::prefetch_concurrency`, #660)** — readahead prefetch now plans its units (seekable `LMSK` frames / whole non-seekable drops, unchanged slice bounds) and executes them in three bounded stages at most `prefetch_concurrency` workers at a time (default 4, `1` = sequential) via scoped `std` threads: (1) the small footer read of every upcoming seekable drop is parsed concurrently, (2) every unique 256 KiB slab page covered by a planned frame is warmed once — deduplicated across frames that share a page — in parallel over the locator's HTTP/1.1 keep-alive connections, (3) planned frames decode from the warmed page cache and whole non-seekable drops fetch. The shared fetch budget is charged atomically before each request, so the lifetime cap is never exceeded under concurrency and a refusal stops new prefetch stages without failing the foreground read. `CachedSlabStore::set_remote_prefetch_concurrency` / `remote_prefetch_concurrency()` expose the knob; CLI `--prefetch-frames <FRAMES>` and `--prefetch-concurrency <N>` map onto it. Empty file→no-op, tight-budget, and same-results behavior unchanged.
+- **Deterministic exponential retry backoff (#660)** — `fetch::retry_backoff_delay(failed_attempt, base, max)` = `base × 2^(attempt−1)` capped at `max`, jitter-free so retry timing is reproducible. `FailoverPositionedReader::with_backoff(base, max)` applies it between same-locator retries of transient (`Unavailable`) failures and `retry_count()` reports retries for diagnostics. `RemoteFetchBudget` gains `retry_base_delay_ms` (default 100) and `retry_max_delay_ms` (default 2000); `0` retries immediately. CLI `--retry-base-delay-ms` / `--retry-max-delay-ms`. `RemoteTuning` + `open_manifest_only_store_with_tuning` carry retry/prefetch tuning through the shared store-builder seam without changing the positional signatures of `open_manifest_only_store_with_locator[_and_cache]` (which keep immediate retry and sequential prefetch).
+- **AWS credential-provider chain (`aws_credentials`, `s3-auth` feature, #660)** — pure Rust over the existing `sha2`/`serde_json` and the in-crate HTTP client (no `aws-sdk`, no new dependency): environment (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`), shared profile files (`AWS_PROFILE` / `AWS_DEFAULT_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`; `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `region`), web identity / IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` → STS `AssumeRoleWithWebIdentity`; `AWS_ENDPOINT_URL_STS` override), and IMDSv2 (`PUT /latest/api/token` + role listing + credential document; `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_EC2_METADATA_DISABLED`, 500 ms timeout, no IMDSv1 fallback). Half-configured providers (one half of a credential pair, one half of the web-identity pair) are errors, never silent unsigned fallbacks; profiles without credentials return `None`; `Debug`/logs never print secrets or session tokens. New `S3Locator::from_credential_chain()` / `from_credential_chain_with_overrides(region, endpoint, inner)`; the `limni --remote` CLI now resolves through the chain. `HttpLocator` gained a crate-internal `request_raw` (GET/PUT + headers, raw status) for the IMDS token exchange.
+- **Cold-start remote benchmark (`limnifs-bench remote`, `remote` feature, #660)** — an in-process loopback HTTP/1.1 range server over a manifest-only synthetic image (seekable `LMSK` frames), measuring open time, time-to-first-window, bytes-on-first-read (`first_window_bytes` / requests), time-to-first-file and total requests/bytes across sequential, serial-prefetch, and parallel-prefetch (concurrency 2/4/8) configurations; `--latency-ms` models a WAN RTT, `--json` emits structured stats. Published numbers: `docs/benchmark-scorecard.md` ("Remote cold-start — parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral"), summary in `docs/read-performance.md`. Docs: `docs/read-api.md` (RemoteFetchBudget fields, parallel ranged fetch / HTTP/2 deferral, credential chain, CLI flags) and `docs/custom-locators.md` (RemoteTuning, retry backoff, parallel prefetch note for custom locators).
+
+- **OCI lazy-pull: TOC as an OCI 1.1 referrer, `.lim` artifacts, and
+  registry `limni push` / `limni pull` (#659)** — a `.lim` image now
+  distributes through OCI-compatible registries without image
+  conversion, with the lazy-pull TOC attached as an OCI 1.1 referrer
+  artifact (`artifactType: application/vnd.limnifs.toc.v1+json`,
+  `subject` = the `.lim` image manifest descriptor) and named by
+  `org.limnifs.toc.digest` / `.size` / `.name` annotations on the `.lim`
+  manifest (the annotation/sidecar form).
+  - **`limni toc --oci-artifact`** emits the referrer manifest JSON
+    (stdout or `--out FILE`; `--toc-out FILE` also writes the TOC blob;
+    `--subject DIGEST --subject-size N` attaches to an existing manifest
+    digest). `--layout DIR` writes a complete OCI image layout
+    (`oci-layout`, `index.json`, `blobs/sha256/`) holding the `.lim`
+    manifest + slab/metadata blobs, the `.lim` OCI image manifest
+    (`artifactType: application/vnd.limnifs.image.v1+lim`), the TOC
+    referrer manifest and the TOC blob. Works in every build (offline).
+  - **`limnifs_core::oci`** (always compiled; serde + sha2 only, no new
+    dependencies): media types and annotation constants, `Descriptor` /
+    `OciManifest` / `OciIndex`, `build_lim_artifact`,
+    `build_toc_artifact`, `lim_manifest_expectations`,
+    `parse_toc_for_manifest`, `verify_blob`, `write_oci_layout`,
+    `read_oci_layout`, `materialize_lim_artifact`, and SHA-256 digest
+    helpers. Every blob is checked against its descriptor's size and
+    digest; the TOC's `root` must match the `ManifestRoot` recomputed
+    from the `.lim` manifest; referrer `subject` must match the pulled
+    manifest; layer names must match the `.lim` manifest's slab/metadata
+    sidecars; sidecar names are validated as flat file names so a pull
+    cannot escape `--dest`.
+  - **`limnifs_core::oci::registry`** (behind the `http` feature;
+    `https://` under `http-tls`; SigV4 under `s3-auth`; default builds
+    stay air-gapped): OCI distribution API client —
+    `RegistryClient::{push, pull, get_blob, get_blob_range, referrers,
+    blob_exists}`, `parse_reference` (validated
+    `[scheme://]host[:port]/repository[:tag|@digest]`), Bearer token
+    challenge negotiation (realm/service/scope, cached token) and Basic
+    auth, credentials from `LIMNI_REGISTRY_USERNAME` /
+    `LIMNI_REGISTRY_PASSWORD` / `LIMNI_REGISTRY_TOKEN` or
+    `~/.docker/config.json` `auths.<host>` (`auth` / `identitytoken`),
+    optional `LIMNI_REGISTRY_SIGV4` signing, blob dedup (`HEAD` before
+    upload), `--mount-from` cross-repository mount, manifest
+    push/get with `Docker-Content-Digest` verification, the referrers
+    API with the OCI 1.1 `sha256-<hex>` referrer tag fallback, manifest
+    annotation fallback on pull, transient failure/HTTP 429/5xx retry
+    with bounded backoff, redirect following, and fail-closed size caps
+    (`--max-blob-bytes` 128 MiB default, 4 MiB manifest ceiling).
+  - **CLI `limni push <image.lim> <reference>`** uploads the `.lim`
+    manifest, slab sidecars and external metadata sidecar as blobs, the
+    `.lim` OCI image manifest, the TOC blob and the TOC referrer
+    manifest (by digest, with `subject`), and verifies/registers the
+    referrer (referrers API, else fallback tag index). **`limni pull
+    <reference>`** (registry reference or `oci-layout:<DIR>`) verifies
+    every blob and writes `image.lim`, the slab/metadata sidecars and
+    the `toc.json` sidecar (`--no-toc` skips the TOC); it discovers the
+    TOC via the referrers API, the referrer tag fallback, or the
+    manifest annotation, and fails closed on any digest/size/subject/root
+    mismatch. `--plain-http`, `--ca-cert`, `--max-blob-bytes`,
+    `--retries`.
+  - Each TOC drop window is still decoded and verified against its
+    `DropId` (plaintext BLAKE3) before use — including windows fetched
+    over OCI blob range requests (`RegistryClient::get_blob_range`,
+    HTTP `Range` → 206 / 200 fallback / 416).
+  - Tests: `limnifs-core/tests/oci_artifact.rs` (artifact shape,
+    layout round-trip, materialize + `ImageReader` + TOC read, tamper /
+    subject / missing-blob fail-closed, root mismatch) and
+    `limni/tests/oci_cli.rs` (in-process mock OCI distribution registry:
+    push/pull round-trip with referrer + `toc.json`, digest pull,
+    `--no-toc`, dedup + `--mount-from`, Bearer/Basic + static token auth,
+    retry on injected 5xx, referrer tag + annotation fallbacks, tampered
+    blob/TOC/oversize fail-closed, lazy range read; plus offline layout
+    CLI tests and the no-`http`-feature errors). Dated measurements:
+    [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md) "OCI
+    lazy-pull — TOC referrer and `.lim` artifacts (2027-01-01, #659)".
+    Docs: `docs/oci-lazy-pull.md`, `docs/lazy-pull-toc.md`,
+    `docs/read-api.md`, `README.md`.
+  - **Compatibility:** purely additive — no `.lim` wire-format change,
+    default writer output, built-in profiles, `v1_freeze_pin` and MSRV
+    1.85 untouched; the OCI media types and annotations live outside
+    the `.lim` manifest. The registry client adds no new dependencies
+    (the `tempfile` dev-dependency is already in the lockfile via
+    `limnifs-core`). Network code is gated behind the existing `http`
+    feature (`http-tls` for `https://`, `s3-auth` for SigV4).
+
 ## [0.4.16] — 2026-12-31
 
 **Ratio & AI wave: PPMd7 on text solid groups, tensor-level ML dedup/delta, byte-exact zlib re-encoding, and adaptive archive frames.** `max-ratio` runs PPMd7 on ≥8 MiB non-binary solid groups (#655; enwik9 image ≤19.67%, 0.24 pp ahead of brotli q11 lw). An opt-in ML tensor path adds codec `0x39` `ml-tensor-delta` (`MTD1`, spec limnifs/spec#60) with per-tensor content-addressed drops for safetensors/PyTorch/HDF5/GGUF and XOR/float/quantization residuals (fine-tune vault 73.0% of CDC; GGUF quant vault 44.2%, updates 20.3%) (#656). `precomp-deflate` (`0x36`) gains `PCD2` meta mode 2, a byte-exact zlib re-encoder (spec limnifs/spec#61): Mozilla JAR corpus 3.31 MB xz → 1.92 MB (−41.8%); candidate no-gos recorded (#657). `archive`/`max-ratio-blocks` now emit per-class adaptive LMSK v2 frames (4 MiB `brotli-lw` text / 2 MiB `shuffle+zstd` binary) with cold 8 KiB reads at 21–36 ms; python ratio target not met on bounded trees and tracked in #658. `WriteConfig::default_v0_1()` output, `v1_freeze_pin` and MSRV 1.85 untouched.

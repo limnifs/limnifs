@@ -8,15 +8,25 @@
 //! `RemoteLocatorEndpoints`, and `--ca-cert` onto an `HttpLocator`
 //! that trusts a private CA bundle beside the built-in webpki roots.
 //!
-//! Under the opt-in `s3-auth` feature (#644), `s3://` slab locators are
-//! signed with AWS SigV4 when credentials are present in the standard
-//! AWS environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-//! optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`):
-//! the signing `S3Locator` is registered in a `MultiLocator` beside the
-//! HTTP locator, overriding `--s3-endpoint` / `--s3-region` on top of
-//! the environment. Without credentials `s3://` keeps the unsigned
+//! Under the opt-in `s3-auth` feature (#644, #660), `s3://` slab
+//! locators are signed with AWS SigV4 when the AWS credential chain
+//! yields credentials: environment (`AWS_ACCESS_KEY_ID`,
+//! `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`,
+//! `AWS_REGION` / `AWS_DEFAULT_REGION`), shared profile files
+//! (`AWS_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`),
+//! web identity / IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE` +
+//! `AWS_ROLE_ARN`), or IMDSv2 (`AWS_EC2_METADATA_SERVICE_ENDPOINT`).
+//! The signing `S3Locator` is registered in a `MultiLocator` beside
+//! the HTTP locator, overriding `--s3-endpoint` / `--s3-region` on top
+//! of the environment. Without credentials `s3://` keeps the unsigned
 //! public-bucket path; secrets are never accepted on the command line
 //! or logged.
+//!
+//! The tuning flags map onto `RemoteFetchBudget` too: `--prefetch-frames`
+//! / `--prefetch-concurrency` enable bounded parallel readahead fetch
+//! (`remote_prefetch_frames` / `prefetch_concurrency`, #660) and
+//! `--retry-base-delay-ms` / `--retry-max-delay-ms` set the
+//! deterministic exponential retry backoff (#660).
 //!
 //! The flags are compiled into every build; without the `http` feature
 //! `--remote` fails with an explicit "built without the `http` feature"
@@ -99,6 +109,30 @@ pub struct RemoteReadArgs {
     /// evicted. Requires `--cache-dir`.
     #[arg(long, value_name = "BYTES", requires = "cache_dir")]
     pub cache_max_bytes: Option<u64>,
+    /// Remote reads only: bounded readahead prefetch depth — after a
+    /// file read, prefetch up to this many upcoming frames (seekable
+    /// drops) or drops (non-seekable drops) of the same file. `0`
+    /// (default) disables prefetch. Every prefetched byte is charged
+    /// against the fetch budget (soft: an over-budget prefetch is
+    /// skipped).
+    #[arg(long, value_name = "FRAMES", requires = "remote")]
+    pub prefetch_frames: Option<usize>,
+    /// Remote reads only: bound on concurrent prefetch fetches — at
+    /// most this many range requests are in flight at once, each over
+    /// its own HTTP/1.1 keep-alive connection (default 4; `1` makes
+    /// prefetch sequential). Only takes effect with `--prefetch-frames`.
+    #[arg(long, value_name = "N", requires = "remote")]
+    pub prefetch_concurrency: Option<usize>,
+    /// Remote reads only: base delay in milliseconds of the
+    /// deterministic exponential retry backoff between same-locator
+    /// retries of a transient failure (default 100; `0` retries
+    /// immediately).
+    #[arg(long, value_name = "MS", requires = "remote")]
+    pub retry_base_delay_ms: Option<u64>,
+    /// Remote reads only: cap in milliseconds on the exponential retry
+    /// backoff delay (default 2000). `0` disables the backoff.
+    #[arg(long, value_name = "MS", requires = "remote")]
+    pub retry_max_delay_ms: Option<u64>,
 }
 
 /// Validated runtime settings for one `--remote` invocation: the
@@ -162,6 +196,18 @@ impl RemoteReadArgs {
             }
             if let Some(max) = self.max_total_bytes {
                 budget.max_total_bytes = max;
+            }
+            if let Some(frames) = self.prefetch_frames {
+                budget.remote_prefetch_frames = frames;
+            }
+            if let Some(concurrency) = self.prefetch_concurrency {
+                budget.prefetch_concurrency = concurrency.max(1);
+            }
+            if let Some(base) = self.retry_base_delay_ms {
+                budget.retry_base_delay_ms = base;
+            }
+            if let Some(max) = self.retry_max_delay_ms {
+                budget.retry_max_delay_ms = max;
             }
             let mut endpoints = limnifs_core::read::RemoteLocatorEndpoints::default();
             endpoints.s3_endpoint = self.s3_endpoint.clone();
@@ -227,12 +273,15 @@ impl RemoteReadArgs {
     }
 
     /// Build the remote locator chain: the HTTP(S) locator, plus — with
-    /// the `s3-auth` feature and credentials in the AWS environment — a
-    /// signing `S3Locator` registered beside it in a `MultiLocator` so
-    /// `s3://` slab locators are signed with SigV4 (#644). Without
-    /// credentials the `s3://` path is unchanged (unsigned public
-    /// bucket); `--s3-auth` / `--s3-region` in a build without the
-    /// `s3-auth` feature are refused by `resolve`.
+    /// the `s3-auth` feature and credentials resolved from the AWS
+    /// credential chain — a signing `S3Locator` registered beside it in
+    /// a `MultiLocator` so `s3://` slab locators are signed with SigV4
+    /// (#644, #660). The chain is environment → shared profile files →
+    /// web identity / IRSA → IMDSv2 (see
+    /// `limnifs_core::aws_credentials`). Without credentials the `s3://`
+    /// path is unchanged (unsigned public bucket); `--s3-auth` /
+    /// `--s3-region` in a build without the `s3-auth` feature are
+    /// refused by `resolve`.
     #[cfg(feature = "http")]
     fn build_locator(&self) -> Result<std::sync::Arc<dyn limnifs_core::fetch::Locator>, CliError> {
         let http = self.build_http_locator()?;
@@ -241,20 +290,20 @@ impl RemoteReadArgs {
             use limnifs_core::fetch::MultiLocator;
             use limnifs_core::s3_locator::S3Locator;
 
-            let s3 = S3Locator::from_env_with_overrides(
+            let s3 = S3Locator::from_credential_chain_with_overrides(
                 self.s3_region.as_deref(),
                 self.s3_endpoint.as_deref(),
                 http.clone(),
             )
             .map_err(|e| CliError::Unsupported {
                 reason: format!(
-                    "S3 request signing: {e}; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN) and AWS_REGION or AWS_DEFAULT_REGION, or pass --s3-region"
+                    "S3 request signing: {e}; provide credentials via AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN) and AWS_REGION or AWS_DEFAULT_REGION, or pass --s3-region — or configure AWS_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, or IMDSv2"
                 ),
             })?;
             let Some(s3) = s3 else {
                 if self.s3_auth {
                     return Err(CliError::Unsupported {
-                        reason: "--s3-auth needs S3 signing credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN, AWS_REGION or AWS_DEFAULT_REGION) in the environment; secrets are never accepted on the command line".to_owned(),
+                        reason: "--s3-auth needs S3 signing credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN, AWS_REGION or AWS_DEFAULT_REGION) in the environment, or configure AWS_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, or IMDSv2; secrets are never accepted on the command line".to_owned(),
                     });
                 }
                 return Ok(std::sync::Arc::new(http));

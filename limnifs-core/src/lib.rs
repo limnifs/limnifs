@@ -39,6 +39,8 @@
 pub mod aead;
 pub mod aead_ops;
 pub mod anchor;
+#[cfg(feature = "s3-auth")]
+pub mod aws_credentials;
 pub mod categorization_policy;
 pub mod chunking_config;
 pub mod codec;
@@ -87,10 +89,14 @@ pub mod merkle;
 pub mod metadata;
 pub mod metadata_ext;
 pub mod metadata_reference;
+pub mod oci;
+pub mod oci_referrer;
 pub mod paged_slab;
 pub mod por;
 pub mod profile_descriptor;
 pub mod prove;
+#[cfg(feature = "signing")]
+pub mod provenance;
 pub mod query;
 pub mod read;
 pub mod reed_solomon;

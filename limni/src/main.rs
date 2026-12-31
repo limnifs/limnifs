@@ -14,12 +14,19 @@
 #![deny(unsafe_code)]
 #![allow(warnings)]
 
+pub mod mount_core;
+pub mod projfs_core;
 pub mod vfs;
+pub mod webdav;
 
 mod convert;
 #[cfg(feature = "tar")]
 mod gzip;
+#[cfg(all(windows, feature = "mount-windows"))]
+pub mod projfs;
 mod remote;
+#[cfg(test)]
+mod test_fixture;
 
 use remote::{RemoteReadArgs, RemoteRuntime};
 
@@ -57,6 +64,13 @@ fn install_dicts(
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Default builder id URI recorded in release provenance statements.
+const DEFAULT_RELEASE_BUILDER_ID: &str =
+    "https://github.com/limnifs/limnifs/.github/workflows/release.yml";
+
+/// Default builder id URI recorded in image SLSA provenance statements.
+const DEFAULT_IMAGE_BUILDER_ID: &str = "https://limnifs.org/limni";
+
 /// Read at most this many bytes when verifying. Covers any
 /// reasonable v0.1 manifest (header + flags + metadata reference +
 /// slab index + history + optional sections). Larger manifests fall
@@ -89,6 +103,24 @@ enum SchemeArg {
     Mldsa87,
 }
 
+/// Predicate emitted by `limni limn --sign-bundle` and
+/// `limni provenance`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ProvenancePredicateArg {
+    /// LimniFS image provenance
+    /// (`https://limnifs.org/attestation/image-provenance/v1`).
+    Image,
+    /// SLSA Provenance v1 (`https://slsa.dev/provenance/v1`).
+    Slsa,
+}
+
+/// Options for `limni limn --sign-bundle`: key PEM + predicate.
+#[derive(Clone, Debug)]
+struct BundleSignOpts {
+    key: PathBuf,
+    predicate: ProvenancePredicateArg,
+}
+
 impl SchemeArg {
     fn sign_scheme(self) -> limnifs_core::signing::SignScheme {
         use limnifs_core::signing::SignScheme;
@@ -118,6 +150,74 @@ impl CompletionShell {
             Self::Fish => clap_complete::Shell::Fish,
         }
     }
+}
+
+/// Arguments of `limni push`.
+#[derive(Debug, Clone, clap::Args)]
+struct PushArgs {
+    /// Path to the `.lim` image (its slab sidecars and optional
+    /// metadata sidecar must sit next to it).
+    image: PathBuf,
+    /// Registry reference:
+    /// `[http(s)://]host[:port]/repository[:tag|@sha256:<hex>]`.
+    reference: String,
+    /// Use plain HTTP for a schemeless reference (e.g. a local registry
+    /// at `127.0.0.1:5000`). An explicit `http://` / `https://` in the
+    /// reference wins. Default is HTTPS.
+    #[arg(long)]
+    plain_http: bool,
+    /// PEM bundle of CA certificates for `https://` registries, trusted
+    /// on top of the built-in webpki roots. Requires a build with the
+    /// `http-tls` feature.
+    #[arg(long, value_name = "PEM")]
+    ca_cert: Option<PathBuf>,
+    /// Ask the registry to cross-repository mount a blob from this
+    /// repository (`POST .../blobs/uploads/?mount=<digest>&from=<repo>`)
+    /// before uploading it.
+    #[arg(long, value_name = "REPOSITORY")]
+    mount_from: Option<String>,
+    /// Sidecar file name recorded for the TOC
+    /// (`org.limnifs.toc.name`, default `toc.json`).
+    #[arg(long, default_value = "toc.json", value_name = "NAME")]
+    toc_name: String,
+    /// Fail-closed ceiling on one blob's size in bytes (default 128 MiB).
+    #[arg(long, value_name = "BYTES")]
+    max_blob_bytes: Option<u64>,
+    /// Attempts per request on transient failures — transport errors and
+    /// HTTP 429/5xx (default 4; 1 disables retries).
+    #[arg(long, value_name = "N")]
+    retries: Option<u32>,
+}
+
+/// Arguments of `limni pull`.
+#[derive(Debug, Clone, clap::Args)]
+struct PullArgs {
+    /// Registry reference
+    /// `[http(s)://]host[:port]/repository[:tag|@sha256:<hex>]`, or
+    /// `oci-layout:<DIR>` for an OCI image layout directory.
+    source: String,
+    /// Destination directory (created if missing).
+    #[arg(long, default_value = ".")]
+    dest: PathBuf,
+    /// Use plain HTTP for a schemeless registry reference (e.g. a local
+    /// registry at `127.0.0.1:5000`). Default is HTTPS.
+    #[arg(long)]
+    plain_http: bool,
+    /// PEM bundle of CA certificates for `https://` registries, trusted
+    /// on top of the built-in webpki roots. Requires a build with the
+    /// `http-tls` feature.
+    #[arg(long, value_name = "PEM")]
+    ca_cert: Option<PathBuf>,
+    /// Do not write the attached TOC sidecar next to the image.
+    #[arg(long)]
+    no_toc: bool,
+    /// Fail-closed ceiling on one blob's size in bytes (default 128 MiB).
+    #[arg(long, value_name = "BYTES")]
+    max_blob_bytes: Option<u64>,
+    /// Attempts per request on transient failures — transport errors and
+    /// HTTP 429/5xx (default 4; 1 disables retries).
+    #[arg(long, value_name = "N")]
+    retries: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -298,6 +398,16 @@ enum Command {
         /// sources only; non-solid profiles ignore it.
         #[arg(long, value_name = "PATH")]
         corpus_dictionary: Option<PathBuf>,
+        /// Private key (PKCS#8 PEM for Ed25519, or scheme-tagged
+        /// ML-DSA PEM) to sign a Sigstore-format DSSE/in-toto
+        /// provenance bundle for the written image (#661). Writes
+        /// `<output>.sigstore.json`; offline, key-based only.
+        #[arg(long, value_name = "PEM")]
+        sign_bundle: Option<PathBuf>,
+        /// Predicate for `--sign-bundle`: `image` (LimniFS image
+        /// provenance, default) or `slsa` (SLSA Provenance v1).
+        #[arg(long, value_enum, default_value = "image", requires = "sign_bundle")]
+        bundle_predicate: ProvenancePredicateArg,
         /// Opt-in tensor-level ML dedup/delta (#656): recognised model
         /// containers are written as per-tensor content-addressed drops
         /// (a standalone build has no base, so dedup only; see `layer
@@ -433,6 +543,13 @@ enum Command {
         /// Output directory (created). Holds `oci-layout`,
         /// `index.json`, and `blobs/sha256/`.
         dest: PathBuf,
+        /// Attach this Sigstore-format bundle JSON as an OCI 1.1
+        /// referrer of the exported image manifest (#661): the bundle
+        /// blob, referrer manifest, and empty config are written under
+        /// `blobs/sha256/` and the referrer manifest descriptor is
+        /// added to `index.json`.
+        #[arg(long, value_name = "BUNDLE")]
+        bundle: Option<PathBuf>,
     },
     /// Export a `.lim` image as an EROFS filesystem image (plain,
     /// uncompressed profile — clean-room pure-Rust writer).
@@ -476,13 +593,78 @@ enum Command {
     /// slab sidecar name and `[offset, offset + length)` range; an
     /// HTTP locator fetches only those ranges and every fetched window
     /// is verified against its `DropId` (`limnifs_core::toc`).
+    ///
+    /// With `--oci-artifact`, emit an OCI 1.1 referrer artifact manifest
+    /// instead (`artifactType: application/vnd.limnifs.toc.v1+json`,
+    /// `subject` = the `.lim` image manifest descriptor). With
+    /// `--layout <DIR>`, write a complete OCI image layout directory
+    /// (`oci-layout`, `index.json`, `blobs/sha256/`) holding the `.lim`
+    /// artifact plus the TOC referrer and TOC blob, readable back with
+    /// `limni pull oci-layout:<DIR>`.
     Toc {
         /// Path to the `.lim` image.
         image: PathBuf,
-        /// Write the TOC JSON here (stdout when omitted).
+        /// Write the TOC JSON here (stdout when omitted; with
+        /// `--oci-artifact` this writes the referrer manifest JSON).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Emit the OCI 1.1 referrer artifact manifest for the TOC (an
+        /// OCI image manifest whose `artifactType` and layer media type
+        /// are `application/vnd.limnifs.toc.v1+json`, with `subject` =
+        /// the `.lim` image manifest descriptor) instead of the bare
+        /// TOC JSON. The subject is derived deterministically from the
+        /// local image unless `--subject` names an existing manifest
+        /// digest. Works in every build (no network access).
+        #[arg(long)]
+        oci_artifact: bool,
+        /// With `--oci-artifact`: also write the compact TOC JSON blob
+        /// here (the bytes the referrer manifest's layer names).
+        #[arg(long, value_name = "PATH", requires = "oci_artifact")]
+        toc_out: Option<PathBuf>,
+        /// With `--oci-artifact`: use this `sha256:<hex>` digest as the
+        /// referrer `subject` (an existing `.lim` image manifest
+        /// digest) instead of deriving it locally. Requires
+        /// `--subject-size`.
+        #[arg(long, value_name = "DIGEST", requires = "oci_artifact")]
+        subject: Option<String>,
+        /// With `--subject`: the subject manifest descriptor size in
+        /// bytes.
+        #[arg(long, value_name = "BYTES", requires = "subject")]
+        subject_size: Option<u64>,
+        /// With `--oci-artifact`: write a complete OCI image layout
+        /// directory here (`oci-layout`, `index.json`,
+        /// `blobs/sha256/`) holding the `.lim` manifest + slab (and
+        /// metadata) blobs, the `.lim` OCI image manifest, the TOC
+        /// referrer manifest and the TOC blob.
+        #[arg(long, value_name = "DIR", requires = "oci_artifact")]
+        layout: Option<PathBuf>,
     },
+    /// Push a `.lim` image to an OCI-compatible registry as an OCI
+    /// artifact: the `.lim` manifest, slab sidecars (and external
+    /// metadata sidecar when present) go up as content-addressed blobs
+    /// described by one OCI image manifest (`artifactType`
+    /// `application/vnd.limnifs.image.v1+lim`), and the lazy-pull TOC
+    /// is attached as an OCI 1.1 referrer artifact (`artifactType`
+    /// `application/vnd.limnifs.toc.v1+json`, `subject` = the image
+    /// manifest) plus manifest annotations. No image conversion.
+    ///
+    /// Existing blobs are deduplicated (HEAD check); `--mount-from`
+    /// asks the registry to cross-repository mount them first. Needs a
+    /// build with the `http` feature (`--features http`; add
+    /// `http-tls` for `https://` registries, `s3-auth` for SigV4).
+    Push(PushArgs),
+    /// Pull a `.lim` image from an OCI-compatible registry (or from an
+    /// OCI image layout directory via `oci-layout:<DIR>`) and write it
+    /// to a local directory: the `.lim` manifest, its slab sidecars,
+    /// the external metadata sidecar when present, and the attached
+    /// lazy-pull TOC sidecar (`toc.json`). Every blob is verified
+    /// against its SHA-256 digest and declared size before anything is
+    /// written; a mismatch fails closed.
+    ///
+    /// Registry sources need a build with the `http` feature
+    /// (`--features http`; `http-tls` for `https://` registries);
+    /// `oci-layout:<DIR>` works in every build.
+    Pull(PullArgs),
     /// Extract an image's contents to a filesystem directory.
     Extract {
         image: PathBuf,
@@ -664,6 +846,138 @@ enum Command {
         /// Expected OIDC token issuer URL for `--bundle`.
         #[arg(long)]
         issuer: Option<String>,
+    },
+    /// Emit a Sigstore-format DSSE/in-toto provenance bundle for an
+    /// existing `.lim` image (#661).
+    ///
+    /// Recomputes the image's `ManifestRoot` from the manifest bytes,
+    /// records the subject SHA-256 and image facts in the predicate,
+    /// signs the DSSE envelope with the Ed25519 or ML-DSA private key,
+    /// and writes `<image>.sigstore.json` (or `--out`). Offline and
+    /// key-based: keyless/Fulcio material is not produced.
+    Provenance {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Private key PEM (Ed25519 PKCS#8 or scheme-tagged ML-DSA).
+        #[arg(long)]
+        sign_key: PathBuf,
+        /// Output bundle path (default: `<image>.sigstore.json`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Predicate: `image` (LimniFS image provenance, default) or
+        /// `slsa` (SLSA Provenance v1).
+        #[arg(long, value_enum, default_value = "image")]
+        predicate: ProvenancePredicateArg,
+        /// Source input URI for the predicate's source inputs / SLSA
+        /// `resolvedDependencies` (repeatable).
+        #[arg(long, value_name = "URI")]
+        source_uri: Vec<String>,
+        /// Source input digest `ALGORITHM:HEX` (repeatable; paired by
+        /// index with `--source-uri`, e.g. `gitCommit:abc123…`).
+        #[arg(long, value_name = "ALG:HEX")]
+        source_digest: Vec<String>,
+        /// Pinned `SOURCE_DATE_EPOCH` recorded in the reproducible-build
+        /// recipe (default: the `SOURCE_DATE_EPOCH` environment variable).
+        #[arg(long)]
+        source_date_epoch: Option<u64>,
+        /// Record that ownership/permission metadata was normalized in
+        /// the reproducible-build recipe.
+        #[arg(long)]
+        metadata_normalized: bool,
+        /// Builder id URI for `--predicate slsa`.
+        #[arg(long, value_name = "URI")]
+        builder_id: Option<String>,
+        /// Build invocation id for `--predicate slsa`.
+        #[arg(long)]
+        invocation_id: Option<String>,
+    },
+    /// Verify a Sigstore-format provenance bundle offline (#661).
+    ///
+    /// Verifies the DSSE signature with the supplied public key, checks
+    /// the in-toto subject digest against the subject file's bytes, and
+    /// — when the predicate binds a LimniFS `manifestRoot` — recomputes
+    /// the root from the subject `.lim` manifest and requires equality.
+    VerifyProvenance {
+        /// Path to the Sigstore bundle JSON.
+        bundle: PathBuf,
+        /// Subject file whose bytes the statement's subject digest must
+        /// match.
+        subject: PathBuf,
+        /// Subject name to match in the statement (default: the subject
+        /// file's basename; use the relative path for nested release
+        /// artifacts, e.g. `nested/notes.txt`).
+        #[arg(long, value_name = "NAME")]
+        subject_name: Option<String>,
+        /// Trusted public key PEM (Ed25519 SPKI or scheme-tagged ML-DSA).
+        #[arg(long)]
+        pubkey: PathBuf,
+        /// Expected in-toto predicateType URI (exact match).
+        #[arg(long, value_name = "URI")]
+        predicate_type: Option<String>,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit a signed SLSA Provenance v1 attestation for release
+    /// artifacts (#661).
+    ///
+    /// Subjects are every regular file under `--dist` (sorted by
+    /// relative path) with SHA-256 digests. `externalParameters` carry
+    /// the release tag/version/commit and the reproducible-build recipe
+    /// (`sourceDateEpoch` from `--source-date-epoch` or the
+    /// `SOURCE_DATE_EPOCH` environment).
+    AttestRelease {
+        /// Directory of release artifacts to attest (regular files,
+        /// recursive, sorted by relative path).
+        #[arg(long)]
+        dist: PathBuf,
+        /// Private key PEM (Ed25519 PKCS#8 or scheme-tagged ML-DSA).
+        #[arg(long)]
+        sign_key: PathBuf,
+        /// Output bundle path (default:
+        /// `<dist>/provenance.sigstore.json`, excluded from the
+        /// subject list).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Release tag (e.g. `limni-v0.4.15`).
+        #[arg(long)]
+        tag: String,
+        /// Release version (e.g. `0.4.15`).
+        #[arg(long)]
+        version: String,
+        /// Source commit SHA.
+        #[arg(long)]
+        commit: Option<String>,
+        /// Builder id URI recorded in `runDetails.builder.id`.
+        #[arg(long, default_value = DEFAULT_RELEASE_BUILDER_ID)]
+        builder_id: String,
+        /// Build invocation id recorded in
+        /// `runDetails.metadata.invocationId`.
+        #[arg(long)]
+        invocation_id: Option<String>,
+        /// Pinned `SOURCE_DATE_EPOCH` recorded in the recipe (default:
+        /// the `SOURCE_DATE_EPOCH` environment variable).
+        #[arg(long)]
+        source_date_epoch: Option<u64>,
+        /// Source input URI for SLSA `resolvedDependencies`
+        /// (repeatable).
+        #[arg(long, value_name = "URI")]
+        source_uri: Vec<String>,
+        /// Source input digest `ALGORITHM:HEX` (repeatable; paired by
+        /// index with `--source-uri`).
+        #[arg(long, value_name = "ALG:HEX")]
+        source_digest: Vec<String>,
+        /// Machine-independent build command template recorded in the
+        /// reproducible-build recipe.
+        #[arg(long)]
+        command: Option<String>,
+        /// Two-rebuild comparison result recorded as
+        /// `externalParameters.buildReproduced`.
+        #[arg(long, value_name = "BOOL")]
+        build_reproduced: Option<bool>,
+        /// Explanation recorded when `--build-reproduced false`.
+        #[arg(long)]
+        reproducibility_diff: Option<String>,
     },
     /// Record an image's `ManifestRoot` in a timestamp-anchor proof
     /// (offline; no network calls).
@@ -865,14 +1179,34 @@ enum Command {
     /// composefs-utils and re-run.
     /// Mount a `.lim` image as a read-only filesystem.
     ///
-    /// Requires the `fuse` feature (built with `--features fuse`) and
-    /// FUSE kernel support (macFUSE on macOS, libfuse on Linux).
-    #[cfg(all(feature = "fuse", unix))]
+    /// On Unix this requires the `fuse` feature (built with
+    /// `--features fuse`) and FUSE kernel support (macFUSE on macOS,
+    /// libfuse on Linux). On Windows it requires the `mount-windows`
+    /// feature and the built-in Projected File System (Windows 10
+    /// 1809+): the image is projected through `ProjectedFSLib.dll`
+    /// with no driver install. `limni serve` offers a macFUSE-free
+    /// path on every OS.
+    #[cfg(any(all(feature = "fuse", unix), all(windows, feature = "mount-windows")))]
     Mount {
         /// Path to the `.lim` image to mount.
         image: PathBuf,
-        /// Mount point directory (must exist).
+        /// Mount point directory (must exist and be empty).
         mountpoint: PathBuf,
+    },
+    /// Serve a `.lim` image read-only over WebDAV on localhost.
+    ///
+    /// The macFUSE-free path: no FUSE, kernel extension, or mount
+    /// helper is needed. Mount the printed URL with the operating
+    /// system's own WebDAV client (Finder / `mount_webdav` on macOS,
+    /// Explorer / `net use` on Windows, davfs2 or GVfs on Linux).
+    /// Every mutating WebDAV method is refused with `405`.
+    Serve {
+        /// Path to the `.lim` image to serve.
+        image: PathBuf,
+        /// Address to bind (loopback by default; the server has no
+        /// authentication, so a non-loopback bind exposes the image).
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
     },
     /// Produce a selective-disclosure proof for a file in an image.
     ///
@@ -1098,9 +1432,16 @@ fn run() -> Result<(), CliError> {
             dry_run,
             json,
             corpus_dictionary,
+            sign_bundle,
+            bundle_predicate,
             ml_tensor,
         } => {
             if dry_run {
+                if sign_bundle.is_some() {
+                    return Err(CliError::Unsupported {
+                        reason: "--sign-bundle cannot be combined with --dry-run".to_owned(),
+                    });
+                }
                 return limn_dry_run(
                     paths,
                     from_tar.as_deref(),
@@ -1125,6 +1466,10 @@ fn run() -> Result<(), CliError> {
                 ),
                 None => None,
             };
+            let bundle_opts = sign_bundle.map(|key| BundleSignOpts {
+                key,
+                predicate: bundle_predicate,
+            });
             let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if verbose {
                 limnifs_write::progress::set_sink(std::sync::Arc::new(RateLimitedReporter::new(
@@ -1142,6 +1487,7 @@ fn run() -> Result<(), CliError> {
                 slab_uri_prefix,
                 manifest_only,
                 corpus_dictionary_bytes.as_deref(),
+                bundle_opts.as_ref(),
                 ml_tensor,
             );
             if verbose {
@@ -1230,14 +1576,36 @@ fn run() -> Result<(), CliError> {
             let _ = remote.resolve()?;
             tree(&image, &path)
         }
-        Command::ExportOci { image, dest } => export_oci(&image, &dest),
+        Command::ExportOci {
+            image,
+            dest,
+            bundle,
+        } => export_oci(&image, &dest, bundle.as_deref()),
         Command::ExportErofs { image, out } => export_erofs(&image, &out),
         Command::ExportManifest {
             image,
             out,
             slab_uri_prefix,
         } => export_manifest(&image, &out, &slab_uri_prefix),
-        Command::Toc { image, out } => toc_cmd(&image, out.as_deref()),
+        Command::Toc {
+            image,
+            out,
+            oci_artifact,
+            toc_out,
+            subject,
+            subject_size,
+            layout,
+        } => toc_cmd(
+            &image,
+            out.as_deref(),
+            oci_artifact,
+            toc_out.as_deref(),
+            subject.as_deref(),
+            subject_size,
+            layout.as_deref(),
+        ),
+        Command::Push(args) => push_cmd(&args),
+        Command::Pull(args) => pull_cmd(&args),
         Command::Extract {
             image,
             dest,
@@ -1328,23 +1696,44 @@ fn run() -> Result<(), CliError> {
             issuer,
         } => {
             if let Some(bundle_path) = bundle {
-                let fulcio = fulcio_pubkey.ok_or_else(|| CliError::Unsupported {
-                    reason: "--bundle requires --fulcio-pubkey".to_owned(),
-                })?;
-                let id = identity.ok_or_else(|| CliError::Unsupported {
-                    reason: "--bundle requires --identity".to_owned(),
-                })?;
-                let iss = issuer.ok_or_else(|| CliError::Unsupported {
-                    reason: "--bundle requires --issuer".to_owned(),
-                })?;
-                verify_bundle_cmd(
-                    &image,
-                    &bundle_path,
-                    &fulcio,
-                    rekor_pubkey.as_deref(),
-                    &id,
-                    &iss,
-                )
+                if bundle_looks_like_sigstore_json(&bundle_path)? {
+                    if fulcio_pubkey.is_some()
+                        || rekor_pubkey.is_some()
+                        || identity.is_some()
+                        || issuer.is_some()
+                    {
+                        return Err(CliError::Unsupported {
+                            reason: "Sigstore-format JSON bundles are verified by public key: \
+                                     pass --pubkey and omit --fulcio-pubkey/--rekor-pubkey/\
+                                     --identity/--issuer (keyless Fulcio verification is not \
+                                     supported)"
+                                .to_owned(),
+                        });
+                    }
+                    let pk = pubkey.ok_or_else(|| CliError::Unsupported {
+                        reason: "verify-sig --bundle <sigstore.json> requires --pubkey <PEM>"
+                            .to_owned(),
+                    })?;
+                    verify_sigstore_bundle_cmd(&image, &bundle_path, &pk)
+                } else {
+                    let fulcio = fulcio_pubkey.ok_or_else(|| CliError::Unsupported {
+                        reason: "--bundle requires --fulcio-pubkey".to_owned(),
+                    })?;
+                    let id = identity.ok_or_else(|| CliError::Unsupported {
+                        reason: "--bundle requires --identity".to_owned(),
+                    })?;
+                    let iss = issuer.ok_or_else(|| CliError::Unsupported {
+                        reason: "--bundle requires --issuer".to_owned(),
+                    })?;
+                    verify_bundle_cmd(
+                        &image,
+                        &bundle_path,
+                        &fulcio,
+                        rekor_pubkey.as_deref(),
+                        &id,
+                        &iss,
+                    )
+                }
             } else if let Some(pk) = pubkey {
                 verify_sig_cmd(&image, &pk)
             } else {
@@ -1354,6 +1743,75 @@ fn run() -> Result<(), CliError> {
                 })
             }
         }
+        Command::Provenance {
+            image,
+            sign_key,
+            out,
+            predicate,
+            source_uri,
+            source_digest,
+            source_date_epoch,
+            metadata_normalized,
+            builder_id,
+            invocation_id,
+        } => provenance_cmd(
+            &image,
+            &sign_key,
+            out.as_deref(),
+            predicate,
+            &source_uri,
+            &source_digest,
+            source_date_epoch,
+            metadata_normalized,
+            builder_id.as_deref(),
+            invocation_id.as_deref(),
+        ),
+        Command::VerifyProvenance {
+            bundle,
+            subject,
+            subject_name,
+            pubkey,
+            predicate_type,
+            json,
+        } => verify_provenance_cmd(
+            &bundle,
+            &subject,
+            subject_name.as_deref(),
+            &pubkey,
+            predicate_type.as_deref(),
+            json,
+        ),
+        Command::AttestRelease {
+            dist,
+            sign_key,
+            out,
+            tag,
+            version,
+            commit,
+            builder_id,
+            invocation_id,
+            source_date_epoch,
+            source_uri,
+            source_digest,
+            command,
+            build_reproduced,
+            reproducibility_diff,
+        } => attest_release_cmd(
+            &dist,
+            &sign_key,
+            out.as_deref(),
+            &tag,
+            &version,
+            commit.as_deref(),
+            &builder_id,
+            invocation_id.as_deref(),
+            source_date_epoch,
+            &source_uri,
+            &source_digest,
+            command.as_deref(),
+            build_reproduced,
+            reproducibility_diff.as_deref(),
+        ),
         Command::Anchor {
             image,
             out,
@@ -1430,6 +1888,9 @@ fn run() -> Result<(), CliError> {
         } => verify_range_cmd(&proof, root.as_deref(), out.as_deref(), offset, length),
         #[cfg(all(feature = "fuse", unix))]
         Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
+        #[cfg(all(windows, feature = "mount-windows"))]
+        Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
+        Command::Serve { image, bind } => serve(&image, &bind),
     }
 }
 
@@ -1467,6 +1928,10 @@ fn run_with_exit_code() -> ExitCode {
         }
         Err(CliError::SignatureFailed { reason }) => {
             eprintln!("limni: signature check failed: {reason}");
+            ExitCode::FAILURE
+        }
+        Err(CliError::ProvenanceFailed { reason }) => {
+            eprintln!("limni: provenance check failed: {reason}");
             ExitCode::FAILURE
         }
         Err(CliError::AnchorFailed { reason }) => {
@@ -1509,6 +1974,9 @@ enum CliError {
         source: limnifs_write::WriteError,
     },
     SignatureFailed {
+        reason: String,
+    },
+    ProvenanceFailed {
         reason: String,
     },
     AnchorFailed {
@@ -2536,6 +3004,123 @@ fn limsig_path(image: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Path of the Sigstore-format provenance sidecar for `image`:
+/// `<image>.sigstore.json`.
+fn sigstore_bundle_path(image: &Path) -> PathBuf {
+    let mut s = image.as_os_str().to_os_string();
+    s.push(".sigstore.json");
+    PathBuf::from(s)
+}
+
+/// True when `path` starts with a JSON object (`{`), i.e. a
+/// Sigstore-format JSON bundle rather than the binary `LMSB` keyless
+/// bundle of #268. Reads only the first bytes.
+fn bundle_looks_like_sigstore_json(path: &Path) -> Result<bool, CliError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|source| CliError::ReadFailed {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut prefix = [0u8; 64];
+    let read = file
+        .read(&mut prefix)
+        .map_err(|source| CliError::ReadFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(prefix[..read]
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'{'))
+}
+
+/// Map a provenance error to the CLI error shape: unsupported features
+/// stay `Unsupported`, everything else is a provenance failure.
+fn provenance_cli_err(error: limnifs_core::provenance::ProvenanceError) -> CliError {
+    use limnifs_core::provenance::ProvenanceError;
+    match error {
+        ProvenanceError::Unsupported(reason) => CliError::Unsupported { reason },
+        other => CliError::ProvenanceFailed {
+            reason: other.to_string(),
+        },
+    }
+}
+
+/// Resolve the `SOURCE_DATE_EPOCH` recorded in provenance recipes: an
+/// explicit flag wins; otherwise the environment variable supplies the
+/// value when set (the same convention the writer honors).
+fn effective_source_date_epoch(explicit: Option<u64>) -> Result<Option<u64>, CliError> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    match std::env::var("SOURCE_DATE_EPOCH") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CliError::Unsupported {
+            reason: "SOURCE_DATE_EPOCH is not valid Unicode".to_owned(),
+        }),
+        Ok(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| CliError::Unsupported {
+                reason: format!("SOURCE_DATE_EPOCH={raw:?} is not a non-negative integer"),
+            }),
+    }
+}
+
+/// Build `ResourceDescriptor`s from paired `--source-uri` /
+/// `--source-digest` lists (`--source-digest` entries are
+/// `ALGORITHM:HEX` or `ALGORITHM=HEX`, paired by index).
+fn source_inputs_from_args(
+    uris: &[String],
+    digests: &[String],
+) -> Result<Vec<limnifs_core::provenance::ResourceDescriptor>, CliError> {
+    use limnifs_core::provenance::ResourceDescriptor;
+    if digests.len() > uris.len() {
+        return Err(CliError::Unsupported {
+            reason: format!(
+                "{} --source-digest value(s) but only {} --source-uri value(s); \
+                 each digest pairs with a URI by index",
+                digests.len(),
+                uris.len()
+            ),
+        });
+    }
+    let mut descriptors = Vec::with_capacity(uris.len());
+    for (index, uri) in uris.iter().enumerate() {
+        let mut descriptor = ResourceDescriptor {
+            uri: Some(uri.clone()),
+            ..ResourceDescriptor::default()
+        };
+        if let Some(spec) = digests.get(index) {
+            let (algorithm, hex) = spec
+                .split_once(':')
+                .or_else(|| spec.split_once('='))
+                .ok_or_else(|| CliError::Unsupported {
+                    reason: format!(
+                        "--source-digest {spec:?} must be ALGORITHM:HEX (e.g. gitCommit:abc123)"
+                    ),
+                })?;
+            if algorithm.is_empty()
+                || hex.is_empty()
+                || hex.len() % 2 != 0
+                || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(CliError::Unsupported {
+                    reason: format!(
+                        "--source-digest {spec:?} must be ALGORITHM:HEX with a hex digest"
+                    ),
+                });
+            }
+            descriptor
+                .digest
+                .insert(algorithm.to_string(), hex.to_ascii_lowercase());
+        }
+        descriptors.push(descriptor);
+    }
+    Ok(descriptors)
+}
+
 /// Verify `<image>.limsig` against a trusted external public key.
 ///
 /// Four checks, all must pass:
@@ -2821,6 +3406,530 @@ fn verify_bundle_cmd(
     Ok(())
 }
 
+/// Build `ImageProvenanceInputs` for a just-written artifact and emit
+/// its signed Sigstore-format bundle (`<output>.sigstore.json`).
+fn sign_bundle_for_artifact(
+    output: &Path,
+    artifact: &limnifs_write::WriteArtifact,
+    key_pem_path: &Path,
+    predicate: ProvenancePredicateArg,
+    profile: Option<&str>,
+    metadata_normalized: bool,
+) -> Result<(), CliError> {
+    use limnifs_core::provenance::{
+        ImageProvenanceInputs, ReproducibleBuildRecipe, ToolIdentity, RECIPE_TYPE_LIMNI_IMAGE_V1,
+    };
+    let subject_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image.lim")
+        .to_owned();
+    let mut recipe = ReproducibleBuildRecipe::new(RECIPE_TYPE_LIMNI_IMAGE_V1);
+    recipe.source_date_epoch = effective_source_date_epoch(None)?;
+    recipe.metadata_normalized = Some(metadata_normalized);
+    recipe.profile = profile.map(str::to_owned);
+    recipe.tool = Some(ToolIdentity {
+        name: "limni".to_owned(),
+        version: VERSION.to_owned(),
+    });
+    let mut inputs = ImageProvenanceInputs::new(
+        subject_name,
+        artifact.bytes.clone(),
+        *artifact.merkle_root.as_bytes(),
+        recipe,
+    );
+    inputs.file_count = Some(artifact.file_count as u64);
+    inputs.dir_count = Some(artifact.dir_count as u64);
+    inputs.inode_count = Some(artifact.inode_count as u64);
+    inputs.drop_count = Some(artifact.drop_count as u64);
+    inputs.slab_count = Some(artifact.slabs.len() as u64);
+    inputs.slab_bytes = Some(
+        artifact
+            .slabs
+            .iter()
+            .map(|slab| slab.bytes.len() as u64)
+            .sum(),
+    );
+    inputs.profile = profile.map(str::to_owned);
+    write_provenance_bundle(output, &inputs, predicate, key_pem_path)
+}
+
+/// Sign the statement built from `inputs` with the PEM key and write
+/// `<image>.sigstore.json`.
+fn write_provenance_bundle(
+    image: &Path,
+    inputs: &limnifs_core::provenance::ImageProvenanceInputs,
+    predicate: ProvenancePredicateArg,
+    key_pem_path: &Path,
+) -> Result<(), CliError> {
+    use limnifs_core::provenance::{sign_statement_with_key_pem, Builder};
+    let statement = match predicate {
+        ProvenancePredicateArg::Image => inputs.image_statement(),
+        ProvenancePredicateArg::Slsa => {
+            let builder = Builder {
+                id: DEFAULT_IMAGE_BUILDER_ID.to_owned(),
+                version: std::collections::BTreeMap::from([(
+                    "limni".to_owned(),
+                    VERSION.to_owned(),
+                )]),
+                builder_dependencies: Vec::new(),
+            };
+            inputs.slsa_statement(&builder, None)
+        }
+    }
+    .map_err(provenance_cli_err)?;
+    let pem = std::fs::read_to_string(key_pem_path).map_err(|source| CliError::ReadFailed {
+        path: key_pem_path.to_path_buf(),
+        source,
+    })?;
+    let bundle = sign_statement_with_key_pem(&statement, &pem).map_err(provenance_cli_err)?;
+    let text = bundle.to_json().map_err(provenance_cli_err)?;
+    let out = sigstore_bundle_path(image);
+    std::fs::write(&out, text).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    println!(
+        "provenance bundle: {} ({})",
+        out.display(),
+        statement.predicate_type
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provenance_cmd(
+    image: &Path,
+    sign_key: &Path,
+    out: Option<&Path>,
+    predicate: ProvenancePredicateArg,
+    source_uri: &[String],
+    source_digest: &[String],
+    source_date_epoch: Option<u64>,
+    metadata_normalized: bool,
+    builder_id: Option<&str>,
+    invocation_id: Option<&str>,
+) -> Result<(), CliError> {
+    use limnifs_core::provenance::{
+        sign_statement_with_key_pem, Builder, ImageProvenanceInputs, ReproducibleBuildRecipe,
+        RunMetadata, ToolIdentity, RECIPE_TYPE_LIMNI_IMAGE_V1,
+    };
+    if predicate == ProvenancePredicateArg::Image
+        && (builder_id.is_some() || invocation_id.is_some())
+    {
+        return Err(CliError::Unsupported {
+            reason: "--builder-id and --invocation-id apply to --predicate slsa".to_owned(),
+        });
+    }
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let report = limnifs_core::verify::manifest_root(&manifest_bytes).map_err(|source| {
+        CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source,
+        }
+    })?;
+    let root = *report.root.as_bytes();
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let (blob, _root_inode, slab_index, _dict) = load_image(&manifest_bytes, image, map_err)?;
+    let profile = limnifs_core::verify::profile_descriptor_from_manifest(&manifest_bytes)
+        .ok()
+        .flatten()
+        .and_then(|descriptor| descriptor.profile_name);
+    let mut recipe = ReproducibleBuildRecipe::new(RECIPE_TYPE_LIMNI_IMAGE_V1);
+    recipe.source_date_epoch = effective_source_date_epoch(source_date_epoch)?;
+    recipe.metadata_normalized = metadata_normalized.then_some(true);
+    recipe.profile = profile.clone();
+    recipe.tool = Some(ToolIdentity {
+        name: "limni".to_owned(),
+        version: VERSION.to_owned(),
+    });
+    let subject_name = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image.lim")
+        .to_owned();
+    let mut inputs =
+        ImageProvenanceInputs::new(subject_name, manifest_bytes.to_vec(), root, recipe);
+    inputs.file_count = Some(
+        blob.inodes
+            .iter()
+            .filter(|inode| inode.is_regular())
+            .count() as u64,
+    );
+    inputs.dir_count = Some(
+        blob.inodes
+            .iter()
+            .filter(|inode| inode.is_directory())
+            .count() as u64,
+    );
+    inputs.inode_count = Some(blob.inodes.len() as u64);
+    inputs.slab_count = Some(slab_index.len() as u64);
+    inputs.profile = profile;
+    inputs.source_inputs = source_inputs_from_args(source_uri, source_digest)?;
+    let statement = match predicate {
+        ProvenancePredicateArg::Image => inputs.image_statement(),
+        ProvenancePredicateArg::Slsa => {
+            let builder = Builder {
+                id: builder_id.unwrap_or(DEFAULT_IMAGE_BUILDER_ID).to_owned(),
+                version: std::collections::BTreeMap::from([(
+                    "limni".to_owned(),
+                    VERSION.to_owned(),
+                )]),
+                builder_dependencies: Vec::new(),
+            };
+            let metadata = invocation_id.map(|id| RunMetadata {
+                invocation_id: Some(id.to_owned()),
+                started_on: None,
+                finished_on: None,
+            });
+            inputs.slsa_statement(&builder, metadata)
+        }
+    }
+    .map_err(provenance_cli_err)?;
+    let pem = std::fs::read_to_string(sign_key).map_err(|source| CliError::ReadFailed {
+        path: sign_key.to_path_buf(),
+        source,
+    })?;
+    let bundle = sign_statement_with_key_pem(&statement, &pem).map_err(provenance_cli_err)?;
+    let text = bundle.to_json().map_err(provenance_cli_err)?;
+    let out_path = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| sigstore_bundle_path(image));
+    std::fs::write(&out_path, text).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    println!(
+        "provenance bundle: {} ({}, ManifestRoot {})",
+        out_path.display(),
+        statement.predicate_type,
+        limnifs_core::anchor::hex_encode(&root)
+    );
+    Ok(())
+}
+
+/// Verify a Sigstore-format JSON bundle against a `.lim` image
+/// (`limni verify-sig --bundle <sigstore.json> --pubkey <PEM>`):
+/// DSSE signature, subject digest, and recomputed `ManifestRoot`.
+fn verify_sigstore_bundle_cmd(
+    image: &Path,
+    bundle_path: &Path,
+    pubkey_path: &Path,
+) -> Result<(), CliError> {
+    use limnifs_core::provenance::{
+        verify_dsse_bundle_json, verify_image_statement, VerifyOptions,
+    };
+    let image_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let bundle_text =
+        std::fs::read_to_string(bundle_path).map_err(|source| CliError::ReadFailed {
+            path: bundle_path.to_path_buf(),
+            source,
+        })?;
+    let public_pem =
+        std::fs::read_to_string(pubkey_path).map_err(|source| CliError::ReadFailed {
+            path: pubkey_path.to_path_buf(),
+            source,
+        })?;
+    let report = limnifs_core::verify::manifest_root(&image_bytes).map_err(|source| {
+        CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source,
+        }
+    })?;
+    let root = *report.root.as_bytes();
+    let verified = verify_dsse_bundle_json(&bundle_text, &public_pem, &VerifyOptions::default())
+        .map_err(provenance_cli_err)?;
+    let subject = verify_image_statement(
+        &verified.statement,
+        image.file_name().and_then(|name| name.to_str()),
+        &image_bytes,
+        &root,
+    )
+    .map_err(provenance_cli_err)?;
+    println!("provenance bundle OK: {}", image.display());
+    println!("  predicate: {}", verified.predicate_type);
+    println!(
+        "  subject:   {} (sha256 {})",
+        subject.name,
+        subject.digest.get("sha256").map_or("-", String::as_str)
+    );
+    println!(
+        "  signer:    {} key {}",
+        verified.scheme.name(),
+        verified.key_id
+    );
+    println!(
+        "  manifestRoot: {} (recomputed)",
+        limnifs_core::anchor::hex_encode(&root)
+    );
+    println!(
+        "  tlog:      {} entries (not verified offline)",
+        verified.tlog_entries
+    );
+    Ok(())
+}
+
+fn verify_provenance_cmd(
+    bundle_path: &Path,
+    subject_path: &Path,
+    subject_name: Option<&str>,
+    pubkey_path: &Path,
+    predicate_type: Option<&str>,
+    json: bool,
+) -> Result<(), CliError> {
+    use limnifs_core::provenance::{
+        statement_manifest_root, verify_dsse_bundle_json, verify_subject_bytes, VerifyOptions,
+    };
+    let bundle_text =
+        std::fs::read_to_string(bundle_path).map_err(|source| CliError::ReadFailed {
+            path: bundle_path.to_path_buf(),
+            source,
+        })?;
+    let public_pem =
+        std::fs::read_to_string(pubkey_path).map_err(|source| CliError::ReadFailed {
+            path: pubkey_path.to_path_buf(),
+            source,
+        })?;
+    let subject_bytes = std::fs::read(subject_path).map_err(|source| CliError::ReadFailed {
+        path: subject_path.to_path_buf(),
+        source,
+    })?;
+    let options = VerifyOptions {
+        expected_predicate_type: predicate_type.map(str::to_owned),
+        require_tlog: false,
+    };
+    let verified =
+        verify_dsse_bundle_json(&bundle_text, &public_pem, &options).map_err(provenance_cli_err)?;
+    let subject_name =
+        subject_name.or_else(|| subject_path.file_name().and_then(|name| name.to_str()));
+    let subject = verify_subject_bytes(&verified.statement, subject_name, &subject_bytes)
+        .map_err(provenance_cli_err)?;
+    // A LimniFS predicate that binds a ManifestRoot must match the
+    // subject's recomputed root (offline, full recomputation).
+    let mut manifest_root: Option<String> = None;
+    if let Some(recorded) = statement_manifest_root(&verified.statement) {
+        let report = limnifs_core::verify::manifest_root(&subject_bytes).map_err(|error| {
+            CliError::ProvenanceFailed {
+                reason: format!(
+                    "statement binds manifestRoot {recorded} but {} is not a valid .lim \
+                     manifest: {error}",
+                    subject_path.display()
+                ),
+            }
+        })?;
+        let actual = limnifs_core::anchor::hex_encode(report.root.as_bytes());
+        if !recorded.eq_ignore_ascii_case(&actual) {
+            return Err(CliError::ProvenanceFailed {
+                reason: format!(
+                    "predicate manifestRoot {recorded} does not match the subject's recomputed \
+                     ManifestRoot {actual}"
+                ),
+            });
+        }
+        manifest_root = Some(actual);
+    }
+    if json {
+        let report = serde_json::json!({
+            "verified": true,
+            "scheme": verified.scheme.name(),
+            "keyId": verified.key_id,
+            "predicateType": verified.predicate_type,
+            "subject": subject.name,
+            "subjectSha256": subject.digest.get("sha256"),
+            "manifestRoot": manifest_root,
+            "tlogEntries": verified.tlog_entries,
+            "tlogVerified": verified.tlog_verified,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::ProvenanceFailed {
+                reason: format!("report JSON: {e}"),
+            })?
+        );
+    } else {
+        println!("provenance bundle OK: {}", bundle_path.display());
+        println!("  predicate: {}", verified.predicate_type);
+        println!(
+            "  subject:   {} (sha256 {})",
+            subject.name,
+            subject.digest.get("sha256").map_or("-", String::as_str)
+        );
+        println!(
+            "  signer:    {} key {}",
+            verified.scheme.name(),
+            verified.key_id
+        );
+        if let Some(root) = &manifest_root {
+            println!("  manifestRoot: {root} (recomputed)");
+        }
+        println!(
+            "  tlog:      {} entries (not verified offline)",
+            verified.tlog_entries
+        );
+    }
+    Ok(())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Collect every regular file under `dist` as `(relative path, path)`,
+/// sorted by relative path; the output bundle path is excluded.
+fn collect_dist_files(
+    dist: &Path,
+    exclude: Option<&Path>,
+) -> Result<Vec<(String, PathBuf)>, CliError> {
+    fn walk(
+        dir: &Path,
+        base: &Path,
+        exclude: Option<&Path>,
+        out: &mut Vec<(String, PathBuf)>,
+    ) -> Result<(), CliError> {
+        let entries = std::fs::read_dir(dir).map_err(|source| CliError::ReadFailed {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| CliError::ReadFailed {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|source| CliError::ReadFailed {
+                path: path.clone(),
+                source,
+            })?;
+            if file_type.is_dir() {
+                walk(&path, base, exclude, out)?;
+            } else if file_type.is_file() {
+                if exclude.is_some_and(|excluded| same_path(excluded, &path)) {
+                    continue;
+                }
+                let relative = path.strip_prefix(base).unwrap_or(&path);
+                let name = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((name, path));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dist, dist, exclude, &mut files)?;
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attest_release_cmd(
+    dist: &Path,
+    sign_key: &Path,
+    out: Option<&Path>,
+    tag: &str,
+    version: &str,
+    commit: Option<&str>,
+    builder_id: &str,
+    invocation_id: Option<&str>,
+    source_date_epoch: Option<u64>,
+    source_uri: &[String],
+    source_digest: &[String],
+    command: Option<&str>,
+    build_reproduced: Option<bool>,
+    reproducibility_diff: Option<&str>,
+) -> Result<(), CliError> {
+    use limnifs_core::provenance::{
+        build_release_slsa_statement, sign_statement_with_key_pem, Builder,
+        ReleaseProvenanceInputs, ReproducibleBuildRecipe, RunMetadata, Subject, ToolIdentity,
+        RECIPE_TYPE_LIMNI_RELEASE_V1,
+    };
+    let out_path = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dist.join("provenance.sigstore.json"));
+    let files = collect_dist_files(dist, Some(&out_path))?;
+    if files.is_empty() {
+        return Err(CliError::Unsupported {
+            reason: format!("attest-release: no regular files under {}", dist.display()),
+        });
+    }
+    let mut subjects = Vec::with_capacity(files.len());
+    for (relative, path) in &files {
+        let bytes = std::fs::read(path).map_err(|source| CliError::ReadFailed {
+            path: path.clone(),
+            source,
+        })?;
+        subjects.push(Subject::from_bytes(relative.clone(), &bytes));
+    }
+    let mut recipe = ReproducibleBuildRecipe::new(RECIPE_TYPE_LIMNI_RELEASE_V1);
+    recipe.source_date_epoch = effective_source_date_epoch(source_date_epoch)?;
+    recipe.command = command.map(str::to_owned);
+    recipe.tool = Some(ToolIdentity {
+        name: "limni".to_owned(),
+        version: VERSION.to_owned(),
+    });
+    let builder = Builder {
+        id: builder_id.to_owned(),
+        version: std::collections::BTreeMap::from([("limni".to_owned(), VERSION.to_owned())]),
+        builder_dependencies: Vec::new(),
+    };
+    let metadata = invocation_id.map(|id| RunMetadata {
+        invocation_id: Some(id.to_owned()),
+        started_on: None,
+        finished_on: None,
+    });
+    let inputs = ReleaseProvenanceInputs {
+        tag: tag.to_owned(),
+        version: version.to_owned(),
+        commit: commit.map(str::to_owned),
+        recipe,
+        builder,
+        metadata,
+        resolved_dependencies: source_inputs_from_args(source_uri, source_digest)?,
+        byproducts: Vec::new(),
+        build_reproduced,
+        reproducibility_diff: reproducibility_diff.map(str::to_owned),
+    };
+    let statement = build_release_slsa_statement(&subjects, &inputs).map_err(provenance_cli_err)?;
+    let pem = std::fs::read_to_string(sign_key).map_err(|source| CliError::ReadFailed {
+        path: sign_key.to_path_buf(),
+        source,
+    })?;
+    let bundle = sign_statement_with_key_pem(&statement, &pem).map_err(provenance_cli_err)?;
+    let text = bundle.to_json().map_err(provenance_cli_err)?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| CliError::WriteFailed {
+                source: limnifs_write::WriteError::Io(source),
+            })?;
+        }
+    }
+    std::fs::write(&out_path, text).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    println!(
+        "release provenance bundle: {} ({} subjects, {})",
+        out_path.display(),
+        subjects.len(),
+        statement.predicate_type
+    );
+    Ok(())
+}
+
 fn content_handle_tag(handle: &ContentHandle) -> u8 {
     match handle {
         ContentHandle::InlineData(_) | ContentHandle::SharedInline(_) => 1,
@@ -2922,6 +4031,7 @@ fn limn_with_profile(
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
     corpus_dictionary: Option<&[u8]>,
+    bundle: Option<&BundleSignOpts>,
     ml_tensor: bool,
 ) -> Result<(), CliError> {
     let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
@@ -2991,6 +4101,16 @@ fn limn_with_profile(
     if let Some(key) = sign_key {
         sign_image(output, key)?;
     }
+    if let Some(bundle_opts) = bundle {
+        sign_bundle_for_artifact(
+            output,
+            &artifact,
+            &bundle_opts.key,
+            bundle_opts.predicate,
+            recorded_profile(&profile),
+            config.normalize_metadata,
+        )?;
+    }
     Ok(())
 }
 
@@ -3039,6 +4159,7 @@ fn limn_dispatch_source(
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
     corpus_dictionary: Option<&[u8]>,
+    bundle: Option<&BundleSignOpts>,
     ml_tensor: bool,
 ) -> Result<(), CliError> {
     let usage = "usage: limni limn <SOURCE> <OUTPUT> | limni limn --from-tar <TAR> <OUTPUT>";
@@ -3060,6 +4181,7 @@ fn limn_dispatch_source(
                 slab_uri_prefix,
                 manifest_only,
                 corpus_dictionary,
+                bundle,
                 ml_tensor,
             )
         }
@@ -3090,6 +4212,7 @@ fn limn_dispatch_source(
                 sign_key,
                 slab_uri_prefix,
                 manifest_only,
+                bundle,
             )
         }
         _ => Err(CliError::Unsupported {
@@ -3452,15 +4575,15 @@ fn load_remote_slab_chain(
         remote.budget.max_fetch_bytes,
         remote.budget.max_total_bytes,
     ));
+    let tuning = limnifs_core::read::RemoteTuning::from_budget(&remote.budget);
     let open_store = |path: &Path, bytes: &[u8]| -> Result<CachedSlabStore, CliError> {
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        limnifs_core::read::open_manifest_only_store_with_locator_and_cache(
+        limnifs_core::read::open_manifest_only_store_with_tuning(
             bytes,
             dir,
             limnifs_core::read::ReadConfig::default(),
             std::sync::Arc::clone(&budget),
-            remote.budget.max_attempts_per_locator,
-            remote.budget.remote_prefetch_frames,
+            &tuning,
             &remote.endpoints,
             std::sync::Arc::clone(&remote.locator),
             remote.cache.clone(),
@@ -3716,6 +4839,7 @@ fn limn_from_tar(
     sign_key: Option<&Path>,
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
+    bundle: Option<&BundleSignOpts>,
 ) -> Result<(), CliError> {
     // mmap the archive once: every regular entry's data is a slice
     // (raw_file_position + size), so entries stage for the parallel
@@ -3745,6 +4869,7 @@ fn limn_from_tar(
         sign_key,
         slab_uri_prefix,
         manifest_only,
+        bundle,
     )
 }
 
@@ -3781,6 +4906,7 @@ fn convert_archive(
             sign_key,
             slab_uri_prefix,
             manifest_only,
+            None,
         ),
         Some(convert::ArchiveFormat::TarGz) => {
             let compressed = std::fs::read(input).map_err(|source| CliError::ReadFailed {
@@ -3801,6 +4927,7 @@ fn convert_archive(
                 sign_key,
                 slab_uri_prefix,
                 manifest_only,
+                None,
             )
         }
         Some(unsupported) => Err(convert_unsupported(input, unsupported)),
@@ -3884,6 +5011,7 @@ fn limn_from_tar_bytes(
     sign_key: Option<&Path>,
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
+    bundle: Option<&BundleSignOpts>,
 ) -> Result<(), CliError> {
     let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
     let mut config = match &profile {
@@ -4061,6 +5189,16 @@ fn limn_from_tar_bytes(
     if let Some(key) = sign_key {
         sign_image(output, key)?;
     }
+    if let Some(bundle_opts) = bundle {
+        sign_bundle_for_artifact(
+            output,
+            &artifact,
+            &bundle_opts.key,
+            bundle_opts.predicate,
+            recorded_profile(&profile),
+            config.normalize_metadata,
+        )?;
+    }
     Ok(())
 }
 
@@ -4075,6 +5213,7 @@ fn limn_from_tar(
     _sign_key: Option<&Path>,
     _slab_uri_prefix: Option<String>,
     _manifest_only: bool,
+    _bundle: Option<&BundleSignOpts>,
 ) -> Result<(), CliError> {
     Err(CliError::Unsupported {
         reason: format!(
@@ -4151,7 +5290,7 @@ fn tar_stream(_image: &Path, _bases: &[PathBuf]) -> Result<(), CliError> {
 /// Returns [`CliError`] when the image fails to load, the tree fails to
 /// walk, or any layout file fails to write.
 #[cfg(feature = "tar")]
-fn export_oci(image: &Path, dest: &Path) -> Result<(), CliError> {
+fn export_oci(image: &Path, dest: &Path, bundle: Option<&Path>) -> Result<(), CliError> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
 
@@ -4243,11 +5382,55 @@ fn export_oci(image: &Path, dest: &Path) -> Result<(), CliError> {
         layer_size,
         manifest_digest
     );
+    if let Some(bundle_path) = bundle {
+        let bundle_bytes = std::fs::read(bundle_path).map_err(|source| CliError::ReadFailed {
+            path: bundle_path.to_path_buf(),
+            source,
+        })?;
+        let bundle_text =
+            String::from_utf8(bundle_bytes.clone()).map_err(|_| CliError::ProvenanceFailed {
+                reason: format!("{}: bundle is not UTF-8 JSON", bundle_path.display()),
+            })?;
+        limnifs_core::provenance::SigstoreJsonBundle::from_json(&bundle_text)
+            .map_err(provenance_cli_err)?;
+        // The subject is the OCI image manifest (the image's digest).
+        let subject = limnifs_core::oci_referrer::OciDescriptor {
+            media_type: limnifs_core::oci_referrer::OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_owned(),
+            digest: format!("sha256:{manifest_digest}"),
+            size: manifest_json.len() as u64,
+            artifact_type: None,
+            annotations: std::collections::BTreeMap::new(),
+        };
+        let referrer = limnifs_core::oci_referrer::attach_referrer_to_layout(
+            dest,
+            &subject,
+            limnifs_core::provenance::SIGSTORE_BUNDLE_MEDIA_TYPE_V03,
+            limnifs_core::provenance::SIGSTORE_BUNDLE_MEDIA_TYPE_V03,
+            &bundle_bytes,
+        )
+        .map_err(|error| match error {
+            limnifs_core::oci_referrer::ReferrerError::Io(source) => CliError::WriteFailed {
+                source: limnifs_write::WriteError::Io(source),
+            },
+            other => CliError::ProvenanceFailed {
+                reason: other.to_string(),
+            },
+        })?;
+        println!(
+            "  referrer: artifactType {}, manifest sha256:{} (subject image manifest sha256:{})",
+            limnifs_core::provenance::SIGSTORE_BUNDLE_MEDIA_TYPE_V03,
+            referrer
+                .digest
+                .strip_prefix("sha256:")
+                .unwrap_or(&referrer.digest),
+            manifest_digest
+        );
+    }
     Ok(())
 }
 
 #[cfg(not(feature = "tar"))]
-fn export_oci(_image: &Path, _dest: &Path) -> Result<(), CliError> {
+fn export_oci(_image: &Path, _dest: &Path, _bundle: Option<&Path>) -> Result<(), CliError> {
     Err(CliError::Unsupported {
         reason: "export-oci requires a build with the `tar` feature".to_owned(),
     })
@@ -4402,28 +5585,44 @@ fn export_manifest(image: &Path, out: &Path, slab_uri_prefix: &str) -> Result<()
     Ok(())
 }
 
-/// `limni toc <image> [--out toc.json]` — emit the lazy-pull TOC
-/// (`limnifs_core::toc`) for a local image: the per-file → slab-byte
-/// range index an HTTP client fetches only the needed regions from.
-///
-/// # Errors
-///
-/// Returns [`CliError`] when the manifest or a slab sidecar does not
-/// parse, a slab entry has no `file:` locator, or the TOC JSON cannot
-/// be written.
-fn toc_cmd(image: &Path, out: Option<&Path>) -> Result<(), CliError> {
+/// Map an [`limnifs_core::oci::OciError`] onto the CLI error path.
+fn map_oci(source: limnifs_core::oci::OciError) -> CliError {
+    CliError::Unsupported {
+        reason: format!("OCI: {source}"),
+    }
+}
+
+/// One local image directory loaded for TOC / OCI artifact emission:
+/// the `.lim` manifest bytes, the parsed metadata blob, the recomputed
+/// `ManifestRoot` hex, the slab sidecars in slab-ordinal order, and the
+/// external metadata sidecar when the image uses one.
+struct LocalImageMaterial {
+    manifest_bytes: Vec<u8>,
+    blob: MetadataBlob,
+    root_inode: u64,
+    root_hex: String,
+    slabs: Vec<(String, Vec<u8>)>,
+    metadata: Option<(String, Vec<u8>)>,
+    title: String,
+}
+
+/// Load the image + sidecars from `image`'s directory.
+fn gather_local_image(image: &Path) -> Result<LocalImageMaterial, CliError> {
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
         path: image.to_path_buf(),
         source,
     })?;
+    let view = read_manifest(image)?;
+    let root_hex = hex_encode(view.merkle_root.as_bytes());
     let map_err = |source: CoreError| CliError::FormatFailed {
         path: image.to_path_buf(),
         source,
     };
-    let (blob, root_inode_number, slab_index, _dict_section) =
+    let (blob, root_inode, slab_index, _dict_section) =
         load_image(&manifest_bytes, image, map_err)?;
     let dir = image.parent().unwrap_or_else(|| Path::new("."));
-    let mut slabs: Vec<Vec<u8>> = Vec::with_capacity(slab_index.entries.len());
+
+    let mut slabs: Vec<(String, Vec<u8>)> = Vec::with_capacity(slab_index.entries.len());
     for entry in &slab_index.entries {
         let name = entry
             .locators
@@ -4434,38 +5633,568 @@ fn toc_cmd(image: &Path, out: Option<&Path>) -> Result<(), CliError> {
                 source: CoreError::Corrupt {
                     reason: "slab index entry carries no file: locator".into(),
                 },
-            })?;
-        let path = dir.join(name);
+            })?
+            .to_owned();
+        let path = dir.join(&name);
         let bytes = std::fs::read(&path).map_err(|source| CliError::ReadFailed {
             path: path.clone(),
             source,
         })?;
-        slabs.push(bytes);
+        slabs.push((name, bytes));
     }
-    let slab_refs: Vec<&[u8]> = slabs.iter().map(Vec::as_slice).collect();
-    let toc = limnifs_core::toc::build_toc(&manifest_bytes, &blob, root_inode_number, &slab_refs)
-        .map_err(map_err)?;
+
+    let metadata = if view.metadata_reference.is_inlined() {
+        None
+    } else {
+        let uri = view
+            .metadata_reference
+            .locators
+            .first()
+            .map(|locator| locator.uri.as_str())
+            .ok_or_else(|| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source: CoreError::Corrupt {
+                    reason: "metadata_reference has neither inline data nor locators".into(),
+                },
+            })?;
+        let name = limnifs_core::locator::local_sidecar_name(uri)
+            .map_err(|source| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source,
+            })?
+            .to_owned();
+        let path = dir.join(&name);
+        let bytes = std::fs::read(&path).map_err(|source| CliError::ReadFailed {
+            path: path.clone(),
+            source,
+        })?;
+        Some((name, bytes))
+    };
+
+    let title = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image.lim")
+        .to_owned();
+    Ok(LocalImageMaterial {
+        manifest_bytes,
+        blob,
+        root_inode,
+        root_hex,
+        slabs,
+        metadata,
+        title,
+    })
+}
+
+/// Build the lazy-pull TOC and its compact JSON for a local image.
+fn build_local_toc(
+    material: &LocalImageMaterial,
+    image: &Path,
+) -> Result<(limnifs_core::Toc, String), CliError> {
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let slab_refs: Vec<&[u8]> = material
+        .slabs
+        .iter()
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    let toc = limnifs_core::toc::build_toc(
+        &material.manifest_bytes,
+        &material.blob,
+        material.root_inode,
+        &slab_refs,
+    )
+    .map_err(map_err)?;
     let json = toc.to_json().map_err(map_err)?;
+    Ok((toc, json))
+}
+
+/// Build the `.lim` OCI artifact (with the TOC digest annotation) and
+/// its OCI 1.1 TOC referrer manifest.
+fn build_local_artifacts(
+    material: &LocalImageMaterial,
+    toc_json: &str,
+    toc_name: &str,
+) -> Result<
+    (
+        limnifs_core::oci::LimArtifact,
+        limnifs_core::oci::TocArtifact,
+    ),
+    CliError,
+> {
+    let slabs: Vec<(String, &[u8])> = material
+        .slabs
+        .iter()
+        .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
+        .collect();
+    let metadata = material
+        .metadata
+        .as_ref()
+        .map(|(name, bytes)| (name.clone(), bytes.as_slice()));
+    let input = limnifs_core::oci::LimArtifactInput {
+        manifest: &material.manifest_bytes,
+        root: &material.root_hex,
+        title: &material.title,
+        slabs,
+        metadata,
+        toc: Some(limnifs_core::oci::TocRef {
+            name: toc_name,
+            bytes: toc_json.as_bytes(),
+        }),
+    };
+    let lim = limnifs_core::oci::build_lim_artifact(&input).map_err(map_oci)?;
+    let toc = limnifs_core::oci::build_toc_artifact(
+        toc_json.as_bytes(),
+        &lim.descriptor(),
+        &material.root_hex,
+        toc_name,
+    )
+    .map_err(map_oci)?;
+    Ok((lim, toc))
+}
+
+/// Write bytes to a local file, mapping I/O failures.
+fn write_local(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    std::fs::write(path, bytes).map_err(|source| CliError::ReadFailed {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// `limni toc <image> [--out toc.json]` — emit the lazy-pull TOC
+/// (`limnifs_core::toc`) for a local image: the per-file → slab-byte
+/// range index an HTTP client fetches only the needed regions from.
+/// With `--oci-artifact`, emit the OCI 1.1 TOC referrer artifact
+/// manifest (and, with `--layout`, a complete OCI image layout holding
+/// the `.lim` artifact + TOC referrer).
+///
+/// # Errors
+///
+/// Returns [`CliError`] when the manifest or a slab sidecar does not
+/// parse, a slab entry has no `file:` locator, the OCI artifact cannot
+/// be built, or an output cannot be written.
+#[allow(clippy::too_many_arguments)]
+fn toc_cmd(
+    image: &Path,
+    out: Option<&Path>,
+    oci_artifact: bool,
+    toc_out: Option<&Path>,
+    subject: Option<&str>,
+    subject_size: Option<u64>,
+    layout: Option<&Path>,
+) -> Result<(), CliError> {
+    let material = gather_local_image(image)?;
+    let (toc, json) = build_local_toc(&material, image)?;
+    if !oci_artifact {
+        match out {
+            Some(out_path) => {
+                write_local(out_path, format!("{json}\n").as_bytes())?;
+                println!(
+                    "wrote TOC for {} files, {} drops over {} slabs to {} (root {})",
+                    toc.files.len(),
+                    toc.drops.len(),
+                    toc.slabs.len(),
+                    out_path.display(),
+                    toc.root
+                );
+            }
+            None => println!("{json}"),
+        }
+        return Ok(());
+    }
+
+    let toc_name = "toc.json";
+    let (lim, mut toc_artifact) = build_local_artifacts(&material, &json, toc_name)?;
+    if let Some(digest) = subject {
+        let size = subject_size.ok_or_else(|| CliError::Unsupported {
+            reason: "--subject needs --subject-size <BYTES> (the subject manifest descriptor's byte size)".to_owned(),
+        })?;
+        let descriptor = limnifs_core::oci::Descriptor::bare(
+            limnifs_core::oci::MEDIA_TYPE_OCI_MANIFEST,
+            digest,
+            size,
+        );
+        toc_artifact = limnifs_core::oci::build_toc_artifact(
+            json.as_bytes(),
+            &descriptor,
+            &material.root_hex,
+            toc_name,
+        )
+        .map_err(map_oci)?;
+    }
+    if let Some(toc_out_path) = toc_out {
+        write_local(toc_out_path, json.as_bytes())?;
+        eprintln!(
+            "wrote TOC blob ({}) to {}",
+            toc_artifact.blob.descriptor.digest,
+            toc_out_path.display()
+        );
+    }
+
+    if let Some(layout_dir) = layout {
+        if subject.is_some() {
+            return Err(CliError::Unsupported {
+                reason: "--subject cannot be combined with --layout: a layout's TOC referrer subject is the locally derived .lim image manifest descriptor".to_owned(),
+            });
+        }
+        let summary = limnifs_core::oci::write_oci_layout(
+            layout_dir,
+            &lim,
+            Some(&toc_artifact),
+            &material.title,
+        )
+        .map_err(map_oci)?;
+        if let Some(out_path) = out {
+            let mut bytes = toc_artifact.manifest_json.clone();
+            bytes.push(b'\n');
+            write_local(out_path, &bytes)?;
+        }
+        println!(
+            "wrote OCI image layout {}: .lim manifest {}, TOC referrer {} (subject {}), {} blobs, {} B",
+            layout_dir.display(),
+            summary.lim_manifest_digest,
+            summary.toc_manifest_digest.as_deref().unwrap_or("none"),
+            lim.manifest_digest,
+            summary.blob_count,
+            summary.total_bytes
+        );
+        return Ok(());
+    }
+
+    let subject_digest = toc_artifact
+        .manifest
+        .subject
+        .as_ref()
+        .map(|s| s.digest.clone())
+        .unwrap_or_default();
     match out {
         Some(out_path) => {
-            std::fs::write(out_path, format!("{json}\n")).map_err(|source| {
-                CliError::ReadFailed {
-                    path: out_path.to_path_buf(),
-                    source,
-                }
-            })?;
+            let mut bytes = toc_artifact.manifest_json.clone();
+            bytes.push(b'\n');
+            write_local(out_path, &bytes)?;
             println!(
-                "wrote TOC for {} files, {} drops over {} slabs to {} (root {})",
-                toc.files.len(),
-                toc.drops.len(),
-                toc.slabs.len(),
+                "wrote OCI TOC referrer artifact to {}: artifactType {}, subject {}, TOC blob {} ({} B)",
                 out_path.display(),
-                toc.root
+                limnifs_core::oci::MEDIA_TYPE_LIM_TOC,
+                subject_digest,
+                toc_artifact.blob.descriptor.digest,
+                toc_artifact.blob.descriptor.size
             );
         }
-        None => println!("{json}"),
+        None => {
+            print!("{}\n", String::from_utf8_lossy(&toc_artifact.manifest_json));
+            eprintln!(
+                "OCI TOC referrer artifact: artifactType {}, subject {}, TOC blob {} ({} B, {} files, {} drops)",
+                limnifs_core::oci::MEDIA_TYPE_LIM_TOC,
+                subject_digest,
+                toc_artifact.blob.descriptor.digest,
+                toc_artifact.blob.descriptor.size,
+                toc.files.len(),
+                toc.drops.len()
+            );
+        }
     }
     Ok(())
+}
+
+/// Build the `HttpLocator` for registry TLS roots (`--ca-cert`).
+#[cfg(feature = "http")]
+fn build_registry_locator(ca_cert: Option<&Path>) -> Result<limnifs_core::HttpLocator, CliError> {
+    use limnifs_core::HttpLocator;
+    let Some(path) = ca_cert else {
+        return Ok(HttpLocator::new());
+    };
+    #[cfg(feature = "http-tls")]
+    {
+        let pem = std::fs::read_to_string(path).map_err(|source| CliError::ReadFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        HttpLocator::new()
+            .with_extra_trust_anchors_pem(&pem)
+            .map_err(|e| CliError::Unsupported {
+                reason: format!("--ca-cert {}: {e}", path.display()),
+            })
+    }
+    #[cfg(not(feature = "http-tls"))]
+    {
+        Err(CliError::Unsupported {
+            reason: format!(
+                "--ca-cert {} needs TLS support, but this limni was built without the `http-tls` feature (rebuild with `--features http-tls`)",
+                path.display()
+            ),
+        })
+    }
+}
+
+/// `LIMNI_REGISTRY_SIGV4` truthiness (opt-in SigV4 request signing for
+/// registries behind IAM-authenticated fronts).
+#[cfg(feature = "http")]
+fn registry_sigv4_requested() -> bool {
+    std::env::var("LIMNI_REGISTRY_SIGV4")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Apply the opt-in `LIMNI_REGISTRY_SIGV4` environment configuration
+/// (`s3-auth` feature): AWS credentials from `AWS_ACCESS_KEY_ID` /
+/// `AWS_SECRET_ACCESS_KEY` (optional `AWS_SESSION_TOKEN`), region from
+/// `LIMNI_REGISTRY_SIGV4_REGION` / `AWS_REGION` / `AWS_DEFAULT_REGION`,
+/// service from `LIMNI_REGISTRY_SIGV4_SERVICE` (default `s3`).
+#[cfg(all(feature = "http", feature = "s3-auth"))]
+fn apply_registry_sigv4(
+    client: limnifs_core::oci::registry::RegistryClient,
+) -> Result<limnifs_core::oci::registry::RegistryClient, CliError> {
+    use limnifs_core::sigv4::{Credentials, SigV4Signer};
+    if !registry_sigv4_requested() {
+        return Ok(client);
+    }
+    let need = |name: &str, why: &str| -> Result<String, CliError> {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| CliError::Unsupported {
+                reason: format!("LIMNI_REGISTRY_SIGV4 needs {name} ({why})"),
+            })
+    };
+    let access = need("AWS_ACCESS_KEY_ID", "SigV4 access key id")?;
+    let secret = need("AWS_SECRET_ACCESS_KEY", "SigV4 secret access key")?;
+    let region = std::env::var("LIMNI_REGISTRY_SIGV4_REGION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("AWS_REGION")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("AWS_DEFAULT_REGION")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .ok_or_else(|| CliError::Unsupported {
+            reason: "LIMNI_REGISTRY_SIGV4 needs a region: set LIMNI_REGISTRY_SIGV4_REGION, AWS_REGION, or AWS_DEFAULT_REGION".to_owned(),
+        })?;
+    let service = std::env::var("LIMNI_REGISTRY_SIGV4_SERVICE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "s3".to_owned());
+    let mut credentials = Credentials::new(access, secret);
+    if let Some(token) = std::env::var("AWS_SESSION_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        credentials = credentials.with_session_token(token);
+    }
+    Ok(client.with_sigv4(SigV4Signer::with_service(credentials, region, service)))
+}
+
+#[cfg(all(feature = "http", not(feature = "s3-auth")))]
+fn apply_registry_sigv4(
+    client: limnifs_core::oci::registry::RegistryClient,
+) -> Result<limnifs_core::oci::registry::RegistryClient, CliError> {
+    if registry_sigv4_requested() {
+        return Err(CliError::Unsupported {
+            reason: "LIMNI_REGISTRY_SIGV4 needs AWS SigV4 request signing, but this limni was built without the `s3-auth` feature (rebuild with `--features s3-auth`, which implies `http`)".to_owned(),
+        });
+    }
+    Ok(client)
+}
+
+/// `limni push <image.lim> <reference>` — upload the `.lim` image as an
+/// OCI artifact with its TOC referrer (requires the `http` feature).
+fn push_cmd(args: &PushArgs) -> Result<(), CliError> {
+    #[cfg(not(feature = "http"))]
+    {
+        let _ = args;
+        Err(CliError::Unsupported {
+            reason: "limni push needs the OCI distribution client, but this limni was built without the `http` feature (rebuild with `--features http`; add `http-tls` for https:// registries)".to_owned(),
+        })
+    }
+    #[cfg(feature = "http")]
+    {
+        push_cmd_http(args)
+    }
+}
+
+#[cfg(feature = "http")]
+fn push_cmd_http(args: &PushArgs) -> Result<(), CliError> {
+    use limnifs_core::oci::registry::{
+        parse_reference, RegistryAuth, RegistryClient, RegistryConfig,
+    };
+    let reference = parse_reference(&args.reference, args.plain_http).map_err(map_oci)?;
+    let material = gather_local_image(&args.image)?;
+    let (toc, toc_json) = build_local_toc(&material, &args.image)?;
+    let (lim, toc_artifact) = build_local_artifacts(&material, &toc_json, &args.toc_name)?;
+    let mut config = RegistryConfig {
+        plain_http: args.plain_http,
+        auth: RegistryAuth::from_env(),
+        mount_from: args.mount_from.clone(),
+        ..RegistryConfig::default()
+    };
+    if let Some(max) = args.max_blob_bytes {
+        config.max_blob_bytes = max;
+    }
+    if let Some(retries) = args.retries {
+        config.max_attempts = retries.max(1);
+    }
+    let locator = build_registry_locator(args.ca_cert.as_deref())?;
+    let client = apply_registry_sigv4(RegistryClient::with_locator(config, locator))?;
+    let report = client
+        .push(&reference, &lim, &toc_artifact)
+        .map_err(map_oci)?;
+    println!(
+        "pushed {} ({} files, {} drops, root {})",
+        args.reference,
+        toc.files.len(),
+        toc.drops.len(),
+        material.root_hex
+    );
+    println!(
+        "  .lim manifest: {} ({} B, {} layers)",
+        report.manifest_digest,
+        lim.manifest_json.len(),
+        lim.manifest.layers.len()
+    );
+    println!(
+        "  toc referrer:  {} (artifactType {}, subject {})",
+        report.toc_manifest_digest,
+        limnifs_core::oci::MEDIA_TYPE_LIM_TOC,
+        report.manifest_digest
+    );
+    println!(
+        "  toc blob:      {} ({} B)",
+        toc_artifact.blob.descriptor.digest, toc_artifact.blob.descriptor.size
+    );
+    println!(
+        "  blobs:         {} uploaded, {} mounted, {} already present",
+        report.blobs_uploaded, report.blobs_mounted, report.blobs_existing
+    );
+    match &report.referrer_tag {
+        Some(tag) => println!("  referrers:     fallback tag {tag}"),
+        None => println!("  referrers:     registry referrers API"),
+    }
+    Ok(())
+}
+
+/// Write pulled artifact blobs into `dest` and print the summary.
+fn report_pull(
+    source: &str,
+    lim: &limnifs_core::oci::LimArtifact,
+    toc: Option<&limnifs_core::oci::TocAttachment>,
+    dest: &Path,
+    no_toc: bool,
+) -> Result<(), CliError> {
+    let toc_to_write = if no_toc { None } else { toc };
+    let summary =
+        limnifs_core::oci::materialize_lim_artifact(dest, lim, toc_to_write).map_err(map_oci)?;
+    let manifest_blob = lim
+        .blobs
+        .iter()
+        .find(|b| b.descriptor.media_type == limnifs_core::oci::MEDIA_TYPE_LIM_MANIFEST);
+    let root = manifest_blob
+        .and_then(|b| {
+            b.descriptor
+                .annotations
+                .get(limnifs_core::oci::ANNOTATION_ROOT)
+        })
+        .cloned()
+        .unwrap_or_default();
+    let manifest_size = manifest_blob.map(|b| b.bytes.len()).unwrap_or(0);
+    let slab_count = lim
+        .blobs
+        .iter()
+        .filter(|b| b.descriptor.media_type == limnifs_core::oci::MEDIA_TYPE_LIM_SLAB)
+        .count();
+    let metadata_count = lim
+        .blobs
+        .iter()
+        .filter(|b| b.descriptor.media_type == limnifs_core::oci::MEDIA_TYPE_LIM_METADATA)
+        .count();
+    println!("pulled {source} -> {}", dest.display());
+    println!(
+        "  manifest: {} (root {}, {} B)",
+        summary.manifest_path.display(),
+        root,
+        manifest_size
+    );
+    println!("  slabs: {slab_count}, metadata sidecar: {metadata_count}");
+    match (&summary.toc_path, toc) {
+        (Some(path), Some(attachment)) => println!(
+            "  toc: {} ({}, via {})",
+            path.display(),
+            attachment.digest,
+            attachment.source.as_str()
+        ),
+        (None, Some(attachment)) if no_toc => println!(
+            "  toc: skipped (--no-toc; attached {} via {})",
+            attachment.digest,
+            attachment.source.as_str()
+        ),
+        (None, None) => println!("  toc: none attached"),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `limni pull <source>` — pull a `.lim` artifact from a registry (or
+/// an OCI image layout via `oci-layout:<DIR>`) into a local directory.
+fn pull_cmd(args: &PullArgs) -> Result<(), CliError> {
+    if let Some(dir) = args.source.strip_prefix("oci-layout:") {
+        if dir.is_empty() {
+            return Err(CliError::Unsupported {
+                reason: "oci-layout: needs a directory path (oci-layout:<DIR>)".to_owned(),
+            });
+        }
+        let contents = limnifs_core::oci::read_oci_layout(Path::new(dir)).map_err(map_oci)?;
+        return report_pull(
+            &args.source,
+            &contents.lim,
+            contents.toc.as_ref(),
+            &args.dest,
+            args.no_toc,
+        );
+    }
+    pull_registry(args)
+}
+
+#[cfg(feature = "http")]
+fn pull_registry(args: &PullArgs) -> Result<(), CliError> {
+    use limnifs_core::oci::registry::{
+        parse_reference, RegistryAuth, RegistryClient, RegistryConfig,
+    };
+    let reference = parse_reference(&args.source, args.plain_http).map_err(map_oci)?;
+    let mut config = RegistryConfig {
+        plain_http: args.plain_http,
+        auth: RegistryAuth::from_env(),
+        ..RegistryConfig::default()
+    };
+    if let Some(max) = args.max_blob_bytes {
+        config.max_blob_bytes = max;
+    }
+    if let Some(retries) = args.retries {
+        config.max_attempts = retries.max(1);
+    }
+    let locator = build_registry_locator(args.ca_cert.as_deref())?;
+    let client = apply_registry_sigv4(RegistryClient::with_locator(config, locator))?;
+    let result = client.pull(&reference).map_err(map_oci)?;
+    report_pull(
+        &args.source,
+        &result.lim,
+        result.toc.as_ref(),
+        &args.dest,
+        args.no_toc,
+    )
+}
+
+#[cfg(not(feature = "http"))]
+fn pull_registry(_args: &PullArgs) -> Result<(), CliError> {
+    Err(CliError::Unsupported {
+        reason: "limni pull from a registry needs the OCI distribution client, but this limni was built without the `http` feature (rebuild with `--features http`; add `http-tls` for https:// registries). `oci-layout:<DIR>` works in every build".to_owned(),
+    })
 }
 
 /// Streams bytes into the layer blob while hashing and counting them.
@@ -5418,10 +7147,9 @@ fn cat_multi(
     Ok(())
 }
 
-/// Mount a `.lim` image as a read-only FUSE filesystem.
-#[cfg(all(feature = "fuse", unix))]
-fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
-    let vfs = crate::vfs::Vfs::open(image).map_err(|e| match e {
+/// Open a `.lim` image as the VFS shared by the mount frontends.
+fn open_vfs(image: &Path) -> Result<crate::vfs::Vfs, CliError> {
+    crate::vfs::Vfs::open(image).map_err(|e| match e {
         crate::vfs::VfsError::Core(c) => CliError::FormatFailed {
             path: image.to_path_buf(),
             source: c,
@@ -5436,16 +7164,67 @@ fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
                 reason: "mount: image content not found".into(),
             },
         },
+    })
+}
+
+/// Mount a `.lim` image as a read-only filesystem (FUSE on Unix,
+/// ProjFS on Windows).
+#[cfg(any(all(feature = "fuse", unix), all(windows, feature = "mount-windows")))]
+fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
+    let vfs = open_vfs(image)?;
+    #[cfg(all(feature = "fuse", unix))]
+    {
+        eprintln!(
+            "limni: mounting {} at {}",
+            image.display(),
+            mountpoint.display()
+        );
+        eprintln!("limni: press Ctrl-C to unmount");
+        crate::fuse_vfs::mount(vfs, mountpoint).map_err(|source| CliError::ReadFailed {
+            path: mountpoint.to_path_buf(),
+            source,
+        })
+    }
+    #[cfg(all(windows, feature = "mount-windows"))]
+    {
+        eprintln!(
+            "limni: mounting {} at {} (ProjFS)",
+            image.display(),
+            mountpoint.display()
+        );
+        eprintln!("limni: press Ctrl-C to unmount");
+        crate::projfs::mount(crate::mount_core::MountFs::new(vfs), mountpoint).map_err(|source| {
+            CliError::ReadFailed {
+                path: mountpoint.to_path_buf(),
+                source,
+            }
+        })
+    }
+}
+
+/// Serve a `.lim` image read-only over WebDAV (`limni serve`).
+fn serve(image: &Path, bind: &str) -> Result<(), CliError> {
+    let vfs = open_vfs(image)?;
+    let listener = std::net::TcpListener::bind(bind).map_err(|source| CliError::Unsupported {
+        reason: format!("serve: cannot bind {bind}: {source}"),
     })?;
+    let addr = listener
+        .local_addr()
+        .map_err(|source| CliError::Unsupported {
+            reason: format!("serve: cannot read listener address: {source}"),
+        })?;
     eprintln!(
-        "limni: mounting {} at {}",
-        image.display(),
-        mountpoint.display()
+        "limni: serving {} read-only over WebDAV at http://{addr}/",
+        image.display()
     );
-    eprintln!("limni: press Ctrl-C to unmount");
-    crate::fuse_vfs::mount(vfs, mountpoint).map_err(|source| CliError::ReadFailed {
-        path: mountpoint.to_path_buf(),
-        source,
+    eprintln!(
+        "limni: mount it with your OS WebDAV client (macOS: Finder > Connect to Server, or mount_webdav; Windows: Explorer / net use; Linux: davfs2 or GVfs); press Ctrl-C to stop"
+    );
+    let webdav = std::sync::Arc::new(crate::webdav::WebDav::new(crate::mount_core::MountFs::new(
+        vfs,
+    )));
+    crate::webdav::serve_forever(&listener, webdav).map_err(|source| CliError::Unsupported {
+        reason: format!("serve: listener failed: {source}"),
     })
 }
 
@@ -9230,6 +11009,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             false,
         )
         .expect("limn with sign-key");
@@ -9293,6 +11073,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             false,
         )
@@ -10272,12 +12053,13 @@ mod tests {
             None,
             false,
             None,
+            None,
             false,
         )
         .expect("pack");
 
         let layout = dir.join("oci");
-        export_oci(&image, &layout).expect("export");
+        export_oci(&image, &layout, None).expect("export");
 
         let index: serde_json::Value =
             serde_json::from_slice(&std::fs::read(layout.join("index.json")).expect("index"))
@@ -10323,7 +12105,7 @@ mod tests {
 
         // Determinism: a second export of the same image is byte-identical.
         let layout2 = dir.join("oci2");
-        export_oci(&image, &layout2).expect("export again");
+        export_oci(&image, &layout2, None).expect("export again");
         let again = std::fs::read(layout2.join("blobs/sha256").join(layer_digest)).expect("layer2");
         assert_eq!(again, layer_bytes, "layer is deterministic");
 
@@ -10356,6 +12138,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             false,
         )

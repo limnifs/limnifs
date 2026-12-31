@@ -26,6 +26,8 @@ mod readbench;
 mod readcompare;
 mod readperf;
 mod realworkloads;
+#[cfg(feature = "remote")]
+mod remote;
 mod report;
 mod resource;
 mod runners;
@@ -200,6 +202,28 @@ enum Command {
         #[arg(long, default_value_t = 500)]
         iters: usize,
     },
+    /// Cold-start remote-read benchmark (#660): a local loopback
+    /// HTTP/1.1 range server in front of a manifest-only synthetic
+    /// image; sequential vs parallel prefetch (bytes-on-first-read,
+    /// time-to-first-file). Requires the `remote` feature.
+    Remote {
+        /// Directory for the synthetic fixture and exported manifest
+        /// (default: <workspace cache>/remote-bench).
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Size of the synthetic file in KiB.
+        #[arg(long, default_value_t = 3072)]
+        size_kib: usize,
+        /// Fresh-reader iterations per configuration (median reported).
+        #[arg(long, default_value_t = 5)]
+        iterations: usize,
+        /// Per-response server delay in ms (models a WAN round trip).
+        #[arg(long, default_value_t = 0)]
+        latency_ms: u64,
+        /// Print the report as JSON (structured stats).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() {
@@ -223,6 +247,38 @@ fn main() {
                     );
                 }
                 None => eprintln!("bcj-bench: nothing to measure"),
+            }
+        }
+        Command::Remote {
+            work_dir,
+            size_kib,
+            iterations,
+            latency_ms,
+            json,
+        } => {
+            #[cfg(feature = "remote")]
+            {
+                let work_dir = work_dir.unwrap_or_else(|| paths.cache_dir.join("remote-bench"));
+                let opts = remote::Options {
+                    work_dir,
+                    size_kib,
+                    iterations,
+                    latency_ms,
+                    json,
+                };
+                if let Err(e) = remote::run(&opts) {
+                    eprintln!("remote: FAILED: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "remote"))]
+            {
+                let _ = (work_dir, size_kib, iterations, latency_ms, json);
+                eprintln!(
+                    "remote bench requires the `remote` feature: \
+                     cargo run --release -p limnifs-bench --features remote -- remote"
+                );
+                std::process::exit(1);
             }
         }
         Command::Keywrap { iters } => {

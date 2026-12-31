@@ -57,6 +57,12 @@ http = ["limnifs-core/http"]
 # TLS for network-first `https://` slab locators (rustls + aws-lc-rs;
 # see limnifs-core `http-tls`); implies the CLI `http` gate.
 http-tls = ["http", "limnifs-core/http-tls"]
+# Windows read-only mount via the built-in Projected File System
+# (`ProjectedFSLib.dll`, Windows 10 1809+; see `projfs.rs` and
+# `projfs_core.rs`, #662). No new dependency: the FFI is a handful of
+# `extern "system"` declarations, inert off Windows. Opt-in so default
+# builds stay minimal; on Unix the `fuse` feature is the mount backend.
+mount-windows = []
 # AWS SigV4 request signing for `s3://` remote slab locators
 # (`--remote`, `--s3-auth`, `--s3-region`; see limnifs-core `s3-auth`,
 # #644). Opt-in — implies `http`; default builds stay unsigned.
@@ -69,6 +75,9 @@ limnifs-write = { workspace = true, features = ["key-wrap"] }
 # The mock S3 in `tests/cli_remote.rs` recomputes AWS SigV4 signatures
 # independently of the signer under test (#644).
 sha2 = { workspace = true }
+# Scratch directories for the OCI tests (`tests/oci_cli.rs`, #659); the
+# crate is already a dev-dependency of limnifs-core.
+tempfile = "3"
 
 [lints]
 workspace = true

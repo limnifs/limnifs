@@ -169,6 +169,14 @@ impl Vfs {
         self.root_inode_number
     }
 
+    /// Every inode number in the image. The mount adapter uses this to
+    /// build a collision-free host inode map for images whose root is
+    /// not inode `1` (the streaming writer allocates file inodes
+    /// before directory inodes, so the root number varies there).
+    pub fn inode_numbers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.metadata_blob.inodes.iter().map(|inode| inode.number)
+    }
+
     /// Look up `name` in the directory identified by `parent_ino`.
     /// Returns the child's inode number, or `None` if not found.
     #[must_use]
@@ -237,6 +245,16 @@ impl Vfs {
             ) {
                 return;
             }
+        }
+    }
+
+    /// The symlink target of `ino`, borrowed, or `None` if `ino` is not
+    /// a symlink (or does not exist).
+    #[must_use]
+    pub fn readlink(&self, ino: u64) -> Option<&str> {
+        match &self.metadata_blob.inode_by_number(ino)?.content_handle {
+            ContentHandle::Symlink(target) => Some(target.as_str()),
+            _ => None,
         }
     }
 

@@ -189,6 +189,31 @@ cargo test -p limnifs-reader
    by `ContentHandle::Directory` hash = `BLAKE3(dir_node_bytes)`.
 6. Run the vector pins above; decode the reader fixture; done.
 
+## Crypto agility
+
+Signature schemes sit behind explicit scheme ids (`.limsig` v2/v3
+`SignScheme` ids, external-key algorithm ids, and the DSSE envelope for
+provenance bundles), so adding a scheme is additive — no re-layout of
+the wire format, no renumbering of existing ids.
+
+- **Now**: Ed25519 (classical, scheme id 1) and ML-DSA-65/87 (FIPS 204,
+  scheme ids 2/3, opt-in `signing-mldsa`). Provenance bundles
+  (`docs/provenance.md`, #661) are algorithm-agnostic (DSSE) and sign
+  with the same keys; both are deterministic.
+- **Watch list**: SLH-DSA (FIPS 205, hash-based) and FN-DSA (FIPS 206,
+  draft, lattice-based). Neither is implemented; a new scheme arrives
+  as a new scheme id and PEM label.
+- **Hybrid strategy**: during migration, sign with ML-DSA alongside
+  Ed25519 (a `.limsig` per scheme plus a bundle, or one DSSE envelope
+  carrying two signatures with distinct key ids) and require both
+  verification passes until the classical path is retired. NIST IR
+  8547 deprecates RSA/ECC-256 after 2030 and disallows them after 2035;
+  CNSA 2.0 requires PQ support in new acquisitions from 2027-01-01 and
+  exclusive use for software/firmware signing by 2030 — long-lived
+  images should not rest on Ed25519 alone beyond that window.
+
+Implementation notes: [docs/provenance.md](provenance.md).
+
 ## References
 
 - [`docs/format-stability.md`](format-stability.md) — the

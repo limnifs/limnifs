@@ -139,6 +139,11 @@ impl PageCache {
         Some(hit)
     }
 
+    /// Whether page `index` is currently resident (no LRU touch).
+    fn contains(&self, index: u64) -> bool {
+        self.entries.iter().any(|(i, _)| *i == index)
+    }
+
     fn insert(&mut self, index: u64, bytes: Arc<[u8]>) {
         if let Some(pos) = self.entries.iter().position(|(i, _)| *i == index) {
             self.entries.remove(pos);
@@ -192,6 +197,17 @@ impl PagedBytes {
         } else {
             Some(v)
         }
+    }
+
+    /// Whether the page containing `offset` (`offset / PAGED_PAGE_SIZE`)
+    /// is already resident in the page cache (#660). A cheap probe for
+    /// the readahead prefetch: no fetch, no copy, no LRU touch.
+    pub(crate) fn is_page_cached(&self, offset: u64) -> bool {
+        let index = offset / PAGED_PAGE_SIZE;
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(index)
     }
 
     /// Pin the object length (the slab header's `total_length`).
@@ -710,6 +726,12 @@ impl PagedSlab {
         len: usize,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         self.paged.try_read_at(offset, len)
+    }
+
+    /// Whether the page containing slab-relative `offset` is already in
+    /// the page cache (#660): the prefetch page-warming probe.
+    pub(crate) fn page_is_cached(&self, offset: u64) -> bool {
+        self.paged.is_page_cached(offset)
     }
 
     /// Fetch and decode the plaintext of `drop_id`, or `None` if no

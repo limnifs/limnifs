@@ -28,6 +28,10 @@ default = []
 # Wrap/unwrap timing for the v1 X25519 and v2 hybrid X25519 +
 # ML-KEM-768 recipient key wraps (#570): `-- keywrap`.
 key-wrap-pq = ["limnifs-core/key-wrap", "limnifs-core/key-wrap-pq"]
+# Cold-start remote-read benchmark (#660): `limnifs-bench remote` needs
+# the manifest-only HTTP read path (`limnifs-core/http`). Opt-in so the
+# default build stays air-gapped.
+remote = ["limnifs-core/http"]
 
 [lints]
 workspace = true

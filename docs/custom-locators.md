@@ -21,7 +21,9 @@ budgeted, ranged by frame, verified, and classified on failure.
 | `limnifs_core::fetch::LocatorPositionedReader` | `PositionedReader` glue over a `Locator` + URI: every `read_at` routes to `Locator::fetch_range`. |
 | `limnifs_core::fetch::{FailoverPositionedReader, FailoverTarget}` | Ordered multi-locator failover (#612): composes one `PositionedReader` per locator URI (`FailoverTarget::new(uri, reader)`), retries transient failures, and advances to the next locator. Manifest-only opens use it for every remote read; it is reusable directly over any `PositionedReader`s. |
 | `limnifs_core::paged_slab::{PagedSlabSet, PagedSlab, PagedBytes, PositionedReader}` | The paged-slab layer. `PagedSlabSet` implements `limnifs_core::slab_source::SlabSource`, so `verify::verify_drops` / `verify_drop` run directly over a custom locator. |
-| `limnifs_core::read::RemoteFetchBudget` | Per-request ceiling (`max_fetch_bytes`), lifetime byte budget (`max_total_bytes`) and per-locator attempt bound (`max_attempts_per_locator`, default 2) for every remote slab read on the manifest-only path. |
+| `limnifs_core::read::RemoteFetchBudget` | Per-request ceiling (`max_fetch_bytes`), lifetime byte budget (`max_total_bytes`), per-locator attempt bound (`max_attempts_per_locator`, default 2), deterministic exponential retry backoff (`retry_base_delay_ms` default 100, `retry_max_delay_ms` default 2000, #660), readahead prefetch depth (`remote_prefetch_frames`) and prefetch concurrency (`prefetch_concurrency`, default 4) for every remote slab read on the manifest-only path. |
+| `limnifs_core::read::RemoteTuning` / `open_manifest_only_store_with_tuning` | Explicit transport tuning for the shared store-builder seam (#660): the retry attempt/backoff, prefetch depth and prefetch concurrency as one struct; `RemoteTuning::from_budget(&RemoteFetchBudget)` derives it from a budget. The positional store-builder functions keep their signatures (immediate retry, sequential prefetch). |
+| `limnifs_core::fetch::retry_backoff_delay` | Deterministic, jitter-free exponential backoff schedule: `retry_backoff_delay(failed_attempt, base, max)` = `base × 2^(failed_attempt−1)` capped at `max`. `FailoverPositionedReader::with_backoff(base, max)` applies it; `retry_count()` reports same-locator retries. |
 | `limnifs_core::fetch::{RemoteErrorClass, classify_locator_error, classify_remote_error}` | Structured error classification (below). |
 | `limnifs_write::{WriteArtifact::with_slab_uri_prefix, rewrite_with_slab_uri_prefix, commit_vault_snapshot_with_slab_uri_prefix}` | Writer-side remote locator emission. The prefix is `<scheme>:<location>` validated against RFC 3986 only — custom schemes are accepted (e.g. `mem://vault/slabs`, `gs://bucket/slabs`). |
 
@@ -136,7 +138,7 @@ read, later reads start there (a dead primary is not re-hit per page).
 
 | Outcome | Class | Failover behaviour |
 |---|---|---|
-| timeout, connection reset, truncated response, HTTP 408/429/5xx, transport I/O error | `Unavailable` | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts (default 2), then the next locator is tried |
+| timeout, connection reset, truncated response, HTTP 408/429/5xx, transport I/O error | `Unavailable` | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts (default 2), each retry after the deterministic exponential backoff (`FailoverPositionedReader::with_backoff`; `RemoteFetchBudget::retry_base_delay_ms` / `retry_max_delay_ms`, #660), then the next locator is tried |
 | HTTP 404/410, missing object | `NotFound` | **not on this mirror**: next locator immediately (no retry) |
 | `RemoteFetchBudget` per-request or lifetime refusal | `BudgetExhausted` | returned immediately — failover never routes around the budget |
 | other HTTP statuses (e.g. 403), over-delivering source, invalid response data | `Corrupt` | returned immediately — reported, never masked |
@@ -156,6 +158,25 @@ each tried locator with its attempt count and embeds the last error, so
 `http-tls` feature an `https://` locator is skipped when another
 supported locator is present and fails closed with
 `UnsupportedFeature` when none is.
+
+**Parallel prefetch (#660).** Readahead prefetch
+(`RemoteFetchBudget::remote_prefetch_frames`) plans its units from the
+file's slice map and, when `prefetch_concurrency > 1` (default 4),
+executes them with scoped `std` threads — footers of upcoming seekable
+drops parsed in parallel, each unique 256 KiB slab page covered by a
+planned frame warmed once (deduplicated across frames sharing a page),
+then the frame decodes / whole drops — at most `prefetch_concurrency`
+ranged reads in flight at once, each routed through the same
+failover/budget/`Locator` chain. A custom `Locator` therefore sees
+concurrent `fetch_range` calls when prefetch is enabled (`Locator` is
+already `Send + Sync` and must be safe for concurrent calls); HTTP
+locators take one keep-alive connection per in-flight request from
+their pool. The shared fetch budget is charged atomically per request,
+so concurrency can never push it past `max_total_bytes`; a budget
+refusal stops new prefetch units and never fails the foreground read.
+HTTP/2 multiplexing is not part of this release — parallel HTTP/1.1
+connections are the concurrency mechanism; see `docs/read-api.md`
+("Parallel ranged fetch and HTTP/2").
 
 ## Error classification
 
