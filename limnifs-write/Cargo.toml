@@ -12,7 +12,7 @@ limnifs-format.workspace = true
 limnifs-core.workspace = true
 getrandom.workspace = true
 memmap2.workspace = true
-omnizip = { version = "0.21.155", default-features = false, features = ["flac"] }
+omnizip = { version = "0.21.158", default-features = false, features = ["flac"] }
 rayon.workspace = true
 serde.workspace = true
 thiserror = "2"
