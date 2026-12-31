@@ -5306,5 +5306,5 @@ to rebuild the original ZSTD/Brotli frame byte-for-byte:
   the precomp transform writer integration reads back byte-exact and the
   choice is reproducible.
 - `cargo fmt --all -- --check`: clean. `cargo clippy -p limnifs-core
-  --lib`: clean (exit 0, no warnings). Workspace check: recorded in the
-  issue hand-off report.
+  --lib`: clean (exit 0, no warnings). `cargo check --workspace`: clean
+  (exit 0, 11m shared-host build).
