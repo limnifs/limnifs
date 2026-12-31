@@ -55,6 +55,25 @@ pub(crate) fn max_payload_len(expected_len: usize) -> usize {
         .min(u32::MAX as usize)
 }
 
+/// Upper bound on the transformed payload size for the frame codec
+/// (`0x3A`, `precomp-deflate-lw`) of `expected_len` plaintext bytes:
+/// 8× the frame plaintext + 1 MiB, capped at 256 MiB.
+///
+/// Wider than [`max_payload_len`] (0x36's 4× + 1 MiB) because a frame
+/// may carry a high-expansion deflate stream: the 332 KB
+/// `kde_example.png` in the python tree decodes to a 21 MB raster and
+/// its 4 MiB frame's transformed payload is 24.8 MiB (5.9× the frame).
+/// The bound stays finite for the decoder: at most 8× + 1 MiB is
+/// allocated, capped at 256 MiB (a 64 MiB frame), and the encoder's
+/// scan budget allows at most the same raw pool bytes.
+#[must_use]
+pub(crate) fn max_frame_payload_len(expected_len: usize) -> usize {
+    expected_len
+        .saturating_mul(8)
+        .saturating_add(1 << 20)
+        .min(256 * 1024 * 1024)
+}
+
 /// Append an unsigned LEB128 varint.
 pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
