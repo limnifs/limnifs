@@ -2960,9 +2960,18 @@ fn process_file(
     // and skips the compress pass entirely. Cache is bounded by entry
     // count; eviction is "stop inserting once full" — simple and
     // correct, misses are bounded by worker count.
+    //
+    // #646: the cached bytes depend on this write's codec settings
+    // (text/binary codec, tunables, tournament), so the cache is
+    // scoped to one top-level write via an epoch counter — a later
+    // write in the same process/thread with different profiles starts
+    // from an empty cache instead of reusing another profile's bytes.
+    static COMPRESS_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let cache_epoch = COMPRESS_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
-        static COMPRESS_CACHE: std::cell::RefCell<std::collections::HashMap<[u8; 32], (u8, std::sync::Arc<[u8]>)>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
+        static COMPRESS_CACHE: std::cell::RefCell<(u64, std::collections::HashMap<[u8; 32], (u8, std::sync::Arc<[u8]>)>)> =
+            std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
     }
     const COMPRESS_CACHE_MAX_ENTRIES: usize = 100_000;
     let drops: Vec<RawDrop> = unique_chunks
@@ -3014,11 +3023,16 @@ fn process_file(
                 );
             }
             // Cache fast-path: identical chunk already compressed on
-            // this worker → reuse bytes, skip tournament entirely.
+            // this worker in this write → reuse bytes, skip tournament
+            // entirely.
             let cached = COMPRESS_CACHE.with(|c| {
-                c.borrow()
-                    .get(drop_id)
-                    .map(|(cid, comp)| (*cid, comp.clone()))
+                let mut guard = c.borrow_mut();
+                let (epoch, cache) = &mut *guard;
+                if *epoch != cache_epoch {
+                    *epoch = cache_epoch;
+                    cache.clear();
+                }
+                cache.get(drop_id).map(|(cid, comp)| (*cid, comp.clone()))
             });
             let (codec_id, compressed) = if let Some(c) = cached {
                 c
@@ -3033,7 +3047,12 @@ fn process_file(
                 );
                 // Insert into the per-worker cache if there's room.
                 COMPRESS_CACHE.with(|c| {
-                    let mut cache = c.borrow_mut();
+                    let mut guard = c.borrow_mut();
+                    let (epoch, cache) = &mut *guard;
+                    if *epoch != cache_epoch {
+                        *epoch = cache_epoch;
+                        cache.clear();
+                    }
                     if cache.len() < COMPRESS_CACHE_MAX_ENTRIES {
                         // `new.1.clone()` here is an Arc refcount bump.
                         cache.insert(*drop_id, new.clone());
