@@ -14,12 +14,19 @@
 #![deny(unsafe_code)]
 #![allow(warnings)]
 
+pub mod mount_core;
+pub mod projfs_core;
 pub mod vfs;
+pub mod webdav;
 
 mod convert;
 #[cfg(feature = "tar")]
 mod gzip;
+#[cfg(all(windows, feature = "mount-windows"))]
+pub mod projfs;
 mod remote;
+#[cfg(test)]
+mod test_fixture;
 
 use remote::{RemoteReadArgs, RemoteRuntime};
 
@@ -1021,14 +1028,34 @@ enum Command {
     /// composefs-utils and re-run.
     /// Mount a `.lim` image as a read-only filesystem.
     ///
-    /// Requires the `fuse` feature (built with `--features fuse`) and
-    /// FUSE kernel support (macFUSE on macOS, libfuse on Linux).
-    #[cfg(all(feature = "fuse", unix))]
+    /// On Unix this requires the `fuse` feature (built with
+    /// `--features fuse`) and FUSE kernel support (macFUSE on macOS,
+    /// libfuse on Linux). On Windows it requires the `mount-windows`
+    /// feature and the built-in Projected File System (Windows 10
+    /// 1809+): the image is projected through `ProjectedFSLib.dll`
+    /// with no driver install. `limni serve` offers a macFUSE-free
+    /// path on every OS.
+    #[cfg(any(all(feature = "fuse", unix), all(windows, feature = "mount-windows")))]
     Mount {
         /// Path to the `.lim` image to mount.
         image: PathBuf,
-        /// Mount point directory (must exist).
+        /// Mount point directory (must exist and be empty).
         mountpoint: PathBuf,
+    },
+    /// Serve a `.lim` image read-only over WebDAV on localhost.
+    ///
+    /// The macFUSE-free path: no FUSE, kernel extension, or mount
+    /// helper is needed. Mount the printed URL with the operating
+    /// system's own WebDAV client (Finder / `mount_webdav` on macOS,
+    /// Explorer / `net use` on Windows, davfs2 or GVfs on Linux).
+    /// Every mutating WebDAV method is refused with `405`.
+    Serve {
+        /// Path to the `.lim` image to serve.
+        image: PathBuf,
+        /// Address to bind (loopback by default; the server has no
+        /// authentication, so a non-loopback bind exposes the image).
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
     },
     /// Produce a selective-disclosure proof for a file in an image.
     ///
@@ -1687,6 +1714,9 @@ fn run() -> Result<(), CliError> {
         } => verify_range_cmd(&proof, root.as_deref(), out.as_deref(), offset, length),
         #[cfg(all(feature = "fuse", unix))]
         Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
+        #[cfg(all(windows, feature = "mount-windows"))]
+        Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
+        Command::Serve { image, bind } => serve(&image, &bind),
     }
 }
 
@@ -6294,10 +6324,9 @@ fn cat_multi(
     Ok(())
 }
 
-/// Mount a `.lim` image as a read-only FUSE filesystem.
-#[cfg(all(feature = "fuse", unix))]
-fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
-    let vfs = crate::vfs::Vfs::open(image).map_err(|e| match e {
+/// Open a `.lim` image as the VFS shared by the mount frontends.
+fn open_vfs(image: &Path) -> Result<crate::vfs::Vfs, CliError> {
+    crate::vfs::Vfs::open(image).map_err(|e| match e {
         crate::vfs::VfsError::Core(c) => CliError::FormatFailed {
             path: image.to_path_buf(),
             source: c,
@@ -6312,16 +6341,67 @@ fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
                 reason: "mount: image content not found".into(),
             },
         },
+    })
+}
+
+/// Mount a `.lim` image as a read-only filesystem (FUSE on Unix,
+/// ProjFS on Windows).
+#[cfg(any(all(feature = "fuse", unix), all(windows, feature = "mount-windows")))]
+fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
+    let vfs = open_vfs(image)?;
+    #[cfg(all(feature = "fuse", unix))]
+    {
+        eprintln!(
+            "limni: mounting {} at {}",
+            image.display(),
+            mountpoint.display()
+        );
+        eprintln!("limni: press Ctrl-C to unmount");
+        crate::fuse_vfs::mount(vfs, mountpoint).map_err(|source| CliError::ReadFailed {
+            path: mountpoint.to_path_buf(),
+            source,
+        })
+    }
+    #[cfg(all(windows, feature = "mount-windows"))]
+    {
+        eprintln!(
+            "limni: mounting {} at {} (ProjFS)",
+            image.display(),
+            mountpoint.display()
+        );
+        eprintln!("limni: press Ctrl-C to unmount");
+        crate::projfs::mount(crate::mount_core::MountFs::new(vfs), mountpoint).map_err(|source| {
+            CliError::ReadFailed {
+                path: mountpoint.to_path_buf(),
+                source,
+            }
+        })
+    }
+}
+
+/// Serve a `.lim` image read-only over WebDAV (`limni serve`).
+fn serve(image: &Path, bind: &str) -> Result<(), CliError> {
+    let vfs = open_vfs(image)?;
+    let listener = std::net::TcpListener::bind(bind).map_err(|source| CliError::Unsupported {
+        reason: format!("serve: cannot bind {bind}: {source}"),
     })?;
+    let addr = listener
+        .local_addr()
+        .map_err(|source| CliError::Unsupported {
+            reason: format!("serve: cannot read listener address: {source}"),
+        })?;
     eprintln!(
-        "limni: mounting {} at {}",
-        image.display(),
-        mountpoint.display()
+        "limni: serving {} read-only over WebDAV at http://{addr}/",
+        image.display()
     );
-    eprintln!("limni: press Ctrl-C to unmount");
-    crate::fuse_vfs::mount(vfs, mountpoint).map_err(|source| CliError::ReadFailed {
-        path: mountpoint.to_path_buf(),
-        source,
+    eprintln!(
+        "limni: mount it with your OS WebDAV client (macOS: Finder > Connect to Server, or mount_webdav; Windows: Explorer / net use; Linux: davfs2 or GVfs); press Ctrl-C to stop"
+    );
+    let webdav = std::sync::Arc::new(crate::webdav::WebDav::new(crate::mount_core::MountFs::new(
+        vfs,
+    )));
+    crate::webdav::serve_forever(&listener, webdav).map_err(|source| CliError::Unsupported {
+        reason: format!("serve: listener failed: {source}"),
     })
 }
 

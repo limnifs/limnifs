@@ -97,8 +97,8 @@ cargo run --release -p limni -- extract out.lim DEST
 Full CLI surface is defined in `limni/src/main.rs` (`verify`, `limn`, `layer`, `ls`, `cat`,
 `cat-multi`, `stat`, `tree`, `tar`, `convert`, `completions`, `extract`, `add`, `delete`, `turnover`, `diff`,
 `inspect`, `slab`, `gc`, `history`, `dedup`, `compact`, `check`, `sign-keygen`, `verify-sig`,
-`anchor`, `anchor-verify`, `seal`, `open`, `shamir-split`, `shamir-combine`, `mount`).
-`seal`, `open`, `erase`, `verify-erasure`, `shamir-split`, `shamir-combine`, `mount`).
+`anchor`, `anchor-verify`, `seal`, `open`, `shamir-split`, `shamir-combine`, `mount`, `serve`).
+`seal`, `open`, `erase`, `verify-erasure`, `shamir-split`, `shamir-combine`, `mount`, `serve`).
 
 ## Architecture
 
@@ -181,7 +181,7 @@ not the whole drop. Decoded drops and frames live in bounded SIEVE caches
 ### Feature flags
 
 `http` (HTTP/S3/IPFS locators), `http-tls` (`https://` locators via rustls +
-aws-lc-rs + webpki-roots; opt-in because aws-lc-rs builds C/asm), `fuse` (Unix read-only mount), `tar` (tar streaming),
+aws-lc-rs + webpki-roots; opt-in because aws-lc-rs builds C/asm), `fuse` (Unix read-only mount, `limni mount`), `mount-windows` (Windows read-only mount via the built-in ProjFS `ProjectedFSLib.dll`; no dependency; `limni mount`), `serve` (always compiled, std-only read-only WebDAV on localhost; macFUSE-free path), `tar` (tar streaming),
 `sparse-index` (layer-build Bloom fast path), `xattr` (extended attributes), `key-wrap`
 (HPKE X25519), `key-wrap-pq` (hybrid X25519 + ML-KEM-768 envelopes, version 2;
 opt-in, pulls pure-Rust `fips203` + `sha3`), `signing` (Ed25519 manifests), `signing-mldsa` (ML-DSA-65/87 manifest
@@ -239,7 +239,12 @@ signing, FIPS 204; opt-in, pulls `fips204`). Defaults must stay air-gapped: no n
   creates images a stock reader rejects.
 - **Cross-platform cfg**: FUSE is Unix-only (not buildable on Windows), mmap advice is
   Unix-only, xattr is Unix-only. CI has a native Windows check;
-  keep new code compiling there.
+  keep new code compiling there. Platform mounts share the
+  `limni/src/mount_core.rs` adapter (tests run on every OS); the Windows ProjFS
+  backend is `projfs_core` (pure Rust, cross-platform tests) + `projfs.rs`
+  (`cfg(all(windows, feature = "mount-windows"))` FFI, compiled by the Windows
+  feature check); `limni/src/webdav.rs` is std-only and tested everywhere
+  (see `docs/platform-mounts.md`).
 - **Local-only directories**: `.scratch/` and `TODO.*/` are gitignored. Use `.scratch/`
   inside the workspace for scratch files; never commit these directories.
 - **Releases**: push to `main` runs release-plz, which publishes workspace crates to

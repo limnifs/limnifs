@@ -96,13 +96,14 @@ jobs:
         # fuser cannot build on Windows; exercise everything else so
         # cfg-gated code paths (http, http-tls, s3-auth, key-wrap,
         # key-wrap-pq, signing, signing-mldsa, sparse-index) compile on
-        # this target.
+        # this target. `limni/mount-windows` compiles the ProjFS FFI
+        # mount backend (#662) — the Windows release mount path.
         # http-tls pulls aws-lc-rs (C/asm): this step is also the
         # Windows proof that the opt-in TLS feature builds on x86_64 and
         # ARM64.
         run: >-
           cargo check --workspace --all-targets
-          --features limnifs-core/http,limnifs-core/http-tls,limnifs-core/s3-auth,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr,limni/tar,limni/xattr,limni/signing-mldsa,limni/http,limni/http-tls,limni/s3-auth,limni/key-wrap-pq,limnifs-conformance/key-wrap-pq,limnifs-bench/key-wrap-pq
+          --features limnifs-core/http,limnifs-core/http-tls,limnifs-core/s3-auth,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr,limni/tar,limni/xattr,limni/signing-mldsa,limni/http,limni/http-tls,limni/s3-auth,limni/key-wrap-pq,limni/mount-windows,limnifs-conformance/key-wrap-pq,limnifs-bench/key-wrap-pq
       - name: cargo test (default features)
         # Check proves compilation; tests prove behavior — path
         # separators, mmap semantics, and hard-link fallbacks can all
