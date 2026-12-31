@@ -35,9 +35,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `webdav` unit tests plus `limni/tests/webdav_smoke.rs` (spawns
   `limni serve` on `127.0.0.1:0` and exercises list/cat/stat/range/
   refused writes), all run on the Linux, macOS and Windows runners.
-  Not yet automated: a live ProjFS mount on the Windows runner
-  (`Client-ProjFS` optional feature); native ProjFS reparse-point
-  symlinks and FSKit remain follow-ups.
+  Native ProjFS reparse-point symlinks and FSKit remain follow-ups.
+
+- **Windows ProjFS live CI coverage and release link gate (#662)** —
+  the Windows CI job now exercises the ProjFS backend end to end on
+  `windows-latest`: it enables the ProjFS optional feature (feature
+  name discovered with `Get-WindowsOptionalFeature -Online`, then
+  `Enable-WindowsOptionalFeature -Online -FeatureName <name> -NoRestart`
+  across SKU spellings, waiting for `ProjectedFSLib.dll` and the
+  `prjflt` filter), builds the Windows shipped feature set
+  (`cargo build --release --locked --bin limni --features
+  tar,sparse-index,xattr,mount-windows`) on both x86_64 and ARM64 as a
+  link gate for the Windows SDK `ProjectedFSLib.lib` import library,
+  and runs `limni/tests/projfs_smoke.rs` against that release
+  `limni.exe` (`LIMNI_PROJFS_BIN`). The smoke test builds a `.lim`
+  fixture (inline, empty, slab-backed, symlink, subdirectory, and a
+  Windows-unrepresentable colon name), spawns `limni mount`, and reads
+  the projection through `std::fs`: list with the colon name filtered
+  out, byte-exact cat of inline/slab-backed/empty/symlink content,
+  ASCII case-insensitive lookup (`A.TXT`, `Sub/B.TXT`), stat
+  sizes/attributes/mtime, refused overwrite/delete/rename/hardlink,
+  and teardown by terminating the provider (the projection stops
+  serving). It skips with a printed message only when the Windows
+  Optional Feature API reports the feature not enabled (and
+  `ProjectedFSLib.dll` is absent); any failure once enabled fails the
+  job. `webdav_smoke` (`limni serve`) also runs as an explicit Windows
+  step on both Windows runners. Docs: `docs/platform-mounts.md` (CI
+  coverage; ProjFS read-only scope corrected — ProjFS has no pre-create
+  notification, so creating a new entry inside the mount cannot be
+  vetoed by the provider; the `.lim` image is never modified). Native
+  ProjFS reparse-point symlinks and FSKit remain follow-ups.
 
 - **Parallel readahead prefetch (`RemoteFetchBudget::prefetch_concurrency`, #660)** — readahead prefetch now plans its units (seekable `LMSK` frames / whole non-seekable drops, unchanged slice bounds) and executes them in three bounded stages at most `prefetch_concurrency` workers at a time (default 4, `1` = sequential) via scoped `std` threads: (1) the small footer read of every upcoming seekable drop is parsed concurrently, (2) every unique 256 KiB slab page covered by a planned frame is warmed once — deduplicated across frames that share a page — in parallel over the locator's HTTP/1.1 keep-alive connections, (3) planned frames decode from the warmed page cache and whole non-seekable drops fetch. The shared fetch budget is charged atomically before each request, so the lifetime cap is never exceeded under concurrency and a refusal stops new prefetch stages without failing the foreground read. `CachedSlabStore::set_remote_prefetch_concurrency` / `remote_prefetch_concurrency()` expose the knob; CLI `--prefetch-frames <FRAMES>` and `--prefetch-concurrency <N>` map onto it. Empty file→no-op, tight-budget, and same-results behavior unchanged.
 - **Deterministic exponential retry backoff (#660)** — `fetch::retry_backoff_delay(failed_attempt, base, max)` = `base × 2^(attempt−1)` capped at `max`, jitter-free so retry timing is reproducible. `FailoverPositionedReader::with_backoff(base, max)` applies it between same-locator retries of transient (`Unavailable`) failures and `retry_count()` reports retries for diagnostics. `RemoteFetchBudget` gains `retry_base_delay_ms` (default 100) and `retry_max_delay_ms` (default 2000); `0` retries immediately. CLI `--retry-base-delay-ms` / `--retry-max-delay-ms`. `RemoteTuning` + `open_manifest_only_store_with_tuning` carry retry/prefetch tuning through the shared store-builder seam without changing the positional signatures of `open_manifest_only_store_with_locator[_and_cache]` (which keep immediate retry and sequential prefetch).

@@ -71,19 +71,29 @@ dependency:
   security descriptor (owner/group `SYSTEM`, one `Everyone`
   `FILE_GENERIC_READ` ACE), and HRESULT mapping.
 
-Requirements: Windows 10 version 1809+ or Windows Server 2019+ (ProjFS
-is an OS component; on older builds enable it with
-`Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS`).
-The mount point must be an existing empty directory. The process stays
-in the foreground — `Ctrl-C` exits and ProjFS inactivates the instance.
+Requirements: Windows 10 version 1809+ or Windows Server 2019+.
+ProjFS is an optional OS component and is not enabled by default;
+enable it once with
+`Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart`
+(feature names differ by SKU — list candidates with
+`Get-WindowsOptionalFeature -Online`; a reboot is needed if the cmdlet
+reports `RestartNeeded`). The mount point must be an existing empty
+directory. The process stays in the foreground — `Ctrl-C` exits and
+ProjFS inactivates the instance.
 
-Read-only enforcement: placeholders are marked
-`FILE_ATTRIBUTE_READONLY`; the instance registers the four
+Read-only enforcement: existing projected entries are placeholders
+marked `FILE_ATTRIBUTE_READONLY`, and the instance registers the four
 pre-operation notifications ProjFS exposes (`PRE_DELETE`,
-`PRE_RENAME`, `PRE_SET_HARDLINK`, `FILE_PRE_CONVERT_TO_FULL`) and the
-notification callback denies each with `ERROR_ACCESS_DENIED`; mutations
-the provider does not register for (create, overwrite) are refused by
-ProjFS.
+`PRE_RENAME`, `PRE_SET_HARDLINK`, `FILE_PRE_CONVERT_TO_FULL`); the
+notification callback denies each with `ERROR_ACCESS_DENIED`, so
+overwriting, deleting, renaming, or hard-linking a projected file
+fails. **Creation is the documented ProjFS limit:** ProjFS has no
+pre-create notification (`PRJ_NOTIFY_NEW_FILE_CREATED` is delivered
+after the create completes and cannot veto it), so a new file or
+directory created directly inside the mount cannot be refused by the
+provider and lands in the host directory as an ordinary local entry.
+The `.lim` image and its slab sidecars are never modified: the
+projection is read-only with respect to the image.
 
 ### What is preserved on Windows
 
@@ -174,16 +184,39 @@ reach the port.
 
 ## CI coverage
 
-- `cargo test --workspace` (Linux, macOS, and the Windows runner) runs
-  the `mount_core`, `projfs_core`, and `webdav` unit tests and
+- `cargo test --workspace` (Linux, macOS, and both Windows runners)
+  runs the `mount_core`, `projfs_core`, and `webdav` unit tests and
   `limni/tests/webdav_smoke.rs`, which spawns `limni serve` on
   `127.0.0.1:0` and performs list/cat/stat/range/refused-write checks
-  over TCP.
+  over TCP. The Windows job also runs `webdav_smoke` as an explicit
+  named step on both `windows-latest` and `windows-11-arm`.
 - The Windows "all features except fuse" check compiles
   `limni/mount-windows`, so the `ProjectedFSLib` FFI layer is built on
   both Windows CI architectures (x86_64 and ARM64).
-- **Not yet automated:** a live ProjFS mount on the Windows runner.
-  ProjFS requires Windows 10 1809+/Server 2019+ with the
-  `Client-ProjFS` optional feature enabled. Once a runner has it, a
-  smoke test (`limni mount` → `dir`/`type`/`more`) should be added as
-  an opt-in CI step.
+- **Live ProjFS mount (windows-latest):** the Windows job enables the
+  ProjFS optional feature (the feature is discovered with
+  `Get-WindowsOptionalFeature -Online` because the SKU spelling
+  differs, then enabled with
+  `Enable-WindowsOptionalFeature -Online -FeatureName <name> -NoRestart`),
+  waits for `ProjectedFSLib.dll` and the `prjflt` filter, and runs
+  `limni/tests/projfs_smoke.rs` against the release `limni.exe` built
+  with the shipped feature set (`LIMNI_PROJFS_BIN`). The test builds a
+  `.lim` fixture (inline, empty, slab-backed, symlink, subdirectory,
+  and a Windows-unrepresentable colon name), spawns
+  `limni mount <image> <dir>`, and reads the projection through
+  `std::fs`: root/subdirectory listings with the colon name filtered
+  out, byte-exact reads of inline, slab-backed, empty and symlink
+  content, ASCII case-insensitive lookup (`A.TXT`, `Sub/B.TXT`), stat
+  sizes/attributes/mtime, refused overwrite/delete/rename/hardlink,
+  and clean teardown (terminating the provider stops the projection).
+  It skips with a printed message **only** when the Windows Optional
+  Feature API reports the ProjFS feature not enabled (and
+  `ProjectedFSLib.dll` is absent); any failure once the feature is
+  enabled fails the job. xattrs are not part of the Windows projection
+  (see above), so there is no xattr assertion on this runner.
+- **Release binary link gate:** the Windows job builds
+  `cargo build --release --locked --bin limni --features tar,sparse-index,xattr,mount-windows`
+  on both Windows architectures. `cargo check` never links, so this
+  step proves the Windows SDK import library `ProjectedFSLib.lib`
+  (`Lib\<sdk>\um\<arch>\ProjectedFSLib.lib`; SDK 10.0.17763+, ARM64
+  from SDK 10.0.26100) resolves before a tag drives the release.

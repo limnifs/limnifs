@@ -20,9 +20,15 @@
 //! instance registers the four pre-operation notifications ProjFS
 //! exposes for mutations (`PRE_DELETE`, `PRE_RENAME`,
 //! `PRE_SET_HARDLINK`, `FILE_PRE_CONVERT_TO_FULL`); the notification
-//! callback denies each with `E_ACCESSDENIED`. Mutations the provider
-//! has not registered for (file creation, overwrite) are denied by
-//! ProjFS itself. `cancel_command_callback` is a no-op because no
+//! callback denies each with `E_ACCESSDENIED`, so existing placeholders
+//! cannot be overwritten, deleted, renamed, or hard-linked.
+//!
+//! Creation is the documented ProjFS limit: ProjFS has no pre-create
+//! notification (`PRJ_NOTIFY_NEW_FILE_CREATED` is delivered after the
+//! create completes and cannot veto it), so a new file or directory
+//! created directly inside the mount cannot be refused by the
+//! provider; it lands in the host directory without touching the
+//! `.lim` image. `cancel_command_callback` is a no-op because no
 //! callback pends an operation (`ERROR_IO_PENDING` is never returned).
 //!
 //! ## Symlinks
