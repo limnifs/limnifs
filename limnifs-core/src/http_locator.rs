@@ -151,6 +151,15 @@ pub struct HttpLocator {
     http2: bool,
 }
 
+// The HTTP/2 connection pool sits behind internal synchronization
+// (`tokio::sync::Mutex`/`OnceCell`), which opts out of the auto
+// `UnwindSafe`/`RefUnwindSafe` traits. The locator holds no logically
+// inconsistent state across a panic (connections are lazily
+// re-established), so keep the pre-HTTP/2 auto-trait contract for
+// callers that catch panics around locator use.
+impl std::panic::UnwindSafe for HttpLocator {}
+impl std::panic::RefUnwindSafe for HttpLocator {}
+
 impl std::fmt::Debug for HttpLocator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpLocator")

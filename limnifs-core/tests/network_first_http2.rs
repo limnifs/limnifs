@@ -549,10 +549,12 @@ fn http2_range_semantics_and_status_mapping() {
     );
     assert_eq!(locator.fetch(&uri).expect("full fetch"), body);
     // Offset past EOF -> 416 -> empty (range contract).
-    assert!(locator
-        .fetch_range(&uri, 100_000, 10)
-        .expect("416 maps to empty")
-        .is_empty());
+    assert_eq!(
+        locator
+            .fetch_range(&uri, 100_000, 10)
+            .expect("416 maps to empty"),
+        Vec::<u8>::new()
+    );
     // Unknown path: `fetch_range` surfaces the HTTP status exactly as
     // the HTTP/1.1 path does, and `fetch` maps 404 to NotFound.
     let missing = server.url("missing.bin");
