@@ -803,6 +803,19 @@ pub(super) fn build_v2_meta(
     tail_pad: u8,
     limit: usize,
 ) -> Option<Vec<u8>> {
+    build_v2_meta_tracked(payload, blocks, tail_pad, limit).0
+}
+
+/// Like [`build_v2_meta`], and also returns the configuration that
+/// reproduced the whole token stream with zero deviations (if the
+/// search found one). The encoder uses it to attempt the byte-exact
+/// zlib re-encoder (`PCD2` meta mode 2, #657).
+pub(super) fn build_v2_meta_tracked(
+    payload: &[u8],
+    blocks: &[ParsedBlock],
+    tail_pad: u8,
+    limit: usize,
+) -> (Option<Vec<u8>>, Option<&'static PredictorConfig>) {
     let mut best: Option<Vec<u8>> = None;
     for &id in &PREDICTOR_SEARCH_ORDER {
         let config = config_by_id(id).expect("predictor search order id is registered");
@@ -816,11 +829,11 @@ pub(super) fn build_v2_meta(
             let zero = found.zero_deviations;
             best = Some(found.bytes);
             if zero {
-                break;
+                return (best, Some(config));
             }
         }
     }
-    best
+    (best, None)
 }
 
 /// Rebuild one exact deflate stream from its decoded payload and

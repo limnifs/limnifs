@@ -42,8 +42,11 @@ mod ppmd;
 mod ppmd8;
 mod precomp_common;
 pub mod precomp_deflate;
+mod precomp_deflate_enc;
 #[cfg(test)]
 mod precomp_deflate_fixtures;
+#[cfg(test)]
+mod precomp_deflate_reencode_fixtures;
 mod precomp_deflate_v2;
 pub mod precomp_jpeg;
 mod precomp_jpeg_arith;

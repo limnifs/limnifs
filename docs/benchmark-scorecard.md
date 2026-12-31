@@ -4364,8 +4364,8 @@ acceptance target (mozilla ≥ 2% relative) is not met.**
   gains need either a byte-exact re-encoder for the common zlib /
   Java Deflater encoders (recompress-and-verify — the classic precomp
   method) or a parse predictor that stores only deviations; the parse
-  predictor lands in the #614 section below, the re-encoder remains
-  open.
+  predictor lands in the #614 section below, and the byte-exact zlib
+  re-encoder lands in the #657 section below.
 - PNG `IDAT` streams are parsed and rebuilt byte-exactly (including
   streams split across consecutive chunks) but the sampled PNGs did
   not beat the general codec, and the intermediate-payload bound (4×
@@ -4607,9 +4607,10 @@ the single-group `mozilla` image above verifies clean as well.
 ### What remains
 
 - Resolved by #635 (15 zlib configurations: levels 1–9 default and
-  levels 4–9 `Z_FILTERED`; see the #635 section below). A byte-exact
-  re-encoder and libdeflate/miniz_oxide/zlib-ng parsers remain out of
-  scope.
+  levels 4–9 `Z_FILTERED`; see the #635 section below). Resolved by
+  #657: the byte-exact zlib re-encoder (`PCD2` meta mode 2; see the
+  #657 section below). libdeflate/miniz_oxide/zlib-ng parsers remain out
+  of scope.
 - Resolved by #635: PNG `IDAT` corpus tables are in the #635 section
   below.
 
@@ -4821,7 +4822,9 @@ Encode 7–910 ms per jar on the shared host.
 - libdeflate, miniz_oxide and zlib-ng parse algorithms are still not
   modelled; streams from those encoders fall back to exact metadata or,
   where the default L6 predictor deviates sparsely, keep the id-1
-  deviation layout.
+  deviation layout. zlib streams the predictor reproduces with zero
+  deviations now use the single-byte re-encoder metadata (`PCD2` meta
+  mode 2, #657).
 - No new container mode was needed: the configuration id fits in the
   existing metadata's leading `predictor_id` byte additively.
 - High-expansion PNG corpora still hit the #562 intermediate-payload
@@ -5050,3 +5053,258 @@ multi-threaded chunk path.
   Interop verified both ways on xml: reference CLI decodes our `0x38`
   stream (`brotli -d --large_window=26`) byte-exactly, and our `0x38`
   decoder decodes the reference lw26 stream byte-exactly.
+
+## format-aware transforms wave 2 — byte-exact zlib re-encoder, candidate go/no-go — 2026-12-31 (#657)
+
+**Shipped: `precomp-deflate` (`0x36`, `PCD2` meta mode 2), the
+byte-exact zlib re-encoder.** `precomp-deflate` still scans ZIP/GZIP/PNG
+for RFC 1951 streams, but when the #635 parse predictor reproduces a
+stream's whole token stream with zero deviations the encoder now runs a
+complete zlib-equivalent DEFLATE encoder over the decoded bytes — the
+same 15 zlib configurations (levels 1–9, levels 4–9 `Z_FILTERED`;
+`windowBits = 15`, `memLevel = 8`), with zlib's block buffering (16 383
+symbols), `trees.c` heap Huffman construction (`build_tree` /
+`gen_bitlen` / `gen_codes`), code-length RLE (`scan_tree` / `send_tree`),
+stored/static/dynamic block choice (`_tr_flush_block`) and 16-bit
+LSB-first bit writer (`precomp_deflate_enc.rs`). The encoder selects
+meta mode 2 only after re-encoding the decoded payload and comparing the
+result byte-for-byte with the original stream; the per-stream metadata
+collapses to a single `config_id` byte. All other streams keep the
+predictor (`meta_mode = 1`) or exact (`meta_mode = 0`) layouts, `PCD1`
+and existing `PCD2` payloads decode unchanged, and the writer falls back
+to its normal codecs on any mismatch. The other candidates below were
+measured and recorded with a go/no-go decision; none ships in this wave.
+
+Method unless noted: codec-level with the `max-ratio` xz tunables
+(preset 5, `nice` 64, `lc` 4, `pb` 0, `greedy_match_len` 64,
+`skip_insert_stride` 2, 64 MiB dictionary) through the scratch probe
+`m657` (release build, shared macOS arm64 host); every `precomp-deflate`
+result was decoded with the same codec and compared to the input
+byte-for-byte. CPU figures are `/usr/bin/time -l` user+sys where given,
+or probe wall milliseconds on the shared host (contended; treat those as
+relative).
+
+### Mozilla JAR corpus — re-encoder vs the #635 predictor (19 jars, 3,754,400 B)
+
+| jar | orig | xz | precomp | Δ vs xz | meta modes 0/1/2 | meta bytes 0/1/2 |
+|---|---:|---:|---:|---:|---|---|
+| US.jar | 22,892 | 17,204 | 6,825 | −60.33% | 0/0/26 | 0/0/26 |
+| chatzilla.jar | 106,693 | 99,940 | 70,885 | −29.07% | 0/3/46 | 0/475/46 |
+| classic.jar | 291,073 | 214,740 | 127,605 | −40.58% | 0/2/338 | 0/393/338 |
+| comm.jar | 887,074 | 815,328 | 414,665 | −49.14% | 0/9/414 | 0/1,371/414 |
+| content-packs.jar | 3,576 | 3,316 | 2,957 | −10.83% | 0/0/3 | 0/0/3 |
+| embed-sample.jar | 10,934 | 9,220 | 5,561 | −39.69% | 0/0/13 | 0/0/13 |
+| en-US.jar | 683,232 | 610,828 | 394,669 | −35.39% | 0/3/461 | 0/302/461 |
+| en-mac.jar | 2,758 | 1,948 | 1,505 | −22.74% | 0/0/6 | 0/0/6 |
+| en-unix.jar | 4,680 | 2,960 | 2,009 | −32.13% | 0/0/10 | 0/0/10 |
+| en-win.jar | 3,855 | 2,520 | 1,681 | −33.29% | 0/0/9 | 0/0/9 |
+| forms.jar | 21,390 | 18,848 | 8,373 | −55.58% | 0/0/18 | 0/0/18 |
+| help.jar | 12,060 | 11,592 | 10,049 | −13.31% | 0/1/5 | 0/140/5 |
+| inspector.jar | 191,085 | 155,156 | 67,033 | −56.80% | 0/0/147 | 0/0/147 |
+| messenger.jar | 467,203 | 439,884 | 220,325 | −49.91% | 0/2/199 | 0/327/199 |
+| modern.jar | 550,643 | 453,000 | 344,101 | −24.04% | 0/6/368 | 0/883/368 |
+| pipnss.jar | 485 | 484 | 509 | +5.17% | 0/0/1 | 0/0/1 |
+| pippki.jar | 92,213 | 83,628 | 29,521 | −64.70% | 0/0/65 | 0/0/65 |
+| toolkit.jar | 227,227 | 216,592 | 123,885 | −42.80% | 0/1/96 | 0/153/96 |
+| venkman.jar | 175,327 | 148,976 | 92,341 | −38.02% | 0/3/99 | 0/454/99 |
+| **TOTAL** | **3,754,400** | **3,306,164** | **1,924,499** | **−41.79%** | **0/30/2,324** | **0/4,498/2,324** |
+
+- **vs the #635 predictor** (recorded total 2,040,211 B): the
+  re-encoder output is **1,924,499 B, −115,712 B (−5.67%)**. Of 2,354
+  accepted streams, 2,324 (98.7%) now carry the single config-id byte;
+  30 remain predictor mode (deviating tokens, 4,498 metadata bytes) and
+  0 remain exact — the 7 exact-mode streams of the 4 jars that had them
+  (chatzilla, en-US, en-win, toolkit) moved to mode 2 with the
+  zero-config search slack; the other 15 jars have no exact-mode stream
+  and are unchanged. Raw metadata across the corpus is 6,822 B total
+  (4,498 predictor + 2,324 re-encoder); the #614 L6-only predictor
+  layout recorded 129,787 B, and the #635 15-config predictor layout's
+  recorded precomp output was 2,040,211 B.
+- All 19 jars decode byte-exactly; every probe per-file result asserts
+  `decompress(precomp) == input`.
+- CPU (bounded re-run, `US.jar` + `classic.jar`, 313,965 B, `/usr/bin/time
+  -l`): 0.25 s user + 0.03 s sys for xz baseline + precomp encode +
+  decode in one process; the probe's contended wall fields were 4.2 s
+  xz, 10.9 s precomp encode, 2.5 s decode on the shared host.
+
+### Fixture parity (bounded sanity, 12 reference streams)
+
+`precomp_deflate_reencode_fixtures.rs` pins Python-zlib raw streams
+(`wbits = -15`, `memLevel = 8`): empty, 1/3/10/32-byte inputs at levels
+4/6/9, 20 KB incompressible xorshift (stored blocks + 16 383-token block
+boundary), 134 KB text at levels 1/6/9 and `Z_FILTERED` (multi-block
+dynamic headers), 79 KB random/text mix, and a 6.4 MB periodic payload
+(long matches crossing block flush boundaries). Every stream is
+reproduced byte-for-byte by `encode_deflate_stream` (unit test); the
+gzip-wrapped fixtures that pass the 64-byte threshold and the scanner's
+bounded expansion budget (134 KB text at levels 1/6/9 and `Z_FILTERED`,
+79 KB mix, 20 KB xorshift) select meta mode 2 through
+`compress(CODEC_PRECOMP_DEFLATE, ...)` and round-trip byte-exactly. The
+6.4 MB periodic stream exceeds the scanner's raw budget (by design) and
+is covered by the direct encoder test; empty/tiny inputs are
+direct-encoder-only too. The spec's appendix C.11 pins a 67-byte GZIP
+input to a 149-byte PCD2 mode-2 container (`config_id = 1`).
+
+### WOFF2 (Brotli-inside font tables) — NO-GO
+
+Corpus: 7 system TrueType fonts converted with reference
+`woff2_compress` (Brotli q11 **font mode**, lgwin 22, the WOFF2
+default) — 1,458,424 B of WOFF2 total. The table stream is at
+`[48 + directory .. + totalCompressedSize]`; decoding it with
+`brotli -d` gives the font tables.
+
+| font | WOFF2 | xz(WOFF2) | xz(directory + decoded tables) | Δ |
+|---|---:|---:|---:|---:|
+| Arial | 319,964 | 319,136 | 316,040 | −0.97% |
+| Geneva | 213,260 | 211,868 | 207,416 | −2.10% |
+
+Method: `xz -6 -T1` (the remaining 5 fonts not tabulated after the two
+largest showed the same pattern). A transform would need the decoded
+tables recompressed by the outer xz stream **and** the original Brotli
+stream rebuilt byte-exactly. Two independent blockers:
+
+- **Headroom is tiny**: xz on the decoded tables plus directory is only
+  −0.97% / −2.10% vs xz on the WOFF2 file itself; the Brotli q11 font
+  mode is already at or better than xz on this data.
+- **No pure-Rust byte-exact Brotli re-encoder**: Python `brotli` 1.0.9
+  `compress(raw, mode=MODE_FONT, quality=11, lgwin=22)` reproduces the
+  WOFF2 stream byte-exactly (verified on Arial: 319,843 B), but the
+  omnizip 0.21.158 encoder rejects `BrotliMode::Font`/WBITS 22
+  (`Unsupported`; from-spec encoder emits generic WBITS 24 and different
+  output). A precomp-style Brotli command/Huffman metadata layout would
+  cost far more than the 1–2% headroom.
+  Go/no-go: **no-go** (the headroom is zero once rebuild metadata is
+  counted; decode-only recompression cannot be byte-exact).
+
+### WebP lossless and JPEG XL lossless — NO-GO
+
+Corpus: 9 local photo PNGs (8.7 MB) converted with `cwebp -lossless -z 6`
+and `cjxl -d 0` (effort 7): 5,523,146 B of WebP lossless and 4,872,411 B
+of JXL lossless. Method: `xz -1` on the files and on the 4-byte-per-pixel
+RGBA rasters decoded from the same PNGs.
+
+| | files | xz -1(files) | Δ | xz -1(RGBA) |
+|---|---:|---:|---:|---:|
+| WebP lossless | 5,523,146 | 5,521,832 | −0.02% | 10,093,736 (1.83×) |
+| JPEG XL lossless | 4,872,411 | 4,873,264 | +0.02% | 10,093,736 (2.07×) |
+
+- General xz sees essentially no entropy in either compressed format
+  (slightly larger, header overhead), and the pixel-domain representation
+  is ~2× larger — a general-codec transform has negative headroom.
+- Byte-exact rebuilding would require re-encoding in the original VP8L
+  bitstream (Huffman/LZ77 with color transforms) or JXL modular ANS
+  stream; no pure-Rust lossless encoder exists (`image-webp` decode only;
+  JXL modular encoder not ported).
+  Go/no-go: **no-go** for this wave (no headroom via the general codec;
+  a future lepton-class bitstream coder would be a separate project).
+
+### SQLite page/record format — measured headroom, NOT SHIPPED (deferred)
+
+Corpus: two deterministic synthetic databases built with `sqlite3`
+(page_size 4096, `users`/`orders` with indexes; `app.sqlite` 3,211,264 B,
+`events.sqlite` 5,382,144 B). Prototype transform (`sqlite_build_proto.py`):
+on eligible leaf pages (cells packed from `cell_content_start` to page
+end), split page skeleton (header + cell-pointer array) from cells,
+parse each record's varint header and serial-type values, group rows by
+value-class shape, and emit per-shape column streams (raw value bytes,
+length varints, rowid varints) plus a one-byte per-cell shape-id stream.
+
+| db | orig | prototype payload | xz -1(payload) | xz -1(orig) | Δ | xz -1 CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| app.sqlite | 3,211,264 | 3,321,556 (683/784 pages, 62,206 cells) | 994,544 | 1,165,832 | −14.69% | 0.46 s vs 0.66 s |
+
+- The full prototype payload includes the skeleton (583,663 B of page
+  headers/pointer arrays/non-eligible pages); an earlier estimate that
+  compressed only the column streams (excluding the skeleton) was
+  −34.0%, which overstated the win. The simple prototype does not yet
+  normalise integers (uniform width + delta) or omit per-row record
+  headers — those are expected to widen the gap but are not counted.
+  events.sqlite has the same shape (1,127/1,314 pages, 96,850 cells,
+  5,565,964 B prototype payload) and was not xz-measured here.
+- Not shipped in this wave: it needs a new codec id/container, spec
+  document + conformance vector, a `file_categorizer` entry, and
+  canonical-varint/overflow-chain rebuild gates — a full
+  transform-sized change best done as its own issue with the measured
+  headroom now recorded.
+
+### Parquet column chunks — NO-GO (in scope)
+
+Corpus: synthetic 60,000-row table (`id`, `name`, `email`, `created_at`,
+`score`, `active`, `product`, `qty`, `price`, `status`) written by
+pyarrow with `row_group_size=20000`, one file per codec:
+`none` 4,292,051 B, `snappy` 2,210,660 B, `zstd` 1,608,197 B, `gzip`
+1,537,114 B. Method: `xz -5` on each parquet file (and the raw-column xz
+target = `none` file's xz, 1,041,264 B, 24.26%).
+
+| parquet | file | xz -5(file) | ratio | with `precomp-deflate` (`0x36`) |
+|---|---:|---:|---:|---:|
+| none | 4,292,051 | 1,041,264 | 24.26% | — |
+| gzip | 1,537,114 | 1,250,368 | 81.34% | **1,048,205 (−16.34% vs xz, 60 streams mode 2)** |
+| zstd | 1,608,197 | 1,303,024 | 81.02% | — |
+| snappy | 2,210,660 | 1,373,056 | 62.11% | — |
+
+- The existing `precomp-deflate` scanner already handles Parquet GZIP
+  pages (they are gzip members): codec-level probe on
+  `orders_gzip.parquet` selected meta mode 2 for all 60 streams and
+  reached **1,048,205 B**, −16.34% vs plain xz (1,252,932 B) and within
+  0.7% of the raw-column xz target (1,041,264 B) — no new code needed.
+- For Snappy/ZSTD files the remaining headroom is 1.25–1.37 MB → 1.04 MB
+  (~20% before metadata), but a transform needs a Thrift
+  compact-protocol footer parser, page/encoding decoding, and byte-exact
+  rebuild of each column chunk's Snappy/ZSTD stream using pure-Rust
+  encoders matching libsnappy/libzstd output (omnizip's encoders are
+  independent implementations), the same blocker as precomp-zstd below.
+  Go/no-go: **no-go** for this wave for the Snappy/ZSTD path; the GZIP
+  path is already covered by shipped `0x36`.
+
+### Precomp for ZSTD and Brotli streams — NO-GO
+
+Bounded corpus: tar of four PHP 8.3 source files (`subset.tar`,
+2,312,192 B; `Zend/zend_vm_execute.h`, `zend_vm_opcodes.h`,
+`zend_language_parser.y`, `zend_language_scanner.l`); zstd `-9` →
+127,963 B; brotli `-q 9` → 111,162 B; `xz --lzma2=preset=5,nice=64,
+lc=4,pb=0,dict=64MiB` on the raw tar → 108,672 B.
+A precomp transform would store the decoded bytes under xz plus metadata
+to rebuild the original ZSTD/Brotli frame byte-for-byte:
+
+| stream | file | xz(max-ratio, raw tar) | Δ vs compressed file | rebuild |
+|---|---:|---:|---:|---|
+| zstd -9 | 127,963 | 108,672 | −15.08% | full ZSTD frame tokens/FSE tables, or libzstd-exact encoder |
+| brotli -q 9 | 111,162 | 108,672 | −2.24% | full Brotli commands/Huffman tables, or libbrotli-exact encoder |
+
+- **Brotli**: xz on the raw bytes is only 2.24% smaller than the Brotli
+  file — metadata for commands/Huffman tables (the precomp-deflate v1
+  lesson) exceeds that immediately; and no pure-Rust Brotli re-encoder
+  reproduces libbrotli q11 streams (WOFF2 measurement above).
+- **ZSTD**: 15.08% headroom before metadata; a libzstd-produced frame's
+  block literals/sequences/FSE tables would have to be stored (or
+  reproduced by a byte-exact libzstd encoder; omnizip's ZSTD encoder is
+  independent and does not match libzstd output). This is the same
+  metadata-cost trade that made `PCD1` lose and needed the zlib
+  re-encoder; no libzstd-exact encoder exists in pure Rust.
+  Go/no-go: **no-go** for this wave (both measured; rebuild cost exceeds
+  headroom).
+
+### Zero-regression and verification
+
+- `precomp-deflate` returns `Err("no deflate streams found")` for
+  non-ZIP/GZIP/PNG inputs (`reencode_does_not_change_non_matching_data`
+  test); the re-encoder path runs only after a stream parses, a
+  zero-deviation predictor config exists, and its output compares equal
+  to the original stream bytes. Every fallback (mode 1 predictor, mode 0
+  exact) is unchanged; `PCD1` and old `PCD2` payloads decode byte-exactly.
+- `cargo test -p limnifs-core --lib codec::precomp_deflate`: **33 passed,
+  0 failed** — re-encode parity for 12 fixed zlib streams, multi-block /
+  stored / filtered fixtures, container gzip round-trip, fail-closed on
+  bad/truncated mode-2 metadata and wrong-length payloads, and an
+  exhaustive truncation + single-byte-mutation sweep over a mode-2
+  container.
+- `cargo test -p limnifs-write --test v1_freeze_pin`: **1 passed** —
+  `default_writer_output_is_frozen_for_v1` (default v1 writer output
+  unchanged).
+- `cargo test -p limnifs-write --test issue_562_precomp`: **2 passed** —
+  the precomp transform writer integration reads back byte-exact and the
+  choice is reproducible.
+- `cargo fmt --all -- --check`: clean. `cargo clippy -p limnifs-core
+  --lib`: clean (exit 0, no warnings). Workspace check: recorded in the
+  issue hand-off report.
