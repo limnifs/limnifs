@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.16] — 2026-12-31
+
+**Ratio & AI wave: PPMd7 on text solid groups, tensor-level ML dedup/delta, byte-exact zlib re-encoding, and adaptive archive frames.** `max-ratio` runs PPMd7 on ≥8 MiB non-binary solid groups (#655; enwik9 image ≤19.67%, 0.24 pp ahead of brotli q11 lw). An opt-in ML tensor path adds codec `0x39` `ml-tensor-delta` (`MTD1`, spec limnifs/spec#60) with per-tensor content-addressed drops for safetensors/PyTorch/HDF5/GGUF and XOR/float/quantization residuals (fine-tune vault 73.0% of CDC; GGUF quant vault 44.2%, updates 20.3%) (#656). `precomp-deflate` (`0x36`) gains `PCD2` meta mode 2, a byte-exact zlib re-encoder (spec limnifs/spec#61): Mozilla JAR corpus 3.31 MB xz → 1.92 MB (−41.8%); candidate no-gos recorded (#657). `archive`/`max-ratio-blocks` now emit per-class adaptive LMSK v2 frames (4 MiB `brotli-lw` text / 2 MiB `shuffle+zstd` binary) with cold 8 KiB reads at 21–36 ms; python ratio target not met on bounded trees and tracked in #658. `WriteConfig::default_v0_1()` output, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
