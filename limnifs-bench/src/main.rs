@@ -21,6 +21,7 @@ mod framewrite;
 #[cfg(feature = "key-wrap-pq")]
 mod keywrap_bench;
 mod metrics;
+mod mldedup;
 mod readbench;
 mod readcompare;
 mod readperf;
@@ -169,6 +170,30 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         profile: Option<Vec<String>>,
     },
+    /// ML tensor-level dedup/delta benchmark (#656): fine-tune and
+    /// GGUF-quantization families, vault + layered bytes vs the CDC
+    /// baseline, restore/deep verification, random-access decode unit.
+    Mldedup {
+        /// Directory prepared with `finetune/`, `quant/` (and optional
+        /// `whisper/`) subdirectories.
+        #[arg(long)]
+        data: PathBuf,
+        /// Work directory (default: <data>/work).
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// Output directory for ml-dedup.json (default: <work>/out).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Comma-separated corpora to run: finetune,quant,whisper.
+        #[arg(long, value_delimiter = ',')]
+        corpus: Option<Vec<String>>,
+        /// Compression profile.
+        #[arg(long, default_value = "max-ratio")]
+        profile: String,
+        /// Restore iterations (unused; kept for symmetry).
+        #[arg(long, default_value = "1")]
+        extract_iters: usize,
+    },
     /// Wrap/unwrap timing for the v1 X25519 and v2 hybrid X25519 +
     /// ML-KEM-768 recipient key wraps (#570). Informational; requires
     /// the `key-wrap-pq` feature.
@@ -297,6 +322,31 @@ fn main() {
                 Ok(_) => println!("\nreal-workloads: wrote {}", opts.out_dir.display()),
                 Err(e) => {
                     eprintln!("real-workloads: FAILED: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Mldedup {
+            data,
+            work,
+            out,
+            corpus,
+            profile,
+            extract_iters,
+        } => {
+            let work_dir = work.unwrap_or_else(|| data.join("work"));
+            let opts = mldedup::Options {
+                data,
+                work: work_dir,
+                out,
+                profile,
+                corpus,
+                extract_iters: extract_iters.max(1),
+            };
+            match mldedup::run(&opts) {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("mldedup: FAILED: {e}");
                     std::process::exit(1);
                 }
             }

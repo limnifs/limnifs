@@ -304,6 +304,12 @@ enum Command {
         /// this flag `verify --deep` is strictly read-only.
         #[arg(long, requires = "deep")]
         repair: bool,
+        /// With `--deep`: base images to resolve layer-referenced
+        /// drops through (repeatable, innermost first). Needed when
+        /// the image carries `ml-tensor-delta` drops (#656) whose base
+        /// tensor drops live in a base image.
+        #[arg(long = "base")]
+        bases: Vec<PathBuf>,
         #[command(flatten)]
         remote: RemoteReadArgs,
     },
@@ -402,6 +408,12 @@ enum Command {
         /// provenance, default) or `slsa` (SLSA Provenance v1).
         #[arg(long, value_enum, default_value = "image", requires = "sign_bundle")]
         bundle_predicate: ProvenancePredicateArg,
+        /// Opt-in tensor-level ML dedup/delta (#656): recognised model
+        /// containers are written as per-tensor content-addressed drops
+        /// (a standalone build has no base, so dedup only; see `layer
+        /// --ml-tensor` for deltas against a base image).
+        #[arg(long)]
+        ml_tensor: bool,
     },
     /// List the contents of a directory inside a `.lim` image.
     ///
@@ -506,6 +518,12 @@ enum Command {
         /// (requires `--slab-uri-prefix`).
         #[arg(long)]
         manifest_only: bool,
+        /// Opt-in tensor-level ML dedup/delta (#656): recognised model
+        /// containers are written as per-tensor drops; changed tensors
+        /// are delta-encoded against the base image's same-path model
+        /// file (`ml-tensor-delta`, codec 0x39).
+        #[arg(long)]
+        ml_tensor: bool,
     },
     /// Stream an image's contents to stdout as a tar archive
     /// (requires a build with the `tar` feature).
@@ -1354,11 +1372,12 @@ fn run() -> Result<(), CliError> {
             deep,
             repair,
             remote,
+            bases,
         } => {
             verify(&image, json)?;
             let remote = remote.resolve()?;
             if deep {
-                verify_deep(&image, repair, remote.as_ref())?;
+                verify_deep(&image, repair, remote.as_ref(), &bases)?;
             }
             Ok(())
         }
@@ -1415,6 +1434,7 @@ fn run() -> Result<(), CliError> {
             corpus_dictionary,
             sign_bundle,
             bundle_predicate,
+            ml_tensor,
         } => {
             if dry_run {
                 if sign_bundle.is_some() {
@@ -1468,6 +1488,7 @@ fn run() -> Result<(), CliError> {
                 manifest_only,
                 corpus_dictionary_bytes.as_deref(),
                 bundle_opts.as_ref(),
+                ml_tensor,
             );
             if verbose {
                 limnifs_write::progress::clear_sink();
@@ -1485,6 +1506,7 @@ fn run() -> Result<(), CliError> {
             verbose,
             slab_uri_prefix,
             manifest_only,
+            ml_tensor,
         } => {
             let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if verbose {
@@ -1499,6 +1521,7 @@ fn run() -> Result<(), CliError> {
                 profile,
                 slab_uri_prefix,
                 manifest_only,
+                ml_tensor,
             );
             if verbose {
                 limnifs_write::progress::clear_sink();
@@ -2478,7 +2501,70 @@ impl limnifs_write::progress::ProgressSink for RateLimitedReporter {
 /// on each failing slab from its `.ec` parity sidecar, atomically
 /// replaces the slab and parity sidecars, and re-verifies. Images
 /// without EC params/parity still report the corruption and fail.
-fn verify_deep(image: &Path, repair: bool, remote: Option<&RemoteRuntime>) -> Result<(), CliError> {
+/// Attach the `--base` images to a deep-verify store: every base manifest
+/// is parsed, its slabs loaded, and the chain's cross-store base-drop
+/// resolvers installed (`ml-tensor-delta`, #656). Returns the image's
+/// own store (the chain's first element) with the resolver attached.
+fn attach_verify_base_stores(
+    image_store: limnifs_core::slab_store::SlabStore,
+    bases: &[PathBuf],
+) -> Result<Vec<std::sync::Arc<limnifs_core::slab_store::SlabStore>>, CliError> {
+    let mut stores = vec![image_store];
+    let mut sections: Vec<Option<limnifs_core::dictionary_section::ParsedDictionarySection>> =
+        Vec::new();
+    for base in bases {
+        let base_err = |source: CoreError| CliError::FormatFailed {
+            path: base.clone(),
+            source,
+        };
+        let base_bytes = std::fs::read(base).map_err(|source| CliError::ReadFailed {
+            path: base.clone(),
+            source,
+        })?;
+        let (_blob, _root, slab_index, dict_section) = load_image(&base_bytes, base, base_err)?;
+        if slab_index.is_empty() {
+            continue;
+        }
+        let store = limnifs_core::slab_store::SlabStore::load_mmap(base, &slab_index).map_err(
+            |source| CliError::FormatFailed {
+                path: base.clone(),
+                source,
+            },
+        )?;
+        stores.push(store);
+        sections.push(dict_section);
+    }
+    // Resolve each base's dictionary section through itself and the
+    // later bases (the same overlay rule as the read chain).
+    for i in 1..stores.len() {
+        let Some(Some(section)) = sections.get(i - 1).cloned() else {
+            continue;
+        };
+        let entries =
+            limnifs_core::dictionary_section::resolve_dictionary_entries(&section, &|drop_id| {
+                stores[i..]
+                    .iter()
+                    .find_map(|store| store.plaintext_for(drop_id))
+            })
+            .map_err(|source| CliError::FormatFailed {
+                path: bases.get(i - 1).cloned().unwrap_or_default(),
+                source,
+            })?;
+        let map: std::collections::HashMap<u8, Vec<u8>> =
+            entries.into_iter().map(|d| (d.class_id, d.data)).collect();
+        stores[i].set_dictionaries(map);
+    }
+    Ok(limnifs_core::slab_store::attach_chain_base_resolvers(
+        stores,
+    ))
+}
+
+fn verify_deep(
+    image: &Path,
+    repair: bool,
+    remote: Option<&RemoteRuntime>,
+    bases: &[PathBuf],
+) -> Result<(), CliError> {
     use rayon::prelude::*;
 
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
@@ -2565,6 +2651,14 @@ fn verify_deep(image: &Path, repair: bool, remote: Option<&RemoteRuntime>) -> Re
         if let Some(d) = &dict_section {
             install_dicts(&mut store, d).map_err(map_err)?;
         }
+        // Base-drop resolution for `ml-tensor-delta` drops (#656):
+        // base tensor drops may live in the images passed via --base.
+        let chain: Vec<std::sync::Arc<limnifs_core::slab_store::SlabStore>> = if bases.is_empty() {
+            vec![std::sync::Arc::new(store)]
+        } else {
+            attach_verify_base_stores(store, bases)?
+        };
+        let store = std::sync::Arc::clone(&chain[0]);
         // Existence checks and key enumeration on the raw store (the
         // cache wrapper has no `contains`); the hashing pass then moves
         // the store into the cache.
@@ -2592,7 +2686,9 @@ fn verify_deep(image: &Path, repair: bool, remote: Option<&RemoteRuntime>) -> Re
         for inode in &blob.inodes {
             if let limnifs_core::ContentHandle::SliceMap(slices) = &inode.content_handle {
                 for s in slices {
-                    if !store.contains(s.drop_id.as_bytes()) {
+                    // Layer-referenced drops resolve through the base
+                    // images in the chain (#656) as well as this store.
+                    if !chain.iter().any(|st| st.contains(s.drop_id.as_bytes())) {
                         missing.push(format!(
                             "inode {} references drop {:02x?} missing from every slab",
                             inode.number,
@@ -2623,7 +2719,7 @@ fn verify_deep(image: &Path, repair: bool, remote: Option<&RemoteRuntime>) -> Re
             });
         }
 
-        let store = limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store);
+        let store = limnifs_core::slab_cache::CachedSlabStore::with_shared_default(store);
 
         // (2) Every stored drop must hash to its id.
         let total = ids.len();
@@ -3923,6 +4019,7 @@ fn builtin_profile(name: &str) -> Option<&str> {
         .then_some(name)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn limn_with_profile(
     source: &Path,
     output: &Path,
@@ -3935,6 +4032,7 @@ fn limn_with_profile(
     manifest_only: bool,
     corpus_dictionary: Option<&[u8]>,
     bundle: Option<&BundleSignOpts>,
+    ml_tensor: bool,
 ) -> Result<(), CliError> {
     let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
     // Resolve config from profile or use default.
@@ -3967,12 +4065,20 @@ fn limn_with_profile(
         config.codec_tunables.brotli.quality
     );
 
-    let artifact = limnifs_write::write_directory_with_config_and_profile_and_corpus_dictionary(
-        source,
-        &config,
-        recorded_profile(&profile),
-        corpus_dictionary,
-    )
+    let artifact = if ml_tensor {
+        limnifs_write::write_directory_with_ml_tensor_dedup(
+            source,
+            &config,
+            recorded_profile(&profile),
+        )
+    } else {
+        limnifs_write::write_directory_with_config_and_profile_and_corpus_dictionary(
+            source,
+            &config,
+            recorded_profile(&profile),
+            corpus_dictionary,
+        )
+    }
     .map_err(|source| CliError::WriteFailed { source })?;
     let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
 
@@ -4054,6 +4160,7 @@ fn limn_dispatch_source(
     manifest_only: bool,
     corpus_dictionary: Option<&[u8]>,
     bundle: Option<&BundleSignOpts>,
+    ml_tensor: bool,
 ) -> Result<(), CliError> {
     let usage = "usage: limni limn <SOURCE> <OUTPUT> | limni limn --from-tar <TAR> <OUTPUT>";
     match paths.as_slice() {
@@ -4075,6 +4182,7 @@ fn limn_dispatch_source(
                 manifest_only,
                 corpus_dictionary,
                 bundle,
+                ml_tensor,
             )
         }
         [output] => {
@@ -4088,6 +4196,11 @@ fn limn_dispatch_source(
                     reason: "--corpus-dictionary applies to directory sources only \
                              (the tar stream path has no solid groups)"
                         .to_owned(),
+                });
+            }
+            if ml_tensor {
+                return Err(CliError::Unsupported {
+                    reason: "--ml-tensor applies to directory sources only".to_owned(),
                 });
             }
             limn_from_tar(
@@ -4312,12 +4425,12 @@ fn load_slab_chain(
 /// for drops referenced by more than one slice.
 fn push_slab_source(
     sources: &mut Vec<Box<dyn limnifs_core::slab_source::SlabSource>>,
-    store: limnifs_core::slab_store::SlabStore,
+    store: std::sync::Arc<limnifs_core::slab_store::SlabStore>,
     cached: bool,
 ) {
     if cached {
         sources.push(Box::new(
-            limnifs_core::slab_cache::CachedSlabStore::with_default_capacity(store),
+            limnifs_core::slab_cache::CachedSlabStore::with_shared_default(store),
         ));
     } else {
         sources.push(Box::new(store));
@@ -4398,6 +4511,10 @@ fn load_slab_chain_with_cache(
         stores[i].set_dictionaries(map);
     }
 
+    // Base-drop resolution for `ml-tensor-delta` drops (#656): store i
+    // resolves a base tensor drop from its own slabs, then the base
+    // images after it in the chain.
+    let stores = limnifs_core::slab_store::attach_chain_base_resolvers(stores);
     let mut sources: Vec<Box<dyn limnifs_core::slab_source::SlabSource>> = Vec::new();
     for store in stores {
         // Bases get the decoded-drop cache too: through a raw store,
@@ -4630,6 +4747,7 @@ fn layer(
     profile: Option<String>,
     slab_uri_prefix: Option<String>,
     manifest_only: bool,
+    ml_tensor: bool,
 ) -> Result<(), CliError> {
     let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
     let config = match &profile {
@@ -4649,9 +4767,17 @@ fn layer(
         config.codec_tunables.brotli.quality
     );
 
-    let artifact =
+    let artifact = if ml_tensor {
+        limnifs_write::write_layer_with_ml_tensor_dedup(
+            base,
+            source,
+            &config,
+            recorded_profile(&profile),
+        )
+    } else {
         limnifs_write::write_layer_with_profile(base, source, &config, recorded_profile(&profile))
-            .map_err(|source| CliError::WriteFailed { source })?;
+    }
+    .map_err(|source| CliError::WriteFailed { source })?;
     let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
     write_artifact_files(&artifact, output, manifest_only)?;
     // The Bloom sidecar lets the NEXT layer skip opening this
@@ -10884,6 +11010,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .expect("limn with sign-key");
         assert!(image.with_file_name("app.lim.limsig").exists());
@@ -10948,6 +11075,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .expect("limn with mldsa sign-key");
         let limsig = image.with_file_name("app.lim.limsig");
@@ -11926,6 +12054,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .expect("pack");
 
@@ -12011,6 +12140,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .expect("pack");
 

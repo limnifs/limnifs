@@ -355,6 +355,37 @@ pub struct SeekablePolicy {
 }
 
 impl SeekablePolicy {
+    /// Per-class adaptive solid-group frame layout (#658) — the
+    /// `archive` profile's seekable solid groups. Derived from the
+    /// existing knobs (`solid_groups && v2`) so no public config field
+    /// was added (semver): when true, each solid group is encoded as an
+    /// LMSK v2 container whose frame codec and size follow the group's
+    /// majority class instead of the frame-sized tournament probe:
+    /// - `Binary` (model-weight) groups: `shuffle+zstd` (0x0E) at the
+    ///   profile's zstd quality, `binary_frame_bytes()` (= half
+    ///   `frame_bytes`) frames — byte-shuffled zstd beats `shuffle+xz`
+    ///   on weight data and decodes at >500 MB/s;
+    /// - text-class (`Text`/`Code`/`Sparse`) groups: `brotli-lw` (0x38,
+    ///   q11, WBITS 26) frames of `frame_bytes` — Brotli's
+    ///   metablock-local entropy coding keeps the frame-size ratio cost
+    ///   small and its decoder is ~4× faster than LZMA.
+    ///
+    /// The rule is deterministic from the group bytes alone.
+    #[must_use]
+    pub fn adaptive_groups(&self) -> bool {
+        self.solid_groups && self.v2
+    }
+
+    /// Frame size for `Binary`-class solid groups under
+    /// [`Self::adaptive_groups`]: half the text frame size (2 MiB for
+    /// the archive profile's 4 MiB frames).
+    #[must_use]
+    pub fn binary_frame_bytes(&self) -> usize {
+        (self.frame_bytes / 2).max(1)
+    }
+}
+
+impl SeekablePolicy {
     /// Emission threshold for this policy: a drop shorter than one
     /// frame gains nothing from a container, so the effective floor is
     /// the larger of the caller's threshold and the frame size.
@@ -368,12 +399,13 @@ impl Defaults {
     /// Resolve the seekable knobs into a [`SeekablePolicy`].
     #[must_use]
     pub fn seekable_policy(&self) -> SeekablePolicy {
+        let frame_bytes = self
+            .seekable_frame_bytes
+            .map_or(limnifs_core::seekable::SEEKABLE_FRAME_SIZE, |n| n as usize);
         SeekablePolicy {
             drops: self.seekable_drops,
             v2: self.seekable_v2,
-            frame_bytes: self
-                .seekable_frame_bytes
-                .map_or(limnifs_core::seekable::SEEKABLE_FRAME_SIZE, |n| n as usize),
+            frame_bytes,
             solid_groups: self.seekable_solid_groups,
         }
     }
@@ -947,6 +979,7 @@ impl WriteConfig {
         registry.insert("text-xform", 0x32);
         registry.insert("xml-xform", 0x34);
         registry.insert("ml-xform", 0x35);
+        registry.insert("ml-tensor-delta", 0x39);
         registry.insert("precomp-deflate", 0x36);
         registry.insert("precomp-jpeg", 0x37);
         registry.insert("brotli-lw", 0x38);

@@ -751,6 +751,18 @@ impl PagedSlab {
         drop_id: &[u8; 32],
         dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
     ) -> Option<Result<Vec<u8>, CoreError>> {
+        self.plaintext_for_with_lookups(drop_id, dict_lookup, &|_| None)
+    }
+
+    /// [`PagedSlab::plaintext_for_with_dict_lookup`] plus a base-drop
+    /// lookup for base-referenced codecs (`ml-tensor-delta`, #656).
+    #[must_use]
+    pub fn plaintext_for_with_lookups(
+        &self,
+        drop_id: &[u8; 32],
+        dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
+        base_lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
+    ) -> Option<Result<Vec<u8>, CoreError>> {
         let record = self.find_record(drop_id)?;
         if let Err(e) = check_drop_readable(record) {
             return Some(Err(e));
@@ -781,7 +793,7 @@ impl PagedSlab {
                 ),
             }));
         }
-        Some(decode_drop_bytes(record, &raw, dict_lookup))
+        Some(decode_drop_bytes(record, &raw, dict_lookup, base_lookup))
     }
 }
 
@@ -934,7 +946,16 @@ impl PagedSlabSet {
     pub fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         let ordinal = *self.drop_index.get(drop_id)?;
         let slab = self.slabs.get(ordinal)?;
-        slab.plaintext_for_with_dict_lookup(drop_id, &|id| self.dict_bytes(id))
+        slab.plaintext_for_with_lookups(drop_id, &|id| self.dict_bytes(id), &|id| {
+            self.base_plaintext_for(id)
+        })
+    }
+
+    /// Base-drop lookup for `ml-tensor-delta` drops (#656): resolves
+    /// through this paged set's own slabs (same-image base tensors).
+    fn base_plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
+        let _guard = crate::slab_store::BaseDepthGuard::enter()?;
+        self.plaintext_for(drop_id)
     }
 
     /// Best-effort [`PagedSlabSet::plaintext_for`] for speculative
@@ -998,7 +1019,12 @@ impl PagedSlabSet {
                 ),
             }));
         }
-        Some(decode_drop_bytes(record, &raw, &|id| self.dict_bytes(id)).map(Some))
+        Some(
+            decode_drop_bytes(record, &raw, &|id| self.dict_bytes(id), &|id| {
+                self.base_plaintext_for(id)
+            })
+            .map(Some),
+        )
     }
 
     /// Whether `drop_id` is stored as a seekable (`LMSK`) container —

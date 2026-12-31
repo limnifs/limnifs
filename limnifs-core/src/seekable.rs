@@ -26,6 +26,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rayon::prelude::*;
+
 use crate::codec::{self, CodecTunables};
 use crate::error::CoreError;
 
@@ -101,13 +103,26 @@ pub const DROP_FLAG_SEEKABLE: u8 = 0x01;
 ///
 /// General stream codecs (LZ4, ZSTD, XZ, Brotli, Deflate, Snappy,
 /// PPMd, bzip2, ...) encode any sub-range standalone, so a container
-/// of them is seekable. Excluded:
+/// of them is seekable. Stateless transforms and composites (byte
+/// shuffle, bitshuffle, word/tag transforms, `brotli-lw`) are seekable
+/// too: each frame is a fresh `compress_with_tunables(codec, frame)`
+/// call whose output decodes standalone (the transform metadata —
+/// word/tag dictionaries, shuffle item size — lives inside that
+/// frame's stream), so the ratio-tier codecs `max-ratio` picks per
+/// solid group frame at the configured frame size instead of falling
+/// back to a monolithic group (#658).
+///
+/// Excluded:
 /// - STORE — already trivially seekable, frames would add overhead;
 /// - FLAC / RICEPP / GLZA — whole-stream models (audio/entropy
 ///   coders that need the complete input);
-/// - trained-dictionary and filter composites — their win comes from
-///   cross-frame shared state (BCJ filters carry instruction-window
-///   state; dict training spans the whole file).
+/// - FSST+Brotli — trained-dictionary composite whose win comes from
+///   cross-stream shared state (and seekable drops carry
+///   `dict_id = NO_DICT`);
+/// - `precomp-deflate` / `precomp-jpeg` — container transforms that
+///   reject inputs without a transformable stream, so an arbitrary
+///   frame cannot be encoded with them (a group-level winner keeps a
+///   monolithic group).
 #[must_use]
 pub fn is_seekable_codec(codec_id: u8) -> bool {
     matches!(
@@ -124,6 +139,13 @@ pub fn is_seekable_codec(codec_id: u8) -> bool {
             | codec::CODEC_PPMD8
             | codec::CODEC_LIBDEFLATE
             | codec::CODEC_DEFLATE64
+            | codec::CODEC_BLOSC2_SHUFFLE_LZ4
+            | codec::CODEC_SHUFFLE_ZSTD
+            | codec::CODEC_BITSHUFFLE_LZ4
+            | codec::CODEC_TEXT_XFORM
+            | codec::CODEC_SHUFFLE_XZ
+            | codec::CODEC_XML_XFORM
+            | codec::CODEC_BROTLI_LW
     )
 }
 
@@ -199,6 +221,30 @@ pub fn encode_seekable_v2_with_frame_size(
     encode_container(codec_id, plaintext, tunables, frame_size, true)
 }
 
+/// Containers whose plaintext reaches this size encode their frames on
+/// the rayon pool (`encode_container`); smaller ones stay sequential.
+/// Determinism is unaffected: each frame is an independent pure
+/// function of its plaintext bytes and the per-frame tunables, and the
+/// indexed parallel collect re-sequences results by frame order.
+const PARALLEL_FRAME_ENCODE_MIN: usize = 4 * 1024 * 1024;
+
+/// Compress one LMSK frame and (for v2 containers) compute its
+/// `BLAKE3(plaintext)` commitment.
+fn encode_one_frame(
+    codec_id: u8,
+    frame: &[u8],
+    tunables: &CodecTunables,
+    v2: bool,
+) -> Result<(Vec<u8>, Option<[u8; 32]>), CoreError> {
+    let compressed = codec::compress_with_tunables(codec_id, frame, tunables)?;
+    let hash = if v2 {
+        Some(crate::merkle::hash_section(frame))
+    } else {
+        None
+    };
+    Ok((compressed, hash))
+}
+
 fn encode_container(
     codec_id: u8,
     plaintext: &[u8],
@@ -222,19 +268,36 @@ fn encode_container(
     } else {
         FOOTER_ENTRY_LEN_V1
     };
+    let frame_tunables = frame_scoped_tunables(tunables, frame_size);
+    // Frames are independent, so multi-frame containers can encode them
+    // on the rayon pool. Results are re-sequenced by frame index (an
+    // indexed `collect`), so the container bytes are identical to the
+    // sequential loop — determinism is unchanged. Small containers stay
+    // sequential: the fan-out overhead outweighs the work there.
+    let encoded: Vec<Result<(Vec<u8>, Option<[u8; 32]>), CoreError>> =
+        if frame_count >= 2 && plaintext.len() >= PARALLEL_FRAME_ENCODE_MIN {
+            chunks
+                .par_iter()
+                .map(|frame| encode_one_frame(codec_id, frame, &frame_tunables, v2))
+                .collect()
+        } else {
+            chunks
+                .iter()
+                .map(|frame| encode_one_frame(codec_id, frame, &frame_tunables, v2))
+                .collect()
+        };
     let mut out = Vec::with_capacity(plaintext.len() / 2 + frame_count * entry_len);
     let mut comp_lens = Vec::with_capacity(frame_count);
     let mut hashes = Vec::with_capacity(if v2 { frame_count } else { 0 });
-    let frame_tunables = frame_scoped_tunables(tunables, frame_size);
-    for frame in &chunks {
-        let compressed = codec::compress_with_tunables(codec_id, frame, &frame_tunables)?;
+    for result in encoded {
+        let (compressed, hash) = result?;
         comp_lens.push(
             u32::try_from(compressed.len()).map_err(|_| CoreError::Corrupt {
                 reason: "seekable frame compressed length exceeds u32".into(),
             })?,
         );
         if v2 {
-            hashes.push(crate::merkle::hash_section(frame));
+            hashes.push(hash.expect("v2 frame hash computed"));
         }
         out.extend_from_slice(&compressed);
     }
@@ -1242,5 +1305,18 @@ mod tests {
         assert!(!is_seekable_codec(codec::CODEC_FLAC));
         assert!(!is_seekable_codec(codec::CODEC_RICEPP));
         assert!(!is_seekable_codec(codec::CODEC_FSST_BROTLI));
+        // #658: stateless transforms / composites are seekable — each
+        // frame is an independent `compress_with_tunables` stream.
+        for id in [
+            codec::CODEC_BLOSC2_SHUFFLE_LZ4,
+            codec::CODEC_SHUFFLE_ZSTD,
+            codec::CODEC_BITSHUFFLE_LZ4,
+            codec::CODEC_TEXT_XFORM,
+            codec::CODEC_SHUFFLE_XZ,
+            codec::CODEC_XML_XFORM,
+            codec::CODEC_BROTLI_LW,
+        ] {
+            assert!(is_seekable_codec(id), "codec 0x{id:02X} is seekable");
+        }
     }
 }

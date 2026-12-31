@@ -92,8 +92,11 @@
 //!   are left as literal bytes (still round-trip exactly); a container
 //!   with no parseable dataset falls back to `MODE_RAW`.
 
+mod gguf;
 mod hdf5;
 mod safetensors;
+pub mod tensor;
+pub mod tensor_delta;
 mod torch_zip;
 
 use crate::codec::{Codec, CodecTunables, CODEC_XZ};
@@ -182,12 +185,22 @@ impl DtypeCode {
 /// How the canonical tensor payload maps back to the container's
 /// stored byte order.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(super) enum Layout {
+pub enum Layout {
     /// Canonical payload bytes are the original storage bytes.
     Direct = 0,
     /// The container stored reversed axes (TensorFlow `kernel`
     /// convention); decode reverses the axes to recover the original.
     ReverseAxes = 1,
+}
+
+/// Where a parsed tensor's canonical payload bytes live.
+pub(super) enum TensorPayload {
+    /// The canonical payload is the file's own bytes at `extent`
+    /// (direct layout: `safetensors`, `PyTorch` zip, `HDF5` non-kernel).
+    Extent,
+    /// The canonical payload is held out-of-line (HDF5 `kernel`
+    /// datasets after axis reversal).
+    Owned(Vec<u8>),
 }
 
 /// One tensor parsed out of a container, already in canonical shape and
@@ -197,11 +210,29 @@ pub(super) struct ParsedTensor {
     pub(super) dtype: DtypeCode,
     /// Canonical (row-major, `PyTorch`/`safetensors`) shape.
     pub(super) shape: Vec<u64>,
-    /// Canonical payload bytes (`payload.len() == elem_size * product(shape)`).
-    pub(super) payload: Vec<u8>,
+    /// Where the canonical payload bytes live.
+    pub(super) payload: TensorPayload,
     pub(super) layout: Layout,
     /// Original file byte range holding this tensor's stored bytes.
     pub(super) extent: (usize, usize),
+}
+
+impl ParsedTensor {
+    /// Canonical payload bytes, given the container's bytes.
+    pub(super) fn payload<'a>(&'a self, data: &'a [u8]) -> &'a [u8] {
+        match &self.payload {
+            TensorPayload::Extent => &data[self.extent.0..self.extent.1],
+            TensorPayload::Owned(v) => v,
+        }
+    }
+
+    /// Length of the canonical payload in bytes.
+    pub(super) fn payload_len(&self) -> usize {
+        match &self.payload {
+            TensorPayload::Extent => self.extent.1 - self.extent.0,
+            TensorPayload::Owned(v) => v.len(),
+        }
+    }
 }
 
 pub(super) enum SegmentKind {
@@ -257,7 +288,7 @@ pub(super) fn plan_from_extents(
     for &i in &order {
         let t = &tensors[i];
         let (start, end) = t.extent;
-        if start > end || end > data.len() || t.payload.len() != end - start {
+        if start > end || end > data.len() || t.payload_len() != end - start {
             return None;
         }
         if start == end {
@@ -379,7 +410,7 @@ fn parse_container(data: &[u8]) -> Option<ParsedContainer> {
 
 /// Build the canonical payload (canonical tensor stream followed by
 /// the reconstruction section). Returns `(payload, canonical_stream_len)`.
-fn build_payload(parsed: &ParsedContainer) -> Option<(Vec<u8>, usize)> {
+fn build_payload(parsed: &ParsedContainer, data: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut order: Vec<usize> = (0..parsed.tensors.len()).collect();
     order.sort_by(|&a, &b| {
         let ta = &parsed.tensors[a];
@@ -423,11 +454,12 @@ fn build_payload(parsed: &ParsedContainer) -> Option<(Vec<u8>, usize)> {
         for &d in &t.shape {
             out.extend_from_slice(&d.to_le_bytes());
         }
-        if t.payload.len() != checked_payload_len(&t.shape, t.dtype.elem_size())? {
+        let payload = t.payload(data);
+        if payload.len() != checked_payload_len(&t.shape, t.dtype.elem_size())? {
             return None;
         }
-        out.extend_from_slice(&u64::try_from(t.payload.len()).ok()?.to_le_bytes());
-        out.extend_from_slice(&t.payload);
+        out.extend_from_slice(&u64::try_from(payload.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(payload);
     }
     let canonical_len = out.len();
     out.push(parsed.format);
@@ -461,7 +493,7 @@ fn build_payload(parsed: &ParsedContainer) -> Option<(Vec<u8>, usize)> {
 #[must_use]
 pub fn canonical_tensor_stream(plaintext: &[u8]) -> Option<Vec<u8>> {
     let parsed = parse_container(plaintext)?;
-    let (mut payload, canonical_len) = build_payload(&parsed)?;
+    let (mut payload, canonical_len) = build_payload(&parsed, plaintext)?;
     payload.truncate(canonical_len);
     Some(payload)
 }
@@ -475,7 +507,7 @@ fn encode_container(
     let Some(parsed) = parse_container(plaintext) else {
         return Ok(None);
     };
-    let Some((payload, _)) = build_payload(&parsed) else {
+    let Some((payload, _)) = build_payload(&parsed, plaintext) else {
         return Ok(None);
     };
     let payload_len =
