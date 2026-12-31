@@ -77,3 +77,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends erofs-utils
           ./target/release/limni export-erofs /tmp/e2e-test.lim /tmp/e2e-test.erofs
           fsck.erofs /tmp/e2e-test.erofs
+
+      # Pure-Rust composefs export (issue #664): no mkcomposefs on PATH,
+      # metadata image validated by erofs-utils, objects populated.
+      - name: Export composefs and check with fsck.erofs
+        if: runner.os == 'Linux'
+        run: |
+          ./target/release/limni export-composefs /tmp/e2e-test.lim /tmp/e2e-composefs
+          fsck.erofs /tmp/e2e-composefs/image.cfs
+          find /tmp/e2e-composefs/objects -type f | grep -q . || { echo "no objects written"; exit 1; }

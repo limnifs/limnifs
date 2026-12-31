@@ -91,14 +91,22 @@ cargo build --release
   ownership, and mtimes survive both directions.
 - **Archive conversion.** `limni convert tree.tar.gz tree.lim` packs
   tar / tar.gz / tgz through the same streaming path (tar.gz decoded
-  by a pure-Rust RFC 1952 reader); SquashFS and DwarFS inputs are
-  detected and rejected until readers ship.
-- **EROFS export and verification.** `limni export-erofs <image> <out.erofs>`
+  by a pure-Rust RFC 1952 reader), and `limni convert foo.squashfs|lz4|xz|zstd`
+  / `foo.dwarfs` import SquashFS 4.0 and DwarFS (Frozen2) images through
+  pure-Rust readers — paths, contents, modes, owners, timestamps,
+  symlinks, hard links and (SquashFS) xattrs carried over; unsupported
+  features are refused by name. See [docs/interop.md](docs/interop.md).
+- **EROFS and composefs export.** `limni export-erofs <image> <out.erofs>`
   writes a bootable, deterministic plain-profile EROFS image (clean-room
   pure-Rust writer); `limnifs_write::erofs::read_erofs` validates the
   superblock (magic + CRC32-C), inode tree, sorted directory entries and
   data layout without mounting, and `verify_erofs` checks every entry and
-  BLAKE3 content hash against the source tree. See [docs/erofs.md](docs/erofs.md).
+  BLAKE3 content hash against the source tree. `limni export-composefs
+  <image> <out-dir>` is the pure-Rust composefs writer: it emits the
+  EROFS metadata image (`image.cfs`, overlayfs metacopy/redirect xattrs
+  carrying per-file fs-verity SHA-256 digests) plus the content-addressed
+  `objects/` store with no `mkcomposefs` on PATH. See
+  [docs/erofs.md](docs/erofs.md) and [docs/interop.md](docs/interop.md).
 - **Dry-run planning + shell completions.** `limni limn SRC --dry-run`
   walks, chunks, classifies, and whole-file categorizes the tree and
   reports predicted drops (exact BLAKE3 ids + dedup), input bytes, and
@@ -304,7 +312,7 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store` or the CLI's `--ca-cert <PEM>`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
 | `s3-auth` | AWS SigV4 request signing for `s3://` remote slab locators (implies `http`; CLI `--s3-auth` / `--s3-region`, credentials from the AWS environment) | network required |
 | `fuse` | FUSE mount | system FUSE required |
-| `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (CLI) | yes |
+| `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (tar, tar.gz, SquashFS, DwarFS) (CLI) | yes |
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |
 | `xattr` | capture/restore extended attributes | unix filesystems |
 | `key-wrap` | HPKE X25519 key wrap | yes |

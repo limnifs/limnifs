@@ -18,9 +18,11 @@ pub enum ArchiveFormat {
     Tar,
     /// gzip-compressed tar archive (`.tar.gz`, `.tgz`).
     TarGz,
-    /// `SquashFS` image (detected; no reader ships).
+    /// `SquashFS` 4.0 image (read by `squashfs.rs` in a build with the
+    /// `tar` feature).
     SquashFs,
-    /// `DwarFS` image (detected; no reader ships).
+    /// `DwarFS` image (read by `dwarfs.rs` in a build with the `tar`
+    /// feature).
     DwarFs,
 }
 

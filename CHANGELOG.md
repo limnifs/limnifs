@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-**Prominence proof artifacts (#666): a generated benchmark dashboard, the canonical competitor matrix with its losses, reproducible case studies, and talk/paper drafts.** No wire-format, profile, CLI or dependency change; MSRV 1.85 untouched.
-
 ### Added
 
 - **Benchmark dashboard — `benchmarks/build_dashboard.py` and `docs/prominence/benchmark-dashboard.{md,html}` (#666)** — reads the committed raw JSON only (`benchmarks/scorecard/*.json` raw `limnifs-bench` runs; `benchmarks/matrix/competitor-matrix-2026-12-28-*.json` raw `competitor_matrix.py` outputs; `benchmarks/scorecard/run-notes.json` engine/host notes) and deterministically emits `docs/prominence/benchmark-summary.json` (`limnifs-benchmark-summary/v1`), a static Markdown dashboard, a standalone HTML dashboard with SVG figures (`docs/prominence/figures/`), and the canonical competitor matrix (`docs/prominence/competitor-matrix.json`, `competitor-matrix.md`). Every table carries dates, hosts, exact flags and tool versions; losses are published alongside wins (ratio losses from the raw 2026-12-14 baseline and the strong-competitor matrix, create/extract throughput gaps vs tar+xz-6, and documented losses: text ratio vs brotli large-window, archive random read, ML extract, extract wall vs unsquashfs, ratio-tier create cost). `--check` detects drift; unit tests in `benchmarks/tests/test_build_dashboard.py`; `benchmarks/run_it_yourself.sh` prints and runs the reproduction commands. `.github/workflows/benchmark-dashboard.yml` runs an informational, non-blocking PR drift check and scheduled artifact refresh; `benchmark-scorecard.yml` builds a dashboard artifact from fresh raw runs. No hand-typed numbers: documented rows are transcribed from dated `docs/benchmark-scorecard.md` sections in `benchmarks/matrix/limnifs-rows.json` with their section citations.
@@ -16,6 +14,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Case studies and templates — `docs/prominence/case-studies/` (#666)** — a process doc and template for design-partner case studies (no invented customers; written consent required) plus three reproducible real-workload case studies built from the measured record in `docs/real-workloads.md`: OCI image layers, the crates.io package mirror, and Whisper-tiny in four serializations, each with numbers, method, limits and the losses named.
 - **Talk and paper drafts — `docs/prominence/talks/2027-content-addressed-images.md`, `docs/prominence/paper/paper-draft.md` (#666)** — talk abstract, timed outline and claim-to-source table for a 25-minute conference talk; a paper draft with abstract, design, methodology, results (including losses), limitations and references; both tied to the generated figures (`docs/prominence/figures/`) and the dated scorecard sections.
 - **Reproduction guide — `docs/prominence/reproduction.md`, `benchmarks/run_it_yourself.sh` (#666)** — prerequisites, exact commands, expected output shape, and the independent-reproduction checklist (second-person verification still open).
+
+- **SquashFS 4.0 reader for `limni convert` (#664)** —
+  `limni/src/squashfs.rs` reads little-endian SquashFS 4.0 images
+  (superblock, compressed metadata blocks, file data blocks and
+  fragments, id table, xattrs inline and out-of-line, symlinks,
+  hard links) with gzip/zlib, xz, lz4 and zstd blocks and streams them
+  through `StreamWriter` into a `.lim` image. Paths, contents, mode
+  bits, uid/gid, mtime (seconds → ns), symlinks, hard links (shared
+  inode, nlink) and xattrs are carried; big-endian images, other
+  versions, lzma/lzo compression, non-UTF-8 names and device / FIFO /
+  socket nodes are refused by name. Requires the `tar` feature (same
+  gate as tar conversion; release binaries ship it).
+- **DwarFS (Frozen2) reader for `limni convert` (#664)** —
+  `limni/src/dwarfs.rs` reads DwarFS 2.3–2.6 section streams (XXH3-64
+  fast + SHA-512/256 slow section hashes), parses the Thrift
+  compact-protocol schema and decodes the Frozen2 bit-packed metadata
+  schema-driven; unpacks the packed chunk/directory/shared-files tables,
+  compact string tables (optional FSST), sparse-file holes
+  (`sparsefiles` feature), and reads section payloads compressed with
+  none, zstd, lzma (xz), lz4/lz4hc or brotli. Content, modes, uid/gid,
+  mtime (time resolution + optional sub-second multiplier), symlinks
+  and hard links are carried; FLAC/Rice++ sections, unknown features
+  and special nodes are refused by name.
+- **Pure-Rust composefs writer — `limni export-composefs <image>
+  <out-dir>` (#664)** — `limnifs-write/src/composefs.rs` emits a
+  composefs format-version-1 EROFS metadata image (`image.cfs`: composefs
+  header, EROFS superblock, extended inodes with inline xattr bodies,
+  shared xattr area, overlayfs metacopy/redirect xattrs carrying each
+  file's fs-verity SHA-256 digest, inline small files, root opaque +
+  256 whiteout stubs, overlay whiteout and `trusted.overlay.*` xattr
+  escaping) plus the content-addressed `objects/xx/<62 hex>` store, with
+  no `mkcomposefs` on PATH. Deterministic; object dedup by digest;
+  LimniFS `limnifs.meta.*` metadata xattrs are not exported. Replaces
+  the removed shell-out command (default and `tar` builds).
+- **StreamWriter wire-xattr entry points** — `add_file_with_xattrs`,
+  `add_dir_with_xattrs`, `add_symlink_with_xattrs`, and `set_root`
+  accept wire-form xattrs (binary values, no pax text restrictions) and
+  root identity; `add_file` now also registers xattrs for
+  drop-backed (non-inline) files. Additive API.
+- **Pinned interop fixtures and tests** — `limni/tests/fixtures/interop/`
+  (one SquashFS image per supported compressor; DwarFS zstd/lzma/lz4),
+  `limni/tests/interop_cli.rs` (convert twice → byte-identical,
+  path-for-path verification against the fixture tree, extract round
+  trip, `export-composefs` with empty PATH + outside EROFS parse +
+  `fsck.erofs`), `limnifs-write/tests/issue_664_composefs.rs` (manifest
+  round trip, object store layout, whiteout/ACL/escaping), and unit
+  tests (XXH3-64 reference vectors, FSST, hand-built SquashFS image,
+  xxh32 + fs-verity digest vectors).
 
 ## [0.4.15] — 2026-12-31
 

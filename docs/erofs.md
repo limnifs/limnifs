@@ -6,6 +6,12 @@ without mounting it. `limni export-erofs <image> <out.erofs>` writes the image
 from a `.lim` manifest; Limnium-style restore flows use the same writer for
 read-only Linux filesystem payloads.
 
+The composefs writer (`limnifs_write::composefs`, `limni export-composefs`)
+is the EROFS sibling for kernel-verified OS images: the same EROFS core plus
+xattr bodies, overlayfs metacopy/redirect xattrs carrying fs-verity digests,
+and a content-addressed object store. It is documented separately in
+[interop.md](interop.md).
+
 ## API
 
 | Item | Purpose |

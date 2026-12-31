@@ -505,9 +505,42 @@ RFC 1952 reader (`limni/src/gzip.rs`: header flags, raw inflate via
 members). The decompressed tar is held in memory for the pack, so
 prefer plain tar for multi-GB archives.
 
-**SquashFS and DwarFS are detected and rejected** with a clear message:
-no reader for either ships yet. Extract them first and pack the
-directory with `limni limn`.
+```bash
+limni convert rootfs.squashfs rootfs.lim   # SquashFS 4.0
+limni convert rootfs.dwarfs   rootfs.lim   # DwarFS 2.3–2.6 (Frozen2)
+```
+
+SquashFS and DwarFS inputs are read by pure-Rust readers
+(`limni/src/squashfs.rs`, `limni/src/dwarfs.rs`) and streamed through
+the same `StreamWriter`. SquashFS block compressors gzip (zlib), xz,
+lz4 and zstd are supported; DwarFS section compressors none, zstd,
+lzma (xz), lz4/lz4hc and brotli are supported. Paths, contents, modes,
+owners, timestamps (SquashFS seconds; DwarFS at the image's time
+resolution), symlinks, hard links and SquashFS xattrs are carried;
+unsupported compressors, versions, malformed images, non-UTF-8 names
+and device/FIFO/socket nodes are refused by name rather than dropped.
+See [docs/interop.md](interop.md) for the full fidelity table and
+limits.
+
+## Composefs export
+
+```bash
+limni export-composefs image.lim out-dir
+mount.composefs -o basedir=out-dir/objects out-dir/image.cfs /mnt
+```
+
+`export-composefs` is a pure-Rust composefs writer (no `mkcomposefs` on
+PATH): `out-dir/image.cfs` is an EROFS metadata image in composefs
+format version 1 — non-empty regular files > 64 bytes are overlayfs
+metacopy entries carrying their fs-verity SHA-256 digest
+(`trusted.overlay.metacopy`) and content-addressed redirect
+(`trusted.overlay.redirect`, `/xx/<62 hex>`), small files are inlined —
+and `out-dir/objects/xx/<62 hex>` holds the file contents, one file per
+distinct digest. The output is deterministic. Objects are written mode
+0644 without fs-verity enabled: the default mount does not verify them;
+`-o verity` needs `fsverity enable` on the objects. See
+[docs/interop.md](interop.md) for the on-disk layout and escaping
+rules.
 
 ## Verifying images
 
