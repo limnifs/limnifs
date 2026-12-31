@@ -23,8 +23,7 @@
 //! Only the sequential, clock-free, thread-free parts of the writer
 //! pipeline run here: [`StreamWriter::add_file`] chunks through the
 //! scalar `FastCDC` roll (`Chunker::chunk_reader`), the profiles emit
-//! only STORE / LZ4 / ZSTD chunk codecs (no Brotli encoder — it reads
-//! `Instant::now`, which panics on `wasm32-unknown-unknown` — no XZ,
+//! only STORE / LZ4 / ZSTD chunk codecs (no Brotli encoder, no XZ,
 //! no categorizer transforms, no dictionary training), and ZSTD never
 //! sees an input at its multi-threaded `compress_mt` threshold (chunks
 //! are bounded by the profile's `max_chunk_size`, and the metadata
@@ -148,8 +147,7 @@ fn config_for(profile_name: &str) -> Result<WriteConfig, String> {
     };
     // Pin the metadata codec to LZ4. ZSTD's >= 4 MiB encoder spawns
     // threads (`compress_mt`), which `wasm32-unknown-unknown` cannot
-    // do, and Brotli's encoder reads `Instant::now` (panics on wasm32).
-    // LZ4 is clock-free, thread-free, and byte-identical on every
+    // do. LZ4 is clock-free, thread-free, and byte-identical on every
     // target.
     config.defaults.metadata_codec = "lz4".into();
     Ok(config)

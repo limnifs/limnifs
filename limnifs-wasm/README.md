@@ -252,11 +252,11 @@ wasm reader accepts inline metadata only).
   (no symlinks, xattrs, encryption, or sparse/layer images) and
   rejects an entry set whose metadata would externalize to a sidecar
   (over ~1 MiB compressed): the wasm reader takes inline metadata only.
-- **Brotli decode on wasm32** uses `brotli-decompressor`: the
-  `omnizip-brotli` decoder reads the clock (`Instant::now()`), which
-  panics on `wasm32-unknown-unknown`. Brotli *encoding* stays
-  native-only (the creator emits only LZ4/ZSTD/STORE and pins the
-  metadata codec to LZ4).
+- **Brotli decode on wasm32** uses the unified `omnizip::brotli`
+  decoder (the `brotli` feature, clock-free since omnizip 0.21.155).
+  Brotli *encoding* stays native-only (the creator emits only
+  LZ4/ZSTD/STORE and pins the metadata codec to LZ4; codec 0x04
+  compression stays on the frozen `omnizip-brotli` 0.21.117 crate).
 
 ## Bundle size
 
@@ -267,10 +267,11 @@ bytes raw / +103,306 bytes gzip over 0.4.7 without the creator
 (3,319,416 / 1,203,815). `wasm-pack --release` runs `wasm-opt` on top
 of this artifact. The dependency set is `limnifs-core` +
 `limnifs-format` + `limnifs-write` (creator) + `serde_json` +
-`wasm-bindgen`, plus `brotli-decompressor` (wasm32 only) for the
-clock-free Brotli decode above; no new external crate or cargo feature
-was added for the creator — `limnifs-write` was already a dev-dependency
-and moves to a regular dependency.
+`wasm-bindgen`, with Brotli decode from the unified `omnizip` crate's
+`brotli` feature (the wasm32-only `brotli-decompressor` dependency was
+removed); no new external crate or cargo feature was added for the
+creator — `limnifs-write` was already a dev-dependency and moves to a
+regular dependency.
 
 ## Tests
 

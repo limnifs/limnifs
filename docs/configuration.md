@@ -186,6 +186,16 @@ state), and the manifest's `dictionary_section` is emitted as **version
   compression; the cost is one extra xz pass per xz-family candidate
   per group (see the `#557` scorecard section for the measured
   create-CPU increase).
+- `LIMNIFS_WARM_FAST=1` (also `true`, case-insensitive; default off —
+  unset or any other value) routes the warm encode to omnizip
+  0.21.155's opt-in `xz_compress_with_options_and_prefix_fast` API: the
+  preset-dictionary prefix indexes every 8th position and skips the
+  legacy strided replay. The output is deterministic and decodes with
+  the same prefix through the existing reader path; it costs ~1.08×
+  cold instructions / 1.13× user CPU (vs ~1.5× for the exact encoder)
+  while keeping about half the cross-prefix byte saving. The default
+  stays on the exact `xz_compress_with_options_and_prefix` API, whose
+  output is byte-identical to omnizip 0.21.154.
 - Seekable-group profiles (`max-ratio-seekable`, `archive`,
   `max-ratio-blocks`) keep the **no-seed** mode
   (`seekable_solid_groups`): frame independence and a seeded stream are

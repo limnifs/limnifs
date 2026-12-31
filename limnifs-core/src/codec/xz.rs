@@ -211,6 +211,27 @@ fn xz_level(t: &CodecTunables) -> u8 {
     }
 }
 
+/// Environment switch selecting the opt-in fast warm-start encoder
+/// (omnizip 0.21.155 `xz_compress_with_options_and_prefix_fast`).
+/// Truthy only for `1` / `true` (case-insensitive, surrounding
+/// whitespace ignored); unset or any other value keeps the exact
+/// encoder (byte-identical to omnizip 0.21.154 output).
+pub(crate) const WARM_FAST_ENV: &str = "LIMNIFS_WARM_FAST";
+
+/// True when `LIMNIFS_WARM_FAST` names a truthy value (`1` / `true`).
+fn warm_fast_from_env() -> bool {
+    warm_fast_enabled(std::env::var_os(WARM_FAST_ENV).as_deref())
+}
+
+/// Parse a `LIMNIFS_WARM_FAST` value: `1` / `true` (case-insensitive,
+/// trimmed) enable the fast warm encoder; everything else is off.
+fn warm_fast_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(std::ffi::OsStr::to_str).is_some_and(|raw| {
+        let v = raw.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    })
+}
+
 /// Compress `plaintext` warm-started from the LZMA preset dictionary
 /// `prefix` (#557): the stream's first LZMA2 chunk carries the
 /// dictionary but resets the probability state (raw LZMA2
@@ -219,17 +240,43 @@ fn xz_level(t: &CodecTunables) -> u8 {
 /// [`decompress_with_prefix`]; a plain `xz -d` or [`decompress`] fails
 /// on a prefixed stream. Output is a pure function of `(tunables,
 /// prefix, plaintext)` and independent of thread count.
+///
+/// `LIMNIFS_WARM_FAST=1` (or `true`) routes the encode through
+/// omnizip 0.21.155's opt-in fast warm-start API
+/// (`xz_compress_with_options_and_prefix_fast`): every 8th prefix
+/// position is indexed and the legacy strided replay is skipped, about
+/// half the warm-encode cost for about half the cross-prefix byte
+/// saving. Fast streams decode with the same prefix through the same
+/// decoder; default (unset / any other value) stays on the exact API.
 pub(crate) fn compress_with_prefix(
     plaintext: &[u8],
     t: &CodecTunables,
     prefix: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
+    compress_with_prefix_mode(plaintext, t, prefix, warm_fast_from_env())
+}
+
+/// [`compress_with_prefix`] with the encoder choice explicit:
+/// `fast == false` is the exact
+/// `omnizip::lzma::xz_compress_with_options_and_prefix` API (the
+/// byte-identical 0.21.154 path); `fast == true` is the opt-in
+/// `xz_compress_with_options_and_prefix_fast` API. Both take the same
+/// options and prefix and decode through [`decompress_with_prefix`].
+fn compress_with_prefix_mode(
+    plaintext: &[u8],
+    t: &CodecTunables,
+    prefix: &[u8],
+    fast: bool,
+) -> Result<Vec<u8>, CoreError> {
     let level = xz_level(t);
     let opts = xz_options(level, t);
-    omnizip::lzma::xz_compress_with_options_and_prefix(plaintext, &opts, prefix).map_err(|e| {
-        CoreError::Corrupt {
-            reason: format!("xz compress (level {level}, prefixed) failed: {e}"),
-        }
+    let encoded = if fast {
+        omnizip::lzma::xz_compress_with_options_and_prefix_fast(plaintext, &opts, prefix)
+    } else {
+        omnizip::lzma::xz_compress_with_options_and_prefix(plaintext, &opts, prefix)
+    };
+    encoded.map_err(|e| CoreError::Corrupt {
+        reason: format!("xz compress (level {level}, prefixed) failed: {e}"),
     })
 }
 
@@ -460,5 +507,118 @@ mod tests {
             u32::try_from(plain.len()).expect("len fits u32"),
         )
         .is_err());
+    }
+
+    /// Deterministic structured text for warm-start fixtures: shared
+    /// boilerplate lines with changing numbers, so the prefix has real
+    /// matches for a warm encode to find.
+    fn warm_text(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF;
+        let mut out = String::with_capacity(len + 160);
+        let mut i = 0usize;
+        while out.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push_str(&format!(
+                "record-{i:06} alpha bravo charlie delta echo foxtrot service=api status=200 region=us-east-1 payload={}\n",
+                (x >> 16) % 100_000
+            ));
+            i += 1;
+        }
+        out.truncate(len);
+        out.into_bytes()
+    }
+
+    /// The opt-in fast warm-start encoder (omnizip 0.21.155) decodes
+    /// with the same prefix through the existing decoder, and the
+    /// default path is the exact upstream API.
+    #[test]
+    fn warm_fast_mode_round_trips_and_exact_mode_matches_the_upstream_api() {
+        let source = warm_text(1, 32 * 1024);
+        let mut plain = source[..24 * 1024].to_vec();
+        plain.extend_from_slice(&warm_text(2, 8 * 1024));
+        let t = CodecTunables {
+            xz_level: 5,
+            ..CodecTunables::default()
+        };
+        let opts = xz_options(xz_level(&t), &t);
+
+        let exact = compress_with_prefix_mode(&plain, &t, &source, false).expect("exact");
+        let upstream_exact =
+            omnizip::lzma::xz_compress_with_options_and_prefix(&plain, &opts, &source)
+                .expect("upstream exact");
+        assert_eq!(exact, upstream_exact, "default path is the exact API");
+
+        let fast = compress_with_prefix_mode(&plain, &t, &source, true).expect("fast");
+        let upstream_fast =
+            omnizip::lzma::xz_compress_with_options_and_prefix_fast(&plain, &opts, &source)
+                .expect("upstream fast");
+        assert_eq!(fast, upstream_fast, "fast path is the fast API");
+        assert_ne!(fast, exact, "fixture distinguishes fast from exact");
+
+        let len = u32::try_from(plain.len()).expect("len fits u32");
+        assert_eq!(
+            decompress_with_prefix(&exact, len, &source).expect("decode exact"),
+            plain
+        );
+        assert_eq!(
+            decompress_with_prefix(&fast, len, &source).expect("decode fast"),
+            plain
+        );
+        // A fast stream is still warm-started: a cold decode fails.
+        assert!(decompress(CODEC_XZ, &fast, len).is_err());
+    }
+
+    /// The default (exact) warm-start stream is byte-identical to the
+    /// omnizip 0.21.154 encoder: sha256 pinned from a standalone 0.21.154
+    /// run of the fixture below (0.21.155 reproduces the same bytes) and
+    /// from 0.21.155's exact API.
+    #[test]
+    fn exact_warm_stream_matches_the_0_21_154_fixture() {
+        let source = warm_text(1, 32 * 1024);
+        let mut plain = source[..24 * 1024].to_vec();
+        plain.extend_from_slice(&warm_text(2, 8 * 1024));
+        let t = CodecTunables {
+            xz_level: 5,
+            ..CodecTunables::default()
+        };
+        let exact = compress_with_prefix_mode(&plain, &t, &source, false).expect("exact");
+        assert_eq!(exact.len(), 544);
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(&exact)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "77bccb888cc104ff0948a6a986ba08fecb64b89f241bdd29814c2cfe2528c6d0"
+        );
+    }
+
+    /// `LIMNIFS_WARM_FAST` is truthy only for `1` / `true`.
+    #[test]
+    fn warm_fast_env_parsing() {
+        use std::ffi::OsStr;
+        for (raw, want) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("on"), false),
+            (Some("yes"), false),
+            (Some("2"), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("  true  "), true),
+            (Some("1 "), true),
+        ] {
+            assert_eq!(
+                warm_fast_enabled(raw.map(OsStr::new)),
+                want,
+                "LIMNIFS_WARM_FAST={raw:?}"
+            );
+        }
     }
 }

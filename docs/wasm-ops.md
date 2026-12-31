@@ -106,17 +106,22 @@ const { manifest, packedSlabs, merkleRoot } = builder.finish();
 
 ## Brotli decode on wasm32
 
-The `omnizip-brotli` decoder reads the clock (`std::time::Instant::now`)
-in its Huffman-table path, and `Instant::now` is unimplemented on
-`wasm32-unknown-unknown` (it panics) — every default-profile image
-compresses its inline metadata with Brotli, so opening one in wasm
-would abort. On `wasm32` only, `limnifs-core` therefore decodes Brotli
-through `brotli-decompressor` (pure Rust, no-std-capable, clock-free);
-native builds keep the omnizip path. Brotli *encoding* is native-only:
-the reader never compresses and the creator emits only LZ4/ZSTD/STORE
-(metadata pinned to LZ4). The bounded decode enforces the drop's
-`plaintext_len` and caps the unknown-length (`u32::MAX`) FSSTBrotli
-intermediate, so a hostile stream cannot expand without limit.
+The frozen `omnizip-brotli` decoder reads the clock
+(`std::time::Instant::now`) in its Huffman-table path, and
+`Instant::now` is unimplemented on `wasm32-unknown-unknown` (it
+panics) — every default-profile image compresses its inline metadata
+with Brotli, so opening one in wasm would abort. Since omnizip 0.21.155
+the unified `omnizip::brotli` decoder keeps its codec timers on an
+inert clock on bare wasm, so `limnifs-core` enables the unified
+`brotli` feature and decodes Brotli on `wasm32-unknown-unknown` through
+`omnizip::brotli::BrotliCodec` (unified `Codec::decompress`); native
+builds keep the `omnizip-brotli` decode path, and the third-party
+`brotli-decompressor` dependency is gone. Brotli *encoding* stays
+native-only: the reader never compresses and the creator emits only
+LZ4/ZSTD/STORE (metadata pinned to LZ4); codec 0x04 compression stays
+on the frozen `omnizip-brotli = "=0.21.117"` crate. Decode enforces the
+drop's `plaintext_len`, and the unknown-length (`u32::MAX`) FSSTBrotli
+intermediate keeps its 128 MiB ceiling.
 
 ## Bundle size
 
@@ -126,8 +131,9 @@ MiB) raw, 1,307,121 bytes (1.25 MiB) gzip** — +339,981 / +103,306
 bytes over 0.4.7 without the creator (3,319,416 raw / 1,203,815 gzip).
 `wasm-pack --release` runs `wasm-opt` on top. The ops add no new
 dependencies; the creator moves `limnifs-write` (already the crate's
-dev-dependency) to a regular dependency; `brotli-decompressor` stays
-under `cfg(target_arch = "wasm32")` (see above). No new external crate
+dev-dependency) to a regular dependency; Brotli decode on wasm comes
+from the unified `omnizip` crate's `brotli` feature (the wasm32-only
+`brotli-decompressor` dependency was removed). No new external crate
 or cargo feature was added.
 
 ## Verification
