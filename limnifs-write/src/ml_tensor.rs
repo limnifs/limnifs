@@ -211,8 +211,15 @@ fn compress_plain(
     tunables: &CodecTunables,
     tournament: &TournamentSpec,
 ) -> (u8, Vec<u8>) {
-    let (codec, compressed, _warm, _fallback) =
-        compress_group_with_tournament(data, text_codec, tunables, tournament, None, None);
+    let (codec, compressed, _warm, _fallback) = compress_group_with_tournament(
+        data,
+        crate::classifier::Class::Binary,
+        text_codec,
+        tunables,
+        tournament,
+        None,
+        None,
+    );
     (codec, compressed.to_vec())
 }
 
