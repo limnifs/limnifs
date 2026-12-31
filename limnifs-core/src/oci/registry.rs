@@ -242,15 +242,15 @@ pub fn validate_reference(reference: &str) -> Result<(), OciError> {
 /// A missing tag means `latest`. Everything is validated before any
 /// network I/O (control characters, whitespace, path traversal).
 pub fn parse_reference(input: &str, plain_http: bool) -> Result<RegistryReference, OciError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if input.is_empty() {
         return Err(registry_error("empty registry reference"));
     }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if input.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(registry_error(format!(
             "registry reference {input:?} contains whitespace or control characters"
         )));
     }
+    let trimmed = input;
     let (explicit_scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
         (Some("http"), r)
     } else if let Some(r) = trimmed.strip_prefix("https://") {
@@ -2239,7 +2239,7 @@ mod tests {
         );
         assert_eq!(
             resolve_location("https://h/v2/a/manifests/t", "rel").unwrap(),
-            "https://h/v2/a/rel"
+            "https://h/v2/a/manifests/rel"
         );
         assert_eq!(
             append_query_param(
