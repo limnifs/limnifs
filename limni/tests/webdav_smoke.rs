@@ -272,7 +272,7 @@ fn serve_webdav_read_only_round_trip_on_loopback() {
         "HEAD /a.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(head.status, 200);
-    assert!(head.body.is_empty());
+    assert_eq!(head.body, Vec::<u8>::new());
     assert_eq!(
         head.header("Content-Length"),
         Some(a_text.len().to_string().as_str())
