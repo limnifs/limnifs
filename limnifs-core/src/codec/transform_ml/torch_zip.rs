@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use super::{
     checked_numel, checked_payload_len, plan_from_extents, DtypeCode, Layout, ParsedContainer,
-    ParsedTensor, FORMAT_PYTORCH, MAX_NAME_LEN, MAX_RANK, MAX_TENSORS,
+    ParsedTensor, TensorPayload, FORMAT_PYTORCH, MAX_NAME_LEN, MAX_RANK, MAX_TENSORS,
 };
 
 const EOCD_SIG: &[u8; 4] = b"PK\x05\x06";
@@ -741,11 +741,14 @@ pub(super) fn parse(data: &[u8]) -> Option<ParsedContainer> {
         }
         let start = st_start.checked_add(elem_offset)?;
         let end = start.checked_add(byte_len)?;
+        if data.get(start..end).is_none() {
+            return None;
+        }
         tensors.push(ParsedTensor {
             name: name.clone(),
             dtype,
             shape: t.size.clone(),
-            payload: data.get(start..end)?.to_vec(),
+            payload: TensorPayload::Extent,
             layout: Layout::Direct,
             extent: (start, end),
         });

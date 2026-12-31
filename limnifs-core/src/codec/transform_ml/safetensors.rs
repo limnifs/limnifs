@@ -10,7 +10,7 @@
 
 use super::{
     checked_payload_len, plan_from_extents, DtypeCode, Layout, ParsedContainer, ParsedTensor,
-    FORMAT_SAFETENSORS, MAX_NAME_LEN, MAX_RANK, MAX_TENSORS,
+    TensorPayload, FORMAT_SAFETENSORS, MAX_NAME_LEN, MAX_RANK, MAX_TENSORS,
 };
 use serde_json::Value;
 
@@ -141,12 +141,14 @@ pub(super) fn parse(data: &[u8]) -> Option<ParsedContainer> {
         }
         let start = data_start.checked_add(usize::try_from(info.begin).ok()?)?;
         let end = data_start.checked_add(usize::try_from(info.end).ok()?)?;
-        let payload = data.get(start..end)?.to_vec();
+        if data.get(start..end).is_none() {
+            return None;
+        }
         tensors.push(ParsedTensor {
             name: info.name,
             dtype: info.dtype,
             shape: info.shape,
-            payload,
+            payload: TensorPayload::Extent,
             layout: Layout::Direct,
             extent: (start, end),
         });

@@ -229,6 +229,54 @@ impl MmapSlabSource {
     }
 }
 
+/// [`SlabSource`] forwarding for a shared [`SlabStore`] handle (a
+/// member of a base-resolved chain, #656).
+impl SlabSource for std::sync::Arc<SlabStore> {
+    fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
+        (**self).plaintext_for(drop_id)
+    }
+
+    fn slice_plaintext<'a>(
+        &'a self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+    ) -> Option<Result<PlaintextSlice<'a>, CoreError>> {
+        (**self).slice_plaintext(drop_id, off, len)
+    }
+
+    fn decode_slice_to_file(
+        &self,
+        drop_id: &[u8; 32],
+        off: u64,
+        len: usize,
+        file: &std::fs::File,
+    ) -> Option<Result<bool, CoreError>> {
+        (**self).decode_slice_to_file(drop_id, off, len, file)
+    }
+
+    fn slab_count(&self) -> usize {
+        (**self).slab_count()
+    }
+
+    fn drop_count(&self) -> usize {
+        (**self).drop_count()
+    }
+
+    fn read_range(
+        &self,
+        slab_id: &limnifs_format::SlabId,
+        off: u64,
+        len: usize,
+    ) -> Option<Result<Vec<u8>, CoreError>> {
+        (**self).read_range(slab_id, off, len)
+    }
+
+    fn storage_class(&self, slab_id: &limnifs_format::SlabId) -> Option<u8> {
+        (**self).storage_class(slab_id)
+    }
+}
+
 /// A [`SlabSource`] that consults a chain of stores in order —
 /// the layer's local slabs first, then each base. This is the read
 /// side of `write_layer`: drops the layer only references resolve
