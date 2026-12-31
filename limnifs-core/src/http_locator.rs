@@ -686,10 +686,13 @@ impl HttpRequest {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
+        // A raw space in the path (S3 keys may contain spaces) would
+        // split the request line; percent-encode it. Signed requests
+        // already carry the canonical percent-encoded path here.
+        let path = self.path.replace(' ', "%20");
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\n\
              Connection: keep-alive\r\nAccept: */*\r\n{range_header}{extra_headers}\r\n",
-            path = self.path,
             host = self.host_header(),
             agent = self.agent,
         );
@@ -745,11 +748,15 @@ fn parse_http_url(uri: &str) -> Result<(Scheme, String, u16, String), LocatorErr
         });
     }
     // The URI comes from an attacker-controlled manifest locator and
-    // is written verbatim into the HTTP request line / Host header:
-    // reject control characters (CR/LF header injection) and spaces
-    // (request-line smuggling) before they can reach `write_request`.
-    let forbidden = |s: &str| s.bytes().any(|b| b <= 0x20 || b == 0x7F);
-    if forbidden(authority) || forbidden(path) {
+    // is written into the HTTP request line / Host header: reject
+    // control characters (CR/LF header or request-line injection)
+    // everywhere. A space in the authority (Host) is rejected too; a
+    // space in the path is legal for locator keys (S3 keys may contain
+    // spaces) and is percent-encoded to `%20` when the request target
+    // is written.
+    if authority.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || path.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
         return Err(LocatorError::InvalidUri {
             reason: "http URI contains a control character or space".into(),
         });
@@ -1928,13 +1935,33 @@ mod tests {
             "http://example.com/a\r\nX-Injected: 1",
             "http://example.com/a\nb",
             "http://exa\r\nmple.com/a",
-            "http://example.com/a b",
+            "http://exa mple.com/a",
+            "http://example.com/a\tb",
         ] {
             match parse_http_url(uri) {
                 Err(LocatorError::InvalidUri { .. }) => {}
                 other => panic!("expected InvalidUri for {uri:?}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parse_http_url_allows_space_in_path_and_request_line_encodes_it() {
+        let (_scheme, _host, _port, path) = parse_http_url("http://example.com/a b").unwrap();
+        assert_eq!(path, "/a b");
+        let req = HttpRequest::new(
+            "http://example.com/dir/a b.bin",
+            "limnifs-test".to_owned(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        req.write_request(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.starts_with("GET /dir/a%20b.bin HTTP/1.1\r\n"),
+            "{text}"
+        );
     }
 
     #[test]
