@@ -102,8 +102,26 @@ fn codec_ids_0x00_through_0x29_round_trip_as_drop_records() {
 fn drop_record_plaintext_len_boundaries() {
     let slab = plaintext_slab();
     let ceiling =
-        u32::try_from(DEFAULT_DROP_MAX_PLAINTEXT_BYTES).expect("64 MiB default ceiling fits u32");
-    for len in [0u32, 1, 63, 64, 4096, 65_536, 1_048_576, ceiling] {
+        u32::try_from(DEFAULT_DROP_MAX_PLAINTEXT_BYTES).expect("128 MiB default ceiling fits u32");
+    let old_ceiling = 64 * 1024 * 1024u32;
+    // #544 part 2 raised the default ceiling from 64 MiB to 128 MiB, so
+    // lengths between the old and new ceilings now parse under the
+    // default. Records are encoded on the wire only; nothing allocates
+    // plaintext of these sizes.
+    for len in [
+        0u32,
+        1,
+        63,
+        64,
+        4096,
+        65_536,
+        1_048_576,
+        old_ceiling,
+        old_ceiling + 1,
+        96 * 1024 * 1024,
+        ceiling - 1,
+        ceiling,
+    ] {
         let mut record = record_for(codec::CODEC_STORE);
         record.plaintext_len = len;
         record.len_in_window = len;

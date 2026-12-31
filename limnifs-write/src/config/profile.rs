@@ -310,8 +310,9 @@ pub fn max_ratio() -> WriteConfig {
         // 6.7 → 9.8 GB) — bound it with RAYON_NUM_THREADS on small
         // machines. 128 MiB groups probe further (silesia 23.2373%,
         // python 20.1742%) at 3.6 GB peak RSS for a single 100 MB
-        // group encoder and above the reader's default drop ceiling,
-        // so the default stays at 64.
+        // group encoder; since #544 part 2 the reader's default drop
+        // ceiling (128 MiB) admits them by config, but the profile
+        // default stays at 64.
         solid_group_bytes: 64 * 1024 * 1024,
         // #441: the CSV class gets its own segment target. CXF2's compact
         // columnar payload amortises per-segment headers and payload

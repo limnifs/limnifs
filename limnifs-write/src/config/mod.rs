@@ -138,7 +138,11 @@ pub struct WriteConfig {
     /// many plaintext bytes (concatenated, compressed as one solid
     /// stream, slice maps referencing sub-ranges via
     /// `drop_byte_start`/`drop_byte_len`). 0 = off. Decode unit
-    /// becomes one group; archive tiers only.
+    /// becomes one group; archive tiers only. Capped at the reader's
+    /// default drop ceiling (`DEFAULT_DROP_MAX_PLAINTEXT_BYTES`,
+    /// 128 MiB since #544 part 2); built-in profiles keep 64 MiB
+    /// groups. Drops above 64 MiB need a reader with the raised
+    /// ceiling — readers ≤ 0.4.13 reject them as `Corrupt`.
     #[serde(default)]
     pub solid_group_bytes: u32,
     /// CSV-class transform segmentation target in bytes (#441). Files
@@ -867,16 +871,20 @@ impl WriteConfig {
             });
         }
         // A solid group is one drop on the wire, and the reader's default
-        // drop ceiling (spec bit-level/31 rule 2) rejects a larger
+        // drop ceiling (spec bit-level/31 rule 2; 128 MiB since #544
+        // part 2, built-in profiles keep 64 MiB groups) rejects a larger
         // `plaintext_len` as Corrupt — refuse the knob instead of writing
-        // an image a stock reader cannot open.
+        // an image the current reader cannot open. Drops above 64 MiB
+        // need a reader with the raised ceiling: readers through 0.4.13
+        // reject them.
         let ceiling = limnifs_core::drop_record::DEFAULT_DROP_MAX_PLAINTEXT_BYTES;
         if u64::from(self.solid_group_bytes) > ceiling {
             return Err(ConfigError::InvalidValue {
                 field: "solid_group_bytes".into(),
                 reason: format!(
                     "solid_group_bytes ({}) exceeds the reader's default drop ceiling ({ceiling}); \
-                     a solid group above it is rejected as Corrupt on read",
+                     a solid group above it is rejected as Corrupt on read, and drops above 64 MiB \
+                     need a reader with the raised ceiling",
                     self.solid_group_bytes
                 ),
             });
@@ -1243,5 +1251,40 @@ max_dict_size = 65536
             .with_normalized_metadata();
         assert_eq!(config.source_date_epoch, Some(1_735_689_600));
         assert!(config.normalize_metadata);
+    }
+
+    #[test]
+    fn solid_group_bytes_is_capped_at_the_reader_drop_ceiling() {
+        let mut config = WriteConfig::default_v0_1();
+        let ceiling = u32::try_from(limnifs_core::drop_record::DEFAULT_DROP_MAX_PLAINTEXT_BYTES)
+            .expect("128 MiB ceiling fits u32");
+        assert_eq!(ceiling, 128 * 1024 * 1024);
+
+        config.solid_group_bytes = 0;
+        config.validate().expect("0 disables grouping");
+        config.solid_group_bytes = 64 * 1024 * 1024;
+        config
+            .validate()
+            .expect("the built-in max-ratio 64 MiB group size validates");
+        config.solid_group_bytes = ceiling;
+        config
+            .validate()
+            .expect("a 128 MiB group is exactly the ceiling");
+
+        config.solid_group_bytes = ceiling + 1;
+        match config.validate() {
+            Err(ConfigError::InvalidValue { field, reason }) => {
+                assert_eq!(field, "solid_group_bytes");
+                assert!(
+                    reason.contains("drop ceiling"),
+                    "reason names the reader ceiling: {reason}"
+                );
+                assert!(
+                    reason.contains(&ceiling.to_string()),
+                    "reason carries the ceiling value: {reason}"
+                );
+            }
+            other => panic!("expected InvalidValue for a 128 MiB + 1 group, got {other:?}"),
+        }
     }
 }
