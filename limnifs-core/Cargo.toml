@@ -26,7 +26,8 @@ hkdf = { workspace = true, optional = true }
 # archive/container crypto and flate2 deps out (omnizip-rs#917).
 #
 # `brotli` enables the unified `omnizip::brotli` encoder/decoder
-# (0.21.155: clock-free on wasm32, large-window WBITS 25..=30). It backs
+# (0.21.158: clock-free on wasm32, large-window WBITS 25..=30 with the
+# u16 block-type switch code fix for #959). It backs
 # both the wasm32 Brotli decode path and the opt-in large-window codec
 # 0x38 (`brotli-lw`, #640). Brotli *encoding* for codec 0x04 stays on
 # the frozen `omnizip-brotli = "=0.21.117"` crate: the 0.21.136+
@@ -35,7 +36,7 @@ hkdf = { workspace = true, optional = true }
 # 0x04. `omnizip-brotli` pulls the per-module `omnizip-codecs` 0.21.136
 # for its `Codec` trait — the same trait crate the frozen LZ4 wrapper
 # uses; that is why `omnizip-codecs` remains a direct dependency.
-omnizip = { version = "0.21.155", default-features = false, features = [
+omnizip = { version = "0.21.158", default-features = false, features = [
     "brotli",
     "bzip2",
     "codecs",

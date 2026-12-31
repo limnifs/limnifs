@@ -4974,6 +4974,20 @@ decode is <1% of the q11 encode CPU. With the guard, `brotli-lw` fails on
 python-00 and the tournament selects `xml-xform` (6,837,689 B with ultra
 tunables).
 
+**Fixed in omnizip 0.21.158 (omnizip-rs#959, #963).** The block-type switch
+codes were stored in `u8`; the explicit code is `type + 2`, so with 255
+command block types in chunk 1 of the python-00 encode, type 254's code 256
+wrapped to 0 and desynchronised the decoder. The codes are now `u16`.
+Re-encoding the same 33,622,491 B input with 0.21.158 yields a valid
+**6,836,149 B** stream (one byte larger than the broken 0.21.155 output) that
+round-trips through the omnizip decoder and reference
+`brotli -d --large_window=26`. That is 1,540 B (−0.0046 pp) smaller than
+`xml-xform` max-ratio-ultra (6,837,689 B) and 4,644 B smaller than max-ratio
+(6,840,793 B) — still the only measured group where `brotli-lw` wins, and by
+only 0.005 pp, while it loses by 0.030–1.307 pp on php-00/linux-00/dickens/xml.
+`brotli-lw` therefore stays opt-in, in no built-in profile; the encoder
+self-check guard is kept.
+
 **Upstream bug characterization (omnizip 0.21.155, `brotli` feature).**
 First 16 MiB of python-00: encodes and decodes. First 24 MiB: OK. First
 32 MiB: `metablock overran mlen` in both decoders. 2 MiB and 8 MiB slices
