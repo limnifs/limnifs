@@ -864,9 +864,10 @@ fn cli_mldsa_sigstore_bundle_round_trips() {
         .unwrap()
         .hint;
     assert!(hint.starts_with("ML-DSA-65:"), "hint {hint}");
-    assert!(bundle.dsse_envelope.as_ref().unwrap().signatures[0]
-        .keyid
-        .is_empty());
+    assert_eq!(
+        bundle.dsse_envelope.as_ref().unwrap().signatures[0].keyid,
+        ""
+    );
 
     let out = run(
         &[
