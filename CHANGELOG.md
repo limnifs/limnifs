@@ -5,6 +5,29 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **RustCrypto 0.11 completion: `sha2` 0.11 and local RFC 5869 HKDF
+  replace the `hkdf` crate (#542)** — `sha2` moves from 0.10.9 to the
+  0.11 line (workspace requirement `0.11.0`; the lock pins 0.11.0, the
+  last 0.11 release declaring rust-version 1.85 — 0.11.1+ declare
+  1.88). `hkdf` is removed from the workspace and `key-wrap`: the new
+  `limnifs-core/src/hkdf.rs` implements RFC 5869 HKDF-SHA256 extract and
+  expand over a shared HMAC-SHA256 helper (RFC 2104, `hmac.rs`) that
+  `sigv4` also uses (`sigv4::hmac_sha256` / `sha256_hex` keep their
+  paths and signatures; `key-wrap` builds without `http` / `s3-auth`).
+  Key-wrap derivation is byte-identical, pinned by RFC 5869 test cases
+  1–3 (`hkdf` unit tests) and fixed key-wrap key/nonce vectors for the
+  v1 and v2 salts (`key_wrap` unit tests). The lock drops `hkdf`,
+  `hmac 0.12.1`, and `sha2 0.10.9`, so default builds no longer carry
+  `digest 0.10.7` (`block-buffer 0.10.4`, `crypto-common 0.1.7`);
+  `digest 0.10.7` remains in the lock only behind the optional
+  `key-wrap-pq` feature via `sha3 0.10.9` (pinned by `fips203 0.5.0`).
+  `ctutils` stays out of the tree and MSRV 1.85 is preserved. No wire or
+  output change; `v1_freeze_pin` is green. Both lockfiles refreshed.
+
 ## [0.4.13] — 2026-12-31
 
 **`omnizip` 0.21.158: the `brotli-lw` large-window encoder fix and engine updates.** `omnizip` moves from 0.21.155 to 0.21.158 across the workspace and refresh both lockfiles. The 0.21.158 Brotli fix (omnizip-rs#959, #963) widens the block-type switch code table to `u16`, so explicit codes 256/257 no longer wrap to 0 when an encode produces 255+ block types: the 33,622,491 B python-00 group that made `brotli-lw` (codec `0x38`) emit an invalid q11 WBITS 26 stream now produces a valid 6,836,149 B stream (round-trips through omnizip and reference `brotli -d --large_window=26`). That is 1,540 B (0.005 pp) smaller than `xml-xform` max-ratio-ultra on the only measured group where it wins, so `brotli-lw` stays opt-in and outside every built-in profile. The bump also brings the 0.21.156–0.21.157 engine work (ZSTD reference pre-block splitter with 128 KiB blocks and its level-mapping fix, faster level-3 packing and Huffman, batched match decoding, Brotli parser distance-code check; LZMA level-9 `nice_len` 273; libdeflate per-block minimum-match recalculation). Codec `0x04` encoding stays on the frozen `omnizip-brotli = "=0.21.117"`; `WriteConfig::default_v0_1()` output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.

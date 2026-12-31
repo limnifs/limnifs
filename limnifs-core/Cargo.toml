@@ -17,7 +17,6 @@ ed25519-dalek = { workspace = true, optional = true }
 fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 getrandom.workspace = true
-hkdf = { workspace = true, optional = true }
 # Unified omnizip crate, per-codec features (#631). The per-module
 # `omnizip-*` crates stopped at 0.21.136; every codec module now ships
 # inside `omnizip` behind its own feature, so the 0.21.137+ fixes
@@ -86,7 +85,8 @@ rustls = { version = "0.23.49", default-features = false, features = [
 ], optional = true }
 webpki-roots = { version = "1.0.12", optional = true }
 # SHA-256 backs the anchoring proof ops (OTS `sha256` op + Bitcoin
-# merkle-root path); serde/serde_json back the `limnifs-anchor-v1`
+# merkle-root path), AWS SigV4, and the local RFC 5869 HKDF used by
+# `key-wrap` (#542); serde/serde_json back the `limnifs-anchor-v1`
 # JSON proof model. All three are workspace deps (pure Rust).
 serde.workspace = true
 serde_json.workspace = true
@@ -132,10 +132,14 @@ http = []
 http-tls = ["http", "dep:rustls", "dep:aws-lc-rs", "dep:webpki-roots"]
 # AWS SigV4 request signing for `s3://` locators — private buckets,
 # IAM-role credentials and STS session tokens (#638). Pure Rust over the
-# existing `sha2` dependency (HMAC-SHA256 per RFC 2104; no `hmac` or
-# `aws-sdk` crate). Opt-in; default builds stay public-bucket only.
+# existing `sha2` dependency (HMAC-SHA256 per RFC 2104, shared with
+# `key-wrap`'s HKDF; no `hmac` or `aws-sdk` crate). Opt-in; default
+# builds stay public-bucket only.
 s3-auth = ["http"]
-key-wrap = ["dep:hkdf", "dep:x25519-dalek"]
+# `key-wrap` uses the local RFC 5869 HKDF-SHA256 (`hkdf.rs`) and the
+# shared HMAC-SHA256 helper instead of the `hkdf` crate, keeping
+# `hmac 0.13` → `ctutils` out of the tree (#542).
+key-wrap = ["dep:x25519-dalek"]
 # Hybrid X25519 + ML-KEM-768 (FIPS 203) recipient key wrap (#570):
 # envelope version 2. Pure Rust, opt-in, no C dependencies.
 key-wrap-pq = ["key-wrap", "dep:fips203", "dep:sha3"]

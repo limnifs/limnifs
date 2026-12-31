@@ -42,17 +42,19 @@ limnifs-format = { path = "limnifs-format", version = "0.4.13" }
 limnifs-ocb3 = { path = "limnifs-ocb3", version = "0.4.13" }
 limnifs-core = { path = "limnifs-core", version = "0.4.13" }
 limnifs-write = { path = "limnifs-write", version = "0.4.13" }
-# RustCrypto 0.11 line (#542). `sha2` and `hkdf` stay on the 0.10/0.12
-# digest line, and the lock pins `aes-gcm` 0.11.0 and `universal-hash`
-# 0.6.0, all for the same reason: `ctutils` enters the tree through
-# `hmac 0.13` (digest's `mac` feature) and through the 0.11.1 / 0.6.1
-# patch releases, and every `ctutils` release is unusable here — 0.4.2,
-# the last declaring rust-version 1.85, is RUSTSEC-2026-0385, and
-# 0.4.4+ declare rust 1.87. `hkdf 0.13` is the only hkdf on the digest
-# 0.11 line, so `sha2` cannot move either (`Hkdf<Sha256>` in key_wrap).
-# Owner decision pending in #542. The lock also pins the last
-# 1.85-compatible `aes` 0.9.2 (0.9.3+ declare rust 1.89).
-# cargo hard-errors on a higher rust-version with the MSRV toolchain.
+# RustCrypto 0.11 line (#542). `sha2` is on 0.11 — the line omnizip
+# 0.21.158 uses — and `hkdf` is gone: `limnifs-core::hkdf` implements
+# RFC 5869 HKDF-SHA256 locally over `sha2` and its shared HMAC-SHA256
+# helper (RFC 2104), so `hkdf 0.13` never enters the tree and neither
+# does `hmac 0.13` → `digest`'s `mac` feature → `ctutils`. Every
+# `ctutils` release is unusable here: 0.4.2, the last declaring
+# rust-version 1.85, is RUSTSEC-2026-0385, and 0.4.4+ declare rust
+# 1.87. For the same reason the lock pins `aes-gcm` 0.11.0 and
+# `universal-hash` 0.6.0 (their 0.11.1 / 0.6.1 patches pull `ctutils`)
+# and `aes` 0.9.2 (0.9.3+ declare rust 1.89). The lock also pins
+# `sha2` 0.11.0: it is the last 0.11 release declaring rust-version
+# 1.85 (0.11.1+ declare 1.88 and cargo hard-errors on a higher
+# rust-version with the MSRV toolchain).
 aes-gcm = "0.11"
 blake3 = { version = "1.8.9", default-features = false, features = ["std", "rayon"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom"] }
@@ -69,14 +71,15 @@ fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"
 # off: callers pass caller-owned CSPRNG entropy.
 fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768"] }
 getrandom = "0.4"
-hkdf = { version = "0.12.4", default-features = false }
 memmap2 = "0.9.12"
 xattr = "1.7.0"
 rayon = "1.12.0"
-sha2 = { version = "0.10.9", default-features = false }
+sha2 = { version = "0.11.0", default-features = false }
 # SHA-3 / SHAKE-256 for the `key-wrap-pq` hybrid KEM combiner and seed
 # expansion (`MLKEM768-X25519`, draft-irtf-cfrg-concrete-hybrid-kems).
-# Same digest 0.10 line as `sha2`; no `ctutils`.
+# Pinned by `fips203 0.5.0` on the digest 0.10 line (`sha3 0.10.9`);
+# no `ctutils`. This is the only remaining digest-0.10 consumer in the
+# lock, and only when `key-wrap-pq` is enabled.
 sha3 = { version = "0.10.9", default-features = false }
 toml = "1.2"
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "getrandom"] }
