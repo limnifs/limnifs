@@ -50,7 +50,7 @@ mod precomp_jpeg_arith;
 mod precomp_jpeg_prog;
 mod ricepp;
 mod shuffle_lz4;
-mod shuffle_xz;
+pub mod shuffle_xz;
 mod shuffle_zstd;
 mod snappy;
 mod store;

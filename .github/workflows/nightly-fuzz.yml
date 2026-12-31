@@ -2,12 +2,14 @@ name: Nightly fuzz
 
 # Per TODO.impl/02-conformance/02-fuzz-corpus.md: nightly fuzz window
 # across all manifest/slab parsers, the LMSK frame decoder, OCB3, key
-# wrap, locators and the remote (paged slab) read path (#572). The
-# default cargo-fuzz target is 30 minutes per fuzz_target; this
-# workflow runs all 17 targets in parallel.
+# wrap, locators, the 0.4 codec/transform decode harness and the remote
+# (paged slab) read path (#572, #667). The default cargo-fuzz target
+# is 30 minutes per fuzz_target; this workflow runs all 18 targets in
+# parallel.
 #
-# Each target's corpus is seeded from the conformance vectors
-# (`limnifs-conformance` `dump_fuzz_seeds`) and fuzzed with the
+# Each target's corpus is seeded from the conformance vectors and
+# fixtures (`limnifs-conformance` `dump_fuzz_seeds`) plus the committed
+# seed vectors under `fuzz/seeds/<target>/` (#667), and fuzzed with the
 # wire-format magic dictionary (`fuzz/dictionaries/magic.dict`).
 #
 # Crashes auto-file as artifacts attached to the workflow run; triage
@@ -58,6 +60,7 @@ jobs:
           - ocb3_decrypt
           - key_wrap_envelope
           - remote_read
+          - codec_decode
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,6 +73,11 @@ jobs:
         run: cargo install cargo-fuzz --locked --version ^0.12
       - name: Seed corpus from conformance vectors
         run: cargo run --quiet -p limnifs-conformance --example dump_fuzz_seeds -- fuzz/corpus/${{ matrix.target }}
+      - name: Add committed seed vectors
+        run: |
+          if [ -d "fuzz/seeds/${{ matrix.target }}" ]; then
+            cp -R "fuzz/seeds/${{ matrix.target }}/." "fuzz/corpus/${{ matrix.target }}/"
+          fi
       - name: Fuzz ${{ matrix.target }}
         working-directory: fuzz
         run: |

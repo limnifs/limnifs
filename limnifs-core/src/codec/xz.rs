@@ -383,6 +383,23 @@ mod tests {
     /// constant code 40; omnizip-rs#884), so the decoder's distance
     /// bound and the encoder's dictionary agree.
     #[test]
+    fn xz_block_header_size_byte_0xff_does_not_panic() {
+        // omnizip-rs#1024: a block-header size byte of 0xFF means a
+        // 1024-byte block header; omnizip <= 0.21.161 computed
+        // `input[0] + 1` on u8 and overflowed (panic in debug/fuzz
+        // builds, wrap to 0 in release). Found by the `codec_decode`
+        // fuzz target (precomp-jpeg PCJ3 inner xz skeleton); direct
+        // `XzCodec::decompress` call (no codec_call catch_unwind) so a
+        // regressed overflow fails this test in the debug profile.
+        let mut stream = vec![
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0xff,
+        ];
+        stream.resize(24, 0);
+        let result = Codec::decompress(&XzCodec, &stream, 0);
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn xz_block_header_declares_the_requested_dictionary() {
         let plain = noise(256 * 1024);
         let t32 = CodecTunables {
