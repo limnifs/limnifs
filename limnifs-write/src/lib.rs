@@ -2319,9 +2319,9 @@ pub(crate) fn compress_chunk_with_tournament(
         // tar of JARs reads as ordinary binary to xml-xform while its
         // decoded payloads compress far better), so the precomp codecs
         // in the tournament are still evaluated; the remaining general
-        // codecs stay skipped. #640: `brotli-lw` is exempt too so the
-        // wide-window ratio candidate in `max-ratio-ultra` still
-        // competes after `xml-xform` meets the threshold.
+        // codecs stay skipped. #640: `brotli-lw` is exempt too so a
+        // custom config naming the wide-window candidate still runs it
+        // after `xml-xform` meets the threshold.
         if short_circuited && !is_short_circuit_exempt(codec_id) {
             continue;
         }
@@ -2360,7 +2360,7 @@ fn is_precomp_codec(codec_id: u8) -> bool {
 /// transforms stay in the running after a general codec met the ratio
 /// threshold (#614), and `brotli-lw` (#640) is the wide-window ratio
 /// candidate that must still compete against a ratio-solved
-/// `xml-xform` stream in `max-ratio-ultra`.
+/// `xml-xform` stream when a custom configuration names it.
 fn is_short_circuit_exempt(codec_id: u8) -> bool {
     is_precomp_codec(codec_id) || codec_id == limnifs_core::codec::CODEC_BROTLI_LW
 }
@@ -6481,7 +6481,7 @@ mod tests {
 
     #[test]
     fn group_tournament_tries_brotli_lw_after_short_circuit() {
-        // #640: solid-group path (max-ratio-ultra runs solid groups
+        // #640: solid-group path (a solid-group config runs groups
         // through compress_group_with_tournament). The short-circuit is
         // set by LZ4 and brotli-lw still competes and wins.
         let chunk = b"solid group text line repeated across the window. ".repeat(150);

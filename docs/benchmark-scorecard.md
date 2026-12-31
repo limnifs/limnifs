@@ -4901,19 +4901,24 @@ processes.
   smallest-output tier. The decode-unit trade for `balanced` is one
   8 MiB group drop per read (as `max-ratio-fast`).
 
-## brotli-lw — the wide-window Brotli candidate in max-ratio-ultra (#640) — 2026-12-31
+## brotli-lw — the wide-window Brotli candidate evaluated for max-ratio-ultra (#640) — 2026-12-31
 
 `brotli-lw` (codec `0x38`) is a standard Brotli stream using the RFC 7932
 large-window extension (WBITS 25..=30; encoder default quality 11, WBITS 26
 = 64 MiB — the `max-ratio` solid-group window). It is encoded and decoded
 through the unified `omnizip` 0.21.155 `brotli` module (codec `0x04` stays
 on the frozen `omnizip-brotli = "=0.21.117"` crate for the v1 freeze pin).
-It joins only the `max-ratio-ultra` tournament (as the last entry, exempt
-from the 40% short-circuit so it still runs after `xml-xform` meets the
-threshold); the default `max-ratio` profile and `WriteConfig::default_v0_1`
-are unchanged, and custom configs can add `"brotli-lw"` to
-`tournament.codecs` by name. `brotli-lw` is a single standard Brotli frame
-(no container), so old readers report `0x38` as an unsupported codec.
+It is in **no built-in profile**: evaluated as a `max-ratio-ultra`
+candidate it never beat `xml-xform` on a valid stream and the upstream
+encoder produced an invalid stream on one 32 MiB group, so per the issue's
+acceptance the candidate is documented and rejected from built-in profiles.
+Codec `0x38` is registered and usable only via an explicit
+`tournament.codecs` config entry (it is exempt from the 40% short-circuit
+so a custom configuration naming it still runs it after `xml-xform` meets
+the threshold). `max-ratio`, `max-ratio-ultra` and
+`WriteConfig::default_v0_1` are unchanged from main. `brotli-lw` is a
+single standard Brotli frame (no container), so old readers report `0x38`
+as an unsupported codec.
 
 Harness: release probe calling `limnifs_core::codec::compress_with_tunables`
 for `brotli-lw` (flat quality 11 → WBITS 26 default), `xml-xform` with
@@ -4963,10 +4968,11 @@ have been 4,645 B smaller than `xml-xform` max-ratio (3,541 B smaller than
 ultra) — the only measured group where the encoder candidate was the
 smallest. The codec's encoder therefore verifies its output by decoding
 it again and comparing the plaintext before returning; a failed check is
-a candidate `Err`, so `max-ratio-ultra` keeps its `xml-xform` winner and
-never writes an undecodable `0x38` drop. The verification decode is <1%
-of the q11 encode CPU. With the guard, `brotli-lw` fails on python-00 and
-the tournament selects `xml-xform` ultra (6,837,689 B).
+a candidate `Err`, so a custom-config tournament keeps its `xml-xform`
+winner and never writes an undecodable `0x38` drop. The verification
+decode is <1% of the q11 encode CPU. With the guard, `brotli-lw` fails on
+python-00 and the tournament selects `xml-xform` (6,837,689 B with ultra
+tunables).
 
 **Upstream bug characterization (omnizip 0.21.155, `brotli` feature).**
 First 16 MiB of python-00: encodes and decodes. First 24 MiB: OK. First
@@ -4985,9 +4991,10 @@ multi-threaded chunk path.
   32 MiB groups. Peak RSS is 3.0–3.5 GB for a 32 MiB group (~3×
   `xml-xform`'s 1.0–1.1 GB and ~5–6× reference brotli's 0.5–0.6 GB) and
   is not covered by the solid-group memory budget's xz-dictionary
-  estimate — a `max-ratio-ultra` write on a multi-group tree must be run
-  with `RAYON_NUM_THREADS` / `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` in
-  mind. Reference `-w 24` (16 MiB, the standard Brotli maximum) on php-00
+  estimate — a custom-config write using `brotli-lw` on a multi-group
+  tree must be run with `RAYON_NUM_THREADS` /
+  `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` in mind. Reference `-w 24`
+  (16 MiB, the standard Brotli maximum) on php-00
   is 2,528,064 B, so the 64 MiB window buys reference brotli 5,241 B
   (−0.016 pp) over 16 MiB on that group; `--large_window=30` (1 GiB) is
   byte-length-identical to lw26 on these inputs (all < 64 MiB) and on xml
@@ -5015,12 +5022,14 @@ multi-threaded chunk path.
   solid-group boundaries plus whole-corpus tar framing, not something a
   64 MiB-window per-group codec can recover; enwik9 was not measured
   here (no enwik9 group dumps locally), and the same per-group ceiling
-  applies to it. Per the issue's acceptance: the candidate stays in the
-  slowest profile's tournament (it costs nothing when it loses and a
-  valid win would still be kept), but it does not close the corpus-level
-  gap and the default `max-ratio` profile deliberately leaves it out; a
-  true wide-window comparison needs a cross-group/dictionary path rather
-  than a wider per-group window.
+  applies to it. Per the issue's acceptance: measurements show the
+  candidate never wins on valid streams, so it is documented and closed
+  without adding it to any built-in profile (`max-ratio` and
+  `max-ratio-ultra` are unchanged from main); codec `0x38` stays
+  registered and is opt-in only via an explicit `tournament.codecs`
+  config entry, and it does not close the corpus-level gap. A true
+  wide-window comparison needs a cross-group/dictionary path rather than
+  a wider per-group window.
 - **References**: `brotli` CLI 1.2.1 (`/opt/homebrew/bin/brotli`);
   omnizip 0.21.155 `src/brotli/mod.rs` (`BrotliOptions { quality,
   window_size }`, `MAX_WINDOW_SIZE = 30`, decoder large-window support).
