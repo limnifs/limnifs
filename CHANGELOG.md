@@ -5,10 +5,11 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.14] — 2026-12-31
+
+**RustCrypto 0.11 completion and a 128 MiB drop ceiling.** `sha2` moves to the 0.11 line (workspace requirement 0.11.0, the last release declaring Rust 1.85; MSRV preserved) and the `hkdf` crate is removed: `limnifs-core` implements RFC 5869 HKDF-SHA256 in `hkdf.rs` over a shared RFC 2104 HMAC-SHA256 helper (`hmac.rs`, also used by `sigv4`), keeping key-wrap derivation byte-identical and keeping `ctutils` out of the dependency tree (#542). The reader's default per-drop plaintext ceiling rises from 64 MiB to 128 MiB, and `solid_group_bytes` may be configured up to 128 MiB; built-in profiles keep 64 MiB groups, `WriteConfig::default_v0_1()` output and `v1_freeze_pin` are untouched (spec limnifs/spec#59, #544 part 2). Images with drops above 64 MiB require a reader with the raised ceiling (readers ≤ 0.4.13 reject them); raised-ceiling readers decode all older images unchanged.
 
 ### Changed
-
 - **RustCrypto 0.11 completion: `sha2` 0.11 and local RFC 5869 HKDF
   replace the `hkdf` crate (#542)** — `sha2` moves from 0.10.9 to the
   0.11 line (workspace requirement `0.11.0`; the lock pins 0.11.0, the
