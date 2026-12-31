@@ -1,0 +1,42 @@
+{
+  "schema": "limnifs-scorecard-run-notes/v1",
+  "note": "Engine, host and source notes for the committed raw scorecard runs, from dated sections of docs/benchmark-scorecard.md. Keyed by the raw JSON filename stem.",
+  "runs": {
+    "2026-12-14-macos-arm64": {
+      "label": "2026-12-14 baseline",
+      "engine": "main @ a7a9fea (v0.3.64 + #340 bounded whole-file baseline & honored metadata_quality, #341 harness)",
+      "host_note": "macOS 14, arm64 (Apple Silicon), shared dev machine",
+      "source": "docs/benchmark-scorecard.md \u00a7Method"
+    },
+    "2026-12-14b-macos-arm64": {
+      "label": "2026-12-14 evening",
+      "engine": "main @ 74a463c (csv-xform segmentation + whole-file routing + ZSTD self-check, xz in the ratio tournaments, ZSTD metadata floor, indexed live-tree walk)",
+      "host_note": "macOS 14, arm64 (Apple Silicon), shared dev machine",
+      "source": "docs/benchmark-scorecard.md \u00a7Re-measurement \u2014 2026-12-14 (engine after #340\u2013#346)"
+    },
+    "2026-12-22-balanced-4datasets": {
+      "label": "2026-12-22 balanced create (4 datasets)",
+      "engine": "main @ c0c9ff4 (v0.3.87)",
+      "host_note": "10-core arm64 shared dev host, load 58\u201366",
+      "source": "docs/benchmark-scorecard.md \u00a7Re-measurement \u2014 2026-12-22 (balanced create throughput \u2014 #453)"
+    },
+    "2026-12-22-balanced-linux": {
+      "label": "2026-12-22 balanced create (linux)",
+      "engine": "main @ c0c9ff4 (v0.3.87)",
+      "host_note": "10-core arm64 shared dev host, load 58\u201366",
+      "source": "docs/benchmark-scorecard.md \u00a7Re-measurement \u2014 2026-12-22 (balanced create throughput \u2014 #453)"
+    },
+    "2026-12-22-465-balanced-recheck": {
+      "label": "2026-12-22 balanced recheck (#465)",
+      "engine": "post-#453 balanced create change (#465 follow-up)",
+      "host_note": "shared dev host, load 70\u201390",
+      "source": "docs/benchmark-scorecard.md \u00a7Balanced vs squashfs zstd-1 re-check (#453 follow-up)"
+    },
+    "2026-12-24-silesia-macos-arm64": {
+      "label": "2026-12-24 silesia",
+      "engine": "main @ 9f4cd11 (v0.3.93)",
+      "host_note": "macOS 14, arm64 (Apple Silicon), shared dev machine, load ~80",
+      "source": "docs/benchmark-scorecard.md \u00a7Silesia corpus \u2014 2026-12-24 (#490)"
+    }
+  }
+}

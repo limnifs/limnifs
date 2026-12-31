@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="526" viewBox="0 0 900 526" role="img">
+<rect width="900" height="526" fill="#ffffff"/>
+<text x="20.0" y="24.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="15" text-anchor="start" fill="#1f2933" font-weight="600">Create throughput vs tar + xz -6 — ratio (tar+xz MB/s ÷ LimniFS max-ratio MB/s; &gt; 1 = LimniFS slower)</text>
+<text x="20.0" y="42.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" text-anchor="start" fill="#5b6770" font-weight="normal">Latest raw per-dataset cells (log2 scale). A bar to the right of 1 means the LimniFS max-ratio create is slower than tar+xz -6.</text>
+<line x1="576.7" y1="56" x2="576.7" y2="484" stroke="#1f2933" stroke-width="1"/>
+<text x="576.7" y="500.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">1× (parity)</text>
+<text x="140.0" y="79.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">csv-synthetic</text>
+<rect x="346.2" y="67.0" width="230.5" height="14.0" fill="#3f7d5c"/>
+<text x="342.2" y="78.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.05×  (21.4 vs 1.1 MB/s)</text>
+<text x="140.0" y="107.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">fits-synthetic</text>
+<rect x="473.6" y="95.0" width="103.1" height="14.0" fill="#3f7d5c"/>
+<text x="469.6" y="106.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.26×  (23.1 vs 6.1 MB/s)</text>
+<text x="140.0" y="135.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">gpt2</text>
+<rect x="434.2" y="123.0" width="142.5" height="14.0" fill="#3f7d5c"/>
+<text x="430.2" y="134.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.16×  (73.2 vs 11.5 MB/s)</text>
+<text x="140.0" y="163.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">linux</text>
+<rect x="576.7" y="151.0" width="120.0" height="14.0" fill="#b3423b"/>
+<text x="700.6" y="162.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="start" fill="#b3423b" font-weight="normal">4.75×  (2.5 vs 12.1 MB/s)</text>
+<text x="140.0" y="191.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">php</text>
+<rect x="576.7" y="179.0" width="129.2" height="14.0" fill="#b3423b"/>
+<text x="709.9" y="190.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="start" fill="#b3423b" font-weight="normal">5.36×  (2.3 vs 12.2 MB/s)</text>
+<text x="140.0" y="219.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">python</text>
+<rect x="576.7" y="207.0" width="66.8" height="14.0" fill="#b3423b"/>
+<text x="647.5" y="218.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="start" fill="#b3423b" font-weight="normal">2.38×  (2.2 vs 5.3 MB/s)</text>
+<text x="140.0" y="247.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">random</text>
+<rect x="183.0" y="235.0" width="393.6" height="14.0" fill="#3f7d5c"/>
+<text x="179.0" y="246.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.01×  (808.1 vs 5.0 MB/s)</text>
+<text x="140.0" y="275.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">repetitive</text>
+<rect x="576.7" y="263.0" width="160.2" height="14.0" fill="#b3423b"/>
+<text x="740.8" y="274.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="start" fill="#b3423b" font-weight="normal">8.02×  (18.1 vs 144.9 MB/s)</text>
+<text x="140.0" y="303.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">resnet50</text>
+<rect x="292.8" y="291.0" width="283.8" height="14.0" fill="#3f7d5c"/>
+<text x="288.8" y="302.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.03×  (254.8 vs 6.3 MB/s)</text>
+<text x="140.0" y="331.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">silesia</text>
+<rect x="576.7" y="319.0" width="63.6" height="14.0" fill="#b3423b"/>
+<text x="644.3" y="330.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="start" fill="#b3423b" font-weight="normal">2.29×  (3.4 vs 7.7 MB/s)</text>
+<text x="140.0" y="359.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">taxi-csv</text>
+<rect x="482.2" y="347.0" width="94.5" height="14.0" fill="#3f7d5c"/>
+<text x="478.2" y="358.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.29×  (21.0 vs 6.2 MB/s)</text>
+<text x="140.0" y="387.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">tiny-files</text>
+<rect x="576.7" y="375.0" width="11.4" height="14.0" fill="#b3423b"/>
+<text x="592.0" y="386.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="start" fill="#b3423b" font-weight="normal">1.16×  (0.1 vs 0.1 MB/s)</text>
+<text x="140.0" y="415.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">wav-synthetic</text>
+<rect x="497.2" y="403.0" width="79.5" height="14.0" fill="#3f7d5c"/>
+<text x="493.2" y="414.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.36×  (187.0 vs 66.5 MB/s)</text>
+<text x="140.0" y="443.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">whisper-tiny</text>
+<rect x="576.7" y="431.0" width="31.9" height="14.0" fill="#b3423b"/>
+<text x="612.6" y="442.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="start" fill="#b3423b" font-weight="normal">1.51×  (1.9 vs 2.9 MB/s)</text>
+<text x="140.0" y="471.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" text-anchor="end" fill="#1f2933" font-weight="normal">zeros</text>
+<rect x="538.0" y="459.0" width="38.7" height="14.0" fill="#3f7d5c"/>
+<text x="534.0" y="470.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="end" fill="#3f7d5c" font-weight="normal">0.60×  (392.2 vs 237.1 MB/s)</text>
+<text x="150.0" y="514.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">0.00390625×</text>
+<text x="256.7" y="514.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">0.015625×</text>
+<text x="363.3" y="514.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">0.0625×</text>
+<text x="470.0" y="514.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">0.25×</text>
+<text x="576.7" y="514.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">1×</text>
+<text x="683.3" y="514.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">4×</text>
+<text x="790.0" y="514.0" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10" text-anchor="middle" fill="#5b6770" font-weight="normal">16×</text>
+</svg>

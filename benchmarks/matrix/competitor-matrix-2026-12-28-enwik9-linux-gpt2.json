@@ -1,0 +1,168 @@
+{
+  "platform": "macOS-14.1.1-arm64-arm-64bit",
+  "tools": {
+    "xz-9e": {
+      "argv": [
+        "xz",
+        "-9e",
+        "--lzma2=dict=64MiB",
+        "-T1",
+        "-c"
+      ],
+      "mode": "stdout",
+      "version": "5.8.4"
+    },
+    "7z-mx9": {
+      "argv": [
+        "7z",
+        "a",
+        "-t7z",
+        "-mx=9",
+        "-md=256m",
+        "-si",
+        "{out}"
+      ],
+      "mode": "file",
+      "version": "17.05"
+    },
+    "zstd-22-long": {
+      "argv": [
+        "zstd",
+        "--ultra",
+        "-22",
+        "--long=31",
+        "-q",
+        "-c"
+      ],
+      "mode": "stdout",
+      "version": "1.6.0"
+    },
+    "brotli-q11-lw": {
+      "argv": [
+        "brotli",
+        "-q",
+        "11",
+        "--large_window=30",
+        "-c"
+      ],
+      "mode": "stdout",
+      "version": "1.2.1"
+    },
+    "zpaq-m5": {
+      "argv": [
+        "zpaq",
+        "-m5",
+        "c"
+      ],
+      "mode": "stdout",
+      "version": "not installed"
+    }
+  },
+  "rows": [
+    {
+      "corpus": "enwik9",
+      "tool": "xz-9e",
+      "bytes": 213369812,
+      "wall": 1540.1,
+      "plain": 1000000000
+    },
+    {
+      "corpus": "enwik9",
+      "tool": "7z-mx9",
+      "bytes": 210644341,
+      "wall": 411.5,
+      "plain": 1000000000
+    },
+    {
+      "corpus": "enwik9",
+      "tool": "zstd-22-long",
+      "bytes": 211525037,
+      "wall": 1040.6,
+      "plain": 1000000000
+    },
+    {
+      "corpus": "enwik9",
+      "tool": "brotli-q11-lw",
+      "bytes": 199102769,
+      "wall": 5930.7,
+      "plain": 1000000000
+    },
+    {
+      "corpus": "enwik9",
+      "tool": "zpaq-m5",
+      "bytes": null,
+      "wall": null,
+      "plain": 1000000000
+    },
+    {
+      "corpus": "linux",
+      "tool": "xz-9e",
+      "bytes": 134986300,
+      "wall": 1197.6,
+      "plain": 1353499897
+    },
+    {
+      "corpus": "linux",
+      "tool": "7z-mx9",
+      "bytes": 134860129,
+      "wall": 162.9,
+      "plain": 1353499897
+    },
+    {
+      "corpus": "linux",
+      "tool": "zstd-22-long",
+      "bytes": 135994773,
+      "wall": 659.2,
+      "plain": 1353499897
+    },
+    {
+      "corpus": "linux",
+      "tool": "brotli-q11-lw",
+      "bytes": 130145962,
+      "wall": 3384.6,
+      "plain": 1353499897
+    },
+    {
+      "corpus": "linux",
+      "tool": "zpaq-m5",
+      "bytes": null,
+      "wall": null,
+      "plain": 1353499897
+    },
+    {
+      "corpus": "gpt2",
+      "tool": "xz-9e",
+      "bytes": 451690068,
+      "wall": 279.7,
+      "plain": 548105171
+    },
+    {
+      "corpus": "gpt2",
+      "tool": "7z-mx9",
+      "bytes": 448840309,
+      "wall": 35.6,
+      "plain": 548105171
+    },
+    {
+      "corpus": "gpt2",
+      "tool": "zstd-22-long",
+      "bytes": 461994557,
+      "wall": 166.1,
+      "plain": 548105171
+    },
+    {
+      "corpus": "gpt2",
+      "tool": "brotli-q11-lw",
+      "bytes": 457097389,
+      "wall": 2039.5,
+      "plain": 548105171
+    },
+    {
+      "corpus": "gpt2",
+      "tool": "zpaq-m5",
+      "bytes": null,
+      "wall": null,
+      "plain": 548105171
+    }
+  ]
+}

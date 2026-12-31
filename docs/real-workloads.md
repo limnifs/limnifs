@@ -6,6 +6,11 @@ are layered and versioned — container image layers, package mirrors, model
 weight distribution — where cross-version dedupe, bytes transferred per
 update, and extract wall time are the numbers that decide.
 
+> Reproducible case studies built from these three workloads (with sources and the
+> limits named) are in
+> [docs/prominence/case-studies/](prominence/case-studies/README.md); the generated public
+> dashboard is [docs/prominence/benchmark-dashboard.md](prominence/benchmark-dashboard.md).
+
 This document records a reproducible harness and measured numbers for one
 real workload per category, built from public, pinned data:
 

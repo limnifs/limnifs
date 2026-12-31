@@ -1,0 +1,1059 @@
+{
+  "schema": "limnifs-competitor-matrix/v1",
+  "generated_by": "benchmarks/build_dashboard.py",
+  "note": "Canonical competitor matrix data. Competitor rows come from the raw competitor_matrix.py JSON (2026-12-28) and the raw limnifs-bench runs (benchmarks/scorecard/); LimniFS rows transcribed from dated sections of docs/benchmark-scorecard.md carry their section and date. Regenerate with `python3 benchmarks/build_dashboard.py`; do not edit by hand.",
+  "harness": {
+    "bench_repo": "https://github.com/limnifs/limnifs/tree/main/limnifs-bench",
+    "scorecard_doc": "https://github.com/limnifs/limnifs/blob/main/docs/benchmark-scorecard.md",
+    "real_workloads_doc": "https://github.com/limnifs/limnifs/blob/main/docs/real-workloads.md",
+    "matrix_doc": "https://github.com/limnifs/limnifs/blob/main/docs/prominence/competitor-matrix.md",
+    "dashboard_doc": "https://github.com/limnifs/limnifs/blob/main/docs/prominence/benchmark-dashboard.md",
+    "competitor_matrix_script": "https://github.com/limnifs/limnifs/blob/main/benchmarks/competitor_matrix.py",
+    "run_it_yourself": "https://github.com/limnifs/limnifs/blob/main/benchmarks/run_it_yourself.sh",
+    "reproduction_doc": "https://github.com/limnifs/limnifs/blob/main/docs/prominence/reproduction.md",
+    "build_script": "https://github.com/limnifs/limnifs/blob/main/benchmarks/build_dashboard.py",
+    "scorecard_ci": "https://github.com/limnifs/limnifs/blob/main/.github/workflows/benchmark-scorecard.yml",
+    "dashboard_ci": "https://github.com/limnifs/limnifs/blob/main/.github/workflows/benchmark-dashboard.yml"
+  },
+  "inputs": [
+    {
+      "file": "benchmarks/matrix/competitor-matrix-2026-12-28-enwik9-linux-gpt2.json",
+      "sha256": "eab0fda33e4ae928ddcd64cca92a6b27a37f3313efa1d1dcb5925209c4446b51",
+      "platform": "macOS-14.1.1-arm64-arm-64bit",
+      "rows": 15,
+      "corpora": [
+        "enwik9",
+        "gpt2",
+        "linux"
+      ],
+      "tools": [
+        "7z-mx9",
+        "brotli-q11-lw",
+        "xz-9e",
+        "zpaq-m5",
+        "zstd-22-long"
+      ]
+    },
+    {
+      "file": "benchmarks/matrix/competitor-matrix-2026-12-28-silesia-php-python.json",
+      "sha256": "f1e117f0a606333455607d53d9284a25968f6a7dd9dd8a674298fbb517550abe",
+      "platform": "macOS-14.1.1-arm64-arm-64bit",
+      "rows": 15,
+      "corpora": [
+        "php",
+        "python",
+        "silesia"
+      ],
+      "tools": [
+        "7z-mx9",
+        "brotli-q11-lw",
+        "xz-9e",
+        "zpaq-m5",
+        "zstd-22-long"
+      ]
+    }
+  ],
+  "strong_matrix": {
+    "date": "2026-12-28",
+    "platform": "macOS-14.1.1-arm64-arm-64bit",
+    "method": "benchmarks/competitor_matrix.py pipes `tar cf - <corpus>` into each tool at its strongest same-class settings, counts the compressed bytes without storing them, and reports the ratio against the corpus's plaintext bytes.",
+    "tools": [
+      {
+        "id": "xz-9e",
+        "flags": "xz -9e --lzma2=dict=64MiB -T1 -c",
+        "mode": "stdin",
+        "argv": [
+          "xz",
+          "-9e",
+          "--lzma2=dict=64MiB",
+          "-T1",
+          "-c"
+        ],
+        "version": "5.8.4",
+        "raw_version": "xz (XZ Utils) 5.8.4",
+        "installed": true,
+        "source": "benchmarks/competitor_matrix.py TOOLS; versions parsed from the raw run JSON"
+      },
+      {
+        "id": "7z-mx9",
+        "flags": "7z a -t7z -mx=9 -md=256m -si <archive>",
+        "mode": "file",
+        "argv": [
+          "7z",
+          "a",
+          "-t7z",
+          "-mx=9",
+          "-md=256m",
+          "-si",
+          "{out}"
+        ],
+        "version": "17.05",
+        "raw_version": "7-Zip [64] 17.05 : Copyright (c) 1999-2021 Igor Pavlov : 201",
+        "installed": true,
+        "source": "benchmarks/competitor_matrix.py TOOLS; versions parsed from the raw run JSON"
+      },
+      {
+        "id": "zstd-22-long",
+        "flags": "zstd --ultra -22 --long=31 -q -c",
+        "mode": "stdin",
+        "argv": [
+          "zstd",
+          "--ultra",
+          "-22",
+          "--long=31",
+          "-q",
+          "-c"
+        ],
+        "version": "1.6.0",
+        "raw_version": "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***",
+        "installed": true,
+        "source": "benchmarks/competitor_matrix.py TOOLS; versions parsed from the raw run JSON"
+      },
+      {
+        "id": "brotli-q11-lw",
+        "flags": "brotli -q 11 --large_window=30 -c",
+        "mode": "stdin",
+        "argv": [
+          "brotli",
+          "-q",
+          "11",
+          "--large_window=30",
+          "-c"
+        ],
+        "version": "1.2.1",
+        "raw_version": "brotli 1.2.1",
+        "installed": true,
+        "source": "benchmarks/competitor_matrix.py TOOLS; versions parsed from the raw run JSON"
+      },
+      {
+        "id": "zpaq-m5",
+        "flags": "zpaq -m5 c",
+        "mode": "stdin",
+        "argv": [
+          "zpaq",
+          "-m5",
+          "c"
+        ],
+        "version": "not installed",
+        "raw_version": "not installed",
+        "installed": false,
+        "source": "benchmarks/competitor_matrix.py TOOLS; versions parsed from the raw run JSON"
+      }
+    ],
+    "corpora": [
+      {
+        "corpus": "enwik9",
+        "plaintext_bytes": 1000000000,
+        "competitors": {
+          "xz-9e": {
+            "bytes": 213369812,
+            "ratio_percent": 21.337,
+            "wall_seconds": 1540.1,
+            "installed": true
+          },
+          "7z-mx9": {
+            "bytes": 210644341,
+            "ratio_percent": 21.0644,
+            "wall_seconds": 411.5,
+            "installed": true
+          },
+          "zstd-22-long": {
+            "bytes": 211525037,
+            "ratio_percent": 21.1525,
+            "wall_seconds": 1040.6,
+            "installed": true
+          },
+          "brotli-q11-lw": {
+            "bytes": 199102769,
+            "ratio_percent": 19.9103,
+            "wall_seconds": 5930.7,
+            "installed": true
+          },
+          "zpaq-m5": {
+            "bytes": null,
+            "ratio_percent": null,
+            "wall_seconds": null,
+            "installed": false
+          }
+        },
+        "best_competitor": {
+          "tool": "brotli-q11-lw",
+          "bytes": 199102769,
+          "ratio_percent": 19.9103,
+          "wall_seconds": 5930.7,
+          "installed": true
+        },
+        "limnifs": {
+          "matrix_date": {
+            "profile": "max-ratio",
+            "bytes": 211822268,
+            "ratio_percent": 21.1822,
+            "date": "2026-12-28",
+            "section": "Competitor matrix \u2014 enwik9, linux, gpt2 rows \u2014 2026-12-28 (#556)"
+          },
+          "latest": {
+            "profile": "max-ratio",
+            "bytes": 209588658,
+            "ratio_percent": 20.9589,
+            "date": "2026-12-29",
+            "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)",
+            "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+            "create_cpu_seconds": 4223
+          }
+        },
+        "verdicts": {
+          "matrix_date": {
+            "result": "loss",
+            "gap_pp": 1.2719,
+            "gap_bytes": 12719499,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 19.9103
+          },
+          "latest": {
+            "result": "loss",
+            "gap_pp": 1.0486,
+            "gap_bytes": 10485889,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 19.9103
+          }
+        }
+      },
+      {
+        "corpus": "gpt2",
+        "plaintext_bytes": 548105171,
+        "competitors": {
+          "xz-9e": {
+            "bytes": 451690068,
+            "ratio_percent": 82.4094,
+            "wall_seconds": 279.7,
+            "installed": true
+          },
+          "7z-mx9": {
+            "bytes": 448840309,
+            "ratio_percent": 81.8894,
+            "wall_seconds": 35.6,
+            "installed": true
+          },
+          "zstd-22-long": {
+            "bytes": 461994557,
+            "ratio_percent": 84.2894,
+            "wall_seconds": 166.1,
+            "installed": true
+          },
+          "brotli-q11-lw": {
+            "bytes": 457097389,
+            "ratio_percent": 83.3959,
+            "wall_seconds": 2039.5,
+            "installed": true
+          },
+          "zpaq-m5": {
+            "bytes": null,
+            "ratio_percent": null,
+            "wall_seconds": null,
+            "installed": false
+          }
+        },
+        "best_competitor": {
+          "tool": "7z-mx9",
+          "bytes": 448840309,
+          "ratio_percent": 81.8894,
+          "wall_seconds": 35.6,
+          "installed": true
+        },
+        "limnifs": {
+          "matrix_date": {
+            "profile": "max-ratio",
+            "bytes": 424497913,
+            "ratio_percent": 77.4483,
+            "date": "2026-12-28",
+            "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)"
+          },
+          "latest": {
+            "profile": "max-ratio",
+            "bytes": 424497913,
+            "ratio_percent": 77.4483,
+            "date": "2026-12-28",
+            "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)",
+            "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+            "create_cpu_seconds": 537
+          }
+        },
+        "verdicts": {
+          "matrix_date": {
+            "result": "win",
+            "gap_pp": -4.4412,
+            "gap_bytes": -24342396,
+            "best_tool": "7z-mx9",
+            "best_ratio_percent": 81.8894
+          },
+          "latest": {
+            "result": "win",
+            "gap_pp": -4.4412,
+            "gap_bytes": -24342396,
+            "best_tool": "7z-mx9",
+            "best_ratio_percent": 81.8894
+          }
+        }
+      },
+      {
+        "corpus": "linux",
+        "plaintext_bytes": 1353499897,
+        "competitors": {
+          "xz-9e": {
+            "bytes": 134986300,
+            "ratio_percent": 9.9731,
+            "wall_seconds": 1197.6,
+            "installed": true
+          },
+          "7z-mx9": {
+            "bytes": 134860129,
+            "ratio_percent": 9.9638,
+            "wall_seconds": 162.9,
+            "installed": true
+          },
+          "zstd-22-long": {
+            "bytes": 135994773,
+            "ratio_percent": 10.0476,
+            "wall_seconds": 659.2,
+            "installed": true
+          },
+          "brotli-q11-lw": {
+            "bytes": 130145962,
+            "ratio_percent": 9.6155,
+            "wall_seconds": 3384.6,
+            "installed": true
+          },
+          "zpaq-m5": {
+            "bytes": null,
+            "ratio_percent": null,
+            "wall_seconds": null,
+            "installed": false
+          }
+        },
+        "best_competitor": {
+          "tool": "brotli-q11-lw",
+          "bytes": 130145962,
+          "ratio_percent": 9.6155,
+          "wall_seconds": 3384.6,
+          "installed": true
+        },
+        "limnifs": {
+          "matrix_date": {
+            "profile": "max-ratio",
+            "bytes": 134228213,
+            "ratio_percent": 9.9171,
+            "date": "2026-12-28",
+            "section": "Competitor matrix \u2014 enwik9, linux, gpt2 rows \u2014 2026-12-28 (#556)"
+          },
+          "latest": {
+            "profile": "max-ratio",
+            "bytes": 134222553,
+            "ratio_percent": 9.9167,
+            "date": "2026-12-28",
+            "section": "xml-xform \u2014 the markup-token transform in the ratio tier \u2014 2026-12-28 (#568 item 2)",
+            "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+            "create_cpu_seconds": 1080
+          }
+        },
+        "verdicts": {
+          "matrix_date": {
+            "result": "loss",
+            "gap_pp": 0.3016,
+            "gap_bytes": 4082251,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 9.6155
+          },
+          "latest": {
+            "result": "loss",
+            "gap_pp": 0.3012,
+            "gap_bytes": 4076591,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 9.6155
+          }
+        }
+      },
+      {
+        "corpus": "php",
+        "plaintext_bytes": 146847088,
+        "competitors": {
+          "xz-9e": {
+            "bytes": 12396812,
+            "ratio_percent": 8.442,
+            "wall_seconds": 58.2,
+            "installed": true
+          },
+          "7z-mx9": {
+            "bytes": 12291531,
+            "ratio_percent": 8.3703,
+            "wall_seconds": 50.1,
+            "installed": true
+          },
+          "zstd-22-long": {
+            "bytes": 12614130,
+            "ratio_percent": 8.59,
+            "wall_seconds": 161.5,
+            "installed": true
+          },
+          "brotli-q11-lw": {
+            "bytes": 12166155,
+            "ratio_percent": 8.2849,
+            "wall_seconds": 266.6,
+            "installed": true
+          },
+          "zpaq-m5": {
+            "bytes": null,
+            "ratio_percent": null,
+            "wall_seconds": null,
+            "installed": false
+          }
+        },
+        "best_competitor": {
+          "tool": "brotli-q11-lw",
+          "bytes": 12166155,
+          "ratio_percent": 8.2849,
+          "wall_seconds": 266.6,
+          "installed": true
+        },
+        "limnifs": {
+          "matrix_date": {
+            "profile": "max-ratio",
+            "bytes": 12451331,
+            "ratio_percent": 8.4791,
+            "date": "2026-12-28",
+            "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+          },
+          "matrix_date_ultra": {
+            "profile": "max-ratio-ultra",
+            "bytes": null,
+            "ratio_percent": 8.4243,
+            "date": "2026-12-28",
+            "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+          },
+          "latest": {
+            "profile": "max-ratio",
+            "bytes": 12294933,
+            "ratio_percent": 8.3726,
+            "date": "2026-12-29",
+            "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)",
+            "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+            "create_cpu_seconds": 116
+          }
+        },
+        "verdicts": {
+          "matrix_date": {
+            "result": "loss",
+            "gap_pp": 0.1942,
+            "gap_bytes": 285176,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 8.2849
+          },
+          "latest": {
+            "result": "loss",
+            "gap_pp": 0.0877,
+            "gap_bytes": 128778,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 8.2849
+          }
+        }
+      },
+      {
+        "corpus": "python",
+        "plaintext_bytes": 99829285,
+        "competitors": {
+          "xz-9e": {
+            "bytes": 19991044,
+            "ratio_percent": 20.0252,
+            "wall_seconds": 117.8,
+            "installed": true
+          },
+          "7z-mx9": {
+            "bytes": 19911372,
+            "ratio_percent": 19.9454,
+            "wall_seconds": 41.7,
+            "installed": true
+          },
+          "zstd-22-long": {
+            "bytes": 20261018,
+            "ratio_percent": 20.2957,
+            "wall_seconds": 96.2,
+            "installed": true
+          },
+          "brotli-q11-lw": {
+            "bytes": 19831963,
+            "ratio_percent": 19.8659,
+            "wall_seconds": 329.7,
+            "installed": true
+          },
+          "zpaq-m5": {
+            "bytes": null,
+            "ratio_percent": null,
+            "wall_seconds": null,
+            "installed": false
+          }
+        },
+        "best_competitor": {
+          "tool": "brotli-q11-lw",
+          "bytes": 19831963,
+          "ratio_percent": 19.8659,
+          "wall_seconds": 329.7,
+          "installed": true
+        },
+        "limnifs": {
+          "matrix_date": {
+            "profile": "max-ratio",
+            "bytes": 20296967,
+            "ratio_percent": 20.3317,
+            "date": "2026-12-28",
+            "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+          },
+          "matrix_date_ultra": {
+            "profile": "max-ratio-ultra",
+            "bytes": null,
+            "ratio_percent": 20.281,
+            "date": "2026-12-28",
+            "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+          },
+          "latest": {
+            "profile": "max-ratio",
+            "bytes": 20109609,
+            "ratio_percent": 20.144,
+            "date": "2026-12-29",
+            "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)",
+            "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+            "create_cpu_seconds": 144
+          }
+        },
+        "verdicts": {
+          "matrix_date": {
+            "result": "loss",
+            "gap_pp": 0.4658,
+            "gap_bytes": 465004,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 19.8659
+          },
+          "latest": {
+            "result": "loss",
+            "gap_pp": 0.2781,
+            "gap_bytes": 277646,
+            "best_tool": "brotli-q11-lw",
+            "best_ratio_percent": 19.8659
+          }
+        }
+      },
+      {
+        "corpus": "silesia",
+        "plaintext_bytes": 211938580,
+        "competitors": {
+          "xz-9e": {
+            "bytes": 48766852,
+            "ratio_percent": 23.0099,
+            "wall_seconds": 161.9,
+            "installed": true
+          },
+          "7z-mx9": {
+            "bytes": 48738847,
+            "ratio_percent": 22.9967,
+            "wall_seconds": 93.7,
+            "installed": true
+          },
+          "zstd-22-long": {
+            "bytes": 52271285,
+            "ratio_percent": 24.6634,
+            "wall_seconds": 191.8,
+            "installed": true
+          },
+          "brotli-q11-lw": {
+            "bytes": 49543315,
+            "ratio_percent": 23.3763,
+            "wall_seconds": 808.4,
+            "installed": true
+          },
+          "zpaq-m5": {
+            "bytes": null,
+            "ratio_percent": null,
+            "wall_seconds": null,
+            "installed": false
+          }
+        },
+        "best_competitor": {
+          "tool": "7z-mx9",
+          "bytes": 48738847,
+          "ratio_percent": 22.9967,
+          "wall_seconds": 93.7,
+          "installed": true
+        },
+        "limnifs": {
+          "matrix_date": {
+            "profile": "max-ratio",
+            "bytes": 49279409,
+            "ratio_percent": 23.2517,
+            "date": "2026-12-28",
+            "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+          },
+          "latest": {
+            "profile": "max-ratio",
+            "bytes": 47987419,
+            "ratio_percent": 22.6421,
+            "date": "2026-12-30",
+            "section": "precomp-deflate v2 \u2014 parse-predictor metadata \u2014 2026-12-30 (#614)",
+            "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+            "create_cpu_seconds": 548
+          }
+        },
+        "verdicts": {
+          "matrix_date": {
+            "result": "loss",
+            "gap_pp": 0.2551,
+            "gap_bytes": 540562,
+            "best_tool": "7z-mx9",
+            "best_ratio_percent": 22.9967
+          },
+          "latest": {
+            "result": "win",
+            "gap_pp": -0.3545,
+            "gap_bytes": -751428,
+            "best_tool": "7z-mx9",
+            "best_ratio_percent": 22.9967
+          }
+        }
+      }
+    ],
+    "losses": [
+      {
+        "series": "matrix_date",
+        "corpus": "enwik9",
+        "result": "loss",
+        "gap_pp": 1.2719,
+        "gap_bytes": 12719499,
+        "limnifs_ratio_percent": 21.1822,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 19.9103,
+        "date": "2026-12-28",
+        "section": "Competitor matrix \u2014 enwik9, linux, gpt2 rows \u2014 2026-12-28 (#556)"
+      },
+      {
+        "series": "latest",
+        "corpus": "enwik9",
+        "result": "loss",
+        "gap_pp": 1.0486,
+        "gap_bytes": 10485889,
+        "limnifs_ratio_percent": 20.9589,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 19.9103,
+        "date": "2026-12-29",
+        "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)"
+      },
+      {
+        "series": "matrix_date",
+        "corpus": "linux",
+        "result": "loss",
+        "gap_pp": 0.3016,
+        "gap_bytes": 4082251,
+        "limnifs_ratio_percent": 9.9171,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 9.6155,
+        "date": "2026-12-28",
+        "section": "Competitor matrix \u2014 enwik9, linux, gpt2 rows \u2014 2026-12-28 (#556)"
+      },
+      {
+        "series": "latest",
+        "corpus": "linux",
+        "result": "loss",
+        "gap_pp": 0.3012,
+        "gap_bytes": 4076591,
+        "limnifs_ratio_percent": 9.9167,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 9.6155,
+        "date": "2026-12-28",
+        "section": "xml-xform \u2014 the markup-token transform in the ratio tier \u2014 2026-12-28 (#568 item 2)"
+      },
+      {
+        "series": "matrix_date",
+        "corpus": "php",
+        "result": "loss",
+        "gap_pp": 0.1942,
+        "gap_bytes": 285176,
+        "limnifs_ratio_percent": 8.4791,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 8.2849,
+        "date": "2026-12-28",
+        "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+      },
+      {
+        "series": "latest",
+        "corpus": "php",
+        "result": "loss",
+        "gap_pp": 0.0877,
+        "gap_bytes": 128778,
+        "limnifs_ratio_percent": 8.3726,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 8.2849,
+        "date": "2026-12-29",
+        "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)"
+      },
+      {
+        "series": "matrix_date",
+        "corpus": "python",
+        "result": "loss",
+        "gap_pp": 0.4658,
+        "gap_bytes": 465004,
+        "limnifs_ratio_percent": 20.3317,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 19.8659,
+        "date": "2026-12-28",
+        "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+      },
+      {
+        "series": "latest",
+        "corpus": "python",
+        "result": "loss",
+        "gap_pp": 0.2781,
+        "gap_bytes": 277646,
+        "limnifs_ratio_percent": 20.144,
+        "best_tool": "brotli-q11-lw",
+        "best_ratio_percent": 19.8659,
+        "date": "2026-12-29",
+        "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)"
+      },
+      {
+        "series": "matrix_date",
+        "corpus": "silesia",
+        "result": "loss",
+        "gap_pp": 0.2551,
+        "gap_bytes": 540562,
+        "limnifs_ratio_percent": 23.2517,
+        "best_tool": "7z-mx9",
+        "best_ratio_percent": 22.9967,
+        "date": "2026-12-28",
+        "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+      }
+    ],
+    "wins": [
+      {
+        "series": "matrix_date",
+        "corpus": "gpt2",
+        "result": "win",
+        "gap_pp": -4.4412,
+        "gap_bytes": -24342396,
+        "limnifs_ratio_percent": 77.4483,
+        "best_tool": "7z-mx9",
+        "best_ratio_percent": 81.8894,
+        "date": "2026-12-28",
+        "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)"
+      },
+      {
+        "series": "latest",
+        "corpus": "gpt2",
+        "result": "win",
+        "gap_pp": -4.4412,
+        "gap_bytes": -24342396,
+        "limnifs_ratio_percent": 77.4483,
+        "best_tool": "7z-mx9",
+        "best_ratio_percent": 81.8894,
+        "date": "2026-12-28",
+        "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)"
+      },
+      {
+        "series": "latest",
+        "corpus": "silesia",
+        "result": "win",
+        "gap_pp": -0.3545,
+        "gap_bytes": -751428,
+        "limnifs_ratio_percent": 22.6421,
+        "best_tool": "7z-mx9",
+        "best_ratio_percent": 22.9967,
+        "date": "2026-12-30",
+        "section": "precomp-deflate v2 \u2014 parse-predictor metadata \u2014 2026-12-30 (#614)"
+      }
+    ]
+  },
+  "shipped_defaults": {
+    "formats": [
+      {
+        "id": "erofs",
+        "label": "EROFS (lz4hc)",
+        "family": "competitor",
+        "flags": "mkfs.erofs --quiet -z lz4hc -T 1577836800 <image> <source>",
+        "extract_flags": "fsck.erofs -d 0 --overwrite --extract=<dest> <image>",
+        "version": "erofs-utils 1.9.4",
+        "source": "limnifs-bench/src/runners.rs EXTERNAL_FORMATS (Erofs); version: docs/benchmark-scorecard.md \u00a7Method"
+      },
+      {
+        "id": "squashfs",
+        "label": "SquashFS (zstd-1)",
+        "family": "competitor",
+        "flags": "mksquashfs <source> <image> -noappend -comp zstd -Xcompression-level 1 -no-progress",
+        "extract_flags": "unsquashfs -d <dest> -no-progress <image>",
+        "version": "squashfs-tools (version not recorded for the 2026-12-14 run; 4.7.5 in the 2026-12-22 re-check)",
+        "source": "limnifs-bench/src/runners.rs EXTERNAL_FORMATS (Squashfs level 1); version: docs/benchmark-scorecard.md \u00a7Method"
+      },
+      {
+        "id": "tar+zstd",
+        "label": "tar + zstd -1",
+        "family": "competitor",
+        "flags": "tar -cf <image> --use-compress-program='zstd -1' -C <parent> <name>",
+        "extract_flags": "tar -xf <image> --use-compress-program='zstd -d' -C <dest>",
+        "version": "zstd 1.6.0",
+        "source": "limnifs-bench/src/runners.rs EXTERNAL_FORMATS (Tar zstd -1); version: docs/benchmark-scorecard.md \u00a7Method"
+      },
+      {
+        "id": "dwarfs",
+        "label": "DwarFS -l6",
+        "family": "competitor",
+        "flags": "mkdwarfs -i <source> -o <image> -l6 --no-history",
+        "extract_flags": "dwarfsextract -i <image> -o <dest>",
+        "version": "DwarFS (version not recorded)",
+        "source": "limnifs-bench/src/runners.rs EXTERNAL_FORMATS (Dwarfs); version: docs/benchmark-scorecard.md \u00a7Method"
+      },
+      {
+        "id": "squashfs-zstd15",
+        "label": "SquashFS (zstd-15)",
+        "family": "competitor",
+        "flags": "mksquashfs <source> <image> -noappend -comp zstd -Xcompression-level 15 -no-progress",
+        "extract_flags": "unsquashfs -d <dest> -no-progress <image>",
+        "version": "squashfs-tools (version not recorded for the 2026-12-14 run; 4.7.5 in the 2026-12-22 re-check)",
+        "source": "limnifs-bench/src/runners.rs EXTERNAL_FORMATS (Squashfs level 15); version: docs/benchmark-scorecard.md \u00a7Method"
+      },
+      {
+        "id": "tar+xz",
+        "label": "tar + xz -6",
+        "family": "competitor",
+        "flags": "tar -cf <image> --use-compress-program='xz -6' -C <parent> <name>",
+        "extract_flags": "tar -xf <image> --use-compress-program='xz -d' -C <dest>",
+        "version": "xz 5.8.4",
+        "source": "limnifs-bench/src/runners.rs EXTERNAL_FORMATS (Tar xz -6); version: docs/benchmark-scorecard.md \u00a7Method"
+      }
+    ],
+    "documented_snapshot": {
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+      "rows": [
+        {
+          "dataset": "php",
+          "limnifs_ratio_percent": 8.537,
+          "best_competitor_ratio_percent": 8.8,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.263,
+          "result": "win"
+        },
+        {
+          "dataset": "python",
+          "limnifs_ratio_percent": 20.5932,
+          "best_competitor_ratio_percent": 20.67,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.0768,
+          "result": "win"
+        },
+        {
+          "dataset": "linux",
+          "limnifs_ratio_percent": 9.9708,
+          "best_competitor_ratio_percent": 10.35,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.3792,
+          "result": "win"
+        },
+        {
+          "dataset": "gpt2",
+          "limnifs_ratio_percent": 83.3523,
+          "best_competitor_ratio_percent": 83.69,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.3377,
+          "result": "win"
+        },
+        {
+          "dataset": "whisper-tiny",
+          "limnifs_ratio_percent": 45.1627,
+          "best_competitor_ratio_percent": 45.27,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.1073,
+          "result": "win"
+        },
+        {
+          "dataset": "resnet50",
+          "limnifs_ratio_percent": 92.3061,
+          "best_competitor_ratio_percent": 92.51,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.2039,
+          "result": "win"
+        },
+        {
+          "dataset": "taxi-csv",
+          "limnifs_ratio_percent": 11.723,
+          "best_competitor_ratio_percent": 11.98,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.257,
+          "result": "win"
+        },
+        {
+          "dataset": "csv-synthetic",
+          "limnifs_ratio_percent": 0.0213,
+          "best_competitor_ratio_percent": 2.43,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -2.4087,
+          "result": "win"
+        },
+        {
+          "dataset": "fits-synthetic",
+          "limnifs_ratio_percent": 25.3429,
+          "best_competitor_ratio_percent": 29.47,
+          "best_competitor_tool": "tar+xz-6",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -4.1271,
+          "result": "win"
+        },
+        {
+          "dataset": "wav-synthetic",
+          "limnifs_ratio_percent": 0.0221,
+          "best_competitor_ratio_percent": 0.03,
+          "best_competitor_tool": "tar+zstd-1",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.0079,
+          "result": "win"
+        },
+        {
+          "dataset": "tiny-files",
+          "limnifs_ratio_percent": 13.7341,
+          "best_competitor_ratio_percent": 34.59,
+          "best_competitor_tool": "squashfs-zstd15",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -20.8559,
+          "result": "win"
+        },
+        {
+          "dataset": "zeros",
+          "limnifs_ratio_percent": 0.0006,
+          "best_competitor_ratio_percent": 0.0,
+          "best_competitor_tool": "every tool",
+          "verdict": "tie",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": 0.0006,
+          "result": "tie"
+        },
+        {
+          "dataset": "random",
+          "limnifs_ratio_percent": 100.0026,
+          "best_competitor_ratio_percent": 100.0,
+          "best_competitor_tool": "squashfs",
+          "verdict": "within 0.003 pp",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": 0.0026,
+          "result": "parity"
+        },
+        {
+          "dataset": "repetitive",
+          "limnifs_ratio_percent": 0.0023,
+          "best_competitor_ratio_percent": 0.01,
+          "best_competitor_tool": "tar+zstd-1",
+          "verdict": "WIN",
+          "date": "2026-12-22",
+          "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)",
+          "gap_pp": -0.0077,
+          "result": "win"
+        }
+      ]
+    },
+    "documented_corpus_rows": [
+      {
+        "corpus": "silesia",
+        "profile": "max-ratio",
+        "bytes": 49502383,
+        "ratio_percent": 23.357,
+        "date": "2026-12-24",
+        "section": "Silesia corpus \u2014 2026-12-24 (#490)",
+        "best_competitor": {
+          "tool": "tar+xz-6",
+          "bytes": 49498264,
+          "ratio_percent": 23.355
+        },
+        "note": "tie: +0.0019 pp (+4,119 B)",
+        "gap_pp": 0.0019,
+        "result": "loss"
+      },
+      {
+        "corpus": "enwik9",
+        "profile": "max-ratio",
+        "bytes": 226898983,
+        "ratio_percent": 22.6899,
+        "date": "2026-12-25",
+        "section": "enwik9 \u2014 2026-12-25 (#513)",
+        "best_competitor": {
+          "tool": "tar+xz-6",
+          "bytes": 233402428,
+          "ratio_percent": 23.3402
+        },
+        "note": "tar+zstd-19 baseline 23.5333%",
+        "gap_pp": -0.6503,
+        "result": "win"
+      }
+    ]
+  },
+  "documented_losses": [
+    {
+      "area": "ratio \u2014 fast tier",
+      "summary": "The default fast tier (`balanced`) loses on ratio to the archive baselines on source and mixed corpora; it trades ratio for create speed.",
+      "details": "silesia balanced 43.9569% vs squashfs (zstd-1) 35.6281% (+8.33 pp) and tar+zstd-1 34.5904% (+9.37 pp); the 2026-12-14 raw scorecard shows php balanced 19.48% vs squashfs 14.41%.",
+      "date": "2026-12-24",
+      "source": "docs/benchmark-scorecard.md \u00a7Silesia corpus \u2014 2026-12-24 (#490)"
+    },
+    {
+      "area": "random read \u2014 archive tier",
+      "summary": "`max-ratio` decodes a whole 64 MiB solid group for a cold 8 KiB read; the bounded-read tiers cost ratio.",
+      "details": "python corpus cold 8 KiB random read, CPU: max-ratio 1.14 s; max-ratio-blocks (32 MiB frames) 0.41 s at +0.25 pp; max-ratio-seekable (4 MiB frames) 0.06 s at +1.01 pp.",
+      "date": "2026-12-28",
+      "source": "docs/benchmark-scorecard.md \u00a7max-ratio-blocks \u2014 the LMSK frame-size trade \u2014 2026-12-28"
+    },
+    {
+      "area": "extract \u2014 ML model serializations",
+      "summary": "For large mostly-incompressible files the tar+zstd baseline extracts faster than a LimniFS vault.",
+      "details": "Whisper-tiny vault restore 0.52\u20130.85 s vs 0.27\u20130.51 s for tar+zstd (engine 0.3.89, balanced profile, shared host). The measured win is stored bytes and transfer, not extract time.",
+      "date": "2026-12-22",
+      "source": "docs/real-workloads.md \u00a73. ML model distribution"
+    },
+    {
+      "area": "extract \u2014 wall time vs unsquashfs",
+      "summary": "Extract wall time is slightly behind unsquashfs on several corpora on a shared host, even where instruction counts are at or below unsquashfs.",
+      "details": "5-rep interleaved wall A/B (v0.3.85, host load ~30), limni/unsquashfs min ratios: python 1.05\u00d7, php 1.04\u00d7, taxi-csv 1.06\u00d7, fits-synthetic 1.08\u00d7, random 1.04\u00d7, csv-synthetic 1.23\u00d7 (3 ms gap); wins on whisper-tiny (0.70\u00d7), gpt2 (0.73\u00d7), resnet50 (0.77\u00d7), repetitive (0.68\u00d7), zeros (0.95\u00d7), wav-synthetic 1.00\u00d7 parity. Instruction counts are at or below unsquashfs on all 12 catalog datasets.",
+      "date": "2026-12-21",
+      "source": "docs/benchmark-scorecard.md \u00a7Re-measurement \u2014 2026-12-21 (extract parity, ninth pass \u2014 #383) \u203a Interleaved wall A/B"
+    },
+    {
+      "area": "create cost \u2014 ratio tier",
+      "summary": "`max-ratio` create is the slow tier: CPU seconds are high and grew with the transform and warm-start passes.",
+      "details": "Latest create CPU recorded per corpus: enwik9 4,223 s (#557 warm-start), linux 1,080 s (xml-xform), silesia 548 s (#557), gpt2 537 s (shuffle+xz), whisper-tiny 323 s, python 144 s, php 116 s, resnet50 95 s. The strongest competitor, 7z -mx9, took 411.5 s wall on enwik9, 93.7 s on silesia and 50.1 s on php on the same host (raw 2026-12-28 matrix JSON).",
+      "date": "2026-12-29",
+      "source": "docs/benchmark-scorecard.md \u00a7Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557); \u00a7Competitor matrix ... 2026-12-28 (#556)"
+    }
+  ]
+}

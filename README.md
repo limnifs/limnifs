@@ -193,7 +193,11 @@ Full rows and bit-level containers: [limnifs/spec registries/11-codec.md](https:
 are measured and published (method: [docs/read-performance.md](docs/read-performance.md),
 16-dataset catalog tables (Silesia and enwik9 measured):
 [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md),
-layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
+layered workloads: [docs/real-workloads.md](docs/real-workloads.md); generated dashboard and
+the canonical competitor matrix, including where LimniFS loses:
+[docs/prominence/benchmark-dashboard.md](docs/prominence/benchmark-dashboard.md) and
+[docs/prominence/competitor-matrix.md](docs/prominence/competitor-matrix.md); case studies,
+talk and paper drafts: [docs/prominence/README.md](docs/prominence/README.md)):
 
 - **Disk.** At `max-ratio` (64 MiB solid groups since v0.4.3), every
   classic corpus beats its best competitor — php 8.48% vs tar+xz-6 8.80,
@@ -382,6 +386,8 @@ Apache-2.0 OR MIT.
 ## Links
 
 - [Format specification](https://github.com/limnifs/spec) and the [versioned v1 spec entry point](docs/format-spec.md)
+- [Benchmark dashboard](docs/prominence/benchmark-dashboard.md) and [competitor matrix](docs/prominence/competitor-matrix.md) — generated from raw JSON; losses included
+- [Case studies, talk and paper drafts](docs/prominence/README.md)
 - [Python reference reader](https://github.com/limnifs/limnifs-py)
 - [Website](https://limnifs.org)
 - [omnizip-rs](https://github.com/omnizip/omnizip-rs) — pure-Rust codec ports
