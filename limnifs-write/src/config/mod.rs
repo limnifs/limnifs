@@ -297,6 +297,28 @@ pub struct Defaults {
     /// `solid_group_bytes > 0` for this to have any effect.
     #[serde(default)]
     pub seekable_solid_groups: bool,
+    /// Per-class adaptive seekable solid groups (#658). With
+    /// `seekable_solid_groups`, each group is encoded whole as an LMSK
+    /// container whose codec and frame size follow the group's majority
+    /// class instead of the frame-sized tournament probe:
+    /// - `Binary` (model-weight) groups: `shuffle+zstd` (0x0E) frames
+    ///   of `seekable_binary_frame_bytes` — the profile's zstd quality
+    ///   reaches the inner stream, the byte shuffle supplies the weight
+    ///   structure, and zstd decodes at >500 MB/s (a 2 MiB frame is
+    ///   ~4 ms CPU); byte-shuffled zstd is smaller than `shuffle+xz` on
+    ///   weight data, so the archive tier does not pay a ratio penalty;
+    /// - text-class (`Text`/`Code`/`Sparse`) groups: `brotli-lw` (0x38)
+    ///   frames of `seekable_frame_bytes` (q11, WBITS 26) — Brotli's
+    ///   metablock-local entropy coding and ~4× faster decoder keep the
+    ///   cold-window CPU bounded at archive-class ratio.
+    ///
+    /// The rule is deterministic from the group's bytes alone.
+    #[serde(default)]
+    pub seekable_adaptive_groups: bool,
+    /// Frame size for `Binary`-class solid groups under
+    /// `seekable_adaptive_groups` (unset = `seekable_frame_bytes`).
+    #[serde(default)]
+    pub seekable_binary_frame_bytes: Option<u32>,
     /// Maximum plaintext size (bytes) of a drop the writer may emit
     /// from a whole-file path (categorizer claims and the whole-file
     /// fallback). Files larger than the cap fall back to `FastCDC`
@@ -352,6 +374,11 @@ pub struct SeekablePolicy {
     pub frame_bytes: usize,
     /// Emit solid-group drops as LMSK containers (opt-in: costs ratio).
     pub solid_groups: bool,
+    /// Per-class adaptive frame codec + size for solid groups (#658).
+    pub adaptive_groups: bool,
+    /// Frame size for `Binary`-class solid groups under
+    /// `adaptive_groups`.
+    pub binary_frame_bytes: usize,
 }
 
 impl SeekablePolicy {
@@ -368,13 +395,18 @@ impl Defaults {
     /// Resolve the seekable knobs into a [`SeekablePolicy`].
     #[must_use]
     pub fn seekable_policy(&self) -> SeekablePolicy {
+        let frame_bytes = self
+            .seekable_frame_bytes
+            .map_or(limnifs_core::seekable::SEEKABLE_FRAME_SIZE, |n| n as usize);
         SeekablePolicy {
             drops: self.seekable_drops,
             v2: self.seekable_v2,
-            frame_bytes: self
-                .seekable_frame_bytes
-                .map_or(limnifs_core::seekable::SEEKABLE_FRAME_SIZE, |n| n as usize),
+            frame_bytes,
             solid_groups: self.seekable_solid_groups,
+            adaptive_groups: self.seekable_adaptive_groups,
+            binary_frame_bytes: self
+                .seekable_binary_frame_bytes
+                .map_or(frame_bytes, |n| n as usize),
         }
     }
 }
@@ -683,6 +715,8 @@ impl WriteConfig {
                 seekable_v2: false,
                 seekable_frame_bytes: None,
                 seekable_solid_groups: false,
+                seekable_adaptive_groups: false,
+                seekable_binary_frame_bytes: None,
                 max_drop_size: DEFAULT_MAX_DROP_SIZE,
                 inline_threshold: DEFAULT_INLINE_THRESHOLD,
             },
@@ -867,6 +901,14 @@ impl WriteConfig {
                 field: "defaults.seekable_frame_bytes".into(),
                 reason: "seekable_frame_bytes (0) must name a frame size of at least 1 byte; \
                          unset the key for the 256 KiB default"
+                    .into(),
+            });
+        }
+        if self.defaults.seekable_binary_frame_bytes == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "defaults.seekable_binary_frame_bytes".into(),
+                reason: "seekable_binary_frame_bytes (0) must name a frame size of at least \
+                         1 byte; unset the key to inherit seekable_frame_bytes"
                     .into(),
             });
         }

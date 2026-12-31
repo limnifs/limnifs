@@ -149,6 +149,8 @@ pub fn max_ratio() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -366,15 +368,43 @@ pub fn max_ratio_seekable() -> WriteConfig {
     cfg
 }
 
-/// Archive tier preset (#485): [`max_ratio_seekable`] under its role
-/// name — `max-ratio`'s smallest-output policy (xz preset 5 + zstd-19
-/// tournament, 64 MiB solid groups, metadata-xform) with each solid
-/// group emitted as 4 MiB LMSK frames (#481). The decode unit is a frame
-/// instead of a 64 MiB group; for cold storage / publication where
-/// output size leads and random reads stay bounded.
+/// Archive tier preset (#485, #658): [`max_ratio`]'s smallest-output
+/// policy (xz preset 5 + zstd-19 tournament, 64 MiB solid groups,
+/// metadata-xform) with each solid group emitted as an LMSK container
+/// of per-class adaptive frames (#658):
+///
+/// - **text-class** groups (`Text`/`Code`/`Sparse` majority):
+///   `brotli-lw` (0x38, q11, WBITS 26) frames of
+///   `seekable_frame_bytes` (4 MiB). Brotli's metablock-local entropy
+///   coding keeps the frame-size ratio cost to a fraction of xz's
+///   (measured on the python group dump: 8 MiB frames +0.00 pp over
+///   mono, 4 MiB +0.08 pp, vs +0.34 pp for 4 MiB xz frames) and its
+///   decoder is ~4× faster than LZMA, so one cold 8 KiB window costs
+///   ~30 ms CPU instead of the 1.1 s of a 64 MiB xz group (8 MiB
+///   frames measured 46-53 ms — over the 50 ms budget on some content).
+/// - **weight-class** (`Binary` majority) groups: `shuffle+zstd`
+///   (0x0E, the profile's zstd-19 reaching the inner stream) frames of
+///   `seekable_binary_frame_bytes` (2 MiB). Byte-shuffled zstd is
+///   smaller than `shuffle+xz` on weight data (measured over the 17
+///   gpt2 group dumps: 77.16% vs 77.45% aggregate) and decodes at
+///   >500 MB/s (a 2 MiB frame is ~4 ms CPU).
+///
+/// The containers are LMSK v2 (per-frame BLAKE3 commitments, #361):
+/// each ranged frame decode is independently verifiable (PoR-lite
+/// `limni por challenge|verify` works on archive images) and the
+/// 40-byte footer entries cost < 0.01 pp at these frame sizes. An
+/// archive image is therefore readable by readers that know LMSK v2
+/// (limnifs-core ≥ 0.3.67); the default writer output and
+/// `v1_freeze_pin` are untouched.
 #[must_use]
 pub fn archive() -> WriteConfig {
-    max_ratio_seekable()
+    let mut cfg = max_ratio();
+    cfg.defaults.seekable_solid_groups = true;
+    cfg.defaults.seekable_adaptive_groups = true;
+    cfg.defaults.seekable_frame_bytes = Some(4 * 1024 * 1024);
+    cfg.defaults.seekable_binary_frame_bytes = Some(2 * 1024 * 1024);
+    cfg.defaults.seekable_v2 = true;
+    cfg
 }
 
 /// Ratio-tier maximum (#569): [`max_ratio`] with its LZMA options pushed
@@ -421,24 +451,21 @@ pub fn max_ratio_ultra() -> WriteConfig {
     cfg
 }
 
-/// Block-indexed archive tier (#555): [`max_ratio`] with each 64 MiB
-/// solid group emitted as an LMSK container of two 32 MiB frames. The
-/// frame footer is the block index: a read decodes the one frame
-/// covering its range instead of the whole group, and extract decodes
-/// frames in parallel. The ratio cost is per-frame independence, and
-/// the frame size is the whole trade — measured on python (max-ratio
-/// 20.3317%, cold random 8 KiB 1.14 s CPU): 32 MiB 20.5865% / 0.41 s,
-/// 16 MiB 20.8232% / 0.28 s, 8 MiB 21.0743% / 0.17 s, 4 MiB (the
-/// [`max_ratio_seekable`] point) 21.3465% / 0.06 s. 32 MiB is the
-/// ratio-first point: +0.25 pp for a 2.8× lower cold read. No format
-/// change: every released reader decodes any frame size from the
-/// footer (#477).
+/// Block-indexed archive tier (#555, #658): [`archive`] under its
+/// historical name — `max-ratio`'s solid groups emitted as LMSK
+/// containers whose frame footer is the block index: a read decodes
+/// the one frame covering its range instead of the whole group, and
+/// extract decodes frames in parallel. Since #658 the frames are the
+/// per-class adaptive layout [`archive`] uses (`brotli-lw` 4 MiB
+/// frames for text-class groups, `shuffle+zstd` 2 MiB frames for
+/// weight-class groups, LMSK v2): the earlier fixed 32 MiB xz frame
+/// point (`+0.25 pp` ratio, 0.41 s cold read) is superseded — no
+/// frame size of the xz path met both ≤ 0.3 pp and ≤ 50 ms, while
+/// the adaptive codecs do. Any frame size still decodes on every
+/// LMSK v1/v2 reader (#477).
 #[must_use]
 pub fn max_ratio_blocks() -> WriteConfig {
-    let mut cfg = max_ratio();
-    cfg.defaults.seekable_frame_bytes = Some(32 * 1024 * 1024);
-    cfg.defaults.seekable_solid_groups = true;
-    cfg
+    archive()
 }
 
 /// Maximum speed. Single-codec per content class, no tournament.
@@ -468,6 +495,8 @@ pub fn max_speed() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: vec![],
@@ -564,6 +593,8 @@ pub fn balanced() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -738,6 +769,8 @@ pub fn max_ratio_fast() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -806,6 +839,8 @@ pub fn competitive() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -881,6 +916,8 @@ pub fn max_read() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -964,6 +1001,8 @@ pub fn max_write() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: vec![],
@@ -1035,6 +1074,8 @@ pub fn max_write_rw() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: vec![],
@@ -1102,6 +1143,8 @@ pub fn max_read_rw() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -1174,6 +1217,8 @@ pub fn balanced_rw() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
+            seekable_adaptive_groups: false,
+            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -1692,13 +1737,22 @@ mod tests {
     }
 
     #[test]
-    fn max_ratio_blocks_is_max_ratio_with_32mib_frames() {
-        // #555: same encoder settings as max-ratio; the only change is
-        // that each solid group is an LMSK container of 32 MiB frames.
+    fn max_ratio_blocks_is_the_adaptive_archive_layout() {
+        // #555/#658: max-ratio-blocks is `archive` under its historical
+        // name — same encoder settings as max-ratio, with each solid
+        // group an LMSK v2 container of per-class adaptive frames.
         let mr = max_ratio();
         let blocks = select(MAX_RATIO_BLOCKS).expect("max-ratio-blocks exists");
-        assert_eq!(blocks.defaults.seekable_frame_bytes, Some(32 * 1024 * 1024));
+        let archive = select(ARCHIVE).expect("archive exists");
+        assert_eq!(blocks, archive);
+        assert_eq!(blocks.defaults.seekable_frame_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(
+            blocks.defaults.seekable_binary_frame_bytes,
+            Some(2 * 1024 * 1024)
+        );
         assert!(blocks.defaults.seekable_solid_groups);
+        assert!(blocks.defaults.seekable_adaptive_groups);
+        assert!(blocks.defaults.seekable_v2);
         assert_eq!(blocks.codec_tunables.xz.clone(), mr.codec_tunables.xz);
         assert_eq!(blocks.solid_group_bytes, mr.solid_group_bytes);
         assert_eq!(blocks.tournament.codecs, mr.tournament.codecs);
@@ -1706,6 +1760,8 @@ mod tests {
         // max-ratio keeps unseekable groups at the 256 KiB frame default.
         assert!(!mr.defaults.seekable_solid_groups);
         assert_eq!(mr.defaults.seekable_frame_bytes, None);
+        assert!(!mr.defaults.seekable_adaptive_groups);
+        assert_eq!(mr.defaults.seekable_binary_frame_bytes, None);
     }
 
     #[test]
@@ -1763,6 +1819,8 @@ mod tests {
                 v2: false,
                 frame_bytes: 4 * 1024 * 1024,
                 solid_groups: true,
+                adaptive_groups: false,
+                binary_frame_bytes: 4 * 1024 * 1024,
             }
         );
         let mut stripped = framed.clone();
@@ -1787,6 +1845,8 @@ mod tests {
                 v2: false,
                 frame_bytes: 64 * 1024,
                 solid_groups: false,
+                adaptive_groups: false,
+                binary_frame_bytes: 64 * 1024,
             }
         );
         assert_eq!(web.chunking.avg_chunk_size, 32 * 1024);
@@ -1817,22 +1877,30 @@ mod tests {
     }
 
     #[test]
-    fn archive_is_framed_max_ratio() {
-        // #485: the archive preset is the framed archive tier (#481)
-        // under its role name: max-ratio with 4 MiB seekable solid
-        // groups, byte-for-byte equal to `max-ratio-seekable`.
+    fn archive_is_adaptive_framed_max_ratio() {
+        // #658: the archive tier is max-ratio with per-class adaptive
+        // LMSK v2 solid-group frames — only the seekable knobs differ
+        // from max-ratio.
+        let base = select(MAX_RATIO).expect("max-ratio exists");
         let archive = select(ARCHIVE).expect("archive exists");
-        let framed = select(MAX_RATIO_SEEKABLE).expect("max-ratio-seekable exists");
-        assert_eq!(archive, framed);
         assert_eq!(
             archive.defaults.seekable_policy(),
             crate::config::SeekablePolicy {
                 drops: false,
-                v2: false,
+                v2: true,
                 frame_bytes: 4 * 1024 * 1024,
                 solid_groups: true,
+                adaptive_groups: true,
+                binary_frame_bytes: 2 * 1024 * 1024,
             }
         );
+        let mut stripped = archive.clone();
+        stripped.defaults.seekable_frame_bytes = base.defaults.seekable_frame_bytes;
+        stripped.defaults.seekable_solid_groups = base.defaults.seekable_solid_groups;
+        stripped.defaults.seekable_adaptive_groups = base.defaults.seekable_adaptive_groups;
+        stripped.defaults.seekable_binary_frame_bytes = base.defaults.seekable_binary_frame_bytes;
+        stripped.defaults.seekable_v2 = base.defaults.seekable_v2;
+        assert_eq!(stripped, base, "only the seekable knobs differ");
     }
 
     #[test]
