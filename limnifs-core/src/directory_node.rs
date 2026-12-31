@@ -62,6 +62,22 @@ pub fn parse_directory_node(cursor: &mut ManifestCursor<'_>) -> Result<Directory
     let entry_count_us = usize::try_from(entry_count).map_err(|_| CoreError::Corrupt {
         reason: format!("directory node entry_count {entry_count} exceeds usize"),
     })?;
+    // DoS check: each entry needs at least name_len (4) + inode_number
+    // (8) + entry_type (1) bytes before any name bytes. Reject before
+    // allocating.
+    const MIN_ENTRY_WIDTH: usize = 4 + 8 + 1;
+    let min_size =
+        entry_count_us
+            .checked_mul(MIN_ENTRY_WIDTH)
+            .ok_or_else(|| CoreError::Corrupt {
+                reason: format!("directory node entry_count {entry_count_us} overflows usize"),
+            })?;
+    if cursor.remaining_len() < min_size {
+        return Err(CoreError::TooShort {
+            have: cursor.remaining_len(),
+            need: min_size,
+        });
+    }
     let mut entries: Vec<DirEntry> = Vec::with_capacity(entry_count_us);
     let mut prev_name: Option<&str> = None;
     for i in 0..entry_count_us {
@@ -239,6 +255,19 @@ mod tests {
     #[test]
     fn rejects_too_short_for_prefix() {
         let bytes = [DIRECTORY_NODE_VERSION];
+        let mut cursor = ManifestCursor::new(&bytes);
+        match parse_directory_node(&mut cursor) {
+            Err(CoreError::TooShort { .. }) => {}
+            other => panic!("expected TooShort, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_entry_count_without_room_before_allocating() {
+        // Version 1 + entry_count = u32::MAX + no entry bytes: must fail
+        // TooShort before `Vec::with_capacity` ever sees the count.
+        let mut bytes = vec![DIRECTORY_NODE_VERSION];
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
         let mut cursor = ManifestCursor::new(&bytes);
         match parse_directory_node(&mut cursor) {
             Err(CoreError::TooShort { .. }) => {}

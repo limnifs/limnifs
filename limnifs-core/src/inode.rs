@@ -204,6 +204,20 @@ fn parse_xattr_block(cursor: &mut ManifestCursor<'_>) -> Result<Vec<XAttr>, Core
     let count_us = usize::try_from(count).map_err(|_| CoreError::Corrupt {
         reason: format!("xattr_count {count} exceeds usize"),
     })?;
+    // DoS check: each xattr needs at least namespace (1) + key_len (4) +
+    // value_len (4) bytes. Reject before allocating.
+    const MIN_XATTR_WIDTH: usize = 1 + 4 + 4;
+    let min_size = count_us
+        .checked_mul(MIN_XATTR_WIDTH)
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: format!("xattr_count {count_us} overflows usize"),
+        })?;
+    if cursor.remaining_len() < min_size {
+        return Err(CoreError::TooShort {
+            have: cursor.remaining_len(),
+            need: min_size,
+        });
+    }
     let mut xattrs = Vec::with_capacity(count_us);
     for _ in 0..count_us {
         let namespace = cursor.read_u8()?;
@@ -302,6 +316,22 @@ fn parse_content_handle(
                 let count_us = usize::try_from(slice_count).map_err(|_| CoreError::Corrupt {
                     reason: format!("slice_count {slice_count} exceeds usize"),
                 })?;
+                // DoS check: each slice needs 8 (start) + 8 (end) + 32
+                // (drop id) + 4 (drop start) + 4 (drop len) bytes. Reject
+                // before allocating.
+                const SLICE_REF_WIDTH: usize = 8 + 8 + 32 + 4 + 4;
+                let min_size =
+                    count_us
+                        .checked_mul(SLICE_REF_WIDTH)
+                        .ok_or_else(|| CoreError::Corrupt {
+                            reason: format!("slice_count {count_us} overflows usize"),
+                        })?;
+                if cursor.remaining_len() < min_size {
+                    return Err(CoreError::TooShort {
+                        have: cursor.remaining_len(),
+                        need: min_size,
+                    });
+                }
                 let mut slices = Vec::with_capacity(count_us);
                 for _ in 0..count_us {
                     let file_byte_start = cursor.read_u64_le()?;
@@ -570,6 +600,51 @@ mod tests {
                 assert!(reason.contains("ceiling"), "got: {reason}");
             }
             other => panic!("expected Corrupt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_xattr_count_without_room_before_allocating() {
+        // Valid fixed prefix with HAS_XATTRS set, then xattr_count =
+        // u32::MAX and no xattr bytes: must fail TooShort before the
+        // xattr vector is allocated.
+        let mode = S_IFREG | 0o644;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // number
+        bytes.extend_from_slice(&mode.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // uid
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // gid
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // mtime
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // ctime
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // nlink
+        bytes.push(INODE_FLAG_HAS_XATTRS);
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // xattr_count
+        let mut cursor = ManifestCursor::new(&bytes);
+        match parse_inode(&mut cursor) {
+            Err(CoreError::TooShort { .. }) => {}
+            other => panic!("expected TooShort, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_slice_count_without_room_before_allocating() {
+        // Valid fixed prefix for a regular file (no inline flags), then
+        // slice_count = u32::MAX and no slice bytes.
+        let mode = S_IFREG | 0o644;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // number
+        bytes.extend_from_slice(&mode.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // uid
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // gid
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // mtime
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // ctime
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // nlink
+        bytes.push(0); // flags
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // slice_count
+        let mut cursor = ManifestCursor::new(&bytes);
+        match parse_inode(&mut cursor) {
+            Err(CoreError::TooShort { .. }) => {}
+            other => panic!("expected TooShort, got {other:?}"),
         }
     }
 }

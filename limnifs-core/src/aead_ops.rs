@@ -190,6 +190,16 @@ impl Aead for Aes256OcbAead {
         if nonce.len() != 12 {
             return Err(nonce_err("aes-ocb", 12, nonce.len()));
         }
+        if plaintext.len() > limnifs_ocb3::MAX_INPUT_BYTES
+            || aad.len() > limnifs_ocb3::MAX_INPUT_BYTES
+        {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "aes-ocb: input exceeds the implementation limit of {} bytes",
+                    limnifs_ocb3::MAX_INPUT_BYTES
+                ),
+            });
+        }
         let key_arr: &[u8; 32] = key.try_into().map_err(|_| CoreError::Corrupt {
             reason: "aes-ocb: key length assertion failed".into(),
         })?;
@@ -218,6 +228,16 @@ impl Aead for Aes256OcbAead {
         if key.len() != 32 || nonce.len() != 12 {
             return Err(CoreError::Corrupt {
                 reason: "aes-ocb: invalid key/nonce length".into(),
+            });
+        }
+        if ciphertext.len() - 16 > limnifs_ocb3::MAX_INPUT_BYTES
+            || aad.len() > limnifs_ocb3::MAX_INPUT_BYTES
+        {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "aes-ocb: input exceeds the implementation limit of {} bytes",
+                    limnifs_ocb3::MAX_INPUT_BYTES
+                ),
             });
         }
         let key_arr: &[u8; 32] = key.try_into().unwrap();

@@ -54,9 +54,17 @@ pub const NONCE_SIZE: usize = 12;
 pub const TAG_SIZE: usize = 16;
 /// GF(2^128) reduction polynomial for AES (little-endian constant).
 const GF128_POLY: u8 = 0x87;
-/// Maximum number of precomputed L-values. Supports plaintext up to
-/// 2^(`L_TABLE_SIZE` + 4) bytes ≈ 1 GiB.
+/// Maximum number of precomputed L-values. Supports plaintext and AAD
+/// up to [`MAX_INPUT_BYTES`] (~255 MiB).
 const L_TABLE_SIZE: usize = 24;
+
+/// Largest plaintext or AAD this implementation accepts. The
+/// precomputed L-value table covers 2^24 - 1 full blocks, so an input
+/// larger than `(2^24 - 1) * 16 + 15` bytes would index past the
+/// table. Callers that accept untrusted sizes must enforce this bound
+/// (the fallible AEAD registry in `limnifs-core` rejects larger
+/// inputs with `Corrupt` before calling this crate).
+pub const MAX_INPUT_BYTES: usize = (1 << (L_TABLE_SIZE + 4)) - 1;
 
 type Block = [u8; BLOCK_SIZE];
 type Tag = [u8; TAG_SIZE];

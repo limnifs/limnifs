@@ -5,6 +5,16 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Security audit scope and internal pre-audit package (#491)** — `docs/security-audit-scope.md`: system/asset overview, trust boundaries, parser/wire-format inventory with spec references and ceilings, codec/decompression attack surface, crypto inventory, unsafe-code (`#[allow(unsafe_code)]`) inventory with invariants, conformance/fuzz/CI evidence, automated check results, findings register and external-audit engagement checklist. Internal pre-audit fixes below.
+
+### Fixed
+
+- **Internal pre-audit hardening — malformed-input DoS bounds, HTTP locator caps, redacted `Debug`, OCB3 input cap (#491)** — High: `parse_metadata_blob_with_ceiling` no longer allocates the shared-inline table from an unvalidated wire `u32` (minimum-footprint pre-check before `with_capacity`); unguarded wire-count `Vec::with_capacity` in xattr blocks, slice maps and directory-node entries gained minimum-width pre-checks; `ImageReader::from_parts` requires dense slab ordinals from 0 and sizes its sources table by entry count (no `u64::MAX` ordinal overflow or multi-GiB allocation). High: `HttpLocator` bounds every response — header line 16 KiB, headers 64 KiB, body 64 MiB (`with_max_response_bytes` to raise), `206` capped at the requested range, error body 64 KiB — instead of buffering unbounded server output; manifest locator URIs reject control characters (and spaces in the authority; path spaces are percent-encoded in the request line) to block CR/LF request-line/header injection. Medium: LZ4 size-prefix vs `expected_len` checked before allocation and over-long tokens rejected as read; ZSTD preallocation from wire `content_size`/`capacity_hint` capped at 128 MiB; parsed seekable footers cached under the frame-cache byte budget (`FooterCache` with `SeekFooter::heap_bytes`); vault checkpoint/WAL counted allocations guarded; `key_wrap::KeyPair` `Debug` redacts the X25519 secret scalar; `limnifs-ocb3` exports `MAX_INPUT_BYTES` (256 MiB) and `aead_ops` rejects oversized input (latent above the 128 MiB drop ceiling). All fixes have regression tests.
+
 ## [0.4.14] — 2026-12-31
 
 **RustCrypto 0.11 completion and a 128 MiB drop ceiling.** `sha2` moves to the 0.11 line (workspace requirement 0.11.0, the last release declaring Rust 1.85; MSRV preserved) and the `hkdf` crate is removed: `limnifs-core` implements RFC 5869 HKDF-SHA256 in `hkdf.rs` over a shared RFC 2104 HMAC-SHA256 helper (`hmac.rs`, also used by `sigv4`), keeping key-wrap derivation byte-identical and keeping `ctutils` out of the dependency tree (#542). The reader's default per-drop plaintext ceiling rises from 64 MiB to 128 MiB, and `solid_group_bytes` may be configured up to 128 MiB; built-in profiles keep 64 MiB groups, `WriteConfig::default_v0_1()` output and `v1_freeze_pin` are untouched (spec limnifs/spec#59, #544 part 2). Images with drops above 64 MiB require a reader with the raised ceiling (readers ≤ 0.4.13 reject them); raised-ceiling readers decode all older images unchanged.

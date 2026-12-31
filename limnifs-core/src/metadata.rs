@@ -248,6 +248,21 @@ pub fn parse_metadata_blob_with_ceiling(
         let shared_count_us = usize::try_from(shared_count).map_err(|_| CoreError::Corrupt {
             reason: format!("metadata blob shared_inline_count {shared_count} exceeds usize"),
         })?;
+        // DoS check: each shared inline entry needs at least its 4-byte
+        // length prefix before any data bytes. Reject before allocating.
+        let min_shared_size = shared_count_us
+            .checked_mul(4)
+            .ok_or_else(|| CoreError::Corrupt {
+                reason: format!(
+                    "metadata blob shared_inline_count {shared_count_us} overflows usize"
+                ),
+            })?;
+        if cursor.remaining_len() < min_shared_size {
+            return Err(CoreError::TooShort {
+                have: cursor.remaining_len(),
+                need: min_shared_size,
+            });
+        }
         let mut shared_table: Vec<Vec<u8>> = Vec::with_capacity(shared_count_us);
         for _ in 0..shared_count_us {
             let data_len = cursor.read_u32_le()?;
@@ -411,6 +426,22 @@ mod tests {
         let mut truncated = make_blob(&[inode], &[]);
         truncated.truncate(truncated.len() - 2);
         let mut cursor = ManifestCursor::new(&truncated);
+        match parse_metadata_blob(&mut cursor) {
+            Err(CoreError::TooShort { .. }) => {}
+            other => panic!("expected TooShort, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_shared_inline_count_without_room_before_allocating() {
+        // 0 inodes, 0 dir nodes, then shared_inline_count = u32::MAX
+        // with no entry bytes: the parser must reject with TooShort
+        // before allocating the shared table.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // inode_count
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // dir_node_count
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // shared_inline_count
+        let mut cursor = ManifestCursor::new(&bytes);
         match parse_metadata_blob(&mut cursor) {
             Err(CoreError::TooShort { .. }) => {}
             other => panic!("expected TooShort, got {other:?}"),

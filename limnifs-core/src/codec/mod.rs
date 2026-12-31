@@ -73,6 +73,17 @@ use std::sync::OnceLock;
 
 use crate::error::CoreError;
 
+/// Cap on the *initial* output-buffer capacity a decoder reserves from
+/// a wire-declared size (a drop's `plaintext_len`, an LZ4 block length
+/// prefix, a ZSTD frame content size, or a v2 metadata reference's
+/// `uncompressed_len`). Decoding still grows the buffer as real bytes
+/// arrive; only the up-front `Vec::with_capacity`/`reserve` hint is
+/// bounded, so a hostile 4-byte size field cannot force a multi-GiB
+/// allocation before a single byte is decoded. Matches the default
+/// per-drop plaintext ceiling, so legitimate drops keep their exact
+/// allocation behaviour.
+pub(crate) const MAX_DECOMPRESS_PREALLOC_BYTES: usize = 128 * 1024 * 1024;
+
 /// Codec id 0x00: store (no compression).
 pub const CODEC_STORE: u8 = 0x00;
 /// Codec id 0x01: LZ4 block format (`lz4_flex`, pure Rust).

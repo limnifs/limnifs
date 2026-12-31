@@ -92,10 +92,21 @@ pub struct WrappedKey {
 }
 
 /// An X25519 keypair for key-wrap operations.
-#[derive(Clone, Debug)]
+///
+/// `Debug` redacts the secret scalar.
+#[derive(Clone)]
 pub struct KeyPair {
     secret: [u8; 32],
     public: PublicKey,
+}
+
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair")
+            .field("public", &self.public.as_bytes())
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 impl KeyPair {
@@ -390,6 +401,18 @@ mod tests {
         let restored = KeyPair::from_secret_bytes(secret);
         assert_eq!(restored.secret_bytes(), secret);
         assert_eq!(restored.public().as_bytes(), original.public().as_bytes());
+    }
+
+    #[test]
+    fn keypair_debug_redacts_secret() {
+        let kp = KeyPair::from_secret_bytes([0x5A; 32]);
+        let rendered = format!("{kp:?}");
+        let raw_secret_debug = format!("{:?}", [0x5Au8; 32]);
+        assert!(
+            !rendered.contains(&raw_secret_debug),
+            "Debug output leaked the secret scalar: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"));
     }
 
     #[test]
