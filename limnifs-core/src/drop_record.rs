@@ -18,10 +18,20 @@ pub const DROP_RECORD_LEN: usize = 50;
 /// Sentinel `dict_id` meaning "no dictionary used for this drop".
 pub const NO_DICT: u8 = 0xFF;
 
-/// Default per-drop plaintext-size ceiling. The spec's writer pipeline
-/// typically produces drops in the 4–64 MiB range via `FastCDC`; larger
-/// values are rejected unless the manifest overrides.
-pub const DEFAULT_DROP_MAX_PLAINTEXT_BYTES: u64 = 64 * 1024 * 1024;
+/// Default per-drop plaintext-size ceiling: **128 MiB**.
+///
+/// Raised from 64 MiB by #544 part 2 so that solid groups above 64 MiB
+/// can be configured through `solid_group_bytes`; built-in profiles
+/// keep 64 MiB groups and the default writer output is unchanged. The
+/// spec's writer pipeline typically produces drops in the 4–64 MiB
+/// range via `FastCDC`; larger values are rejected unless the manifest
+/// overrides.
+///
+/// Compatibility: an image with drops above 64 MiB needs a reader with
+/// this raised ceiling — readers through 0.4.13 reject such a drop as
+/// `Corrupt` (`drop plaintext_len … exceeds ceiling 67108864`). The
+/// raised-ceiling reader decodes every older image unchanged.
+pub const DEFAULT_DROP_MAX_PLAINTEXT_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Parsed drop record.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -221,6 +231,63 @@ mod tests {
             Err(CoreError::TooShort { .. }) => {}
             other => panic!("expected TooShort, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn default_ceiling_is_128_mib() {
+        assert_eq!(
+            DEFAULT_DROP_MAX_PLAINTEXT_BYTES,
+            128 * 1024 * 1024,
+            "#544 part 2: the reader's default per-drop ceiling is 128 MiB"
+        );
+    }
+
+    #[test]
+    fn accepts_plaintext_len_at_default_ceiling() {
+        let slab = make_plaintext_slab_header();
+        let ceiling = u32::try_from(DEFAULT_DROP_MAX_PLAINTEXT_BYTES).expect("ceiling fits u32");
+        let mut record = sample_record();
+        record.plaintext_len = ceiling;
+        record.len_in_window = ceiling;
+        let bytes = make_drop_record_bytes(&record);
+        let mut cursor = ManifestCursor::new(&bytes);
+        let parsed = parse_drop_record(&mut cursor, &slab).expect("exactly at ceiling parses");
+        assert_eq!(parsed, record);
+        assert_eq!(parsed.plaintext_len, ceiling);
+    }
+
+    #[test]
+    fn rejects_plaintext_len_one_byte_above_default_ceiling() {
+        let slab = make_plaintext_slab_header();
+        let ceiling = u32::try_from(DEFAULT_DROP_MAX_PLAINTEXT_BYTES).expect("ceiling fits u32");
+        let mut record = sample_record();
+        record.plaintext_len = ceiling + 1;
+        record.len_in_window = ceiling + 1;
+        let bytes = make_drop_record_bytes(&record);
+        let mut cursor = ManifestCursor::new(&bytes);
+        match parse_drop_record(&mut cursor, &slab) {
+            Err(CoreError::Corrupt { reason }) => {
+                assert!(reason.contains("ceiling"), "got: {reason}");
+                assert!(reason.contains(&ceiling.to_string()), "got: {reason}");
+            }
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accepts_a_96_mib_drop_above_the_old_64_mib_ceiling() {
+        // #544 part 2: a 96 MiB drop was rejected under the old 64 MiB
+        // default and is accepted by the raised 128 MiB ceiling.
+        let slab = make_plaintext_slab_header();
+        let len = 96 * 1024 * 1024u32;
+        assert!(u64::from(len) > 64 * 1024 * 1024);
+        let mut record = sample_record();
+        record.plaintext_len = len;
+        record.len_in_window = len;
+        let bytes = make_drop_record_bytes(&record);
+        let mut cursor = ManifestCursor::new(&bytes);
+        let parsed = parse_drop_record(&mut cursor, &slab).expect("96 MiB drop parses");
+        assert_eq!(parsed.plaintext_len, len);
     }
 
     #[test]

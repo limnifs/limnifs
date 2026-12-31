@@ -158,9 +158,10 @@ again to restore the original bytes exactly.
   in `process_whole_file_drop`; the smaller representation wins.
 - The whole-file claim respects the profile's `max_drop_size` and
   `WHOLE_FILE_MAX_SIZE` (64 MiB), so larger checkpoints fall through
-  to the normal FastCDC chunk path (a single drop cannot exceed the
-  reader's 64 MiB plaintext ceiling). The default profile and
-  `v1_freeze_pin` are untouched.
+  to the normal FastCDC chunk path (the whole-file drop cap stays
+  64 MiB even though the reader's default plaintext ceiling is 128 MiB
+  since #544 part 2). The default profile and `v1_freeze_pin` are
+  untouched.
 
 ## Measurements — Whisper-tiny (`openai/whisper-tiny`)
 
