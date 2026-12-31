@@ -2319,8 +2319,10 @@ pub(crate) fn compress_chunk_with_tournament(
         // tar of JARs reads as ordinary binary to xml-xform while its
         // decoded payloads compress far better), so the precomp codecs
         // in the tournament are still evaluated; the remaining general
-        // codecs stay skipped.
-        if short_circuited && !is_precomp_codec(codec_id) {
+        // codecs stay skipped. #640: `brotli-lw` is exempt too so a
+        // custom config naming the wide-window candidate still runs it
+        // after `xml-xform` meets the threshold.
+        if short_circuited && !is_short_circuit_exempt(codec_id) {
             continue;
         }
         let c = match limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables) {
@@ -2352,6 +2354,15 @@ fn is_precomp_codec(codec_id: u8) -> bool {
         codec_id,
         limnifs_core::codec::CODEC_PRECOMP_DEFLATE | limnifs_core::codec::CODEC_PRECOMP_JPEG
     )
+}
+
+/// Codecs the ratio short-circuit does not skip. The container
+/// transforms stay in the running after a general codec met the ratio
+/// threshold (#614), and `brotli-lw` (#640) is the wide-window ratio
+/// candidate that must still compete against a ratio-solved
+/// `xml-xform` stream when a custom configuration names it.
+fn is_short_circuit_exempt(codec_id: u8) -> bool {
+    is_precomp_codec(codec_id) || codec_id == limnifs_core::codec::CODEC_BROTLI_LW
 }
 
 /// Try the container transforms named in the tournament for a chunk
@@ -2488,13 +2499,14 @@ fn compress_group_with_tournament(
     // and never feeding the baseline's short-circuit.
     let mut best_dict: Option<(u8, std::sync::Arc<[u8]>)> = None;
     // #614: the precomp transforms stay in the running after the
-    // short-circuit fires (see `compress_chunk_with_tournament`).
+    // short-circuit fires (see `compress_chunk_with_tournament`);
+    // #640: `brotli-lw` is exempt for the same reason.
     let mut short_circuited = false;
     for &codec_id in &tournament.codec_ids {
         if codec_id == limnifs_core::codec::CODEC_STORE {
             continue;
         }
-        if short_circuited && !is_precomp_codec(codec_id) {
+        if short_circuited && !is_short_circuit_exempt(codec_id) {
             continue;
         }
         let cold = limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables)
@@ -2960,9 +2972,18 @@ fn process_file(
     // and skips the compress pass entirely. Cache is bounded by entry
     // count; eviction is "stop inserting once full" — simple and
     // correct, misses are bounded by worker count.
+    //
+    // #646: the cached bytes depend on this write's codec settings
+    // (text/binary codec, tunables, tournament), so the cache is
+    // scoped to one top-level write via an epoch counter — a later
+    // write in the same process/thread with different profiles starts
+    // from an empty cache instead of reusing another profile's bytes.
+    static COMPRESS_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let cache_epoch = COMPRESS_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
-        static COMPRESS_CACHE: std::cell::RefCell<std::collections::HashMap<[u8; 32], (u8, std::sync::Arc<[u8]>)>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
+        static COMPRESS_CACHE: std::cell::RefCell<(u64, std::collections::HashMap<[u8; 32], (u8, std::sync::Arc<[u8]>)>)> =
+            std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
     }
     const COMPRESS_CACHE_MAX_ENTRIES: usize = 100_000;
     let drops: Vec<RawDrop> = unique_chunks
@@ -3014,11 +3035,16 @@ fn process_file(
                 );
             }
             // Cache fast-path: identical chunk already compressed on
-            // this worker → reuse bytes, skip tournament entirely.
+            // this worker in this write → reuse bytes, skip tournament
+            // entirely.
             let cached = COMPRESS_CACHE.with(|c| {
-                c.borrow()
-                    .get(drop_id)
-                    .map(|(cid, comp)| (*cid, comp.clone()))
+                let mut guard = c.borrow_mut();
+                let (epoch, cache) = &mut *guard;
+                if *epoch != cache_epoch {
+                    *epoch = cache_epoch;
+                    cache.clear();
+                }
+                cache.get(drop_id).map(|(cid, comp)| (*cid, comp.clone()))
             });
             let (codec_id, compressed) = if let Some(c) = cached {
                 c
@@ -3033,7 +3059,12 @@ fn process_file(
                 );
                 // Insert into the per-worker cache if there's room.
                 COMPRESS_CACHE.with(|c| {
-                    let mut cache = c.borrow_mut();
+                    let mut guard = c.borrow_mut();
+                    let (epoch, cache) = &mut *guard;
+                    if *epoch != cache_epoch {
+                        *epoch = cache_epoch;
+                        cache.clear();
+                    }
                     if cache.len() < COMPRESS_CACHE_MAX_ENTRIES {
                         // `new.1.clone()` here is an Arc refcount bump.
                         cache.insert(*drop_id, new.clone());
@@ -6430,6 +6461,77 @@ mod tests {
         );
         assert_eq!(codec_id, limnifs_core::codec::CODEC_PRECOMP_DEFLATE);
         assert!(compressed.len() < chunk.len());
+    }
+
+    #[test]
+    fn tournament_tries_brotli_lw_after_short_circuit() {
+        // #640: `brotli-lw` is exempt from the ratio short-circuit. LZ4
+        // brings the repetitive chunk far under the 40% threshold; the
+        // wide-window Brotli candidate must still run and win (if the
+        // exemption were lost, LZ4's short-circuit would return LZ4).
+        let chunk = b"the quick brown fox jumps over the lazy dog. ".repeat(200);
+        let tunables = limnifs_core::codec::CodecTunables::from_quality(11);
+        let tournament = TournamentSpec {
+            codec_ids: vec![
+                limnifs_core::codec::CODEC_LZ4,
+                limnifs_core::codec::CODEC_BROTLI_LW,
+            ],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 400,
+        };
+        let (codec_id, compressed) = compress_chunk_with_tournament(
+            &chunk,
+            classifier::Class::Text,
+            limnifs_core::codec::CODEC_BROTLI_LW,
+            limnifs_core::codec::CODEC_LZ4,
+            &tunables,
+            &tournament,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_BROTLI_LW);
+        let back = limnifs_core::codec::decompress(
+            limnifs_core::codec::CODEC_BROTLI_LW,
+            &compressed,
+            u32::try_from(chunk.len()).expect("fits u32"),
+        )
+        .expect("brotli-lw decode");
+        assert_eq!(back, chunk);
+    }
+
+    #[test]
+    fn group_tournament_tries_brotli_lw_after_short_circuit() {
+        // #640: solid-group path (a solid-group config runs groups
+        // through compress_group_with_tournament). The short-circuit is
+        // set by LZ4 and brotli-lw still competes and wins.
+        let chunk = b"solid group text line repeated across the window. ".repeat(150);
+        let tunables = limnifs_core::codec::CodecTunables::from_quality(11);
+        let tournament = TournamentSpec {
+            codec_ids: vec![
+                limnifs_core::codec::CODEC_LZ4,
+                limnifs_core::codec::CODEC_BROTLI_LW,
+            ],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 400,
+        };
+        let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
+            &chunk,
+            limnifs_core::codec::CODEC_BROTLI_LW,
+            &tunables,
+            &tournament,
+            None,
+            None,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_BROTLI_LW);
+        assert!(matches!(warm, WarmStart::None));
+        assert!(fallback.is_none());
+        let back = limnifs_core::codec::decompress(
+            limnifs_core::codec::CODEC_BROTLI_LW,
+            &compressed,
+            u32::try_from(chunk.len()).expect("fits u32"),
+        )
+        .expect("brotli-lw decode");
+        assert_eq!(back, chunk);
     }
 
     #[test]

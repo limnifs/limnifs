@@ -5,6 +5,52 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`LIMNIFS_WARM_FAST` opt-in fast warm-start encoder** — routes the
+  warm-start xz encode (`codec::compress_with_prefix` →
+  `xz::compress_with_prefix`) to omnizip 0.21.155's opt-in
+  `xz_compress_with_options_and_prefix_fast` API. Truthy for `1` /
+  `true` (case-insensitive); unset or any other value keeps the exact
+  `xz_compress_with_options_and_prefix` API (byte-identical to 0.21.154
+  output). Fast mode indexes every 8th prefix position and skips the
+  legacy strided replay: deterministic, ~1.08× cold instructions / 1.13×
+  user CPU (vs ~1.5× exact) while keeping about half the cross-prefix
+  byte saving. Fast streams decode with the same prefix through
+  `decompress_with_prefix` / `decompress_with_prefix_view`; default
+  writer output and `v1_freeze_pin` are untouched. Tests:
+  `limnifs-core` unit tests (`codec::xz::tests::warm_fast_*`) and
+  `limnifs-core/tests/warm_fast.rs`.
+
+- **`brotli-lw` codec (`0x38`) — registered opt-in Brotli q11 large-window codec (#640)** — new codec `limnifs_core::codec::brotli_lw` (`CODEC_BROTLI_LW = 0x38`, name `"brotli-lw"`): a standard Brotli stream using the RFC 7932 large-window extension (WBITS 25..=30), encoded and decoded through the unified `omnizip` 0.21.155 `brotli` module (feature `brotli` enabled in `limnifs-core`; `omnizip` bumped 0.21.154 → 0.21.155 in `limnifs-core`, `limnifs-write`, `limnifs-reader` and `limni`), with defaults quality 11 and WBITS 26 = 64 MiB — the max-ratio solid-group window. Codec `0x04` stays on the frozen `omnizip-brotli = "=0.21.117"` crate (v1 freeze pin untouched); `WriteConfig::default_v0_1` and every built-in profile are unchanged from main. Callers tune quality through the flat `CodecTunables::quality` (window fixed at 26) or both knobs through `PerCodecTunables` / `BrotliLwTunables`; the writer resolves `"brotli-lw"` in `tournament.codecs` and exempts it from the 40% short-circuit so a custom configuration naming it still runs it after `xml-xform` meets the threshold. **No built-in profile includes it**: measured as a `max-ratio-ultra` candidate on 32 MiB solid-group dumps and silesia files (scorecard #640), it never beat `xml-xform` max-ratio / max-ratio-ultra on valid groups (php-00 +0.030 / +0.059 pp, linux-00 +0.470 / +0.490 pp, dickens +1.307 pp, xml +0.089 pp), cost 2.1–3.1× `xml-xform`'s encode CPU and ~3.0–3.5 GB peak RSS per 32 MiB group, and omnizip 0.21.155's q11 large-window encoder emitted an invalid stream (`metablock overran mlen` in both omnizip's and reference brotli 1.2.1's decoders) on one 32 MiB group (python-00 prefix; it would have won there by 4,645 B). Per the issue's acceptance the candidate is documented and closed without adding it to any built-in profile; codec `0x38` stays registered for explicit `tournament.codecs` use. The encoder verifies its own output by decoding it again and comparing the plaintext (a failed check returns `Err`, dropping the candidate; the decode is <1% of the q11 encode CPU). Old readers report codec `0x38` as an unsupported codec. Spec: limnifs/spec#57 (registry row `0x38`). Docs: `docs/benchmark-scorecard.md` "brotli-lw — the wide-window Brotli candidate evaluated for max-ratio-ultra (#640)", `docs/configuration.md` and `README.md` codec/profile tables.
+
+### Changed
+
+- **`omnizip` 0.21.154 → 0.21.155** across `limnifs-core`,
+  `limnifs-write`, `limnifs-reader` and `limni` (workspace and fuzz
+  lockfiles). 0.21.155 keeps the exact warm-start API
+  (`xz_compress_with_options_and_prefix`) byte-identical to 0.21.154,
+  adds large-window Brotli (WBITS 25..=30) encoding/decoding verified
+  against reference brotli 1.2.1, and makes the codec timers clock-free
+  on `wasm32-unknown-unknown` (the `Instant::now()` calls in
+  brotli/flac/libdeflate/progress are gone or cfg-gated to the inert
+  `Clock`). No wire-format change; `v1_freeze_pin` untouched.
+- **wasm32 Brotli decode uses the first-party unified `omnizip::brotli`
+  decoder** — `limnifs-core` enables the unified `brotli` feature and
+  decodes Brotli on `wasm32-unknown-unknown` through
+  `omnizip::brotli::BrotliCodec` (unified `Codec::decompress`; 0.21.155
+  is clock-free there), replacing the third-party `brotli-decompressor`
+  dependency, which is removed. The `expected_len == u32::MAX`
+  FSST+Brotli sentinel keeps its 128 MiB ceiling. Brotli *encoding* for
+  codec 0x04 stays on the frozen `omnizip-brotli = "=0.21.117"` crate,
+  so codec 0x04 compression and `v1_freeze_pin` are unchanged.
+
+### Fixed
+
+- **Writer `COMPRESS_CACHE` scoped to one top-level write (#646)** — the per-worker thread-local compressed-chunk cache was keyed by drop id only and persisted across `write_directory_with_config` calls, so a process writing the same input bytes under a second profile/tunables reused the first write's compressed bytes (wrong-profile output, visible in multi-write library processes such as benchmark sweeps; the CLI was unaffected). Each write now opens a fresh cache epoch, so a later write on the same thread never observes an earlier write's entries. Regression test `issue_646_compress_cache` writes the same tree under two codecs on one single-thread runtime and compares each artifact to a fresh write.
+
 ## [0.4.11] — 2026-12-31
 
 **Unified `omnizip` crate, solid-window `balanced`, gated warm-start, stronger ratio transforms, progressive JPEG, and CLI S3 auth.** Codec modules move to the single `omnizip` 0.21.154 crate behind per-codec features (#631; `omnizip-brotli` 0.21.117 and `omnizip-lz4` 0.21.136 stay frozen for the v1 freeze pin; the libdeflate Adler-32 trailer patch and the FLAC block-padding workaround are removed). `balanced` now folds chunk drops into 8 MiB solid-window groups at ZSTD quality 6 (#637: php 19.28 → 11.42%, python 35.65 → 24.74%, linux 26.53 → 13.85%, silesia 43.96 → 29.88%); `max-ratio`'s warm-start pass is gated on a deterministic plaintext similarity sketch (#633); `shuffle+xz` selects item_size 8 for 8-byte element data (#634); `precomp-deflate` predictors cover zlib levels 1–9 and `Z_FILTERED` (#635); `precomp-jpeg` transforms progressive (SOF2) JPEGs via the additive `PCJ3` container (#636); `limni --remote` gains `--s3-auth` / `--s3-region` with AWS-env credentials (#644). Additions are additive 0.4.x APIs; `WriteConfig::default_v0_1()` output, `v1_freeze_pin` and MSRV 1.85 untouched.

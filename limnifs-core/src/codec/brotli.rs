@@ -8,6 +8,12 @@
 //!
 //! The codec defaults to **quality 5** (fast path for the per-chunk
 //! writer pipeline).
+//!
+//! Encoding (codec 0x04 compression) stays on the frozen
+//! `omnizip-brotli = "=0.21.117"` crate so the v1 default-output freeze
+//! pin is unchanged. Native decoding also uses that frozen crate; the
+//! wasm32 decode path uses the unified `omnizip::brotli` decoder
+//! (omnizip 0.21.155+, clock-free on `wasm32-unknown-unknown`).
 
 use crate::codec::{Codec, CodecTunables, PerCodecTunables};
 use crate::error::CoreError;
@@ -146,13 +152,55 @@ pub(crate) fn decompress_at_quality(
 #[cfg(target_arch = "wasm32")]
 const WASM_UNKNOWN_LEN_CEILING: usize = 128 * 1024 * 1024;
 
+/// Decode through the unified `omnizip::brotli` decoder (omnizip
+/// 0.21.155+): `BrotliCodec` via the unified `Codec` trait. The
+/// unified codec's timers sit on `crate::clock::Clock`, which is inert
+/// on `wasm32-unknown-unknown`, so this path is clock-free there.
+#[cfg(any(target_arch = "wasm32", test))]
+fn decompress_unified(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    let codec = omnizip::brotli::BrotliCodec;
+    omnizip::codecs::Codec::decompress(&codec, compressed, expected_len).map_err(unified_brotli_err)
+}
+
+/// Decode a Brotli stream whose output length is unknown, through the
+/// same unified `omnizip::brotli` module decoder `BrotliCodec` uses,
+/// bounded by `ceiling` bytes.
+///
+/// `Codec::decompress` requires an exact length, so the
+/// `expected_len == u32::MAX` sentinel used by the FSST+Brotli wrapper
+/// (`codec::fsst_brotli`) takes this length-agnostic path.
+#[cfg(any(target_arch = "wasm32", test))]
+fn decompress_unified_unknown_len(compressed: &[u8], ceiling: usize) -> Result<Vec<u8>, CoreError> {
+    let decoded = omnizip::brotli::decoder::decode(compressed).map_err(|e| CoreError::Corrupt {
+        reason: format!("brotli: {e}"),
+    })?;
+    if decoded.len() > ceiling {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "brotli decompress: output {} exceeds bound {ceiling}",
+                decoded.len()
+            ),
+        });
+    }
+    Ok(decoded)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn unified_brotli_err(e: omnizip::codecs::OmnizipError) -> CoreError {
+    CoreError::Corrupt {
+        reason: format!("brotli: {e}"),
+    }
+}
+
 /// Decode a Brotli stream on `wasm32-unknown-unknown`.
 ///
-/// The `omnizip-brotli` decoder reads the clock (`Instant::now()`) in
-/// its Huffman-table path, and `std::time::Instant::now` is
-/// unimplemented on `wasm32-unknown-unknown` (it panics). The wasm
-/// build routes decompression through `brotli-decompressor` instead:
-/// pure Rust, `no_std`-capable, and clock-free.
+/// The frozen `omnizip-brotli` decoder reads the clock
+/// (`Instant::now()`) in its Huffman-table path, which panics on that
+/// target. Since omnizip 0.21.155 the unified `omnizip::brotli`
+/// decoder is clock-free (`crate::clock::Clock` is inert on bare
+/// wasm), so the wasm build decodes through the unified
+/// `omnizip::brotli::BrotliCodec` via the unified `Codec::decompress`
+/// — no third-party `brotli-decompressor` dependency.
 ///
 /// `expected_len == u32::MAX` is the "length unknown" sentinel used by
 /// the FSST+Brotli wrapper; the output is still bounded by
@@ -165,54 +213,86 @@ const WASM_UNKNOWN_LEN_CEILING: usize = 128 * 1024 * 1024;
 /// `expected_len`.
 #[cfg(target_arch = "wasm32")]
 fn decompress_wasm(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
-    use std::io::Read;
-
-    let check_len = expected_len != u32::MAX;
-    let limit = if check_len {
-        usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
-            reason: format!("decompress: expected_len {expected_len} exceeds usize"),
-        })?
+    if expected_len == u32::MAX {
+        decompress_unified_unknown_len(compressed, WASM_UNKNOWN_LEN_CEILING)
     } else {
-        WASM_UNKNOWN_LEN_CEILING
-    };
-
-    let mut decoder = brotli_decompressor::Decompressor::new(compressed, 4096);
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        if out.len() >= limit {
-            // One more byte past the limit proves the stream is
-            // oversized without decoding the rest.
-            let mut probe = [0u8; 1];
-            let n = decoder.read(&mut probe).map_err(wasm_brotli_err)?;
-            if n > 0 {
-                return Err(CoreError::Corrupt {
-                    reason: format!("brotli decompress: output exceeds bound {limit}"),
-                });
-            }
-            break;
-        }
-        let want = (limit - out.len()).min(buf.len());
-        let n = decoder.read(&mut buf[..want]).map_err(wasm_brotli_err)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
+        decompress_unified(compressed, expected_len)
     }
-    if check_len && out.len() != limit {
-        return Err(CoreError::Corrupt {
-            reason: format!(
-                "brotli decompress: result length {} does not match plaintext_len {limit}",
-                out.len()
-            ),
-        });
-    }
-    Ok(out)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn wasm_brotli_err(e: std::io::Error) -> CoreError {
-    CoreError::Corrupt {
-        reason: format!("brotli: {e}"),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Structured text the brotli encoders actually compress.
+    fn sample_text() -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..64u32 {
+            out.extend_from_slice(
+                format!(
+                    "{{ \"id\": {i}, \"name\": \"limnifs\", \"tags\": [\"brotli\", \"codec\"], \"note\": \"the quick brown fox jumps over the lazy dog\" }}\n"
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    }
+
+    /// The unified `omnizip::brotli::BrotliCodec` decoder (the wasm32
+    /// decode path) reads streams emitted by the frozen
+    /// `omnizip-brotli = "=0.21.117"` encoder at every quality band the
+    /// writer can select.
+    #[test]
+    fn unified_decoder_reads_frozen_encoder_streams_at_every_quality() {
+        let plain = sample_text();
+        let len = u32::try_from(plain.len()).expect("fits u32");
+        for quality in [0, 1, 2, 5, 9, 11] {
+            let compressed = compress(&plain, quality).expect("encode");
+            let decoded =
+                decompress_unified(&compressed, len).expect("unified decoder reads stream");
+            assert_eq!(decoded, plain, "quality {quality}");
+            // A wrong expected length is rejected.
+            assert!(
+                decompress_unified(&compressed, len + 1).is_err(),
+                "quality {quality}: length mismatch rejected"
+            );
+        }
+    }
+
+    /// The length-unknown sentinel path (FSST+Brotli intermediate)
+    /// decodes the same stream and enforces its output ceiling.
+    #[test]
+    fn unified_unknown_len_decoder_decodes_and_enforces_the_ceiling() {
+        let plain = sample_text();
+        let compressed = compress(&plain, DEFAULT_QUALITY).expect("encode");
+        let decoded =
+            decompress_unified_unknown_len(&compressed, plain.len()).expect("bounded decode");
+        assert_eq!(decoded, plain);
+        let err = decompress_unified_unknown_len(&compressed, plain.len() - 1)
+            .expect_err("ceiling exceeded");
+        assert!(matches!(err, CoreError::Corrupt { .. }));
+    }
+
+    /// omnizip 0.21.155's large-window Brotli (WBITS 25..=30) decodes
+    /// through the unified decoder, so the wasm path accepts them.
+    #[test]
+    fn unified_decoder_reads_large_window_streams() {
+        let plain = sample_text();
+        let options = omnizip::brotli::BrotliOptions {
+            quality: Some(5),
+            window_size: Some(26),
+            ..omnizip::brotli::BrotliOptions::default()
+        };
+        let compressed = omnizip::brotli::BrotliCodec::new()
+            .compress_with_options(&plain, options)
+            .expect("large-window encode");
+        let (header, _) =
+            omnizip::brotli::decoder::parse_frame_header(&compressed, 0).expect("header");
+        assert_eq!(header.window_bits, 26);
+        assert!(header.large_window);
+        let decoded =
+            decompress_unified(&compressed, u32::try_from(plain.len()).expect("fits u32"))
+                .expect("large-window decode");
+        assert_eq!(decoded, plain);
     }
 }

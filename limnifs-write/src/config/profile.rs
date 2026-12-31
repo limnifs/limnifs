@@ -390,7 +390,11 @@ pub fn archive() -> WriteConfig {
 /// `zpaq` model (4 models + mixer) measures worse than xz on source
 /// text — neither can win a smallest-output pick, so both would only
 /// cost create time. A CM-class ratio tier needs a stronger model in
-/// omnizip first (see the issue).
+/// omnizip first (see the issue). The wide-window `brotli-lw` codec
+/// (`0x38`, #640) is registered but in no built-in profile either: it
+/// never beat `xml-xform` on the measured groups and the upstream
+/// encoder produced an invalid stream on one 32 MiB group; custom
+/// configs can add it via `tournament.codecs`.
 #[must_use]
 pub fn max_ratio_ultra() -> WriteConfig {
     let mut cfg = max_ratio();
@@ -1312,6 +1316,40 @@ mod tests {
     }
 
     #[test]
+    fn brotli_lw_is_opt_in_only() {
+        // #640: the brotli-lw codec (0x38) is registered and usable via
+        // an explicit `tournament.codecs` entry, but no built-in profile
+        // includes it: it never beat xml-xform on the measured groups
+        // and the upstream encoder produced an invalid stream on one
+        // 32 MiB group.
+        for name in [
+            MAX_RATIO,
+            MAX_RATIO_FAST,
+            MAX_RATIO_SEEKABLE,
+            MAX_RATIO_ULTRA,
+            BALANCED_SOLID,
+            MAX_RATIO_BLOCKS,
+            MAX_SPEED,
+            BALANCED,
+            COMPETITIVE,
+            MAX_READ,
+            MAX_WRITE,
+            MAX_WRITE_RW,
+            MAX_READ_RW,
+            BALANCED_RW,
+            WEB,
+            ARCHIVE,
+            EMBEDDED,
+        ] {
+            let cfg = select(name).expect("profile exists");
+            assert!(
+                !cfg.tournament.codecs.iter().any(|c| c == "brotli-lw"),
+                "{name} must not include brotli-lw"
+            );
+        }
+    }
+
+    #[test]
     fn competitive_uses_lz4_for_binary() {
         let config = competitive();
         assert_eq!(config.binary_codec_id().unwrap(), 0x01); // LZ4
@@ -1341,7 +1379,7 @@ mod tests {
         // transform, which compresses both the token payload and the
         // plaintext and keeps the smaller — plain `xz` is no longer a
         // separate candidate.
-        for name in [MAX_RATIO, MAX_RATIO_ULTRA, MAX_RATIO_SEEKABLE] {
+        for name in [MAX_RATIO, MAX_RATIO_SEEKABLE, MAX_RATIO_ULTRA] {
             let cfg = select(name).expect("profile exists");
             assert_eq!(
                 cfg.tournament.codecs,
@@ -1357,6 +1395,16 @@ mod tests {
         }
         let registry = max_ratio().codec_registry().expect("registry");
         assert_eq!(registry.lookup_by_name("xml-xform"), Some(0x34));
+        // #640: brotli-lw (0x38) resolves by name for custom
+        // `tournament.codecs` entries, but is in no built-in profile.
+        assert_eq!(registry.lookup_by_name("brotli-lw"), Some(0x38));
+        assert_eq!(registry.lookup_by_id(0x38), Some("brotli-lw"));
+        assert!(!select(MAX_RATIO_ULTRA)
+            .expect("profile exists")
+            .tournament
+            .codecs
+            .iter()
+            .any(|c| c == "brotli-lw"));
         // `text-xform` stays registered (images written by v0.4.5 use 0x32).
         assert_eq!(registry.lookup_by_name("text-xform"), Some(0x32));
         // The default profile is untouched.
@@ -1598,7 +1646,11 @@ mod tests {
         assert_eq!(core.xz_skip_insert_stride, 1);
         assert_eq!(
             ultra.tournament.codecs, mr.tournament.codecs,
-            "same tournament"
+            "same tournament (brotli-lw is opt-in only, #640)"
+        );
+        assert!(
+            !ultra.tournament.codecs.iter().any(|c| c == "brotli-lw"),
+            "max-ratio-ultra stays unchanged from main"
         );
         assert_eq!(
             ultra.solid_group_bytes, mr.solid_group_bytes,

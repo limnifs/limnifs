@@ -25,13 +25,18 @@ hkdf = { workspace = true, optional = true }
 # through this one pin. `default-features = false` keeps the
 # archive/container crypto and flate2 deps out (omnizip-rs#917).
 #
-# `brotli` is deliberately NOT enabled: the 0.21.136+ encoder changed
-# output and the v1 default-output freeze pin fails (omnizip-rs#919).
-# Codec 0x04 stays on the frozen `omnizip-brotli = "=0.21.117"` crate,
-# which pulls the per-module `omnizip-codecs` 0.21.136 for its `Codec`
-# trait — the same trait crate the frozen LZ4 wrapper uses; that is why
-# `omnizip-codecs` remains a direct dependency.
-omnizip = { version = "0.21.154", default-features = false, features = [
+# `brotli` enables the unified `omnizip::brotli` encoder/decoder
+# (0.21.155: clock-free on wasm32, large-window WBITS 25..=30). It backs
+# both the wasm32 Brotli decode path and the opt-in large-window codec
+# 0x38 (`brotli-lw`, #640). Brotli *encoding* for codec 0x04 stays on
+# the frozen `omnizip-brotli = "=0.21.117"` crate: the 0.21.136+
+# encoder changed output and the v1 default-output freeze pin fails
+# (omnizip-rs#919), so the unified brotli encoder must not be wired into
+# 0x04. `omnizip-brotli` pulls the per-module `omnizip-codecs` 0.21.136
+# for its `Codec` trait — the same trait crate the frozen LZ4 wrapper
+# uses; that is why `omnizip-codecs` remains a direct dependency.
+omnizip = { version = "0.21.155", default-features = false, features = [
+    "brotli",
     "bzip2",
     "codecs",
     "deflate",
@@ -48,14 +53,15 @@ omnizip = { version = "0.21.154", default-features = false, features = [
     "zpaq",
     "zstd",
 ] }
-# Held at 0.21.136: the 0.21.154 LZ4 encoder changed its output on
-# periodic text (`lz4/block.rs` v1.11 resume heuristic, omnizip-rs#898),
-# which changes the default writer's LZ4-compressed drops and breaks the
-# v1 freeze pin (`v1_freeze_pin.rs`). Keep the LZ4 encoder on the frozen
-# per-module crate until a major-version/format change can refresh the
-# pin. The unified crate's `lz4` module compiles anyway (the `filters`
-# and `lzma` features pull it in) but the LZ4 codec wrapper does not use
-# it. Same `omnizip-codecs` 0.21.136 trait crate as `omnizip-brotli`.
+# Held at 0.21.136: the unified crate's LZ4 encoder changed its output on
+# periodic text (`lz4/block.rs` v1.11 resume heuristic, omnizip-rs#898,
+# since 0.21.154), which changes the default writer's LZ4-compressed
+# drops and breaks the v1 freeze pin (`v1_freeze_pin.rs`). Keep the LZ4
+# encoder on the frozen per-module crate until a major-version/format
+# change can refresh the pin. The unified crate's `lz4` module compiles
+# anyway (the `filters` and `lzma` features pull it in) but the LZ4
+# codec wrapper does not use it. Same `omnizip-codecs` 0.21.136 trait
+# crate as `omnizip-brotli`.
 omnizip-lz4 = "=0.21.136"
 omnizip-brotli = "=0.21.117"
 omnizip-codecs = "=0.21.136"
@@ -101,10 +107,9 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # getrandom 0.4 renamed the JS feature `js` → `wasm_js`.
 getrandom = { version = "0.4", features = ["wasm_js"] }
-# Brotli decompression on wasm32-unknown-unknown: the omnizip-brotli
-# decoder calls `std::time::Instant::now()`, which panics on that
-# target (no clock). Pure-Rust, no-std-capable decoder with no clock.
-brotli-decompressor = "5"
+# Brotli decoding on wasm32-unknown-unknown uses the unified
+# `omnizip::brotli` decoder (enabled above; clock-free since 0.21.155),
+# so no third-party `brotli-decompressor` dependency is needed.
 
 [dev-dependencies]
 getrandom = { workspace = true }
