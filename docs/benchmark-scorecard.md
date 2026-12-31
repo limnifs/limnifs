@@ -5050,3 +5050,180 @@ multi-threaded chunk path.
   Interop verified both ways on xml: reference CLI decodes our `0x38`
   stream (`brotli -d --large_window=26`) byte-exactly, and our `0x38`
   decoder decodes the reference lw26 stream byte-exactly.
+
+## PPMd7 solid-group candidate and the text-ratio frontier — 2026-12-31 (#655)
+
+`max-ratio` now runs the registered PPMd7 codec (`ppmd`, id `0x0C`) on
+large solid groups: the group tournament tries it cold after
+`xml-xform`, exempt from the 40% short-circuit, for a group of at least
+8 MiB whose majority class is not binary (`Text` / `Code` / `Sparse`).
+Chunks, seekable frames and small groups never run it
+(`is_large_group_codec` / `large_group_codec_eligible` in
+`limnifs-write/src/lib.rs`). It is the only codec this issue adds to a
+built-in profile; `max-ratio`'s derived profiles inherit the list,
+`WriteConfig::default_v0_1()` and `v1_freeze_pin` are unchanged.
+PPMd8 (`0x12`) loses on every group measured (below) and is not added.
+
+| | |
+|---|---|
+| Engine | `main` @ `be34f0a` (v0.4.14) + this change; release probes against `limnifs-core` |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev host at load average 400–660; wall time is unusable, CPU is `/usr/bin/time -l` user+sys and RSS is the process peak |
+| Baselines | recorded 0.4.9 `max-ratio` images (`enwik9.lim` 209,588,658 B, `php.lim` 12,294,933 B, `python.lim` 20,109,609 B, from #557) and the xml-xform linux image (`linux-after`, 134,222,553 B, from #568 and the 0.4.9 scorecard row) |
+| Accounting | image = manifest + slab sidecars + metadata sidecar; group deltas are `ppmd7 − stored-stream` on the decoded group plaintext |
+| Codec settings | PPMd7 order 8, 256 MiB budget (= `max-ratio`'s `ppmd7` tunables via `to_core_tunables`: `ppmd_order` = max(ppmd7 6, ppmd8 8) = 8, `ppmd7_budget` = 256 MiB) |
+
+### Candidate probe on a 64 MiB text group (enwik9-00, 67,108,864 B)
+
+Single-group codec probe (`compress_with_tunables` on the first 64 MiB
+enwik9 slice), plus reference tools on the same slice / its word-only
+payload:
+
+| method | output B | ratio | enc user+sys CPU | peak RSS |
+|---|---:|---:|---:|---:|
+| `xml-xform` max-ratio (0x34) | 16,214,689 | 24.1618% | 128.04 + 5.30 s | 810 MB |
+| PPMd7 o8 m256 (0x0C) | 14,898,913 | 22.2011% | 16.88 + 0.48 s | 338 MB |
+| PPMd7 o16 m256 (0x0C) | 15,414,998 | 22.9701% | 20.55 + 1.44 s | 338 MB |
+| PPMd8 o8 m128 (0x12) | 17,814,977 | 26.5464% | 110.87 + 3.57 s | 587 MB |
+| 7z PPMd o8 mem256 (reference) | 14,899,029 (.7z archive) | — | 15.62 + 0.37 s | 275 MB |
+| 7z PPMd o16 mem1g (reference) | 14,588,517 (.7z archive) | — | 20.52 + 0.95 s | 1,079 MB |
+| 7z PPMd o16 mem512 on the word-only payload | 14,739,296 (.7z archive) | — | 14.38 + 0.52 s | 542 MB |
+| reference xz max-ratio options on the word-only payload (38,901,710 B) | 16,220,632 | 24.1748% of slice | 27.07 + 0.82 s | 419 MB |
+
+- **PPMd7 beats `xml-xform` by 1.96 pp on the slice** (14,898,913 vs
+  16,214,689) and matches 7-Zip's PPMd7 size (14,899,029 archive
+  includes the ~116 B 7z header) at 16.9 s CPU — cheaper than
+  `xml-xform`'s 128 s, at 338 MB against its 810 MB. Order 16 with the
+  256 MiB budget is worse (15,414,998): the arena is too small for the
+  order-16 context tree (7-Zip's order 16 needed 1 GiB). PPMd8's
+  standalone model loses badly (26.55%).
+- PPMd on the word-only payload is worse than on plaintext (7-Zip
+  order 16: 14,739,296 vs 14,588,517), so the candidate is raw PPMd7,
+  not a transform + PPMd composite.
+
+### Transform and warm-start probes (evaluated, not shipped)
+
+Word-dictionary variants of the `xml-xform` word payload compressed
+with reference `xz -c -T1 --lzma2=preset=5,nice=64,lc=4,pb=0,dict=64MiB`
+on the enwik9-00 slice:
+
+| word payload variant | payload B | xz B | Δ vs baseline |
+|---|---:|---:|---:|
+| baseline: 16,384 words, lexicographic ids, ranked by count | 38,901,710 | 16,220,632 | — |
+| 32,512 words (16,384 two-byte + 16,128 three-byte `0x7F hi lo`), lex, count | 36,852,443 | 16,172,376 | −48,256 (−0.072 pp) |
+| 16,384 words, frequency ids, ranked by count | 38,901,710 | 16,181,688 | −38,944 (−0.058 pp) |
+| 16,384 words, frequency ids, ranked by saving | 38,524,077 | 16,142,200 | −78,432 (−0.117 pp) |
+| 32,512-word mixed tier, frequency ids, ranked by saving | 36,750,644 | not completed | — |
+
+None of these transform changes is shipped: the best measured delta is
+−0.12 pp on one group, the 32,512-word extension needs a new container
+format (an old reader rejects `0x7F hi` with `hi` 0x40..0x7E), and the
+frequency-id ordering contradicts the spec's lexicographic dictionary
+order. They were not measured on the other three corpora. A warm-start
+prefix-dictionary 128 MiB probe (64 MiB gave 15,963,856 B on
+`enwik9-01`'s word payload, 86.71 s CPU, 801 MB) was stopped before
+the 128 MiB run finished; no result is claimed for it.
+
+### Group-level candidate on the recorded max-ratio images
+
+Each baseline solid-group drop was decoded (reader warm chains
+included), compressed with PPMd7 at the max-ratio tunables, and compared
+against the stored stream; the smaller stream wins.
+
+**enwik9** (baseline 209,588,658 B, 15 groups, 14 warm-started in the
+baseline): 13 of 15 groups measured, **all 13 win**:
+
+| drop | stored B (baseline winner) | PPMd7 B | Δ B |
+|---|---:|---:|---:|
+| 38baab71 | 15,252,785 | 14,289,395 | −963,390 |
+| 6c645e15 | 15,267,529 | 14,263,661 | −1,003,868 |
+| d3bd82eb | 6,537,837 | 5,874,246 | −663,591 |
+| a228e448 | 16,205,377 | 14,890,251 | −1,315,126 |
+| a6ec3698 | 12,955,989 | 12,122,963 | −833,026 |
+| 4ba7c4e9 | 15,945,313 | 14,817,698 | −1,127,615 |
+| 0d11d93e | 13,528,413 | 12,617,579 | −910,834 |
+| 9d5ea2c6 | 15,050,673 | 13,954,736 | −1,095,937 |
+| 223c5371 | 15,717,693 | 14,645,868 | −1,071,825 |
+| 9c8eab7f | 15,174,005 | 14,160,089 | −1,013,916 |
+| 64a85c4c | 14,777,097 | 13,922,359 | −854,738 |
+| 18943a7b | 15,934,473 | 14,798,618 | −1,135,855 |
+| 879cdee0 | 8,728,353 | 7,814,491 | −913,862 |
+| **13 measured** | | | **−12,903,583** |
+| 275d6593 | 14,763,177 | not run | — |
+| 45fb7698 | 13,697,501 | not run | — |
+
+**Conservative enwik9 total** (the two unmeasured drops left unchanged;
+manifest shrink ignored): 209,588,658 − 12,903,583 = **196,685,075 B =
+19.6685%**. At the 13-group average win (−992,583 B) the two remaining
+groups would bring it to ≈ 194.7 MB (19.47%). 12 of the 13 replaced
+drops were warm-started, so the manifest's v3 dictionary section also
+shrinks by 34 B per dropped entry (≤ 476 B).
+
+**Other corpora** (summary; per-group rows in the scratch logs):
+
+| corpus | baseline image B | eligible groups | measured | wins | Δ B |
+|---|---:|---:|---:|---:|---:|
+| enwik9 | 209,588,658 | 15 | 13 | 13 | −12,903,583 |
+| php | 12,294,933 | 2 | 2 | 0 | 0 (loses by +889,213 / +1,296,525) |
+| python | 20,109,609 | 2 | 2 | 0 | 0 (loses by +515,955 / +436,320) |
+| linux (xml-xform image) | 134,222,553 | 20 | 18 | 1 | −32,727 (win 6208b11d; 17 losses) |
+| silesia (557 image) | 49,337,031 | 4 | 0 | — | not run (3 of 4 groups classify Binary: skipped) |
+
+- php: PPMd7 loses on both groups (group 0 5.5080% vs 4.1801%; group 1
+  18.1884% vs 16.6000%). python: loses on both (group 0 19.9211% vs
+  19.1519%; group 1 18.1884% vs 16.6000%).
+- linux: the xmlbench `linux-after` image is the pre-warm #568 image
+  (the 0.4.9 scorecard's linux row); 18 of 20 groups measured, PPMd7
+  wins one by −32,727 B and loses 17 (2 groups not run). The 0.4.9+
+  warm-start pass (#557) was never recorded for linux, so the
+  current-engine baseline may be lower than 134,222,553 B; that delta
+  is unmeasured here.
+- Non-text rows: `classify_solid_majority` reads gpt2, whisper-tiny and
+  resnet50 groups as `Binary`, so PPMd7 is skipped entirely and their
+  output is byte-identical; silesia's 3 Binary groups are skipped and
+  its 1 Text group competes with the smallest-stream-wins rule, so it
+  cannot regress.
+
+### Head-to-head on the four text corpora
+
+Strongest same-class settings from the 2026-12-28 competitor matrix
+(#556; `benchmarks/competitor_matrix.py`: tar stream, tools xz 5.8.4
+`-9e --lzma2=dict=64MiB -T1`, 7-Zip 17.05 `-mx=9 -md=256m`, zstd 1.6.0
+`--ultra -22 --long=31`, brotli 1.2.1 `-q 11 --large_window=30`; not
+re-run today) against the corpus ratios:
+
+| corpus | max-ratio (0.4.9) | max-ratio + PPMd7 | brotli q11 lw | 7z -mx9 | xz -9e | zstd -22 long | gap to best |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| enwik9 | 20.9589% | **≤19.6685%** | 19.9103% | 21.0644% | 21.3370% | 21.1525% | **−0.24 pp (first)** |
+| php | 8.3726% | 8.3726% | **8.2849%** | 8.3703% | 8.4420% | 8.5900% | +0.088 pp |
+| python | 20.1440% | 20.1440% | **19.8659%** | 19.9454% | 20.0252% | 20.2957% | +0.278 pp |
+| linux | 9.9167% | 9.9143% | **9.6155%** | 9.9638% | 9.9731% | 10.0476% | +0.299 pp |
+
+- **enwik9: the winner.** The conservative total (two unmeasured groups
+  unchanged) is 0.24 pp below brotli q11 lw, the strongest tool on all
+  four corpora; 13 of 13 measured groups win and the per-group average
+  projects ≈ 19.47%.
+- **php:** unchanged and already within 0.2 pp of brotli (+0.088 pp):
+  PPMd7 loses on both groups, so the tournament keeps `xml-xform`.
+- **python and linux: documented losses.** python stays 0.278 pp behind
+  brotli (PPMd7 loses both groups); linux is 0.299 pp behind on the
+  latest recorded max-ratio row (the 0.4.5-era xml-xform image — the
+  0.4.15 warm-start delta is unmeasured; PPMd7 wins 1 of 18 measured
+  groups). No other measured candidate closed them: the word-transform
+  variants moved enwik9 by ≤ 0.12 pp, and PPMd8 lost by 2.4 pp on the
+  enwik9 slice.
+- **Create CPU and memory.** A PPMd7 trial costs ~17 s CPU and 338 MB
+  peak RSS per eligible 64 MiB group (measured 16.9 s on the enwik9
+  slice) against `xml-xform`'s 128 s / 810 MB; the arena is
+  `ppmd7.memory_budget_mb` (256 MiB) and the peak stays under the
+  solid-group memory-budget model's per-encoder estimate (0.81 GB at a
+  64 MiB dictionary), so the existing knobs bound it. The additive CPU
+  on the 0.4.9 create-CPU rows is about +250 s on enwik9 (15 groups,
+  4,223 s), +340 s on linux (20 groups), +20 s on php/python (2 groups
+  each) — estimates from the per-group probes, not full `framewrite`
+  runs: full-corpus create runs with the new profile and the two
+  remaining enwik9 / two linux groups were not completed on this host
+  (load average 400–660; the marathon probes were stopped for disk
+  budget).
+- **Unchanged:** `WriteConfig::default_v0_1()` output and
+  `v1_freeze_pin` (green), MSRV 1.85, no dependency changes.
+

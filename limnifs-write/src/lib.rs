@@ -2317,6 +2317,12 @@ pub(crate) fn compress_chunk_with_tournament(
         if codec_id == limnifs_core::codec::CODEC_STORE {
             continue;
         }
+        // #655: the large-group candidates (PPMd7) are solid-group
+        // only — a chunk or seekable frame is too small for the
+        // context model to pay for its arena.
+        if is_large_group_codec(codec_id) {
+            continue;
+        }
         // #614: the container transforms are exempt from the ratio
         // short-circuit. A general codec under the threshold says
         // nothing about whether the chunk embeds deflate streams (a
@@ -2358,6 +2364,38 @@ fn is_precomp_codec(codec_id: u8) -> bool {
         codec_id,
         limnifs_core::codec::CODEC_PRECOMP_DEFLATE | limnifs_core::codec::CODEC_PRECOMP_JPEG
     )
+}
+
+/// Smallest solid-group plaintext (in bytes) the PPMd7 group candidate
+/// competes on (#655). `max-ratio` groups are 64 MiB; 8 MiB is the fast
+/// solid-group window, below which the context model pays its arena and
+/// warm-up for less ratio than the LZMA transform. Chunks, seekable
+/// frames and small test inputs therefore never run PPMd7.
+pub(crate) const PPMD7_MIN_GROUP_BYTES: usize = 8 * 1024 * 1024;
+
+/// Codecs that compete only on large solid-group payloads (#655):
+/// currently PPMd7 (`ppmd`, 0x0C). The chunk tournament and the
+/// seekable-frame probe skip them; [`compress_group_with_tournament`]
+/// runs them for large non-binary groups, exempt from the ratio
+/// short-circuit (the LZMA transform solves a text group below 40% and
+/// would otherwise hide the PPMd candidate).
+fn is_large_group_codec(codec_id: u8) -> bool {
+    codec_id == limnifs_core::codec::CODEC_PPMD
+}
+
+/// Whether `codec_id` may compete on a solid group of `group_class`
+/// and `len` bytes in the large-group tournament (#655): large-group
+/// codecs need a large non-binary group; every other codec is
+/// unrestricted here.
+fn large_group_codec_eligible(codec_id: u8, len: usize, group_class: classifier::Class) -> bool {
+    if !is_large_group_codec(codec_id) {
+        return true;
+    }
+    len >= PPMD7_MIN_GROUP_BYTES
+        && matches!(
+            group_class,
+            classifier::Class::Text | classifier::Class::Code | classifier::Class::Sparse
+        )
 }
 
 /// Codecs the ratio short-circuit does not skip. The container
@@ -2461,8 +2499,14 @@ struct GroupFallback {
 /// (`limnifs_core::codec::compress_with_prefix`); the smaller stream
 /// wins, a tie keeping the cold stream. The short-circuit rule and the
 /// small-chunk / store preambles match [`compress_chunk_with_tournament`]
-/// with `Class::Text`, so with both sources `None` the result equals
-/// it byte for byte.
+/// with `Class::Text`, so with both sources `None` and no eligible
+/// large-group codec the result equals it byte for byte.
+///
+/// #655: large-group codecs (`PPMd7`) are skipped here unless the
+/// group is at least [`PPMD7_MIN_GROUP_BYTES`] and `group_class` is
+/// non-binary, and they are exempt from the ratio short-circuit (the
+/// LZMA transform takes a text group below 40% and would otherwise
+/// hide the PPMd candidate).
 ///
 /// The corpus-dictionary candidate (#564) is evaluated **independently**
 /// of the baseline (cold + previous-group) tournament: it does not
@@ -2474,6 +2518,7 @@ struct GroupFallback {
 /// `(codec, bytes, warm, None)`.
 fn compress_group_with_tournament(
     chunk: &[u8],
+    group_class: classifier::Class,
     text_codec: u8,
     tunables: &limnifs_core::codec::CodecTunables,
     tournament: &TournamentSpec,
@@ -2504,13 +2549,18 @@ fn compress_group_with_tournament(
     let mut best_dict: Option<(u8, std::sync::Arc<[u8]>)> = None;
     // #614: the precomp transforms stay in the running after the
     // short-circuit fires (see `compress_chunk_with_tournament`);
-    // #640: `brotli-lw` is exempt for the same reason.
+    // #640: `brotli-lw` is exempt for the same reason; #655: eligible
+    // large-group codecs are exempt too.
     let mut short_circuited = false;
     for &codec_id in &tournament.codec_ids {
         if codec_id == limnifs_core::codec::CODEC_STORE {
             continue;
         }
-        if short_circuited && !is_short_circuit_exempt(codec_id) {
+        if is_large_group_codec(codec_id) {
+            if !large_group_codec_eligible(codec_id, chunk.len(), group_class) {
+                continue;
+            }
+        } else if short_circuited && !is_short_circuit_exempt(codec_id) {
             continue;
         }
         let cold = limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables)
@@ -5109,6 +5159,7 @@ impl WriteContext {
                 };
                 let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
                     &group.buf,
+                    class,
                     text_codec,
                     group_tunables,
                     tournament,
@@ -5159,7 +5210,13 @@ impl WriteContext {
                 let dict_hash = hash_section(dict);
                 let dict_known = self.drop_index.contains(&dict_hash);
                 let (dict_codec, dict_compressed, _, _) = compress_group_with_tournament(
-                    dict, text_codec, tunables, tournament, None, None,
+                    dict,
+                    classifier::Class::Text,
+                    text_codec,
+                    tunables,
+                    tournament,
+                    None,
+                    None,
                 );
                 let section_entry = 34 * seeded_groups
                     + if self.prefix_dictionaries.is_empty() {
@@ -6522,6 +6579,7 @@ mod tests {
         };
         let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
             &chunk,
+            classifier::Class::Text,
             limnifs_core::codec::CODEC_BROTLI_LW,
             &tunables,
             &tournament,
@@ -6537,6 +6595,169 @@ mod tests {
             u32::try_from(chunk.len()).expect("fits u32"),
         )
         .expect("brotli-lw decode");
+        assert_eq!(back, chunk);
+    }
+
+    #[test]
+    fn large_group_codec_eligibility_gates_size_and_class() {
+        // #655: PPMd7 competes only on large non-binary solid groups.
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES,
+            classifier::Class::Text
+        ));
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES * 8,
+            classifier::Class::Code
+        ));
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES * 8,
+            classifier::Class::Sparse
+        ));
+        assert!(!large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES - 1,
+            classifier::Class::Text
+        ));
+        for class in [
+            classifier::Class::Binary,
+            classifier::Class::Compressed,
+            classifier::Class::Media,
+            classifier::Class::Incompressible,
+        ] {
+            assert!(
+                !large_group_codec_eligible(
+                    limnifs_core::codec::CODEC_PPMD,
+                    PPMD7_MIN_GROUP_BYTES * 8,
+                    class
+                ),
+                "PPMd7 must stay out of a {class:?} group"
+            );
+        }
+        // Non-large-group codecs are unrestricted.
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_XML_XFORM,
+            1,
+            classifier::Class::Binary
+        ));
+    }
+
+    #[test]
+    fn chunk_tournament_never_runs_large_group_codecs() {
+        // #655: the chunk tournament skips PPMd7 even when named — only
+        // the solid-group tournament runs it.
+        let chunk = b"word word word line\n".repeat(4000);
+        let mut tunables = limnifs_core::codec::CodecTunables::default();
+        tunables.ppmd_order = 8;
+        tunables.ppmd7_budget = 16 * 1024 * 1024;
+        let tournament = TournamentSpec {
+            codec_ids: vec![limnifs_core::codec::CODEC_PPMD],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 0,
+        };
+        let (codec_id, _compressed) = compress_chunk_with_tournament(
+            &chunk,
+            classifier::Class::Text,
+            limnifs_core::codec::CODEC_PPMD,
+            limnifs_core::codec::CODEC_LZ4,
+            &tunables,
+            &tournament,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_STORE);
+    }
+
+    #[test]
+    fn group_tournament_skips_ppmd_below_the_large_group_floor() {
+        // #655: a solid-group payload below the size floor does not run
+        // PPMd7 (small groups keep the transform winner).
+        let chunk = b"word word word line\n".repeat(4000);
+        let mut tunables = limnifs_core::codec::CodecTunables::default();
+        tunables.ppmd_order = 8;
+        tunables.ppmd7_budget = 16 * 1024 * 1024;
+        let tournament = TournamentSpec {
+            codec_ids: vec![limnifs_core::codec::CODEC_PPMD],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 0,
+        };
+        let (codec_id, _compressed, _warm, _fallback) = compress_group_with_tournament(
+            &chunk,
+            classifier::Class::Text,
+            limnifs_core::codec::CODEC_PPMD,
+            &tunables,
+            &tournament,
+            None,
+            None,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_STORE);
+    }
+
+    #[test]
+    fn group_tournament_skips_ppmd_for_binary_groups() {
+        // #655: a large binary-class group does not run PPMd7.
+        let chunk = vec![0u8; PPMD7_MIN_GROUP_BYTES];
+        let tournament = TournamentSpec {
+            codec_ids: vec![limnifs_core::codec::CODEC_PPMD],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 0,
+        };
+        let (codec_id, _compressed, _warm, _fallback) = compress_group_with_tournament(
+            &chunk,
+            classifier::Class::Binary,
+            limnifs_core::codec::CODEC_PPMD,
+            &limnifs_core::codec::CodecTunables::default(),
+            &tournament,
+            None,
+            None,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_STORE);
+    }
+
+    #[test]
+    fn group_tournament_runs_ppmd_on_large_text_groups() {
+        // #655: at or above the size floor a text-class group runs
+        // PPMd7 even after another codec short-circuits the tournament,
+        // and the PPMd stream wins and round-trips.
+        let unit = b"the quick brown fox jumps over the lazy dog 0123456789. ";
+        let repeat = PPMD7_MIN_GROUP_BYTES / unit.len() + 1;
+        let chunk = unit.repeat(repeat);
+        assert!(chunk.len() >= PPMD7_MIN_GROUP_BYTES);
+        let mut tunables = limnifs_core::codec::CodecTunables::default();
+        tunables.ppmd_order = 8;
+        tunables.ppmd7_budget = 16 * 1024 * 1024;
+        let tournament = TournamentSpec {
+            codec_ids: vec![
+                limnifs_core::codec::CODEC_LZ4,
+                limnifs_core::codec::CODEC_PPMD,
+            ],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 400,
+        };
+        let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
+            &chunk,
+            classifier::Class::Text,
+            limnifs_core::codec::CODEC_LZ4,
+            &tunables,
+            &tournament,
+            None,
+            None,
+        );
+        // LZ4 hits the 40% short-circuit first; PPMd7 is exempt and its
+        // stream is smaller on this text.
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_PPMD);
+        assert!(matches!(warm, WarmStart::None));
+        assert!(fallback.is_none());
+        let back = limnifs_core::codec::decompress(
+            limnifs_core::codec::CODEC_PPMD,
+            &compressed,
+            u32::try_from(chunk.len()).expect("fits u32"),
+        )
+        .expect("ppmd7 decode");
         assert_eq!(back, chunk);
     }
 
