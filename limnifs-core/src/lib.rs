@@ -89,6 +89,7 @@ pub mod merkle;
 pub mod metadata;
 pub mod metadata_ext;
 pub mod metadata_reference;
+pub mod oci;
 pub mod oci_referrer;
 pub mod paged_slab;
 pub mod por;

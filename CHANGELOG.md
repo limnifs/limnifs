@@ -39,32 +39,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`Client-ProjFS` optional feature); native ProjFS reparse-point
   symlinks and FSKit remain follow-ups.
 
-## [0.4.15] — 2026-12-31
-
-**Internal security pre-audit fixes and the 2027 landscape memo.** The internal security pre-audit for #491 lands with the auditor package (`docs/security-audit-scope.md`) and regression-tested hardening: bounded allocations for wire-count metadata/xattr/slice/directory parsers, dense-ordinal slab sources, HTTP locator response/header caps and control-character URI rejection (path spaces percent-encoded for S3 keys), earlier LZ4/ZSTD decode checks and prealloc caps, byte-bounded seekable footer cache, vault checkpoint/WAL allocation guards, redacted `KeyPair` `Debug`, and the OCB3 input-size guard (256 MiB). Also adds the `docs/landscape-2027.md` research memo with the 2027 landscape assessment and priorities. No wire-format change; default output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.
-
-### Added
-- **Security audit scope and internal pre-audit package (#491)** — `docs/security-audit-scope.md`: system/asset overview, trust boundaries, parser/wire-format inventory with spec references and ceilings, codec/decompression attack surface, crypto inventory, unsafe-code (`#[allow(unsafe_code)]`) inventory with invariants, conformance/fuzz/CI evidence, automated check results, findings register and external-audit engagement checklist. Internal pre-audit fixes below.
-
-### Fixed
-
-- **Internal pre-audit hardening — malformed-input DoS bounds, HTTP locator caps, redacted `Debug`, OCB3 input cap (#491)** — High: `parse_metadata_blob_with_ceiling` no longer allocates the shared-inline table from an unvalidated wire `u32` (minimum-footprint pre-check before `with_capacity`); unguarded wire-count `Vec::with_capacity` in xattr blocks, slice maps and directory-node entries gained minimum-width pre-checks; `ImageReader::from_parts` requires dense slab ordinals from 0 and sizes its sources table by entry count (no `u64::MAX` ordinal overflow or multi-GiB allocation). High: `HttpLocator` bounds every response — header line 16 KiB, headers 64 KiB, body 64 MiB (`with_max_response_bytes` to raise), `206` capped at the requested range, error body 64 KiB — instead of buffering unbounded server output; manifest locator URIs reject control characters (and spaces in the authority; path spaces are percent-encoded in the request line) to block CR/LF request-line/header injection. Medium: LZ4 size-prefix vs `expected_len` checked before allocation and over-long tokens rejected as read; ZSTD preallocation from wire `content_size`/`capacity_hint` capped at 128 MiB; parsed seekable footers cached under the frame-cache byte budget (`FooterCache` with `SeekFooter::heap_bytes`); vault checkpoint/WAL counted allocations guarded; `key_wrap::KeyPair` `Debug` redacts the X25519 secret scalar; `limnifs-ocb3` exports `MAX_INPUT_BYTES` (256 MiB) and `aead_ops` rejects oversized input (latent above the 128 MiB drop ceiling). All fixes have regression tests.
-
 - **Parallel readahead prefetch (`RemoteFetchBudget::prefetch_concurrency`, #660)** — readahead prefetch now plans its units (seekable `LMSK` frames / whole non-seekable drops, unchanged slice bounds) and executes them in three bounded stages at most `prefetch_concurrency` workers at a time (default 4, `1` = sequential) via scoped `std` threads: (1) the small footer read of every upcoming seekable drop is parsed concurrently, (2) every unique 256 KiB slab page covered by a planned frame is warmed once — deduplicated across frames that share a page — in parallel over the locator's HTTP/1.1 keep-alive connections, (3) planned frames decode from the warmed page cache and whole non-seekable drops fetch. The shared fetch budget is charged atomically before each request, so the lifetime cap is never exceeded under concurrency and a refusal stops new prefetch stages without failing the foreground read. `CachedSlabStore::set_remote_prefetch_concurrency` / `remote_prefetch_concurrency()` expose the knob; CLI `--prefetch-frames <FRAMES>` and `--prefetch-concurrency <N>` map onto it. Empty file→no-op, tight-budget, and same-results behavior unchanged.
 - **Deterministic exponential retry backoff (#660)** — `fetch::retry_backoff_delay(failed_attempt, base, max)` = `base × 2^(attempt−1)` capped at `max`, jitter-free so retry timing is reproducible. `FailoverPositionedReader::with_backoff(base, max)` applies it between same-locator retries of transient (`Unavailable`) failures and `retry_count()` reports retries for diagnostics. `RemoteFetchBudget` gains `retry_base_delay_ms` (default 100) and `retry_max_delay_ms` (default 2000); `0` retries immediately. CLI `--retry-base-delay-ms` / `--retry-max-delay-ms`. `RemoteTuning` + `open_manifest_only_store_with_tuning` carry retry/prefetch tuning through the shared store-builder seam without changing the positional signatures of `open_manifest_only_store_with_locator[_and_cache]` (which keep immediate retry and sequential prefetch).
 - **AWS credential-provider chain (`aws_credentials`, `s3-auth` feature, #660)** — pure Rust over the existing `sha2`/`serde_json` and the in-crate HTTP client (no `aws-sdk`, no new dependency): environment (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`), shared profile files (`AWS_PROFILE` / `AWS_DEFAULT_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`; `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `region`), web identity / IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` → STS `AssumeRoleWithWebIdentity`; `AWS_ENDPOINT_URL_STS` override), and IMDSv2 (`PUT /latest/api/token` + role listing + credential document; `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_EC2_METADATA_DISABLED`, 500 ms timeout, no IMDSv1 fallback). Half-configured providers (one half of a credential pair, one half of the web-identity pair) are errors, never silent unsigned fallbacks; profiles without credentials return `None`; `Debug`/logs never print secrets or session tokens. New `S3Locator::from_credential_chain()` / `from_credential_chain_with_overrides(region, endpoint, inner)`; the `limni --remote` CLI now resolves through the chain. `HttpLocator` gained a crate-internal `request_raw` (GET/PUT + headers, raw status) for the IMDS token exchange.
 - **Cold-start remote benchmark (`limnifs-bench remote`, `remote` feature, #660)** — an in-process loopback HTTP/1.1 range server over a manifest-only synthetic image (seekable `LMSK` frames), measuring open time, time-to-first-window, bytes-on-first-read (`first_window_bytes` / requests), time-to-first-file and total requests/bytes across sequential, serial-prefetch, and parallel-prefetch (concurrency 2/4/8) configurations; `--latency-ms` models a WAN RTT, `--json` emits structured stats. Published numbers: `docs/benchmark-scorecard.md` ("Remote cold-start — parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral"), summary in `docs/read-performance.md`. Docs: `docs/read-api.md` (RemoteFetchBudget fields, parallel ranged fetch / HTTP/2 deferral, credential chain, CLI flags) and `docs/custom-locators.md` (RemoteTuning, retry backoff, parallel prefetch note for custom locators).
 
-## [0.4.15] — 2026-12-31
-
-**Internal security pre-audit fixes and the 2027 landscape memo.** The internal security pre-audit for #491 lands with the auditor package (`docs/security-audit-scope.md`) and regression-tested hardening: bounded allocations for wire-count metadata/xattr/slice/directory parsers, dense-ordinal slab sources, HTTP locator response/header caps and control-character URI rejection (path spaces percent-encoded for S3 keys), earlier LZ4/ZSTD decode checks and prealloc caps, byte-bounded seekable footer cache, vault checkpoint/WAL allocation guards, redacted `KeyPair` `Debug`, and the OCB3 input-size guard (256 MiB). Also adds the `docs/landscape-2027.md` research memo with the 2027 landscape assessment and priorities. No wire-format change; default output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.
-
-### Added
-- **Security audit scope and internal pre-audit package (#491)** — `docs/security-audit-scope.md`: system/asset overview, trust boundaries, parser/wire-format inventory with spec references and ceilings, codec/decompression attack surface, crypto inventory, unsafe-code (`#[allow(unsafe_code)]`) inventory with invariants, conformance/fuzz/CI evidence, automated check results, findings register and external-audit engagement checklist. Internal pre-audit fixes below.
-
-### Fixed
-
-- **Internal pre-audit hardening — malformed-input DoS bounds, HTTP locator caps, redacted `Debug`, OCB3 input cap (#491)** — High: `parse_metadata_blob_with_ceiling` no longer allocates the shared-inline table from an unvalidated wire `u32` (minimum-footprint pre-check before `with_capacity`); unguarded wire-count `Vec::with_capacity` in xattr blocks, slice maps and directory-node entries gained minimum-width pre-checks; `ImageReader::from_parts` requires dense slab ordinals from 0 and sizes its sources table by entry count (no `u64::MAX` ordinal overflow or multi-GiB allocation). High: `HttpLocator` bounds every response — header line 16 KiB, headers 64 KiB, body 64 MiB (`with_max_response_bytes` to raise), `206` capped at the requested range, error body 64 KiB — instead of buffering unbounded server output; manifest locator URIs reject control characters (and spaces in the authority; path spaces are percent-encoded in the request line) to block CR/LF request-line/header injection. Medium: LZ4 size-prefix vs `expected_len` checked before allocation and over-long tokens rejected as read; ZSTD preallocation from wire `content_size`/`capacity_hint` capped at 128 MiB; parsed seekable footers cached under the frame-cache byte budget (`FooterCache` with `SeekFooter::heap_bytes`); vault checkpoint/WAL counted allocations guarded; `key_wrap::KeyPair` `Debug` redacts the X25519 secret scalar; `limnifs-ocb3` exports `MAX_INPUT_BYTES` (256 MiB) and `aead_ops` rejects oversized input (latent above the 128 MiB drop ceiling). All fixes have regression tests.
+- **OCI lazy-pull: TOC as an OCI 1.1 referrer, `.lim` artifacts, and
+  registry `limni push` / `limni pull` (#659)** — a `.lim` image now
+  distributes through OCI-compatible registries without image
+  conversion, with the lazy-pull TOC attached as an OCI 1.1 referrer
+  artifact (`artifactType: application/vnd.limnifs.toc.v1+json`,
+  `subject` = the `.lim` image manifest descriptor) and named by
+  `org.limnifs.toc.digest` / `.size` / `.name` annotations on the `.lim`
+  manifest (the annotation/sidecar form).
+  - **`limni toc --oci-artifact`** emits the referrer manifest JSON
+    (stdout or `--out FILE`; `--toc-out FILE` also writes the TOC blob;
+    `--subject DIGEST --subject-size N` attaches to an existing manifest
+    digest). `--layout DIR` writes a complete OCI image layout
+    (`oci-layout`, `index.json`, `blobs/sha256/`) holding the `.lim`
+    manifest + slab/metadata blobs, the `.lim` OCI image manifest
+    (`artifactType: application/vnd.limnifs.image.v1+lim`), the TOC
+    referrer manifest and the TOC blob. Works in every build (offline).
+  - **`limnifs_core::oci`** (always compiled; serde + sha2 only, no new
+    dependencies): media types and annotation constants, `Descriptor` /
+    `OciManifest` / `OciIndex`, `build_lim_artifact`,
+    `build_toc_artifact`, `lim_manifest_expectations`,
+    `parse_toc_for_manifest`, `verify_blob`, `write_oci_layout`,
+    `read_oci_layout`, `materialize_lim_artifact`, and SHA-256 digest
+    helpers. Every blob is checked against its descriptor's size and
+    digest; the TOC's `root` must match the `ManifestRoot` recomputed
+    from the `.lim` manifest; referrer `subject` must match the pulled
+    manifest; layer names must match the `.lim` manifest's slab/metadata
+    sidecars; sidecar names are validated as flat file names so a pull
+    cannot escape `--dest`.
+  - **`limnifs_core::oci::registry`** (behind the `http` feature;
+    `https://` under `http-tls`; SigV4 under `s3-auth`; default builds
+    stay air-gapped): OCI distribution API client —
+    `RegistryClient::{push, pull, get_blob, get_blob_range, referrers,
+    blob_exists}`, `parse_reference` (validated
+    `[scheme://]host[:port]/repository[:tag|@digest]`), Bearer token
+    challenge negotiation (realm/service/scope, cached token) and Basic
+    auth, credentials from `LIMNI_REGISTRY_USERNAME` /
+    `LIMNI_REGISTRY_PASSWORD` / `LIMNI_REGISTRY_TOKEN` or
+    `~/.docker/config.json` `auths.<host>` (`auth` / `identitytoken`),
+    optional `LIMNI_REGISTRY_SIGV4` signing, blob dedup (`HEAD` before
+    upload), `--mount-from` cross-repository mount, manifest
+    push/get with `Docker-Content-Digest` verification, the referrers
+    API with the OCI 1.1 `sha256-<hex>` referrer tag fallback, manifest
+    annotation fallback on pull, transient failure/HTTP 429/5xx retry
+    with bounded backoff, redirect following, and fail-closed size caps
+    (`--max-blob-bytes` 128 MiB default, 4 MiB manifest ceiling).
+  - **CLI `limni push <image.lim> <reference>`** uploads the `.lim`
+    manifest, slab sidecars and external metadata sidecar as blobs, the
+    `.lim` OCI image manifest, the TOC blob and the TOC referrer
+    manifest (by digest, with `subject`), and verifies/registers the
+    referrer (referrers API, else fallback tag index). **`limni pull
+    <reference>`** (registry reference or `oci-layout:<DIR>`) verifies
+    every blob and writes `image.lim`, the slab/metadata sidecars and
+    the `toc.json` sidecar (`--no-toc` skips the TOC); it discovers the
+    TOC via the referrers API, the referrer tag fallback, or the
+    manifest annotation, and fails closed on any digest/size/subject/root
+    mismatch. `--plain-http`, `--ca-cert`, `--max-blob-bytes`,
+    `--retries`.
+  - Each TOC drop window is still decoded and verified against its
+    `DropId` (plaintext BLAKE3) before use — including windows fetched
+    over OCI blob range requests (`RegistryClient::get_blob_range`,
+    HTTP `Range` → 206 / 200 fallback / 416).
+  - Tests: `limnifs-core/tests/oci_artifact.rs` (artifact shape,
+    layout round-trip, materialize + `ImageReader` + TOC read, tamper /
+    subject / missing-blob fail-closed, root mismatch) and
+    `limni/tests/oci_cli.rs` (in-process mock OCI distribution registry:
+    push/pull round-trip with referrer + `toc.json`, digest pull,
+    `--no-toc`, dedup + `--mount-from`, Bearer/Basic + static token auth,
+    retry on injected 5xx, referrer tag + annotation fallbacks, tampered
+    blob/TOC/oversize fail-closed, lazy range read; plus offline layout
+    CLI tests and the no-`http`-feature errors). Dated measurements:
+    [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md) "OCI
+    lazy-pull — TOC referrer and `.lim` artifacts (2027-01-01, #659)".
+    Docs: `docs/oci-lazy-pull.md`, `docs/lazy-pull-toc.md`,
+    `docs/read-api.md`, `README.md`.
+  - **Compatibility:** purely additive — no `.lim` wire-format change,
+    default writer output, built-in profiles, `v1_freeze_pin` and MSRV
+    1.85 untouched; the OCI media types and annotations live outside
+    the `.lim` manifest. The registry client adds no new dependencies
+    (the `tempfile` dev-dependency is already in the lockfile via
+    `limnifs-core`). Network code is gated behind the existing `http`
+    feature (`http-tls` for `https://`, `s3-auth` for SigV4).
 
 ## [0.4.15] — 2026-12-31
 

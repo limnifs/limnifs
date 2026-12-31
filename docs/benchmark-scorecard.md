@@ -5051,7 +5051,6 @@ multi-threaded chunk path.
   stream (`brotli -d --large_window=26`) byte-exactly, and our `0x38`
   decoder decodes the reference lw26 stream byte-exactly.
 
-
 ## Remote cold-start — parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral — 2027-01-01 (#660)
 
 `limnifs-bench remote` (`remote` feature) measures the manifest-only
@@ -5164,3 +5163,136 @@ cargo run --release -p limnifs-bench --features remote -- remote \
 cargo run --release -p limnifs-bench --features remote -- remote \
   --size-kib 3072 --iterations 11 --latency-ms 100 --json
 ```
+## OCI lazy-pull — TOC referrer and `.lim` artifacts (2027-01-01, #659)
+
+`limnifs_core::oci` + `limni toc --oci-artifact [--layout DIR]` /
+`limni push` / `limni pull` publish a `.lim` image as an **OCI
+artifact** — no image conversion, no tar layer — with the lazy-pull TOC
+attached as an **OCI 1.1 referrer** (`artifactType:
+application/vnd.limnifs.toc.v1+json`, `subject` = the `.lim` image
+manifest) and named by the `org.limnifs.toc.digest` / `.size` / `.name`
+manifest annotations (the annotation/sidecar form). The registry client
+covers Bearer/Basic/Docker-config/`LIMNI_REGISTRY_*` credentials,
+optional SigV4 (`s3-auth`), blob dedup + `--mount-from`, the referrers
+API with the `sha256-<hex>` tag fallback, retry on 429/5xx, and
+fail-closed digest/size checks. Docs: `docs/oci-lazy-pull.md`.
+
+**Workload.** The same `python` corpus tree as #561 (`Python-3.12.0`,
+4,434 files, 99,829,285 B input) packed with the release `limni` built
+from this branch (`--features http`), `limni limn <corpus-parent>
+image.lim --profile balanced` (the profile documented for this
+workload), 2027-01-01, macOS 14 arm64 shared dev host (loaded).
+
+| quantity | bytes |
+|---|---:|
+| `.lim` manifest (inline metadata) | 822,597 |
+| slab sidecar (`slab-0-9607f2a4.bin`, 105 drops) | 23,762,157 |
+| **standalone image** | **24,584,754** |
+| TOC blob (`toc.json`, 4,434 files, 105 drops, 1 slab) | 768,773 |
+| `.lim` OCI image manifest (`artifactType` lim image) | 1,158 |
+| TOC referrer manifest (`artifactType` TOC, `subject` = image manifest) | 886 |
+| **OCI artifact total** (blobs + both manifests) | **25,355,571** |
+| OCI layout total (`index.json` 565 + `oci-layout` 31 included) | 25,356,167 |
+
+The OCI overhead over the standalone image is **770,817 B (+3.14%)**:
+the TOC blob plus the two manifests (the referrers index adds 293 B at
+push time). Root `1c5b19b8…5173b`; `limni verify --deep` clean (105
+drops). Note: building *without* `--profile` (the `default_v0_1`
+config: seekable drops + trained dictionaries) on this corpus produced
+an image that failed its own `limni verify --deep` (9/2,485 drops:
+seekable footer/trained-dictionary errors) — a pre-existing
+writer/reader issue unrelated to #659, flagged separately; the image
+measured here uses `--profile balanced`.
+
+### Bytes on first file read and eager pull
+
+Measured over the in-process OCI distribution mock registry
+(`limni/tests/oci_cli.rs`, `oci_cli_lazy_pull_bench`: `limni push` →
+`RegistryClient::pull_toc` → `RegistryClient::get_blob_range` →
+`toc::read_file`, release build, served-byte counter in the mock;
+first-file read = TOC blob + `.lim` manifest blob + OCI manifests /
+referrers index + covering drop windows; every window is verified
+against its `DropId`). Same-image manifest-only baseline from the #561
+harness (`network_first.rs` `toc_corpus_bench`, manifest bytes in
+memory, record-table page + page-rounded drop windows).
+
+| file (size B, slices) | OCI lazy first-read B (requests) | marginal after TOC+manifests B | #561 TOC route B (requests) | manifest-only B (same image, + manifest) | eager `limni pull` B |
+|---|---:|---:|---:|---:|---:|
+| `/Python-3.12.0/Misc/svnmap.txt` (4,289,021, 39) | **6,346,633** (7, 2 ranges) | 4,752,926 | 4,752,926 (2) | 5,505,024 (+822,597 = 6,327,621) | 25,355,864 |
+| `/Python-3.12.0/Parser/parser.c` (1,443,147, 7) | **2,861,788** (6, 1 range) | 1,268,081 | 1,268,081 (1) | 1,572,864 (+822,597 = 2,395,461) | 25,355,864 |
+| `/Python-3.12.0/Tools/build/smelly.py` (5,022, 1) | **2,861,788** (6, 1 range) | 1,268,081 | 1,268,081 (1) | 1,572,864 (+822,597 = 2,395,461) | 25,355,864 |
+
+- **Byte counts are exact; timing is loopback and single-run.** OCI
+  lazy first-read is **4.0× smaller** than an eager pull for
+  `svnmap.txt` (6.35 MB vs 25.36 MB) and **8.9× smaller** for
+  `parser.c` / `smelly.py` (2.86 MB vs 25.36 MB); after the TOC blob
+  and manifest blobs are cached (1,593,707 B = 768,773 TOC +
+  822,597 `.lim` manifest + 2,337 manifests/referrers index), each
+  later file pays only its covering drop windows — 5.3× / 20× smaller
+  than eager.
+- On this `balanced` image the drop windows come from shared solid-group
+  drops (`parser.c` and `smelly.py` both map to the same 1,268,081 B
+  drop; `svnmap.txt` spans two drops totalling 4,752,926 B). The OCI
+  first-read for `svnmap.txt` is ~equal to the manifest-only route once
+  the manifest fetch is counted (6,346,633 vs 6,327,621 B, +0.3%);
+  for the small files it is +19.5% because the 768,773 B TOC blob is
+  fetched on top of the 822,597 B manifest. After the TOC is cached the
+  OCI route reads 19.4% fewer bytes than manifest-only (`parser.c` /
+  `smelly.py`) and 13.7% fewer for `svnmap.txt`.
+- **TTFR** (release build, localhost in-process mock registry, wall
+  clock around `pull_toc` + `read_file`, single run): lazy first-file
+  read **1,750 ms** (`svnmap.txt`, 7 requests), **833 ms**
+  (`parser.c`, 6 requests), **1,127 ms** (`smelly.py`, 6 requests)
+  versus **472 ms** for the eager pull of the whole 25.36 MB artifact
+  (6 requests). On loopback the eager bulk transfer is faster in wall
+  time; the lazy path trades bytes (4–9×) for 6 synchronous request
+  round trips plus decode. Not a cold remote-registry TTFR.
+- **Cache behaviour.** `limni pull` materializes the verified blobs on
+  disk, so subsequent reads are local files with zero network bytes.
+  A lazy client keeps the TOC + manifest blobs (~1.59 MB here) and the
+  existing bounded drop/frame SIEVE caches (`ReadConfig`: 64 MiB /
+  32 MiB) or the bounded persistent remote range cache (`--cache-dir`,
+  `--cache-max-bytes` 256 MiB LRU; `cache_dir_serves_repeated_remote_cat_with_zero_requests`
+  shows the repeat `cat --remote` makes zero requests). No unbounded
+  node-level lazy cache is introduced, and this change adds no
+  persistent cache for registry range reads (a repeated
+  `get_blob_range` re-fetches unless the caller caches it).
+- **Compared with #561's numbers** on the older image (35.6 MB, TOC
+  1,264,390 B, 39 slices for `svnmap.txt`): that image predates #637
+  solid-group `balanced` and the TOC-route rows there were drop-window
+  only (1,737,463 / 148,803 / 1,979 B). The table above is a same-image
+  comparison on the current engine.
+
+### Competitor rows — not runnable on this host
+
+zstd:chunked (containers/image + containers/storage), eStargz
+(stargzify / ctr-remote), Nydus (nydusd / nydus-image) and SOCI
+(soci-snapshotter) were **not measured**: none of those tools are
+installed (`command -v nydusd nydus-image nerdctl ctr skopeo oras
+stargzify soci-snapshotter` finds none), the Docker CLI is present but
+no daemon is running (`~/.docker/run/docker.sock` absent), and the OCI
+layer workload data of `docs/real-workloads.md` §1
+(`python:3.12.{0,1,2}-slim-bookworm` layers) is not present locally.
+This is the same limitation #561 recorded; no competitor numbers are
+claimed for this workload.
+
+Documented references only (from `docs/landscape-2027.md` §3.2 — NOT
+measured on this host, different workloads and hardware, shown for
+context): SOCI reports a 1.3 GB Python service pull 20 s → ~2.8 s
+(Seekable OCI, arXiv 2607.06868) and ~55% completion reduction on a
+30 GB TensorRT image; Nydus 350 s → 210 s (vLLM 8.3 GB) and 113 s →
+17.9 s (PyTorch 3.6 GB) in a CNCF-HCM-2026 registry benchmark; eStargz
+in a 2026 Kubernetes study Ready at 12–17 s then ~102–105 s on first
+full read vs 72.4 s eager pull; and "The Lazy Pod That Lies" (arXiv
+2608.19412) cold TTFR 16.9–17.6 s vs 24.5–573 s eager for 2–140 GB
+with ~3.5× residual lazy-mount overhead.
+
+**zstd:chunked compatibility.** Not emitted: `.lim` is not a tar layer.
+The conversion path is the existing tar projection (`limni export-oci`
+→ plain `application/vnd.oci.image.layer.v1.tar`, or `limni tar`)
+handed to containers/image zstd:chunked compression (e.g.
+Buildah/Podman) or an eStargz converter; those converters rewrite the
+layer with tar-split/TOC metadata. Kubernetes Image Volumes (KEP-4639)
+/ ModelPack can consume the `.lim` artifact read-only by its media
+types and annotations (documented in `docs/oci-lazy-pull.md`); no
+Kubernetes cluster was available to run an integration test.

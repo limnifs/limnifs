@@ -152,6 +152,74 @@ impl CompletionShell {
     }
 }
 
+/// Arguments of `limni push`.
+#[derive(Debug, Clone, clap::Args)]
+struct PushArgs {
+    /// Path to the `.lim` image (its slab sidecars and optional
+    /// metadata sidecar must sit next to it).
+    image: PathBuf,
+    /// Registry reference:
+    /// `[http(s)://]host[:port]/repository[:tag|@sha256:<hex>]`.
+    reference: String,
+    /// Use plain HTTP for a schemeless reference (e.g. a local registry
+    /// at `127.0.0.1:5000`). An explicit `http://` / `https://` in the
+    /// reference wins. Default is HTTPS.
+    #[arg(long)]
+    plain_http: bool,
+    /// PEM bundle of CA certificates for `https://` registries, trusted
+    /// on top of the built-in webpki roots. Requires a build with the
+    /// `http-tls` feature.
+    #[arg(long, value_name = "PEM")]
+    ca_cert: Option<PathBuf>,
+    /// Ask the registry to cross-repository mount a blob from this
+    /// repository (`POST .../blobs/uploads/?mount=<digest>&from=<repo>`)
+    /// before uploading it.
+    #[arg(long, value_name = "REPOSITORY")]
+    mount_from: Option<String>,
+    /// Sidecar file name recorded for the TOC
+    /// (`org.limnifs.toc.name`, default `toc.json`).
+    #[arg(long, default_value = "toc.json", value_name = "NAME")]
+    toc_name: String,
+    /// Fail-closed ceiling on one blob's size in bytes (default 128 MiB).
+    #[arg(long, value_name = "BYTES")]
+    max_blob_bytes: Option<u64>,
+    /// Attempts per request on transient failures — transport errors and
+    /// HTTP 429/5xx (default 4; 1 disables retries).
+    #[arg(long, value_name = "N")]
+    retries: Option<u32>,
+}
+
+/// Arguments of `limni pull`.
+#[derive(Debug, Clone, clap::Args)]
+struct PullArgs {
+    /// Registry reference
+    /// `[http(s)://]host[:port]/repository[:tag|@sha256:<hex>]`, or
+    /// `oci-layout:<DIR>` for an OCI image layout directory.
+    source: String,
+    /// Destination directory (created if missing).
+    #[arg(long, default_value = ".")]
+    dest: PathBuf,
+    /// Use plain HTTP for a schemeless registry reference (e.g. a local
+    /// registry at `127.0.0.1:5000`). Default is HTTPS.
+    #[arg(long)]
+    plain_http: bool,
+    /// PEM bundle of CA certificates for `https://` registries, trusted
+    /// on top of the built-in webpki roots. Requires a build with the
+    /// `http-tls` feature.
+    #[arg(long, value_name = "PEM")]
+    ca_cert: Option<PathBuf>,
+    /// Do not write the attached TOC sidecar next to the image.
+    #[arg(long)]
+    no_toc: bool,
+    /// Fail-closed ceiling on one blob's size in bytes (default 128 MiB).
+    #[arg(long, value_name = "BYTES")]
+    max_blob_bytes: Option<u64>,
+    /// Attempts per request on transient failures — transport errors and
+    /// HTTP 429/5xx (default 4; 1 disables retries).
+    #[arg(long, value_name = "N")]
+    retries: Option<u32>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Generate shell completion code for `limni` on stdout.
@@ -507,13 +575,78 @@ enum Command {
     /// slab sidecar name and `[offset, offset + length)` range; an
     /// HTTP locator fetches only those ranges and every fetched window
     /// is verified against its `DropId` (`limnifs_core::toc`).
+    ///
+    /// With `--oci-artifact`, emit an OCI 1.1 referrer artifact manifest
+    /// instead (`artifactType: application/vnd.limnifs.toc.v1+json`,
+    /// `subject` = the `.lim` image manifest descriptor). With
+    /// `--layout <DIR>`, write a complete OCI image layout directory
+    /// (`oci-layout`, `index.json`, `blobs/sha256/`) holding the `.lim`
+    /// artifact plus the TOC referrer and TOC blob, readable back with
+    /// `limni pull oci-layout:<DIR>`.
     Toc {
         /// Path to the `.lim` image.
         image: PathBuf,
-        /// Write the TOC JSON here (stdout when omitted).
+        /// Write the TOC JSON here (stdout when omitted; with
+        /// `--oci-artifact` this writes the referrer manifest JSON).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Emit the OCI 1.1 referrer artifact manifest for the TOC (an
+        /// OCI image manifest whose `artifactType` and layer media type
+        /// are `application/vnd.limnifs.toc.v1+json`, with `subject` =
+        /// the `.lim` image manifest descriptor) instead of the bare
+        /// TOC JSON. The subject is derived deterministically from the
+        /// local image unless `--subject` names an existing manifest
+        /// digest. Works in every build (no network access).
+        #[arg(long)]
+        oci_artifact: bool,
+        /// With `--oci-artifact`: also write the compact TOC JSON blob
+        /// here (the bytes the referrer manifest's layer names).
+        #[arg(long, value_name = "PATH", requires = "oci_artifact")]
+        toc_out: Option<PathBuf>,
+        /// With `--oci-artifact`: use this `sha256:<hex>` digest as the
+        /// referrer `subject` (an existing `.lim` image manifest
+        /// digest) instead of deriving it locally. Requires
+        /// `--subject-size`.
+        #[arg(long, value_name = "DIGEST", requires = "oci_artifact")]
+        subject: Option<String>,
+        /// With `--subject`: the subject manifest descriptor size in
+        /// bytes.
+        #[arg(long, value_name = "BYTES", requires = "subject")]
+        subject_size: Option<u64>,
+        /// With `--oci-artifact`: write a complete OCI image layout
+        /// directory here (`oci-layout`, `index.json`,
+        /// `blobs/sha256/`) holding the `.lim` manifest + slab (and
+        /// metadata) blobs, the `.lim` OCI image manifest, the TOC
+        /// referrer manifest and the TOC blob.
+        #[arg(long, value_name = "DIR", requires = "oci_artifact")]
+        layout: Option<PathBuf>,
     },
+    /// Push a `.lim` image to an OCI-compatible registry as an OCI
+    /// artifact: the `.lim` manifest, slab sidecars (and external
+    /// metadata sidecar when present) go up as content-addressed blobs
+    /// described by one OCI image manifest (`artifactType`
+    /// `application/vnd.limnifs.image.v1+lim`), and the lazy-pull TOC
+    /// is attached as an OCI 1.1 referrer artifact (`artifactType`
+    /// `application/vnd.limnifs.toc.v1+json`, `subject` = the image
+    /// manifest) plus manifest annotations. No image conversion.
+    ///
+    /// Existing blobs are deduplicated (HEAD check); `--mount-from`
+    /// asks the registry to cross-repository mount them first. Needs a
+    /// build with the `http` feature (`--features http`; add
+    /// `http-tls` for `https://` registries, `s3-auth` for SigV4).
+    Push(PushArgs),
+    /// Pull a `.lim` image from an OCI-compatible registry (or from an
+    /// OCI image layout directory via `oci-layout:<DIR>`) and write it
+    /// to a local directory: the `.lim` manifest, its slab sidecars,
+    /// the external metadata sidecar when present, and the attached
+    /// lazy-pull TOC sidecar (`toc.json`). Every blob is verified
+    /// against its SHA-256 digest and declared size before anything is
+    /// written; a mismatch fails closed.
+    ///
+    /// Registry sources need a build with the `http` feature
+    /// (`--features http`; `http-tls` for `https://` registries);
+    /// `oci-layout:<DIR>` works in every build.
+    Pull(PullArgs),
     /// Extract an image's contents to a filesystem directory.
     Extract {
         image: PathBuf,
@@ -1431,7 +1564,25 @@ fn run() -> Result<(), CliError> {
             out,
             slab_uri_prefix,
         } => export_manifest(&image, &out, &slab_uri_prefix),
-        Command::Toc { image, out } => toc_cmd(&image, out.as_deref()),
+        Command::Toc {
+            image,
+            out,
+            oci_artifact,
+            toc_out,
+            subject,
+            subject_size,
+            layout,
+        } => toc_cmd(
+            &image,
+            out.as_deref(),
+            oci_artifact,
+            toc_out.as_deref(),
+            subject.as_deref(),
+            subject_size,
+            layout.as_deref(),
+        ),
+        Command::Push(args) => push_cmd(&args),
+        Command::Pull(args) => pull_cmd(&args),
         Command::Extract {
             image,
             dest,
@@ -5308,28 +5459,44 @@ fn export_manifest(image: &Path, out: &Path, slab_uri_prefix: &str) -> Result<()
     Ok(())
 }
 
-/// `limni toc <image> [--out toc.json]` — emit the lazy-pull TOC
-/// (`limnifs_core::toc`) for a local image: the per-file → slab-byte
-/// range index an HTTP client fetches only the needed regions from.
-///
-/// # Errors
-///
-/// Returns [`CliError`] when the manifest or a slab sidecar does not
-/// parse, a slab entry has no `file:` locator, or the TOC JSON cannot
-/// be written.
-fn toc_cmd(image: &Path, out: Option<&Path>) -> Result<(), CliError> {
+/// Map an [`limnifs_core::oci::OciError`] onto the CLI error path.
+fn map_oci(source: limnifs_core::oci::OciError) -> CliError {
+    CliError::Unsupported {
+        reason: format!("OCI: {source}"),
+    }
+}
+
+/// One local image directory loaded for TOC / OCI artifact emission:
+/// the `.lim` manifest bytes, the parsed metadata blob, the recomputed
+/// `ManifestRoot` hex, the slab sidecars in slab-ordinal order, and the
+/// external metadata sidecar when the image uses one.
+struct LocalImageMaterial {
+    manifest_bytes: Vec<u8>,
+    blob: MetadataBlob,
+    root_inode: u64,
+    root_hex: String,
+    slabs: Vec<(String, Vec<u8>)>,
+    metadata: Option<(String, Vec<u8>)>,
+    title: String,
+}
+
+/// Load the image + sidecars from `image`'s directory.
+fn gather_local_image(image: &Path) -> Result<LocalImageMaterial, CliError> {
     let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
         path: image.to_path_buf(),
         source,
     })?;
+    let view = read_manifest(image)?;
+    let root_hex = hex_encode(view.merkle_root.as_bytes());
     let map_err = |source: CoreError| CliError::FormatFailed {
         path: image.to_path_buf(),
         source,
     };
-    let (blob, root_inode_number, slab_index, _dict_section) =
+    let (blob, root_inode, slab_index, _dict_section) =
         load_image(&manifest_bytes, image, map_err)?;
     let dir = image.parent().unwrap_or_else(|| Path::new("."));
-    let mut slabs: Vec<Vec<u8>> = Vec::with_capacity(slab_index.entries.len());
+
+    let mut slabs: Vec<(String, Vec<u8>)> = Vec::with_capacity(slab_index.entries.len());
     for entry in &slab_index.entries {
         let name = entry
             .locators
@@ -5340,38 +5507,568 @@ fn toc_cmd(image: &Path, out: Option<&Path>) -> Result<(), CliError> {
                 source: CoreError::Corrupt {
                     reason: "slab index entry carries no file: locator".into(),
                 },
-            })?;
-        let path = dir.join(name);
+            })?
+            .to_owned();
+        let path = dir.join(&name);
         let bytes = std::fs::read(&path).map_err(|source| CliError::ReadFailed {
             path: path.clone(),
             source,
         })?;
-        slabs.push(bytes);
+        slabs.push((name, bytes));
     }
-    let slab_refs: Vec<&[u8]> = slabs.iter().map(Vec::as_slice).collect();
-    let toc = limnifs_core::toc::build_toc(&manifest_bytes, &blob, root_inode_number, &slab_refs)
-        .map_err(map_err)?;
+
+    let metadata = if view.metadata_reference.is_inlined() {
+        None
+    } else {
+        let uri = view
+            .metadata_reference
+            .locators
+            .first()
+            .map(|locator| locator.uri.as_str())
+            .ok_or_else(|| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source: CoreError::Corrupt {
+                    reason: "metadata_reference has neither inline data nor locators".into(),
+                },
+            })?;
+        let name = limnifs_core::locator::local_sidecar_name(uri)
+            .map_err(|source| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source,
+            })?
+            .to_owned();
+        let path = dir.join(&name);
+        let bytes = std::fs::read(&path).map_err(|source| CliError::ReadFailed {
+            path: path.clone(),
+            source,
+        })?;
+        Some((name, bytes))
+    };
+
+    let title = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image.lim")
+        .to_owned();
+    Ok(LocalImageMaterial {
+        manifest_bytes,
+        blob,
+        root_inode,
+        root_hex,
+        slabs,
+        metadata,
+        title,
+    })
+}
+
+/// Build the lazy-pull TOC and its compact JSON for a local image.
+fn build_local_toc(
+    material: &LocalImageMaterial,
+    image: &Path,
+) -> Result<(limnifs_core::Toc, String), CliError> {
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let slab_refs: Vec<&[u8]> = material
+        .slabs
+        .iter()
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    let toc = limnifs_core::toc::build_toc(
+        &material.manifest_bytes,
+        &material.blob,
+        material.root_inode,
+        &slab_refs,
+    )
+    .map_err(map_err)?;
     let json = toc.to_json().map_err(map_err)?;
+    Ok((toc, json))
+}
+
+/// Build the `.lim` OCI artifact (with the TOC digest annotation) and
+/// its OCI 1.1 TOC referrer manifest.
+fn build_local_artifacts(
+    material: &LocalImageMaterial,
+    toc_json: &str,
+    toc_name: &str,
+) -> Result<
+    (
+        limnifs_core::oci::LimArtifact,
+        limnifs_core::oci::TocArtifact,
+    ),
+    CliError,
+> {
+    let slabs: Vec<(String, &[u8])> = material
+        .slabs
+        .iter()
+        .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
+        .collect();
+    let metadata = material
+        .metadata
+        .as_ref()
+        .map(|(name, bytes)| (name.clone(), bytes.as_slice()));
+    let input = limnifs_core::oci::LimArtifactInput {
+        manifest: &material.manifest_bytes,
+        root: &material.root_hex,
+        title: &material.title,
+        slabs,
+        metadata,
+        toc: Some(limnifs_core::oci::TocRef {
+            name: toc_name,
+            bytes: toc_json.as_bytes(),
+        }),
+    };
+    let lim = limnifs_core::oci::build_lim_artifact(&input).map_err(map_oci)?;
+    let toc = limnifs_core::oci::build_toc_artifact(
+        toc_json.as_bytes(),
+        &lim.descriptor(),
+        &material.root_hex,
+        toc_name,
+    )
+    .map_err(map_oci)?;
+    Ok((lim, toc))
+}
+
+/// Write bytes to a local file, mapping I/O failures.
+fn write_local(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    std::fs::write(path, bytes).map_err(|source| CliError::ReadFailed {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// `limni toc <image> [--out toc.json]` — emit the lazy-pull TOC
+/// (`limnifs_core::toc`) for a local image: the per-file → slab-byte
+/// range index an HTTP client fetches only the needed regions from.
+/// With `--oci-artifact`, emit the OCI 1.1 TOC referrer artifact
+/// manifest (and, with `--layout`, a complete OCI image layout holding
+/// the `.lim` artifact + TOC referrer).
+///
+/// # Errors
+///
+/// Returns [`CliError`] when the manifest or a slab sidecar does not
+/// parse, a slab entry has no `file:` locator, the OCI artifact cannot
+/// be built, or an output cannot be written.
+#[allow(clippy::too_many_arguments)]
+fn toc_cmd(
+    image: &Path,
+    out: Option<&Path>,
+    oci_artifact: bool,
+    toc_out: Option<&Path>,
+    subject: Option<&str>,
+    subject_size: Option<u64>,
+    layout: Option<&Path>,
+) -> Result<(), CliError> {
+    let material = gather_local_image(image)?;
+    let (toc, json) = build_local_toc(&material, image)?;
+    if !oci_artifact {
+        match out {
+            Some(out_path) => {
+                write_local(out_path, format!("{json}\n").as_bytes())?;
+                println!(
+                    "wrote TOC for {} files, {} drops over {} slabs to {} (root {})",
+                    toc.files.len(),
+                    toc.drops.len(),
+                    toc.slabs.len(),
+                    out_path.display(),
+                    toc.root
+                );
+            }
+            None => println!("{json}"),
+        }
+        return Ok(());
+    }
+
+    let toc_name = "toc.json";
+    let (lim, mut toc_artifact) = build_local_artifacts(&material, &json, toc_name)?;
+    if let Some(digest) = subject {
+        let size = subject_size.ok_or_else(|| CliError::Unsupported {
+            reason: "--subject needs --subject-size <BYTES> (the subject manifest descriptor's byte size)".to_owned(),
+        })?;
+        let descriptor = limnifs_core::oci::Descriptor::bare(
+            limnifs_core::oci::MEDIA_TYPE_OCI_MANIFEST,
+            digest,
+            size,
+        );
+        toc_artifact = limnifs_core::oci::build_toc_artifact(
+            json.as_bytes(),
+            &descriptor,
+            &material.root_hex,
+            toc_name,
+        )
+        .map_err(map_oci)?;
+    }
+    if let Some(toc_out_path) = toc_out {
+        write_local(toc_out_path, json.as_bytes())?;
+        eprintln!(
+            "wrote TOC blob ({}) to {}",
+            toc_artifact.blob.descriptor.digest,
+            toc_out_path.display()
+        );
+    }
+
+    if let Some(layout_dir) = layout {
+        if subject.is_some() {
+            return Err(CliError::Unsupported {
+                reason: "--subject cannot be combined with --layout: a layout's TOC referrer subject is the locally derived .lim image manifest descriptor".to_owned(),
+            });
+        }
+        let summary = limnifs_core::oci::write_oci_layout(
+            layout_dir,
+            &lim,
+            Some(&toc_artifact),
+            &material.title,
+        )
+        .map_err(map_oci)?;
+        if let Some(out_path) = out {
+            let mut bytes = toc_artifact.manifest_json.clone();
+            bytes.push(b'\n');
+            write_local(out_path, &bytes)?;
+        }
+        println!(
+            "wrote OCI image layout {}: .lim manifest {}, TOC referrer {} (subject {}), {} blobs, {} B",
+            layout_dir.display(),
+            summary.lim_manifest_digest,
+            summary.toc_manifest_digest.as_deref().unwrap_or("none"),
+            lim.manifest_digest,
+            summary.blob_count,
+            summary.total_bytes
+        );
+        return Ok(());
+    }
+
+    let subject_digest = toc_artifact
+        .manifest
+        .subject
+        .as_ref()
+        .map(|s| s.digest.clone())
+        .unwrap_or_default();
     match out {
         Some(out_path) => {
-            std::fs::write(out_path, format!("{json}\n")).map_err(|source| {
-                CliError::ReadFailed {
-                    path: out_path.to_path_buf(),
-                    source,
-                }
-            })?;
+            let mut bytes = toc_artifact.manifest_json.clone();
+            bytes.push(b'\n');
+            write_local(out_path, &bytes)?;
             println!(
-                "wrote TOC for {} files, {} drops over {} slabs to {} (root {})",
-                toc.files.len(),
-                toc.drops.len(),
-                toc.slabs.len(),
+                "wrote OCI TOC referrer artifact to {}: artifactType {}, subject {}, TOC blob {} ({} B)",
                 out_path.display(),
-                toc.root
+                limnifs_core::oci::MEDIA_TYPE_LIM_TOC,
+                subject_digest,
+                toc_artifact.blob.descriptor.digest,
+                toc_artifact.blob.descriptor.size
             );
         }
-        None => println!("{json}"),
+        None => {
+            print!("{}\n", String::from_utf8_lossy(&toc_artifact.manifest_json));
+            eprintln!(
+                "OCI TOC referrer artifact: artifactType {}, subject {}, TOC blob {} ({} B, {} files, {} drops)",
+                limnifs_core::oci::MEDIA_TYPE_LIM_TOC,
+                subject_digest,
+                toc_artifact.blob.descriptor.digest,
+                toc_artifact.blob.descriptor.size,
+                toc.files.len(),
+                toc.drops.len()
+            );
+        }
     }
     Ok(())
+}
+
+/// Build the `HttpLocator` for registry TLS roots (`--ca-cert`).
+#[cfg(feature = "http")]
+fn build_registry_locator(ca_cert: Option<&Path>) -> Result<limnifs_core::HttpLocator, CliError> {
+    use limnifs_core::HttpLocator;
+    let Some(path) = ca_cert else {
+        return Ok(HttpLocator::new());
+    };
+    #[cfg(feature = "http-tls")]
+    {
+        let pem = std::fs::read_to_string(path).map_err(|source| CliError::ReadFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        HttpLocator::new()
+            .with_extra_trust_anchors_pem(&pem)
+            .map_err(|e| CliError::Unsupported {
+                reason: format!("--ca-cert {}: {e}", path.display()),
+            })
+    }
+    #[cfg(not(feature = "http-tls"))]
+    {
+        Err(CliError::Unsupported {
+            reason: format!(
+                "--ca-cert {} needs TLS support, but this limni was built without the `http-tls` feature (rebuild with `--features http-tls`)",
+                path.display()
+            ),
+        })
+    }
+}
+
+/// `LIMNI_REGISTRY_SIGV4` truthiness (opt-in SigV4 request signing for
+/// registries behind IAM-authenticated fronts).
+#[cfg(feature = "http")]
+fn registry_sigv4_requested() -> bool {
+    std::env::var("LIMNI_REGISTRY_SIGV4")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Apply the opt-in `LIMNI_REGISTRY_SIGV4` environment configuration
+/// (`s3-auth` feature): AWS credentials from `AWS_ACCESS_KEY_ID` /
+/// `AWS_SECRET_ACCESS_KEY` (optional `AWS_SESSION_TOKEN`), region from
+/// `LIMNI_REGISTRY_SIGV4_REGION` / `AWS_REGION` / `AWS_DEFAULT_REGION`,
+/// service from `LIMNI_REGISTRY_SIGV4_SERVICE` (default `s3`).
+#[cfg(all(feature = "http", feature = "s3-auth"))]
+fn apply_registry_sigv4(
+    client: limnifs_core::oci::registry::RegistryClient,
+) -> Result<limnifs_core::oci::registry::RegistryClient, CliError> {
+    use limnifs_core::sigv4::{Credentials, SigV4Signer};
+    if !registry_sigv4_requested() {
+        return Ok(client);
+    }
+    let need = |name: &str, why: &str| -> Result<String, CliError> {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| CliError::Unsupported {
+                reason: format!("LIMNI_REGISTRY_SIGV4 needs {name} ({why})"),
+            })
+    };
+    let access = need("AWS_ACCESS_KEY_ID", "SigV4 access key id")?;
+    let secret = need("AWS_SECRET_ACCESS_KEY", "SigV4 secret access key")?;
+    let region = std::env::var("LIMNI_REGISTRY_SIGV4_REGION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("AWS_REGION")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("AWS_DEFAULT_REGION")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .ok_or_else(|| CliError::Unsupported {
+            reason: "LIMNI_REGISTRY_SIGV4 needs a region: set LIMNI_REGISTRY_SIGV4_REGION, AWS_REGION, or AWS_DEFAULT_REGION".to_owned(),
+        })?;
+    let service = std::env::var("LIMNI_REGISTRY_SIGV4_SERVICE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "s3".to_owned());
+    let mut credentials = Credentials::new(access, secret);
+    if let Some(token) = std::env::var("AWS_SESSION_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        credentials = credentials.with_session_token(token);
+    }
+    Ok(client.with_sigv4(SigV4Signer::with_service(credentials, region, service)))
+}
+
+#[cfg(all(feature = "http", not(feature = "s3-auth")))]
+fn apply_registry_sigv4(
+    client: limnifs_core::oci::registry::RegistryClient,
+) -> Result<limnifs_core::oci::registry::RegistryClient, CliError> {
+    if registry_sigv4_requested() {
+        return Err(CliError::Unsupported {
+            reason: "LIMNI_REGISTRY_SIGV4 needs AWS SigV4 request signing, but this limni was built without the `s3-auth` feature (rebuild with `--features s3-auth`, which implies `http`)".to_owned(),
+        });
+    }
+    Ok(client)
+}
+
+/// `limni push <image.lim> <reference>` — upload the `.lim` image as an
+/// OCI artifact with its TOC referrer (requires the `http` feature).
+fn push_cmd(args: &PushArgs) -> Result<(), CliError> {
+    #[cfg(not(feature = "http"))]
+    {
+        let _ = args;
+        Err(CliError::Unsupported {
+            reason: "limni push needs the OCI distribution client, but this limni was built without the `http` feature (rebuild with `--features http`; add `http-tls` for https:// registries)".to_owned(),
+        })
+    }
+    #[cfg(feature = "http")]
+    {
+        push_cmd_http(args)
+    }
+}
+
+#[cfg(feature = "http")]
+fn push_cmd_http(args: &PushArgs) -> Result<(), CliError> {
+    use limnifs_core::oci::registry::{
+        parse_reference, RegistryAuth, RegistryClient, RegistryConfig,
+    };
+    let reference = parse_reference(&args.reference, args.plain_http).map_err(map_oci)?;
+    let material = gather_local_image(&args.image)?;
+    let (toc, toc_json) = build_local_toc(&material, &args.image)?;
+    let (lim, toc_artifact) = build_local_artifacts(&material, &toc_json, &args.toc_name)?;
+    let mut config = RegistryConfig {
+        plain_http: args.plain_http,
+        auth: RegistryAuth::from_env(),
+        mount_from: args.mount_from.clone(),
+        ..RegistryConfig::default()
+    };
+    if let Some(max) = args.max_blob_bytes {
+        config.max_blob_bytes = max;
+    }
+    if let Some(retries) = args.retries {
+        config.max_attempts = retries.max(1);
+    }
+    let locator = build_registry_locator(args.ca_cert.as_deref())?;
+    let client = apply_registry_sigv4(RegistryClient::with_locator(config, locator))?;
+    let report = client
+        .push(&reference, &lim, &toc_artifact)
+        .map_err(map_oci)?;
+    println!(
+        "pushed {} ({} files, {} drops, root {})",
+        args.reference,
+        toc.files.len(),
+        toc.drops.len(),
+        material.root_hex
+    );
+    println!(
+        "  .lim manifest: {} ({} B, {} layers)",
+        report.manifest_digest,
+        lim.manifest_json.len(),
+        lim.manifest.layers.len()
+    );
+    println!(
+        "  toc referrer:  {} (artifactType {}, subject {})",
+        report.toc_manifest_digest,
+        limnifs_core::oci::MEDIA_TYPE_LIM_TOC,
+        report.manifest_digest
+    );
+    println!(
+        "  toc blob:      {} ({} B)",
+        toc_artifact.blob.descriptor.digest, toc_artifact.blob.descriptor.size
+    );
+    println!(
+        "  blobs:         {} uploaded, {} mounted, {} already present",
+        report.blobs_uploaded, report.blobs_mounted, report.blobs_existing
+    );
+    match &report.referrer_tag {
+        Some(tag) => println!("  referrers:     fallback tag {tag}"),
+        None => println!("  referrers:     registry referrers API"),
+    }
+    Ok(())
+}
+
+/// Write pulled artifact blobs into `dest` and print the summary.
+fn report_pull(
+    source: &str,
+    lim: &limnifs_core::oci::LimArtifact,
+    toc: Option<&limnifs_core::oci::TocAttachment>,
+    dest: &Path,
+    no_toc: bool,
+) -> Result<(), CliError> {
+    let toc_to_write = if no_toc { None } else { toc };
+    let summary =
+        limnifs_core::oci::materialize_lim_artifact(dest, lim, toc_to_write).map_err(map_oci)?;
+    let manifest_blob = lim
+        .blobs
+        .iter()
+        .find(|b| b.descriptor.media_type == limnifs_core::oci::MEDIA_TYPE_LIM_MANIFEST);
+    let root = manifest_blob
+        .and_then(|b| {
+            b.descriptor
+                .annotations
+                .get(limnifs_core::oci::ANNOTATION_ROOT)
+        })
+        .cloned()
+        .unwrap_or_default();
+    let manifest_size = manifest_blob.map(|b| b.bytes.len()).unwrap_or(0);
+    let slab_count = lim
+        .blobs
+        .iter()
+        .filter(|b| b.descriptor.media_type == limnifs_core::oci::MEDIA_TYPE_LIM_SLAB)
+        .count();
+    let metadata_count = lim
+        .blobs
+        .iter()
+        .filter(|b| b.descriptor.media_type == limnifs_core::oci::MEDIA_TYPE_LIM_METADATA)
+        .count();
+    println!("pulled {source} -> {}", dest.display());
+    println!(
+        "  manifest: {} (root {}, {} B)",
+        summary.manifest_path.display(),
+        root,
+        manifest_size
+    );
+    println!("  slabs: {slab_count}, metadata sidecar: {metadata_count}");
+    match (&summary.toc_path, toc) {
+        (Some(path), Some(attachment)) => println!(
+            "  toc: {} ({}, via {})",
+            path.display(),
+            attachment.digest,
+            attachment.source.as_str()
+        ),
+        (None, Some(attachment)) if no_toc => println!(
+            "  toc: skipped (--no-toc; attached {} via {})",
+            attachment.digest,
+            attachment.source.as_str()
+        ),
+        (None, None) => println!("  toc: none attached"),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `limni pull <source>` — pull a `.lim` artifact from a registry (or
+/// an OCI image layout via `oci-layout:<DIR>`) into a local directory.
+fn pull_cmd(args: &PullArgs) -> Result<(), CliError> {
+    if let Some(dir) = args.source.strip_prefix("oci-layout:") {
+        if dir.is_empty() {
+            return Err(CliError::Unsupported {
+                reason: "oci-layout: needs a directory path (oci-layout:<DIR>)".to_owned(),
+            });
+        }
+        let contents = limnifs_core::oci::read_oci_layout(Path::new(dir)).map_err(map_oci)?;
+        return report_pull(
+            &args.source,
+            &contents.lim,
+            contents.toc.as_ref(),
+            &args.dest,
+            args.no_toc,
+        );
+    }
+    pull_registry(args)
+}
+
+#[cfg(feature = "http")]
+fn pull_registry(args: &PullArgs) -> Result<(), CliError> {
+    use limnifs_core::oci::registry::{
+        parse_reference, RegistryAuth, RegistryClient, RegistryConfig,
+    };
+    let reference = parse_reference(&args.source, args.plain_http).map_err(map_oci)?;
+    let mut config = RegistryConfig {
+        plain_http: args.plain_http,
+        auth: RegistryAuth::from_env(),
+        ..RegistryConfig::default()
+    };
+    if let Some(max) = args.max_blob_bytes {
+        config.max_blob_bytes = max;
+    }
+    if let Some(retries) = args.retries {
+        config.max_attempts = retries.max(1);
+    }
+    let locator = build_registry_locator(args.ca_cert.as_deref())?;
+    let client = apply_registry_sigv4(RegistryClient::with_locator(config, locator))?;
+    let result = client.pull(&reference).map_err(map_oci)?;
+    report_pull(
+        &args.source,
+        &result.lim,
+        result.toc.as_ref(),
+        &args.dest,
+        args.no_toc,
+    )
+}
+
+#[cfg(not(feature = "http"))]
+fn pull_registry(_args: &PullArgs) -> Result<(), CliError> {
+    Err(CliError::Unsupported {
+        reason: "limni pull from a registry needs the OCI distribution client, but this limni was built without the `http` feature (rebuild with `--features http`; add `http-tls` for https:// registries). `oci-layout:<DIR>` works in every build".to_owned(),
+    })
 }
 
 /// Streams bytes into the layer blob while hashing and counting them.
