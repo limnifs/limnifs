@@ -204,6 +204,7 @@ fn stdout_string(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+#[allow(dead_code)]
 fn toc_from_bytes(bytes: &[u8]) -> limnifs_core::toc::Toc {
     let text = std::str::from_utf8(bytes).expect("toc utf8");
     limnifs_core::toc::Toc::from_json(text).expect("toc parse")
