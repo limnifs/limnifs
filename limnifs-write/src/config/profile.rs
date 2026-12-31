@@ -204,8 +204,18 @@ pub fn max_ratio() -> WriteConfig {
             // reads as 26% to xml-xform while precomp-deflate v2 reaches
             // 23.6%), so they are still tried; groups without deflate or
             // JPEG signatures pay only the scan (~185 ms per 64 MiB).
+            // #655: PPMd7 (`ppmd`, 0x0C) is the text-corpus PPM-class
+            // candidate. On the 64 MiB enwik9 group 0 it measured
+            // 14,898,913 B (22.2011%) against xml-xform's 16,214,689 B
+            // (24.1618%) — −1.96 pp; it loses on source code (php-00
+            // 9.2633% vs 7.5091%) where the LZMA transform matches
+            // better. The group tournament therefore runs it only on
+            // large (>= 8 MiB) solid groups of non-binary class, after
+            // `xml-xform` (ties keep xml-xform), exempt from the 40%
+            // short-circuit; the chunk and seekable-frame paths skip it.
             codecs: vec![
                 "xml-xform".into(),
+                "ppmd".into(),
                 "shuffle+xz".into(),
                 "precomp-deflate".into(),
                 "precomp-jpeg".into(),
@@ -1372,6 +1382,19 @@ mod tests {
     fn max_ratio_enables_ppmd() {
         let config = max_ratio();
         assert_eq!(config.codec_tunables.ppmd7.memory_budget_mb, 256);
+        // #655: the PPMd7 candidate is in the ratio tournament and
+        // resolves to codec 0x0C (order 8 from the profile's ppmd8
+        // order, 256 MB budget).
+        assert!(config.tournament.codecs.iter().any(|c| c == "ppmd"));
+        let spec = crate::tournament_spec_from_config(&config).expect("spec");
+        assert!(
+            spec.codec_ids.contains(&limnifs_core::codec::CODEC_PPMD),
+            "max-ratio resolves ppmd to CODEC_PPMD: {:?}",
+            spec.codec_ids
+        );
+        let tunables = config.to_core_tunables();
+        assert_eq!(tunables.ppmd_order, 8);
+        assert_eq!(tunables.ppmd7_budget, 256 * 1024 * 1024);
     }
 
     #[test]
@@ -1379,13 +1402,15 @@ mod tests {
         // #568: the ratio tier's xz step is the word + XML tag-token
         // transform, which compresses both the token payload and the
         // plaintext and keeps the smaller — plain `xz` is no longer a
-        // separate candidate.
+        // separate candidate. #655: `ppmd` (PPMd7, 0x0C) competes after
+        // it on large solid groups.
         for name in [MAX_RATIO, MAX_RATIO_SEEKABLE, MAX_RATIO_ULTRA] {
             let cfg = select(name).expect("profile exists");
             assert_eq!(
                 cfg.tournament.codecs,
                 vec![
                     "xml-xform".to_string(),
+                    "ppmd".to_string(),
                     "shuffle+xz".to_string(),
                     "precomp-deflate".to_string(),
                     "precomp-jpeg".to_string(),
@@ -1396,6 +1421,7 @@ mod tests {
         }
         let registry = max_ratio().codec_registry().expect("registry");
         assert_eq!(registry.lookup_by_name("xml-xform"), Some(0x34));
+        assert_eq!(registry.lookup_by_name("ppmd"), Some(0x0C));
         // #640: brotli-lw (0x38) resolves by name for custom
         // `tournament.codecs` entries, but is in no built-in profile.
         assert_eq!(registry.lookup_by_name("brotli-lw"), Some(0x38));
@@ -1495,12 +1521,13 @@ mod tests {
             mr.tournament.codecs,
             vec![
                 "xml-xform".to_string(),
+                "ppmd".to_string(),
                 "shuffle+xz".to_string(),
                 "precomp-deflate".to_string(),
                 "precomp-jpeg".to_string(),
                 "zstd".to_string()
             ],
-            "max-ratio runs xz (through xml-xform) first, shuffle+xz, the precomp container transforms (#562) and zstd as the binary-band fallbacks"
+            "max-ratio runs xz (through xml-xform) first, the PPMd7 group candidate (#655), shuffle+xz, the precomp container transforms (#562) and zstd as the binary-band fallbacks"
         );
         assert_eq!(mr.tournament.short_circuit_threshold, 400);
         assert_eq!(mr.codec_tunables.xz.preset, 5);
