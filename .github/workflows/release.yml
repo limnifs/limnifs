@@ -322,7 +322,13 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.LIMNIFS_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          release_tag="$RELEASE_TAG"
           tag="$RELEASE_TAG"
+          # release-plz tags already carry the limni- prefix (limni-vX.Y.Z);
+          # plain v* tags get it added — same normalization as the Package
+          # step, so the provenance asset names match the archives. The
+          # attestation's --tag records the actual release tag.
+          case "$tag" in limni-*) ;; *) tag="limni-$tag" ;; esac
           version="$(grep -m1 '^version' Cargo.toml | tr -d ' "' | cut -d= -f2)"
           # Use the shipped linux x86_64 limni binary from the release
           # artifacts (no extra Rust build in the release job).
@@ -343,14 +349,14 @@ jobs:
             "$limni" sign-keygen --out-dir release/provenance >/dev/null
             cp release/provenance/signing.pem "$key"
             cp release/provenance/signing-pub.pem \
-              "release/provenance/limni-${tag}-provenance-pub.pem"
+              "release/provenance/${tag}-provenance-pub.pem"
             rm -f release/provenance/signing.pem release/provenance/signing-pub.pem
           fi
           "$limni" attest-release \
             --dist release/flat \
             --sign-key "$key" \
-            --out "release/provenance/limni-${tag}.provenance.sigstore.json" \
-            --tag "$tag" --version "$version" --commit "$GITHUB_SHA" \
+            --out "release/provenance/${tag}.provenance.sigstore.json" \
+            --tag "$release_tag" --version "$version" --commit "$GITHUB_SHA" \
             --builder-id "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
             --invocation-id "$GITHUB_RUN_ID" \
             --source-date-epoch "$(git log -1 --format=%ct)" \

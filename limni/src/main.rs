@@ -180,6 +180,19 @@ struct PushArgs {
     /// (`org.limnifs.toc.name`, default `toc.json`).
     #[arg(long, default_value = "toc.json", value_name = "NAME")]
     toc_name: String,
+    /// Attach a Sigstore-format provenance bundle (e.g.
+    /// `<image>.sigstore.json` from `limni limn --sign-bundle` or
+    /// `limni provenance`) to the pushed `.lim` image manifest as an
+    /// OCI 1.1 referrer: the bundle blob, the OCI 1.1 empty config
+    /// blob, and a referrer manifest whose `artifactType` and layer
+    /// `mediaType` are the bundle's Sigstore media type and whose
+    /// `subject` is the pushed OCI image manifest digest. The bundle is
+    /// validated before anything is uploaded: it must parse as a
+    /// Sigstore bundle whose in-toto statement subject (`sha256`)
+    /// matches the `.lim` manifest (the image's `.lim` layer blob).
+    /// `--bundle` is an alias.
+    #[arg(long, visible_alias = "bundle", value_name = "BUNDLE")]
+    with_attestation: Option<PathBuf>,
     /// Fail-closed ceiling on one blob's size in bytes (default 128 MiB).
     #[arg(long, value_name = "BYTES")]
     max_blob_bytes: Option<u64>,
@@ -6020,6 +6033,61 @@ fn push_cmd(args: &PushArgs) -> Result<(), CliError> {
     }
 }
 
+/// A `--with-attestation` bundle validated against the local image: the
+/// bundle bytes and the Sigstore media type that names it as the
+/// referrer's `artifactType` and layer `mediaType`.
+#[cfg(feature = "http")]
+struct PreparedAttestation {
+    bytes: Vec<u8>,
+    media_type: String,
+}
+
+/// Read and validate a `--with-attestation <bundle.json>` file before
+/// anything is uploaded: it must be a Sigstore bundle JSON (known
+/// mediaType, DSSE envelope, valid in-toto Statement v1) whose subject
+/// `sha256` matches the `.lim` manifest bytes — the image's `.lim`
+/// layer blob — so a bundle for another image (or a tampered payload)
+/// fails closed.
+#[cfg(feature = "http")]
+fn prepare_attestation(
+    bundle_path: &Path,
+    manifest_bytes: &[u8],
+) -> Result<PreparedAttestation, CliError> {
+    use limnifs_core::provenance::{
+        is_known_bundle_media_type, verify_subject_bytes, SigstoreJsonBundle,
+    };
+    let bytes = std::fs::read(bundle_path).map_err(|source| CliError::ReadFailed {
+        path: bundle_path.to_path_buf(),
+        source,
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| CliError::ProvenanceFailed {
+        reason: format!("{}: bundle is not UTF-8 JSON", bundle_path.display()),
+    })?;
+    let bundle = SigstoreJsonBundle::from_json(text).map_err(provenance_cli_err)?;
+    if !is_known_bundle_media_type(&bundle.media_type) {
+        return Err(CliError::ProvenanceFailed {
+            reason: format!(
+                "{}: unsupported Sigstore bundle mediaType {:?}",
+                bundle_path.display(),
+                bundle.media_type
+            ),
+        });
+    }
+    let statement = bundle.statement_payload().map_err(provenance_cli_err)?;
+    verify_subject_bytes(&statement, None, manifest_bytes).map_err(|error| {
+        CliError::ProvenanceFailed {
+            reason: format!(
+                "{}: attestation bundle subject does not match the .lim manifest: {error}",
+                bundle_path.display()
+            ),
+        }
+    })?;
+    Ok(PreparedAttestation {
+        bytes,
+        media_type: bundle.media_type,
+    })
+}
+
 #[cfg(feature = "http")]
 fn push_cmd_http(args: &PushArgs) -> Result<(), CliError> {
     use limnifs_core::oci::registry::{
@@ -6027,6 +6095,12 @@ fn push_cmd_http(args: &PushArgs) -> Result<(), CliError> {
     };
     let reference = parse_reference(&args.reference, args.plain_http).map_err(map_oci)?;
     let material = gather_local_image(&args.image)?;
+    // Validate the attestation bundle up front: a malformed bundle, or
+    // one whose statement attests another image, fails before upload.
+    let attestation = match &args.with_attestation {
+        Some(path) => Some(prepare_attestation(path, &material.manifest_bytes)?),
+        None => None,
+    };
     let (toc, toc_json) = build_local_toc(&material, &args.image)?;
     let (lim, toc_artifact) = build_local_artifacts(&material, &toc_json, &args.toc_name)?;
     let mut config = RegistryConfig {
@@ -6076,6 +6150,34 @@ fn push_cmd_http(args: &PushArgs) -> Result<(), CliError> {
     match &report.referrer_tag {
         Some(tag) => println!("  referrers:     fallback tag {tag}"),
         None => println!("  referrers:     registry referrers API"),
+    }
+    if let Some(attestation) = &attestation {
+        let attest = client
+            .push_attestation(
+                &reference,
+                &lim.descriptor(),
+                &attestation.media_type,
+                &attestation.media_type,
+                &attestation.bytes,
+            )
+            .map_err(map_oci)?;
+        println!(
+            "  attestation:   {} (artifactType {}, subject {})",
+            attest.referrer_manifest_digest, attestation.media_type, attest.subject_digest
+        );
+        println!(
+            "  attestation blob: {} ({} B)",
+            attest.bundle_digest,
+            attestation.bytes.len()
+        );
+        println!(
+            "  attestation blobs: {} uploaded, {} mounted, {} already present",
+            attest.blobs_uploaded, attest.blobs_mounted, attest.blobs_existing
+        );
+        match &attest.referrer_tag {
+            Some(tag) => println!("  attestation referrers: fallback tag {tag}"),
+            None => println!("  attestation referrers: registry referrers API"),
+        }
     }
     Ok(())
 }

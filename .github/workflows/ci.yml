@@ -160,3 +160,30 @@ jobs:
         run: cargo run -p limnifs-wasm --example make_smoke_fixture -- target/wasm-smoke-fixture
       - name: JS smoke test
         run: node limnifs-wasm/js/smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
+
+  # Independent Sigstore verifier check (#661): a provenance bundle
+  # produced by `limni limn --sign-bundle` must verify with cosign
+  # (key-based, offline: --insecure-ignore-tlog) for both the image
+  # provenance and SLSA Provenance v1 predicates, and a tampered image
+  # must fail the same verification. The negative control proves the
+  # check is not vacuous. cosign is pinned to the version validated
+  # against the emitted bundle format.
+  provenance-cosign:
+    name: Provenance bundle verifies with cosign
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: provenance-cosign
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: 'v3.1.3'
+      - name: Build limni
+        run: cargo build --locked -p limni
+      - name: Verify provenance bundle with the independent cosign verifier
+        run: scripts/verify-provenance-cosign.sh target/debug/limni

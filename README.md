@@ -108,7 +108,11 @@ cargo build --release
   [--layout DIR]` emits the referrer manifest or a complete OCI layout
   offline. Registry auth covers bearer-token challenges, Basic, Docker
   config / `LIMNI_REGISTRY_*` environment credentials, and optional
-  SigV4 (`s3-auth`); the network client is feature-gated behind `http`
+  SigV4 (`s3-auth`); `limni push --with-attestation <bundle.json>`
+  (alias `--bundle`) attaches a Sigstore provenance bundle as an OCI
+  1.1 referrer of the pushed image manifest (validated against the `.lim`
+  manifest before upload; referrers API with `sha256-<hex>` fallback
+  tag); the network client is feature-gated behind `http`
   (`http-tls` for `https://`), so default builds stay air-gapped. See
   [docs/oci-lazy-pull.md](docs/oci-lazy-pull.md).
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
@@ -383,8 +387,13 @@ bundle for an existing image, `limni verify-sig <IMAGE> --bundle
 verify it offline (signature, subject digest, recomputed `ManifestRoot`),
 and `limni attest-release` attests release artifacts as SLSA Provenance
 v1. `limni export-oci --bundle` attaches the bundle as an OCI 1.1
-referrer. Key-based only: keyless/Fulcio and Rekor verification are
-explicitly unsupported; see [docs/provenance.md](docs/provenance.md).
+referrer; `limni push --with-attestation <bundle.json>` (alias
+`--bundle`) attaches it as an OCI 1.1 referrer of the pushed `.lim`
+image manifest in a registry (bundle validated against the image
+first). CI verifies an emitted bundle with the independent `cosign`
+(`cosign verify-blob-attestation`, pinned v3.1.3) and rejects a
+tampered image. Key-based only: keyless/Fulcio and Rekor verification
+are explicitly unsupported; see [docs/provenance.md](docs/provenance.md).
 
 ## Installation
 

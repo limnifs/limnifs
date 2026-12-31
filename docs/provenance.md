@@ -14,12 +14,12 @@ no network calls, no new dependencies, and no subprocesses.
 | Key-based verification against a local public key PEM (`verificationMaterial.publicKey.hint`) | Implemented |
 | in-toto Statement v1 predicates: LimniFS image provenance, SLSA Provenance v1 (image + release), reproducible-build attestation | Implemented |
 | `SOURCE_DATE_EPOCH` / reproducible-build recipe fields (`sourceDateEpoch`, `metadataNormalized`, profile, tool, build command) | Implemented |
-| OCI 1.1 referrer manifest + descriptors + layout attachment (`limni export-oci --bundle`) | Implemented (offline layout; registry push/pull is #659) |
+| OCI 1.1 referrer manifest + descriptors + layout attachment (`limni export-oci --bundle`) | Implemented (offline layout) |
+| Registry attach as an OCI 1.1 referrer of the pushed image manifest (`limni push --with-attestation <bundle.json>`, alias `--bundle`) | Implemented (with #659's registry client; referrers API + `sha256-<hex>` fallback tag) |
 | Transparency-log fields (`tlogEntries`, `logId`, `kindVersion`, `integratedTime`, `inclusionPromise`, `inclusionProof`) parsed and preserved | Parsed only — **never verified offline**; `tlogVerified` is always `false` |
 | Keyless / Fulcio OIDC certificate bundles (`certificate`, `x509CertificateChain`) | **Not implemented** — rejected with an explicit `unsupported` error |
 | Online Rekor inclusion / checkpoint verification | **Not implemented** — `--require-tlog` policies fail closed |
 | Sigstore `messageSignature` (detached blob) bundles | **Not supported** — rejected with an explicit `unsupported` error |
-| Registry push/pull, OCI referrers API over a network registry | Out of scope here (#659) |
 
 The separate offline keyless *model* of #268 (binary `.limbundle`,
 `KeylessCertificate` + `RekorInclusionProof`, `limnifs_core::sigstore`)
@@ -87,6 +87,16 @@ A bundle is a Sigstore bundle JSON document:
 
   (`--insecure-ignore-tlog` because the bundle carries no Rekor entry —
   see the scope table.)
+
+- **CI independent verifier**: the `provenance-cosign` job in
+  `.github/workflows/ci.yml` runs on every PR and push.
+  `scripts/verify-provenance-cosign.sh` emits an image provenance
+  bundle and a SLSA Provenance v1 bundle with `limni limn
+  --sign-bundle`, verifies both with `cosign verify-blob-attestation`
+  (key-based, `--insecure-ignore-tlog`), and checks that a tampered
+  image fails the same verification (negative control — the check is
+  not vacuous). cosign is pinned to `v3.1.3` via
+  `sigstore/cosign-installer@v4.1.4`.
 
 The committed round-trip vector is
 [`limnifs-conformance/vectors/provenance-bundle.json`](../limnifs-conformance/vectors/provenance-bundle.json),
@@ -243,6 +253,8 @@ limni attest-release --dist dist --sign-key release.pem \
 
 ### OCI 1.1 referrers
 
+Offline layout export:
+
 ```sh
 limni export-oci out.lim oci-layout --bundle out.lim.sigstore.json
 ```
@@ -261,9 +273,60 @@ image manifest:
 - `index.json` — the referrer manifest descriptor appended to
   `manifests` (idempotent).
 
+Registry attach (needs a build with `http`):
+
+```sh
+limni push out.lim registry.example.com/team/app:v1 \
+  --with-attestation out.lim.sigstore.json
+# `--bundle` is an alias of `--with-attestation`
+```
+
+After the image and its TOC referrer are pushed, `limni push` attaches
+the bundle to the **pushed `.lim` OCI image manifest** as an OCI 1.1
+referrer (`RegistryClient::push_attestation`):
+
+- the bundle blob is uploaded (dedup via `HEAD`, optional
+  `--mount-from`) together with the OCI 1.1 empty config blob `{}` when
+  missing;
+- the referrer manifest is built by
+  `limnifs_core::oci_referrer::OciReferrerManifest::for_artifact`:
+  `artifactType` and the single layer's `mediaType` are the bundle's
+  Sigstore media type (e.g.
+  `application/vnd.dev.sigstore.bundle.v0.3+json`), the layer `digest`
+  is the bundle SHA-256, `subject` is the pushed OCI image manifest
+  descriptor (`digest` = the image manifest digest, `size` = its JSON
+  length), and the config is the empty descriptor;
+- the referrer manifest is pushed by digest (`PUT .../manifests/sha256:<hex>`),
+  then registration is verified through the `referrers` API
+  (`GET /v2/<name>/referrers/<image manifest digest>`), or appended to
+  the `sha256-<hex>` fallback tag index when the registry has no
+  referrers API (next to the TOC referrer descriptor written by the
+  image push).
+
+Fail-closed validation happens **before** anything is uploaded:
+
+- the bundle file must parse as Sigstore bundle JSON with a known
+  bundle media type (v0.1/v0.2/v0.3), a DSSE envelope carrying an
+  in-toto Statement v1;
+- the statement's subject `sha256` must equal the SHA-256 of the
+  `.lim` manifest file being pushed — the image's `.lim` layer blob
+  (`layers[0]`/`MEDIA_TYPE_LIM_MANIFEST`) — so a bundle for another
+  image, or a tampered statement payload, is refused;
+- `push_attestation` verifies that the subject manifest descriptor is
+  an OCI image manifest that already exists in the repository at the
+  declared digest and size;
+- on the registry side the referrer manifest and blob are bound by
+  digest: tampering with the stored bundle changes its SHA-256 and no
+  longer matches the referrer manifest's layer digest.
+
 The pure helpers live in `limnifs_core::oci_referrer`
 (`OciDescriptor`, `OciReferrerManifest`, `OciReferrersIndex`,
-`attach_referrer_to_layout`), independent of #659's registry client.
+`attach_referrer_to_layout`), independent of #659's registry client;
+the registry method lives in `limnifs_core::oci::registry`
+(`AttestationReport`). The mock-registry CLI tests in
+`limni/tests/oci_cli.rs` cover the referrers API path, the fallback
+tag index (merged with the TOC descriptor), and the tamper/subject
+mismatch refusals.
 
 ## Release pipeline integration
 
@@ -280,14 +343,18 @@ artifacts and publishes it next to the archives:
    holds an Ed25519 (or ML-DSA-65/87) PEM it is used; otherwise the
    step generates an ephemeral Ed25519 key with `limni sign-keygen` and
    publishes its public key as
-   `limni-<tag>-provenance-pub.pem` alongside the attestation.
+   `limni-vX.Y.Z-provenance-pub.pem` alongside the attestation. The
+   tag is normalized to the `limni-vX.Y.Z` form (the same rule as the
+   Package step: release-plz tags already carry the prefix, plain `v*`
+   tags get it added), so the provenance assets match the archive
+   names.
 4. **Attest**:
 
    ```sh
    limni attest-release --dist release/flat \
      --sign-key <key.pem> \
-     --out "release/provenance/limni-${tag}.provenance.sigstore.json" \
-     --tag "$tag" --version "$version" --commit "$GITHUB_SHA" \
+     --out "release/provenance/${tag}.provenance.sigstore.json" \
+     --tag "$release_tag" --version "$version" --commit "$GITHUB_SHA" \
      --builder-id "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
      --invocation-id "$GITHUB_RUN_ID" \
      --source-date-epoch "$(git log -1 --format=%ct)" \
@@ -296,8 +363,14 @@ artifacts and publishes it next to the archives:
      --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr"
    ```
 
+   (`tag` = the normalized `limni-vX.Y.Z` used for the asset names;
+   `release_tag` is the actual release tag — `limni-vX.Y.Z` for
+   release-plz tags, `vX.Y.Z` for plain `v*` tags. The output file is
+   `limni-vX.Y.Z.provenance.sigstore.json`.)
 5. **Publish** the `.sigstore.json` (and the ephemeral public key, if
-   generated) with the release assets.
+   generated) with the release assets:
+   `limni-vX.Y.Z.provenance.sigstore.json` and (ephemeral key only)
+   `limni-vX.Y.Z-provenance-pub.pem`.
 
 Verify offline:
 
@@ -307,6 +380,54 @@ limni verify-provenance limni-vX.Y.Z.provenance.sigstore.json \
   --pubkey limni-vX.Y.Z-provenance-pub.pem
 ```
 
+The step logic (staging `release/flat`, extracting the shipped `limni`,
+ephemeral `sign-keygen`, `attest-release`, and verification of a
+multi-subject release bundle with both `limni verify-provenance` and
+`cosign verify-blob-attestation --type https://slsa.dev/provenance/v1`)
+was replayed locally against a fake release tree; the resulting assets
+are named `limni-vX.Y.Z.provenance.sigstore.json` and
+`limni-vX.Y.Z-provenance-pub.pem` (the tag normalization above fixes
+the chained-release path, where `needs.context.outputs.tag` already
+carries the `limni-` prefix).
+
+### Published release attestation: v0.4.17
+
+The first release carrying the attestation is `limni-v0.4.17` (release
+run 53046336763, merge commit
+`08d9a41a1660c8177b7dd2df6a0c3c76fa2dc584`). The release job's
+provenance step succeeded and published an SLSA Provenance v1 bundle
+with an ephemeral Ed25519 public key. Because the workflow at that
+commit predates the tag-normalization fix above, the two provenance
+assets carry a double prefix:
+`limni-limni-v0.4.17.provenance.sigstore.json` and
+`limni-limni-v0.4.17-provenance-pub.pem`; later releases use
+`limni-vX.Y.Z.provenance.sigstore.json` and
+`limni-vX.Y.Z-provenance-pub.pem`.
+
+The published bundle has 25 subjects (the 8 target archives, their
+`.sha256` sidecars, and the 9 CycloneDX SBOMs), `predicateType`
+`https://slsa.dev/provenance/v1`, `buildType`
+`https://limnifs.org/build/limni-release/v1`, `tag` `limni-v0.4.17`,
+`version` `0.4.17`, `commit`
+`08d9a41a1660c8177b7dd2df6a0c3c76fa2dc584`, builder
+`https://github.com/limnifs/limnifs/.github/workflows/release.yml`,
+`invocationId` `53046336763`, recipe `sourceDateEpoch` 1798755019,
+tool `limni 0.4.17`, command `cargo build --release --locked --target
+<TARGET> --bin limni --features tar,sparse-index,xattr`, and
+`resolvedDependencies` `git+https://github.com/limnifs/limnifs`
+(`gitCommit:08d9a41a…`). It carries no `buildReproduced` (the release
+workflow does not run the two-rebuild comparison; see the
+reproducible-build notes).
+
+Verified locally against the downloaded release assets:
+
+- `limni verify-provenance <bundle> limni-v0.4.17-x86_64-unknown-linux-gnu.tar.gz
+  --pubkey <pub> --predicate-type https://slsa.dev/provenance/v1` → OK;
+  same for `limni-v0.4.17-aarch64-apple-darwin.tar.gz` → OK;
+- `cosign verify-blob-attestation --key <pub> --bundle <bundle>
+  --insecure-ignore-tlog --type https://slsa.dev/provenance/v1 <archive>`
+  → `Verified OK` for both archives.
+
 ### Reproducible-build notes
 
 - Image rebuilds are byte-identical under a pinned `SOURCE_DATE_EPOCH`:
@@ -315,15 +436,35 @@ limni verify-provenance limni-vX.Y.Z.provenance.sigstore.json \
   embeds the recipe (`sourceDateEpoch`, `metadataNormalized`, profile).
   `limnifs-write/tests/reproducible_imaging.rs` and
   `v1_freeze_pin.rs` pin this.
-- Release archives (`.tar.gz` / `.zip`) are packaging outputs: GNU tar
-  and zip record member mtimes from the build job, so two independently
-  packaged archives are not guaranteed byte-identical today. The
-  compiled `limni` binaries from the same toolchain/target are what
-  `scripts/check-reproducible-release.sh` compares (two
-  `cargo build --release --locked --bin limni` runs with the same
-  `SOURCE_DATE_EPOCH`); a mismatch is reported with both SHA-256
+- `scripts/check-reproducible-release.sh` rebuilds the release binary
+  twice from clean target directories
+  (`cargo build --release --locked --bin limni --features
+  tar,sparse-index,xattr`) with the same `SOURCE_DATE_EPOCH` and
+  `--remap-path-prefix=<checkout>=/limnifs`, then compares the SHA-256
+  digests. Measured on 2027-01-01 (macOS aarch64, Darwin 23.1.0,
+  toolchain 1.94.0 per `rust-toolchain.toml`, `SOURCE_DATE_EPOCH` =
+  the HEAD commit time 1798753543): build A = build B =
+  `d8a68e508956d3b4520d6d3b0b1dbb52ebc15d562a6ca6d6099f0ae555086883` —
+  the two independent `limni` release binaries are byte-identical.
+  The compiled `limni` binary from the same toolchain/target is the
+  reproducible artifact; a mismatch is reported with both SHA-256
   digests so the difference can be explained or the attestation's
   `buildReproduced` set to `false` with `--reproducibility-diff`.
+- **Release archives (`.tar.gz` / `.zip`) are packaging outputs, not
+  byte-identical across independent rebuilds — explained diff.** GNU
+  tar and zip record member mtimes from the build job: the archived
+  `limni` binary carries its link time as its mtime, and the packaging
+  shell creates the staging directory at build time, so two
+  independently packaged archives of the same source differ in the
+  tar/zip header mtime fields (and therefore in archive SHA-256 and in
+  the `.sha256` sidecar). Their member contents — the `limni` binary
+  verified byte-identical above, `README.md`, `LICENSE-*` — are
+  identical. Making archives themselves reproducible would need a
+  `--mtime`/`SOURCE_DATE_EPOCH` normalization in the Package step and
+  is not done today; the release attestation therefore attests the
+  published archive digests (the bytes actually distributed), and
+  `scripts/check-reproducible-release.sh` compares the compiled
+  binaries.
 - `limni attest-release --build-reproduced true --reproducibility-diff`
   records the two-rebuild result in the SLSA predicate
   (`externalParameters.buildReproduced`).
