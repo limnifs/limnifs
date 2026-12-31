@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.17] — 2026-12-31
+
+**Distribution & trust wave: OCI lazy-pull/registry, remote transport, provenance bundles, and platform mounts.** `limni toc --oci-artifact`, `limni push` and `limni pull` distribute `.lim` images through OCI registries with the lazy-pull TOC attached as an OCI 1.1 referrer and measured first-read savings (#659). Remote reads gain parallel readahead prefetch, deterministic retry backoff, a pure-Rust AWS credential chain (env → profile → web identity → IMDSv2) and a cold-start benchmark; HTTP/2 is evaluated and deferred (#660). Sigstore-format DSSE/in-toto provenance bundles, SLSA v1 predicates, OCI referrer helpers, reproducible-build attestation and release-workflow attestation land with `limni limn --sign-bundle` / `provenance` / `verify-provenance` / `attest-release` (#661). Windows gains an opt-in ProjFS read-only mount backend and macOS/any platform a macFUSE-free read-only WebDAV server (`limni serve`) over a shared mount adapter (#662). `WriteConfig::default_v0_1()` output, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
