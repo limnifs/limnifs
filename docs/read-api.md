@@ -34,6 +34,7 @@ corrupt slabs fail at `open`, never mid-read.
 | `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
 | `open_manifest_only_store_with_locator(manifest, dir, config, budget, endpoints, locator)` | The slab-source seam behind the manifest-only opens: builds the `CachedSlabStore` without installing dictionaries; takes a shared `Arc<FetchBudget>` so one lifetime byte cap can cover several stores (the CLI's layer + `--base` chains). |
 | `open_manifest_only_store_with_locator_and_cache(manifest, dir, config, budget, endpoints, locator, cache)` | The same seam with an optional shared `Arc<RemoteSlabCache>`: installs the persistent disk cache per remote slab. See [Persistent remote slab cache](#persistent-remote-slab-cache-cache_dir). |
+| `open_manifest_only_store_with_tuning(manifest, dir, config, budget, tuning, endpoints, locator, cache)` | The same seam with explicit `RemoteTuning` (#660): per-locator retry attempt bound and deterministic exponential backoff (`retry_base_delay_ms`, `retry_max_delay_ms`), readahead prefetch depth, and the bound on concurrent prefetch fetches (`prefetch_concurrency`). `RemoteTuning::from_budget(&RemoteFetchBudget)` derives it from a budget. |
 | `limnifs_core::remote_cache::{RemoteSlabCache, CachingPositionedReader}` | The bounded on-disk cache for remote slab ranges (`RemoteSlabCache::new(dir, max_bytes)`) and the `PositionedReader` wrapper that consults it before fetching (`http` feature). |
 | `CachedSlabStore::install_dictionaries(section)` | Resolve a manifest's dictionary section through the store (local or remote) and install the table + v3 prefix sources. |
 | `reader.drop_ids()` / `reader.contains_drop(id)` | Enumerate the stored drop ids (sorted, deduplicated) and test membership — the `verify --deep --remote` surface. |
@@ -68,7 +69,10 @@ exhaustively constructible).
 | `max_fetch_bytes` | 64 MiB | Per-request ceiling for remote slab range reads (the slab ceiling, `DEFAULT_SLAB_MAX_BYTES`); an over-ceiling request fails closed before network I/O. |
 | `max_total_bytes` | 1 GiB | Lifetime byte budget for remote slab fetches per reader; charges accrue per attempt (failed and redundant failover attempts included). Once exhausted, further remote reads fail closed. |
 | `max_attempts_per_locator` | 2 | Fetch attempts per locator for one remote range read before failover moves on: `1` tries each locator once, `2` retries a *transient* failure once on the same locator (#612). See [Failover and retry](#failover-and-retry). |
+| `retry_base_delay_ms` | 100 | Base delay of the deterministic exponential retry backoff (#660): attempt 1 waits `retry_base_delay_ms`, attempt 2 twice that, and so on, capped at `retry_max_delay_ms`. Delay is jitter-free — the same attempt number always waits the same time. `0` retries immediately. |
+| `retry_max_delay_ms` | 2000 | Cap on the exponential retry backoff delay (#660). `0` disables the delay. |
 | `remote_prefetch_frames` | 0 | Readahead for remote (manifest-only) reads: after each file read, prefetch up to this many upcoming frames (seekable drops) or drops (non-seekable drops) of the same file. `0` disables prefetch. See [Readahead prefetch](#readahead-prefetch-remote-reads). |
+| `prefetch_concurrency` | 4 | Bound on concurrent ranged fetches issued by readahead prefetch (#660): at most this many prefetch requests are in flight at once, each over its own HTTP/1.1 keep-alive connection. `1` (or `0`) makes prefetch sequential. Only takes effect with `remote_prefetch_frames > 0`. |
 | `cache_dir` | `None` | Directory of the persistent on-disk cache for remote slab ranges (#617); `None` keeps remote reads in-memory only. Cache hits are served from disk and are **not** charged to this budget. See [Persistent remote slab cache](#persistent-remote-slab-cache-cache_dir). |
 | `cache_max_bytes` | 256 MiB | Byte cap for the `cache_dir` cache — total size of cached entry files (header + payload). Least-recently-used entries are evicted above the cap; an entry larger than the cap is not stored. |
 
@@ -230,7 +234,7 @@ locator has served a read, later reads start there.
 
 | Outcome | Class | Failover behaviour |
 |---|---|---|
-| timeout, connection reset, truncated response, HTTP 408/429/5xx, transport I/O error | `Unavailable` | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts (default 2), then the next locator is tried |
+| timeout, connection reset, truncated response, HTTP 408/429/5xx, transport I/O error | `Unavailable` | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts (default 2), each retry after the deterministic exponential backoff (`retry_base_delay_ms` → `retry_max_delay_ms`, #660), then the next locator is tried |
 | HTTP 404/410, missing object | `NotFound` | **not on this mirror**: next locator immediately (no retry) |
 | `RemoteFetchBudget` per-request or lifetime refusal | `BudgetExhausted` | returned immediately — failover never routes around the budget |
 | other HTTP statuses (e.g. 403), over-delivering source, invalid response data | `Corrupt` | returned immediately — reported, never masked |
@@ -269,6 +273,31 @@ into the frame/drop caches, so the next windows are cache hits.
   ceiling or the lifetime total is skipped and leaves the budget
   untouched — a tight budget never turns a within-budget foreground
   read into a failure, and no over-budget request reaches the network.
+- **Parallel with a bounded concurrency (#660).** The prefetch plan is
+  executed in three bounded stages, by at most
+  `RemoteFetchBudget::prefetch_concurrency` workers at once (default
+  `4`, `1` = sequential) through scoped `std` threads — no extra
+  dependency, no global thread pool:
+  1. **Footers in parallel** — the small footer read of every upcoming
+     seekable drop is parsed concurrently (already-cached footers cost
+     nothing), so a multi-drop prefetch no longer pays one round trip
+     per drop before any frame can start.
+  2. **Unique page runs once** — every 256 KiB slab page covered by a
+     planned frame is warmed once, deduplicated across frames that
+     share a page (concurrent frame prefetch would otherwise fetch the
+     same page once per frame), and fetched in parallel over the
+     locator's HTTP/1.1 keep-alive connections.
+  3. **Frame decode + whole drops** — planned frames decode from the
+     warmed page cache (no further network) and whole non-seekable
+     drops fetch, again bounded by the concurrency.
+
+  The fetch budget is charged atomically before each request: the
+  lifetime cap is never exceeded even when workers race, and a refusal
+  stops further prefetch stages without failing the foreground read.
+- **Synchronous.** `FileReader::read_at` runs the prefetch before
+  returning, so an enabled prefetch trades first-window latency for
+  cache-hot follow-up reads; the default (`remote_prefetch_frames = 0`)
+  fetches nothing ahead and keeps bytes-on-first-read minimal.
 - **Best effort.** A failed prefetch (transport error, corrupt frame,
   budget refusal) is dropped silently; the foreground read has already
   returned its bytes.
@@ -380,6 +409,42 @@ empty, truncated `Content-Length` bodies rejected as `UnexpectedEof`,
 default 30 s connect/read/write timeouts overridable with
 `HttpLocator::with_timeout`).
 
+### Parallel ranged fetch and HTTP/2 (#660)
+
+Concurrent `fetch_range` calls on one locator each take their own
+connection from the pool (or open a fresh one when the pool is empty),
+so range requests run in parallel across HTTP/1.1 connections. The
+manifest-only read path exposes this through parallel readahead
+prefetch — `RemoteFetchBudget::remote_prefetch_frames` +
+`prefetch_concurrency` (CLI: `--prefetch-frames`,
+`--prefetch-concurrency`) — and through callers issuing reads from
+several threads.
+
+HTTP/2 multiplexing is **not implemented in this release**. The
+existing transport is a synchronous, dependency-free HTTP/1.1 client
+over `std::net::TcpStream` (+ rustls); HTTP/2 requires an async
+framing engine (`h2`), an executor/I/O integration (tokio and friends)
+and async TLS/ALPN (`tokio-rustls`), i.e. an async runtime inside the
+sync read path and a large new dependency tree. The workstream instead
+delivers parallel ranged fetch over multiple keep-alive HTTP/1.1
+connections (the concurrency knob above) and documents the trade:
+HTTP/1.1 parallel connections need one round trip per request (no
+header compression or stream multiplexing) but add no dependency and
+keep default builds air-gapped. Cold-start numbers for sequential vs
+parallel prefetch are in
+[`docs/benchmark-scorecard.md`](benchmark-scorecard.md) ("Remote
+cold-start — parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral").
+
+**Retry backoff (#660).** Transient (`Unavailable`) failures are
+retried on the same locator up to `max_attempts_per_locator` times,
+sleeping a deterministic exponential backoff between attempts:
+`retry_backoff_delay(attempt, base, max)` = `base × 2^(attempt−1)`,
+capped at `max` (defaults `retry_base_delay_ms = 100`,
+`retry_max_delay_ms = 2000`). No jitter is applied, so retry timing is
+reproducible; `0` disables the delay. `FailoverPositionedReader`
+counts retries (`retry_count()`); CLI flags `--retry-base-delay-ms` /
+`--retry-max-delay-ms` set the delays.
+
 **Custom transports.** A third-party `Locator` for a custom URI scheme
 (`gs:`, `az:`, `mem://`, ...) registers through `MultiLocator::register`
 and is passed as the caller-supplied locator to
@@ -459,6 +524,51 @@ unchanged and still fetch public buckets):
 | `S3Locator::with_credentials_and_locator(credentials, region, endpoint, inner)` | The same, sending through a caller-built `HttpLocator` (e.g. a private CA via `with_extra_trust_anchors_pem`). |
 | `S3Locator::from_env()` | Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, and an optional endpoint override (`AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the AWS default). |
 | `S3Locator::from_env_with_overrides(region, endpoint, inner)` | Like `from_env()` with explicit region / endpoint overrides and a caller-built `HttpLocator`; returns `Ok(None)` when neither `AWS_ACCESS_KEY_ID` nor `AWS_SECRET_ACCESS_KEY` is set (keep the unsigned path), and errors on a half-configured credential pair or a missing region. |
+| `S3Locator::from_credential_chain()` | The full AWS credential chain (#660): environment → shared profile files → web identity / IRSA → IMDSv2 (below). |
+| `S3Locator::from_credential_chain_with_overrides(region, endpoint, inner)` | The chain with region / endpoint overrides and a caller-built `HttpLocator`; `Ok(None)` when no provider yields credentials; errors on half-configured providers or a missing region. The CLI's `--remote` path uses this. |
+
+**Credential-provider chain (#660).** `from_credential_chain*` (and
+the `limni --remote` CLI) resolve S3 signing credentials in this
+order, first match winning, implemented in
+`limnifs_core::aws_credentials` in pure Rust over the existing
+`sha2`/`serde_json` and `HttpLocator` — no `aws-sdk` crate, no new
+dependency:
+
+1. **Environment** — `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`
+   (optional `AWS_SESSION_TOKEN`). Setting only one of the pair is an
+   error naming the missing variable.
+2. **Shared profile files** — `AWS_PROFILE` / `AWS_DEFAULT_PROFILE`
+   (default `default`), read from `AWS_SHARED_CREDENTIALS_FILE`
+   (default `~/.aws/credentials`) and `AWS_CONFIG_FILE` (default
+   `~/.aws/config`, sections `[profile <name>]` / `[default]`):
+   `aws_access_key_id`, `aws_secret_access_key`, optional
+   `aws_session_token`, `region`. A profile that sets one half of the
+   pair is a configuration error naming the profile and the missing
+   key. The profile's `region` is also the last region fallback
+   (override → `AWS_REGION` → `AWS_DEFAULT_REGION` → profile
+   `region`).
+3. **Web identity / IRSA** — `AWS_WEB_IDENTITY_TOKEN_FILE` +
+   `AWS_ROLE_ARN` (optional `AWS_ROLE_SESSION_NAME`) exchanged at STS
+   `AssumeRoleWithWebIdentity` via a GET query request over the
+   locator's HTTP client (`AWS_ENDPOINT_URL_STS`, else
+   `https://sts.<region>.amazonaws.com`, else
+   `https://sts.amazonaws.com`). The `https://` STS endpoint needs the
+   `http-tls` feature (same fail-closed rule as `https://` slab
+   locators). Setting only one of the pair is an error; the token file
+   is capped at 64 KiB and must be non-empty.
+4. **IMDSv2** — `PUT <endpoint>/latest/api/token` (header
+   `X-aws-ec2-metadata-token-ttl-seconds: 21600`), then
+   `GET .../latest/meta-data/iam/security-credentials/` for the role
+   and `GET .../security-credentials/<role>` for the JSON credential
+   document. Endpoint `AWS_EC2_METADATA_SERVICE_ENDPOINT` (default
+   `http://169.254.169.254`), short 500 ms timeout so a non-EC2 host
+   falls through quickly, `AWS_EC2_METADATA_DISABLED=true` skips it.
+   IMDSv1 is never used: a failed token request yields no credentials,
+   not an unauthenticated GET.
+
+Secrets are never logged: `Credentials` and `ResolvedCredentials`
+`Debug` output redacts the secret access key and session token. STS
+and IMDS responses are bounded (§ the response caps below).
 
 ```rust
 use limnifs_core::s3_locator::S3Locator;
@@ -475,6 +585,10 @@ let bytes = s3.fetch_range("s3://private-bucket/slab-0-abc.bin", 0, 4096)?;
 
 // Or from the standard AWS environment variables:
 let s3 = S3Locator::from_env()?;
+
+// Or through the full AWS credential chain (env → profile → web
+// identity → IMDSv2):
+let s3 = S3Locator::from_credential_chain()?;
 ```
 
 The signer is also usable directly (`limnifs_core::sigv4::{SigV4Signer,
@@ -494,16 +608,23 @@ AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1 \
 ```
 
 With the feature compiled in, `s3://` slab locators are signed with
-SigV4 whenever `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set
-in the environment (optional `AWS_SESSION_TOKEN`, optional
-`AWS_REGION` / `AWS_DEFAULT_REGION`); without credentials the
+SigV4 whenever the AWS credential chain yields credentials (#660):
+environment variables first (`AWS_ACCESS_KEY_ID` /
+`AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, optional
+`AWS_REGION` / `AWS_DEFAULT_REGION`), then the shared profile files
+(`AWS_PROFILE` / `AWS_DEFAULT_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_CONFIG_FILE`), then web identity / IRSA
+(`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`), then IMDSv2
+(`AWS_EC2_METADATA_SERVICE_ENDPOINT`, skipped with
+`AWS_EC2_METADATA_DISABLED=true`). Half-configured providers are
+errors, never silent unsigned fallbacks; without credentials the
 unsigned public-bucket path is unchanged. `--s3-region <REGION>`
 overrides `AWS_REGION` / `AWS_DEFAULT_REGION` and `--s3-endpoint <URL>`
 overrides `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL` / the AWS default;
 `--ca-cert <PEM>` also applies to signed `s3://` locators. Secrets are
-read from the environment only — there are no secret flags, and
-secrets and signatures are never printed. `--s3-auth` makes signing
-mandatory: without credentials it fails at startup naming
+read from the environment/profile/token files only — there are no
+secret flags, and secrets and signatures are never printed. `--s3-auth`
+makes signing mandatory: without credentials it fails at startup naming
 `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` instead of falling
 back to an unsigned request. In a build without the `s3-auth` feature,
 `--s3-auth` and `--s3-region` fail at startup with a message naming the
@@ -665,6 +786,14 @@ limni verify image.lim --deep --remote
   <BYTES>` (lifetime cap per invocation, default 1 GiB). Over-budget
   requests fail closed before network I/O with an error naming the
   budget (`exceeds per-fetch budget N` / `exceeds lifetime budget N`).
+- **Readahead and retry tuning (#660).** `--prefetch-frames <FRAMES>`
+  enables bounded readahead prefetch (default `0`, off);
+  `--prefetch-concurrency <N>` bounds concurrent prefetch fetches over
+  HTTP/1.1 keep-alive connections (default 4, `1` = sequential);
+  `--retry-base-delay-ms <MS>` (default 100) and
+  `--retry-max-delay-ms <MS>` (default 2000) set the deterministic
+  exponential retry backoff. See [Readahead prefetch](#readahead-prefetch-remote-reads)
+  and [Parallel ranged fetch and HTTP/2](#parallel-ranged-fetch-and-http2-660).
 - **Endpoint overrides** map onto `RemoteLocatorEndpoints`:
   `--s3-endpoint <URL>` for `s3://` locators (defaulting to
   `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the public AWS
@@ -786,10 +915,14 @@ with any `PositionedReader`.
   requirement cleanly instead of failing inside slab loading, unless
   `--remote` is given (then it hashes every drop through the remote
   slab path under the fetch budget).
-- **No server-response cap.** `max_fetch_bytes` bounds the
-  *requested* range; the HTTP/1.1 client still trusts the server's
-  `Content-Length` for the response body, so point manifest-only reads
-  at servers you trust or bound at the transport/proxy layer.
+- **Server response caps (since 0.4.15, #491).** The HTTP/1.1 client
+  bounds every response while reading: header line 16 KiB, total
+  headers 64 KiB, body 64 MiB (`HttpLocator::with_max_response_bytes`
+  to raise, default the format's slab ceiling), a `206` body at the
+  requested range length, and error bodies at 64 KiB. A hostile server
+  streaming an unbounded body fails closed instead of exhausting
+  memory. Manifest locator URIs reject control characters (and spaces
+  in the authority) to block request-line/header injection.
 
 ## Vault snapshots and dictionaries
 

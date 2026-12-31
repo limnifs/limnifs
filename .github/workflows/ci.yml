@@ -103,7 +103,7 @@ jobs:
         # ARM64.
         run: >-
           cargo check --workspace --all-targets
-          --features limnifs-core/http,limnifs-core/http-tls,limnifs-core/s3-auth,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr,limni/tar,limni/xattr,limni/signing-mldsa,limni/http,limni/http-tls,limni/s3-auth,limni/key-wrap-pq,limni/mount-windows,limnifs-conformance/key-wrap-pq,limnifs-bench/key-wrap-pq
+          --features            limnifs-core/http,limni/http,limni/http-tls,limni/key-wrap-pq,limni/mount-windows,limni/s3-auth,limni/signing-mldsa,limni/tar,limni/xattr,limnifs-bench/key-wrap-pq,limnifs-bench/remote,limnifs-conformance/key-wrap-pq,limnifs-core/http-tls,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/s3-auth,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr
       - name: cargo test (default features)
         # Check proves compilation; tests prove behavior — path
         # separators, mmap semantics, and hard-link fallbacks can all

@@ -4307,15 +4307,15 @@ fn load_remote_slab_chain(
         remote.budget.max_fetch_bytes,
         remote.budget.max_total_bytes,
     ));
+    let tuning = limnifs_core::read::RemoteTuning::from_budget(&remote.budget);
     let open_store = |path: &Path, bytes: &[u8]| -> Result<CachedSlabStore, CliError> {
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        limnifs_core::read::open_manifest_only_store_with_locator_and_cache(
+        limnifs_core::read::open_manifest_only_store_with_tuning(
             bytes,
             dir,
             limnifs_core::read::ReadConfig::default(),
             std::sync::Arc::clone(&budget),
-            remote.budget.max_attempts_per_locator,
-            remote.budget.remote_prefetch_frames,
+            &tuning,
             &remote.endpoints,
             std::sync::Arc::clone(&remote.locator),
             remote.cache.clone(),

@@ -184,6 +184,79 @@ impl S3Locator {
             .ok_or_else(|| missing_env("AWS_ACCESS_KEY_ID"))
     }
 
+    /// Create a signing S3 locator through the full AWS credential
+    /// chain (#660): environment → shared profile files
+    /// (`AWS_PROFILE` / `AWS_DEFAULT_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE`,
+    /// `AWS_CONFIG_FILE`) → web identity / IRSA
+    /// (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`) → IMDSv2
+    /// (`AWS_EC2_METADATA_SERVICE_ENDPOINT`, short timeout,
+    /// `AWS_EC2_METADATA_DISABLED=true` skips it). The region comes from
+    /// `AWS_REGION` / `AWS_DEFAULT_REGION` or the selected profile's
+    /// `region`. Half-configured providers are errors, never silent
+    /// unsigned fallbacks. See [`crate::aws_credentials`].
+    #[cfg(feature = "s3-auth")]
+    pub fn from_credential_chain() -> Result<Self, LocatorError> {
+        Self::from_credential_chain_vars(get_env, read_env_file, None, None, HttpLocator::new())?
+            .ok_or_else(|| missing_env("AWS_ACCESS_KEY_ID"))
+    }
+
+    /// Like [`S3Locator::from_credential_chain`], with optional region
+    /// and endpoint overrides (the CLI's `--s3-region` /
+    /// `--s3-endpoint`), a caller-supplied [`HttpLocator`], and an
+    /// `Ok(None)` unsigned fallback when no provider in the chain
+    /// yields credentials.
+    ///
+    /// The overrides behave as in
+    /// [`S3Locator::from_env_with_overrides`]; region resolution is
+    /// override → `AWS_REGION` → `AWS_DEFAULT_REGION` → the selected
+    /// profile's `region`. With credentials present but no region
+    /// anywhere, the error names `AWS_REGION or AWS_DEFAULT_REGION`.
+    #[cfg(feature = "s3-auth")]
+    pub fn from_credential_chain_with_overrides(
+        region: Option<&str>,
+        endpoint: Option<&str>,
+        inner: HttpLocator,
+    ) -> Result<Option<Self>, LocatorError> {
+        Self::from_credential_chain_vars(get_env, read_env_file, region, endpoint, inner)
+    }
+
+    #[cfg(feature = "s3-auth")]
+    fn from_credential_chain_vars(
+        get: impl Fn(&str) -> Option<String>,
+        read_file: impl Fn(&str) -> Result<String, std::io::Error>,
+        region_override: Option<&str>,
+        endpoint_override: Option<&str>,
+        inner: HttpLocator,
+    ) -> Result<Option<Self>, LocatorError> {
+        use crate::aws_credentials::resolve_credential_chain;
+
+        let resolved = resolve_credential_chain(&get, &read_file, &inner)?;
+        let Some(resolved) = resolved else {
+            // No provider yielded credentials: keep the unsigned
+            // public-bucket path.
+            return Ok(None);
+        };
+        let region = match region_override
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| get("AWS_REGION"))
+            .or_else(|| get("AWS_DEFAULT_REGION"))
+        {
+            Some(region) => Some(region),
+            None => crate::aws_credentials::resolve_profile_region(&get, &read_file)?,
+        };
+        let region = region.ok_or_else(|| missing_env("AWS_REGION or AWS_DEFAULT_REGION"))?;
+        let endpoint = endpoint_override
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| get("AWS_ENDPOINT_URL_S3"))
+            .or_else(|| get("AWS_ENDPOINT_URL"))
+            .unwrap_or_else(|| DEFAULT_S3_ENDPOINT.to_owned());
+        let mut locator = Self::with_endpoint_and_agent(endpoint, inner);
+        locator.signer = Some(SigV4Signer::new(resolved.into_credentials(), region));
+        Ok(Some(locator))
+    }
+
     #[cfg(feature = "s3-auth")]
     fn from_env_vars_with(
         get: impl Fn(&str) -> Option<String>,
@@ -318,6 +391,13 @@ fn scheme_of(uri: &str) -> &str {
 #[cfg(feature = "s3-auth")]
 fn get_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Read a credential/config/token file for the AWS credential chain
+/// (#660).
+#[cfg(feature = "s3-auth")]
+fn read_env_file(path: &str) -> Result<String, std::io::Error> {
+    std::fs::read_to_string(path)
 }
 
 /// The error for a missing S3 signing environment variable.
@@ -1153,6 +1233,99 @@ mod tests {
                 .expect("credentials present");
             assert_eq!(s3.endpoint, "http://env-endpoint:9000");
             assert_eq!(s3.signer.expect("signer").region(), "eu-central-1");
+        }
+
+        // -------------------- credential chain (#660) --------------------
+
+        #[test]
+        fn credential_chain_uses_profile_credentials_and_profile_region() {
+            let mut vars = HashMap::new();
+            vars.insert("AWS_PROFILE", "work");
+            vars.insert("AWS_SHARED_CREDENTIALS_FILE", "/cfg/credentials");
+            vars.insert("AWS_CONFIG_FILE", "/cfg/config");
+            let get = |name: &str| vars.get(name).map(|v| (*v).to_owned());
+            let read_file = |path: &str| -> Result<String, std::io::Error> {
+                match path {
+                    "/cfg/credentials" => Ok(
+                        "[work]\naws_access_key_id = PROFILEKEY\naws_secret_access_key = PROFILESECRET\n"
+                            .to_owned(),
+                    ),
+                    "/cfg/config" => Ok("[profile work]\nregion = eu-west-1\n".to_owned()),
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no such file",
+                    )),
+                }
+            };
+            let s3 = S3Locator::from_credential_chain_vars(
+                get,
+                read_file,
+                None,
+                Some("http://cli-endpoint:9000"),
+                HttpLocator::new(),
+            )
+            .expect("chain")
+            .expect("profile credentials");
+            assert_eq!(s3.endpoint, "http://cli-endpoint:9000");
+            let debug = format!("{s3:?}");
+            let signer = s3.signer.expect("signer configured");
+            assert_eq!(signer.credentials().access_key_id(), "PROFILEKEY");
+            assert_eq!(signer.region(), "eu-west-1");
+            assert!(!debug.contains("PROFILESECRET"));
+        }
+
+        #[test]
+        fn credential_chain_without_providers_stays_unsigned() {
+            let get = |_: &str| None;
+            let read_file = |_: &str| -> Result<String, std::io::Error> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such file",
+                ))
+            };
+            // Metadata disabled so the probe never touches the network.
+            let vars: HashMap<&str, &str> = HashMap::new();
+            let _ = vars;
+            let result = S3Locator::from_credential_chain_vars(
+                |name: &str| {
+                    if name == "AWS_EC2_METADATA_DISABLED" {
+                        Some("true".to_owned())
+                    } else {
+                        get(name)
+                    }
+                },
+                read_file,
+                None,
+                None,
+                HttpLocator::new(),
+            )
+            .expect("no credentials");
+            assert!(result.is_none(), "no provider keeps the unsigned path");
+        }
+
+        #[test]
+        fn credential_chain_env_without_region_names_the_region_vars() {
+            let mut vars = HashMap::new();
+            vars.insert("AWS_ACCESS_KEY_ID", "ENVKEY");
+            vars.insert("AWS_SECRET_ACCESS_KEY", "ENVSECRET");
+            vars.insert("AWS_EC2_METADATA_DISABLED", "true");
+            let get = |name: &str| vars.get(name).map(|v| (*v).to_owned());
+            let read_file = |_: &str| -> Result<String, std::io::Error> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such file",
+                ))
+            };
+            let err = S3Locator::from_credential_chain_vars(
+                get,
+                read_file,
+                None,
+                None,
+                HttpLocator::new(),
+            )
+            .expect_err("missing region");
+            let msg = format!("{err}");
+            assert!(msg.contains("AWS_REGION or AWS_DEFAULT_REGION"), "{msg}");
         }
     }
 }

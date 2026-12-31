@@ -89,6 +89,19 @@ impl Default for ReadConfig {
 /// `--cache-max-bytes`).
 pub const DEFAULT_REMOTE_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default base delay of the deterministic exponential retry backoff
+/// (#660): 100 ms before the first same-locator retry, doubling per
+/// further attempt up to [`DEFAULT_REMOTE_RETRY_MAX_DELAY_MS`].
+pub const DEFAULT_REMOTE_RETRY_BASE_DELAY_MS: u64 = 100;
+
+/// Default cap on the exponential retry backoff delay (#660): 2 s.
+pub const DEFAULT_REMOTE_RETRY_MAX_DELAY_MS: u64 = 2_000;
+
+/// Default bound on concurrent ranged fetches issued by parallel
+/// readahead prefetch (#660): at most 4 prefetch requests in flight
+/// per reader. `1` (or `0`) makes prefetch sequential.
+pub const DEFAULT_REMOTE_PREFETCH_CONCURRENCY: usize = 4;
+
 /// Remote-fetch budgets for manifest-only (network-first) opens — the
 /// DoS guard an untrusted manifest is read under. Passed to
 /// [`ImageReader::open_manifest_only`] /
@@ -156,6 +169,27 @@ pub struct RemoteFetchBudget {
     /// entry larger than the cap is not stored. Ignored when
     /// `cache_dir` is `None`.
     pub cache_max_bytes: u64,
+    /// Base delay in milliseconds of the deterministic exponential
+    /// retry backoff (#660) applied between same-locator retries of a
+    /// transient (`Unavailable`) remote failure: attempt 1 waits
+    /// `retry_base_delay_ms`, attempt 2 twice that, and so on, capped
+    /// at [`RemoteFetchBudget::retry_max_delay_ms`]. Delay is
+    /// jitter-free (the same attempt number always waits the same
+    /// time). `0` disables the delay (immediate retry). Default 100
+    /// ([`DEFAULT_REMOTE_RETRY_BASE_DELAY_MS`]).
+    pub retry_base_delay_ms: u64,
+    /// Cap in milliseconds on the exponential retry backoff delay
+    /// (#660). Default 2000
+    /// ([`DEFAULT_REMOTE_RETRY_MAX_DELAY_MS`]). `0` disables backoff.
+    pub retry_max_delay_ms: u64,
+    /// Bound on concurrent ranged fetches issued by parallel readahead
+    /// prefetch (#660): at most this many prefetch requests are in
+    /// flight at once, each over its own HTTP/1.1 keep-alive connection
+    /// (the locator's connection pool serves them in parallel).
+    /// `1` (or `0`) makes prefetch sequential, as before. Default 4
+    /// ([`DEFAULT_REMOTE_PREFETCH_CONCURRENCY`]); only takes effect
+    /// when [`RemoteFetchBudget::remote_prefetch_frames`] is non-zero.
+    pub prefetch_concurrency: usize,
 }
 
 impl RemoteFetchBudget {
@@ -173,6 +207,9 @@ impl RemoteFetchBudget {
             remote_prefetch_frames: 0,
             cache_dir: None,
             cache_max_bytes: DEFAULT_REMOTE_CACHE_MAX_BYTES,
+            retry_base_delay_ms: DEFAULT_REMOTE_RETRY_BASE_DELAY_MS,
+            retry_max_delay_ms: DEFAULT_REMOTE_RETRY_MAX_DELAY_MS,
+            prefetch_concurrency: DEFAULT_REMOTE_PREFETCH_CONCURRENCY,
         }
     }
 }
@@ -186,6 +223,67 @@ impl Default for RemoteFetchBudget {
             remote_prefetch_frames: 0,
             cache_dir: None,
             cache_max_bytes: DEFAULT_REMOTE_CACHE_MAX_BYTES,
+            retry_base_delay_ms: DEFAULT_REMOTE_RETRY_BASE_DELAY_MS,
+            retry_max_delay_ms: DEFAULT_REMOTE_RETRY_MAX_DELAY_MS,
+            prefetch_concurrency: DEFAULT_REMOTE_PREFETCH_CONCURRENCY,
+        }
+    }
+}
+
+/// Transport tuning derived from a [`RemoteFetchBudget`] for the
+/// manifest-only slab-store builders (#660): per-locator retry attempts
+/// and deterministic backoff, readahead prefetch depth, and the bound
+/// on concurrent prefetch fetches.
+///
+/// `#[non_exhaustive]`: build it with [`RemoteTuning::from_budget`],
+/// [`RemoteTuning::default`], or a `mut` default whose public fields
+/// are set after construction. The original store-builder functions
+/// keep their positional signatures and use the defaults (immediate
+/// retry, sequential prefetch); pass a `RemoteTuning` to
+/// [`open_manifest_only_store_with_tuning`] to configure the chain.
+#[cfg(feature = "http")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemoteTuning {
+    /// Maximum fetch attempts per locator for one remote range read
+    /// before failover moves to the next locator (at least 1).
+    pub max_attempts_per_locator: usize,
+    /// Base delay in milliseconds of the deterministic exponential
+    /// retry backoff (`0` = immediate retry).
+    pub retry_base_delay_ms: u64,
+    /// Cap in milliseconds on the exponential retry backoff.
+    pub retry_max_delay_ms: u64,
+    /// Bounded readahead depth in frames/drops (`0` disables prefetch).
+    pub prefetch_frames: usize,
+    /// Bound on concurrent prefetch fetches (`1` = sequential).
+    pub prefetch_concurrency: usize,
+}
+
+#[cfg(feature = "http")]
+impl RemoteTuning {
+    /// Tuning matching `budget`: its retry attempt bound, backoff
+    /// delays, prefetch depth and prefetch concurrency.
+    #[must_use]
+    pub fn from_budget(budget: &RemoteFetchBudget) -> Self {
+        Self {
+            max_attempts_per_locator: budget.max_attempts_per_locator,
+            retry_base_delay_ms: budget.retry_base_delay_ms,
+            retry_max_delay_ms: budget.retry_max_delay_ms,
+            prefetch_frames: budget.remote_prefetch_frames,
+            prefetch_concurrency: budget.prefetch_concurrency,
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+impl Default for RemoteTuning {
+    fn default() -> Self {
+        Self {
+            max_attempts_per_locator: crate::paged_slab::DEFAULT_REMOTE_MAX_ATTEMPTS_PER_LOCATOR,
+            retry_base_delay_ms: DEFAULT_REMOTE_RETRY_BASE_DELAY_MS,
+            retry_max_delay_ms: DEFAULT_REMOTE_RETRY_MAX_DELAY_MS,
+            prefetch_frames: 0,
+            prefetch_concurrency: DEFAULT_REMOTE_PREFETCH_CONCURRENCY,
         }
     }
 }
@@ -593,13 +691,12 @@ impl ImageReader {
                     })
             })
             .transpose()?;
-        let mut store = open_manifest_only_store_with_locator_and_cache(
+        let mut store = open_manifest_only_store_with_tuning(
             manifest,
             image_dir,
             config,
             runtime_budget,
-            budget.max_attempts_per_locator,
-            budget.remote_prefetch_frames,
+            &RemoteTuning::from_budget(&budget),
             endpoints,
             http,
             remote_cache,
@@ -881,6 +978,11 @@ pub fn open_manifest_only_store_with_locator(
 /// leaves remote reads in-memory only, identical to
 /// [`open_manifest_only_store_with_locator`].
 ///
+/// Retries are immediate (no backoff) and readahead prefetch is
+/// sequential — the historical behaviour of this seam. Use
+/// [`open_manifest_only_store_with_tuning`] to configure the #660
+/// retry backoff and parallel prefetch.
+///
 /// # Errors
 ///
 /// Same as [`open_manifest_only_store_with_locator`].
@@ -897,12 +999,53 @@ pub fn open_manifest_only_store_with_locator_and_cache(
     http: std::sync::Arc<dyn crate::fetch::Locator>,
     cache: Option<std::sync::Arc<crate::remote_cache::RemoteSlabCache>>,
 ) -> Result<CachedSlabStore, CoreError> {
+    let tuning = RemoteTuning {
+        max_attempts_per_locator,
+        retry_base_delay_ms: 0,
+        retry_max_delay_ms: 0,
+        prefetch_frames: remote_prefetch_frames,
+        prefetch_concurrency: 1,
+    };
+    open_manifest_only_store_with_tuning(
+        manifest, image_dir, config, budget, &tuning, endpoints, http, cache,
+    )
+}
+
+/// [`open_manifest_only_store_with_locator_and_cache`] with explicit
+/// remote-transport tuning (#660): the per-locator retry attempt bound
+/// and deterministic exponential backoff, the readahead prefetch depth,
+/// and the bound on concurrent prefetch fetches (multiple HTTP/1.1
+/// keep-alive connections in flight).
+///
+/// `budget` is the shared runtime [`crate::paged_slab::FetchBudget`]
+/// (per-request ceiling + lifetime byte cap); `tuning` is typically
+/// built with [`RemoteTuning::from_budget`] from a
+/// [`RemoteFetchBudget`]. Every other argument and error behaves
+/// exactly as in [`open_manifest_only_store_with_locator_and_cache`].
+///
+/// # Errors
+///
+/// Same as [`open_manifest_only_store_with_locator`].
+#[cfg(feature = "http")]
+#[allow(clippy::too_many_arguments)]
+pub fn open_manifest_only_store_with_tuning(
+    manifest: &[u8],
+    image_dir: &Path,
+    config: ReadConfig,
+    budget: std::sync::Arc<crate::paged_slab::FetchBudget>,
+    tuning: &RemoteTuning,
+    endpoints: &RemoteLocatorEndpoints,
+    http: std::sync::Arc<dyn crate::fetch::Locator>,
+    cache: Option<std::sync::Arc<crate::remote_cache::RemoteSlabCache>>,
+) -> Result<CachedSlabStore, CoreError> {
     use crate::fetch::{
         FailoverPositionedReader, FailoverTarget, Locator, LocatorPositionedReader,
     };
     use crate::paged_slab::{BoundedPositionedReader, PagedSlabSet, PositionedReader};
     use std::sync::Arc;
 
+    let retry_base_delay = std::time::Duration::from_millis(tuning.retry_base_delay_ms);
+    let retry_max_delay = std::time::Duration::from_millis(tuning.retry_max_delay_ms);
     let mut cursor = ManifestCursor::new(manifest);
     parse_manifest_header(&mut cursor)?;
     parse_feature_flags_section(&mut cursor)?;
@@ -938,7 +1081,7 @@ pub fn open_manifest_only_store_with_locator_and_cache(
         Some(gateway) => crate::ipfs_locator::IpfsLocator::with_gateway(gateway),
         None => crate::ipfs_locator::IpfsLocator::new(),
     });
-    let max_attempts = max_attempts_per_locator.max(1);
+    let max_attempts = tuning.max_attempts_per_locator.max(1);
     let mut local_sources: Vec<crate::slab_store::SlabSource> = Vec::new();
     let mut remote_readers: Vec<Arc<dyn PositionedReader>> = Vec::new();
     for (ordinal, entry) in ordered.iter().enumerate() {
@@ -1037,8 +1180,10 @@ pub fn open_manifest_only_store_with_locator_and_cache(
                 FailoverTarget::new(uri, bounded)
             })
             .collect();
-        let failover: Arc<dyn PositionedReader> =
-            Arc::new(FailoverPositionedReader::new(targets, max_attempts));
+        let failover: Arc<dyn PositionedReader> = Arc::new(
+            FailoverPositionedReader::new(targets, max_attempts)
+                .with_backoff(retry_base_delay, retry_max_delay),
+        );
         // Persistent disk cache (#617): keyed by the manifest slab
         // identity and range, above the failover/budget readers so a
         // cache hit costs zero fetch budget.
@@ -1092,7 +1237,8 @@ pub fn open_manifest_only_store_with_locator_and_cache(
             config.frame_cache_bytes,
         ),
     };
-    store.set_remote_prefetch_frames(remote_prefetch_frames);
+    store.set_remote_prefetch_frames(tuning.prefetch_frames);
+    store.set_remote_prefetch_concurrency(tuning.prefetch_concurrency);
     Ok(store)
 }
 
