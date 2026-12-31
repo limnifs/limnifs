@@ -316,9 +316,13 @@ fn main() {
             std::fs::create_dir_all(&scratch).expect("create scratch");
             let mbps = createperf::run(&scratch);
             let small_mbps = createperf::run_many_small(&scratch);
+            let balanced_mbps = createperf::run_balanced(&scratch);
+            let max_ratio = createperf::run_max_ratio_budget(&scratch);
             let large_ok = mbps >= createperf::CREATE_GATE_MBPS;
             let small_ok = small_mbps >= createperf::MANY_SMALL_GATE_MBPS;
-            if !large_ok || !small_ok {
+            let balanced_ok = balanced_mbps >= createperf::BALANCED_GATE_MBPS;
+            let max_ratio_ok = max_ratio.passes();
+            if !large_ok || !small_ok || !balanced_ok || !max_ratio_ok {
                 eprintln!("createperf: GATE FAILURE");
                 std::process::exit(1);
             }
