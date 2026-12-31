@@ -1051,7 +1051,9 @@ mod mock {
                 if let Some(range) = request.header("range") {
                     state.range_requests += 1;
                     if let Some((start, end)) = parse_range(range, bytes.len() as u64) {
-                        let slice = bytes[start as usize..=end as usize].to_vec();
+                        let slice = bytes[usize::try_from(start).expect("start fits usize")
+                            ..=usize::try_from(end).expect("end fits usize")]
+                            .to_vec();
                         state.served_bytes += slice.len() as u64;
                         return (
                             206,
