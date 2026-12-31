@@ -46,9 +46,6 @@ pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 pub const EMPTY_BODY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// The HMAC block size in bytes (SHA-256).
-const HMAC_BLOCK_SIZE: usize = 64;
-
 /// Access credentials for AWS SigV4.
 ///
 /// `Debug` redacts the secret access key and session token; the access
@@ -405,35 +402,12 @@ pub fn unix_seconds_now() -> u64 {
 
 /// Compute HMAC-SHA256 (RFC 2104) over `data` with `key`, directly on
 /// `sha2::Sha256`.
+///
+/// Thin wrapper over the shared [`crate::hmac`] helper (also used by
+/// the local RFC 5869 HKDF in `key-wrap`).
 #[must_use]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; HMAC_BLOCK_SIZE];
-    if key.len() > HMAC_BLOCK_SIZE {
-        let digest = Sha256::digest(key);
-        block[..digest.len()].copy_from_slice(&digest);
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner_pad = [0x36u8; HMAC_BLOCK_SIZE];
-    let mut outer_pad = [0x5cu8; HMAC_BLOCK_SIZE];
-    for i in 0..HMAC_BLOCK_SIZE {
-        inner_pad[i] ^= block[i];
-        outer_pad[i] ^= block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(data);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner_digest);
-    let out = outer.finalize();
-    let mut result = [0u8; 32];
-    result.copy_from_slice(&out);
-    result
+    crate::hmac::hmac_sha256(key, data)
 }
 
 /// Lowercase hex encoding of `bytes`.

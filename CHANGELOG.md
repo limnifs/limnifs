@@ -5,6 +5,31 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **RustCrypto 0.11 completion: `sha2` 0.11 and local RFC 5869 HKDF
+  replace the `hkdf` crate (#542)** — `sha2` moves from 0.10.9 to the
+  0.11 line (workspace requirement `0.11.0`; the lock pins 0.11.0, the
+  last 0.11 release declaring rust-version 1.85 — 0.11.1+ declare
+  1.88). `hkdf` is removed from the workspace and `key-wrap`: the new
+  `limnifs-core/src/hkdf.rs` implements RFC 5869 HKDF-SHA256 extract and
+  expand over a shared HMAC-SHA256 helper (RFC 2104, `hmac.rs`) that
+  `sigv4` also uses (`sigv4::hmac_sha256` / `sha256_hex` keep their
+  paths and signatures; `key-wrap` builds without `http` / `s3-auth`).
+  Key-wrap derivation is byte-identical, pinned by RFC 5869 test cases
+  1–3 (`hkdf` unit tests) and fixed key-wrap key/nonce vectors for the
+  v1 and v2 salts (`key_wrap` unit tests). The lock drops `hkdf`,
+  `hmac 0.12.1`, and `sha2 0.10.9`, so default builds no longer carry
+  `digest 0.10.7` (`block-buffer 0.10.4`, `crypto-common 0.1.7`);
+  `digest 0.10.7` remains in the lock only behind the optional
+  `key-wrap-pq` feature via `sha3 0.10.9` (pinned by `fips203 0.5.0`).
+  `ctutils` stays out of the tree and MSRV 1.85 is preserved. No wire or
+  output change; `v1_freeze_pin` is green. Both lockfiles refreshed.
+
+- **Reader default per-drop plaintext ceiling 64 → 128 MiB; `solid_group_bytes` may now be configured up to 128 MiB (#544, part 2)** — `DEFAULT_DROP_MAX_PLAINTEXT_BYTES` rises from `64 * 1024 * 1024` to `128 * 1024 * 1024` (#544 part 2, the owner decision following the memory budget in part 1). `parse_drop_record` therefore accepts `plaintext_len` up to 128 MiB (128 MiB + 1 is still `Corrupt`), the writer's `solid_group_bytes` validation accepts up to 128 MiB (128 MiB + 1 remains a `ConfigError::InvalidValue`), and the corpus-dictionary limit follows the same constant (now 128 MiB). Built-in profiles are unchanged: `max-ratio` and its variants keep 64 MiB solid groups (128 MiB is opt-in through config), and `WriteConfig::default_v0_1()` and `v1_freeze_pin` are untouched. The solid-group memory budget (`LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB`, #544 part 1) governs RSS for larger groups — its per-encoder estimate scales with group bytes (`10 B × dictionary + 2 B × group + 8 MiB`). **Compatibility:** an image with a drop above 64 MiB needs a reader with the raised ceiling (this change); readers ≤ 0.4.13 reject such a drop as `Corrupt` (`drop plaintext_len … exceeds ceiling 67108864`). Readers with the raised ceiling decode every older image unchanged, and default writer output never exceeds 64 MiB per drop. Tests: `drop_record` unit tests (128 MiB accepted, 128 MiB + 1 rejected, 96 MiB accepted), `limnifs-write` config validation tests and `solid_group_ceiling` (64 MiB and 128 MiB validate, 128 MiB + 1 rejected), `slab_record_vectors` boundary vectors; `v1_freeze_pin` untouched. Spec: limnifs/spec#59 (`bit-level/31` rule 2 default 64 → 128 MiB). Docs: `docs/configuration.md` ("Solid-group memory budget", corpus-dictionary limits, `max-ratio` profile row), `docs/ml-xform.md`.
+
 ## [0.4.13] — 2026-12-31
 
 **`omnizip` 0.21.158: the `brotli-lw` large-window encoder fix and engine updates.** `omnizip` moves from 0.21.155 to 0.21.158 across the workspace and refresh both lockfiles. The 0.21.158 Brotli fix (omnizip-rs#959, #963) widens the block-type switch code table to `u16`, so explicit codes 256/257 no longer wrap to 0 when an encode produces 255+ block types: the 33,622,491 B python-00 group that made `brotli-lw` (codec `0x38`) emit an invalid q11 WBITS 26 stream now produces a valid 6,836,149 B stream (round-trips through omnizip and reference `brotli -d --large_window=26`). That is 1,540 B (0.005 pp) smaller than `xml-xform` max-ratio-ultra on the only measured group where it wins, so `brotli-lw` stays opt-in and outside every built-in profile. The bump also brings the 0.21.156–0.21.157 engine work (ZSTD reference pre-block splitter with 128 KiB blocks and its level-mapping fix, faster level-3 packing and Huffman, batched match decoding, Brotli parser distance-code check; LZMA level-9 `nice_len` 273; libdeflate per-block minimum-match recalculation). Codec `0x04` encoding stays on the frozen `omnizip-brotli = "=0.21.117"`; `WriteConfig::default_v0_1()` output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.

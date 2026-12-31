@@ -1,13 +1,15 @@
 //! Solid groups never exceed `solid_group_bytes`, and the knob is bounded
 //! by the reader's default drop ceiling (spec `bit-level/31` rule 2,
-//! `DEFAULT_DROP_MAX_PLAINTEXT_BYTES` = 64 MiB).
+//! `DEFAULT_DROP_MAX_PLAINTEXT_BYTES` = 128 MiB since #544 part 2).
 //!
 //! `max-ratio` writes 64 MiB groups. Before the close-before-overflow
 //! rule a group overshot its size by up to one member (a 64 MiB group
 //! plus one `FastCDC` chunk), and the stock reader rejected the image
 //! (`drop plaintext_len … exceeds ceiling`). Groups now close at the
 //! member that would overflow them, and a knob above the ceiling is a
-//! config error instead of an unreadable image.
+//! config error instead of an unreadable image. The built-in profiles
+//! stay at 64 MiB groups; drops above 64 MiB need a reader with the
+//! raised ceiling (readers through 0.4.13 reject them).
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,9 @@ use limnifs_write::config::error::ConfigError;
 use limnifs_write::{write_directory_with_config, WriteArtifact, WriteConfig};
 
 const MIB: usize = 1024 * 1024;
+/// Built-in `max-ratio`'s solid-group size (unchanged by the 128 MiB
+/// reader ceiling).
+const MAX_RATIO_GROUP_BYTES: u32 = 64 * 1024 * 1024;
 
 fn workdir(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -112,13 +117,20 @@ fn read_file_bytes(reader: &ImageReader, path: &str) -> Vec<u8> {
 
 #[test]
 fn group_size_above_the_reader_ceiling_is_a_config_error() {
+    let ceiling =
+        u32::try_from(DEFAULT_DROP_MAX_PLAINTEXT_BYTES).expect("128 MiB ceiling fits u32");
+    assert_eq!(ceiling, 128 * 1024 * 1024);
+
     let mut cfg = fast_config(0);
-    cfg.solid_group_bytes = 64 * 1024 * 1024;
+    cfg.solid_group_bytes = MAX_RATIO_GROUP_BYTES;
     cfg.validate()
-        .expect("a 64 MiB group is exactly the ceiling");
+        .expect("the built-in max-ratio 64 MiB group size validates");
+    cfg.solid_group_bytes = ceiling;
+    cfg.validate()
+        .expect("a 128 MiB group is exactly the ceiling");
     cfg.solid_group_bytes = 0;
     cfg.validate().expect("0 disables grouping");
-    cfg.solid_group_bytes = 64 * 1024 * 1024 + 1;
+    cfg.solid_group_bytes = ceiling + 1;
     match cfg.validate() {
         Err(ConfigError::InvalidValue { field, reason }) => {
             assert_eq!(field, "solid_group_bytes");
@@ -126,8 +138,12 @@ fn group_size_above_the_reader_ceiling_is_a_config_error() {
                 reason.contains("drop ceiling"),
                 "reason names the reader ceiling: {reason}"
             );
+            assert!(
+                reason.contains(&ceiling.to_string()),
+                "reason carries the ceiling value: {reason}"
+            );
         }
-        other => panic!("expected InvalidValue for a 64 MiB + 1 group, got {other:?}"),
+        other => panic!("expected InvalidValue for a 128 MiB + 1 group, got {other:?}"),
     }
 }
 
@@ -158,32 +174,30 @@ fn groups_never_exceed_the_configured_size() {
 }
 
 #[test]
-fn a_full_size_group_at_the_reader_ceiling_reads_back() {
+fn a_full_size_max_ratio_group_reads_back() {
     let temp = workdir("ceiling");
     let src = temp.join("src");
     let expected = stage(&src, 24, 3 * MIB);
-    let art = write_directory_with_config(
-        &src,
-        &fast_config(u32::try_from(DEFAULT_DROP_MAX_PLAINTEXT_BYTES).expect("fits u32")),
-    )
-    .expect("write");
+    let art =
+        write_directory_with_config(&src, &fast_config(MAX_RATIO_GROUP_BYTES)).expect("write");
 
     let groups: Vec<u64> = plaintext_lens(&art)
         .into_iter()
         .filter(|len| *len > MIB as u64)
         .collect();
     let largest = groups.iter().max().copied().expect("a group exists");
+    let ceiling = u64::from(MAX_RATIO_GROUP_BYTES);
     assert!(
-        largest <= DEFAULT_DROP_MAX_PLAINTEXT_BYTES,
-        "the largest group ({largest}) must fit the reader's default ceiling"
+        largest <= ceiling,
+        "the largest group ({largest}) must fit the configured 64 MiB max-ratio group size"
     );
     assert!(
-        largest > DEFAULT_DROP_MAX_PLAINTEXT_BYTES - MIB as u64,
-        "and it fills the group up to one chunk of the ceiling: {largest}"
+        largest > ceiling - MIB as u64,
+        "and it fills the group up to one chunk of the configured size: {largest}"
     );
 
     // The stock reader opens the image and reads a file out of a
-    // ceiling-sized group.
+    // 64 MiB group, well inside the 128 MiB default drop ceiling.
     let image = materialize(&temp.join("image"), &art);
     let reader = ImageReader::open(&image, ReadConfig::default()).expect("open");
     assert_eq!(

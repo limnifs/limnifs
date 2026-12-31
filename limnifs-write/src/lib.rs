@@ -1492,8 +1492,11 @@ pub fn write_directory_with_config_and_profile(
 /// `corpus_dictionary == None`.
 ///
 /// The dictionary must be at most the reader's default drop ceiling
-/// (`64 MiB`, `DEFAULT_DROP_MAX_PLAINTEXT_BYTES`) because it is stored
+/// (`128 MiB`, `DEFAULT_DROP_MAX_PLAINTEXT_BYTES`) because it is stored
 /// as one drop; a larger blob is rejected with an invalid-input error.
+/// Built-in profiles keep 64 MiB solid groups, and a dictionary above
+/// 64 MiB — like any drop above 64 MiB — needs a reader with the raised
+/// ceiling (readers through 0.4.13 reject it as Corrupt).
 /// Seekable-group profiles (`seekable_solid_groups`) and non-solid
 /// profiles ignore the dictionary (a SEEKABLE drop must not carry a
 /// `dict_id`, and there are no groups to seed).
@@ -1515,7 +1518,8 @@ pub fn write_directory_with_config_and_profile_and_corpus_dictionary(
                 std::io::ErrorKind::InvalidInput,
                 format!(
                     "corpus dictionary ({} bytes) exceeds the reader's default drop \
-                     ceiling ({ceiling}); the dictionary is stored as one drop",
+                     ceiling ({ceiling}); the dictionary is stored as one drop, and drops \
+                     above 64 MiB need a reader with the raised ceiling",
                     dict.len()
                 ),
             )));
@@ -4781,7 +4785,9 @@ impl WriteContext {
             // overflow it opens the next group instead of overshooting.
             // Group ids are plaintext hashes and members are whole, so
             // this only moves boundary members — but it is what keeps a
-            // 64 MiB group inside the reader's default drop ceiling
+            // solid group within `solid_group_bytes`, and so the built-in
+            // profiles' 64 MiB groups and any configured group up to the
+            // reader's 128 MiB default drop ceiling
             // (`DEFAULT_DROP_MAX_PLAINTEXT_BYTES`, spec bit-level/31
             // rule 2), which a chunk of overshoot would breach.
             if !buf.is_empty() && buf.len() + plain.len() > group_bytes {

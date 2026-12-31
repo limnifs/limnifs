@@ -42,12 +42,11 @@
 
 #![cfg(feature = "key-wrap")]
 
-use hkdf::Hkdf;
-use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 
 use crate::aead::AEAD_XCHACHA20_POLY1305;
 use crate::crypto;
+use crate::hkdf;
 
 /// HKDF salt domain-separating this construction from other uses of
 /// HKDF-SHA256 elsewhere in the stack.
@@ -236,17 +235,19 @@ fn derive_key_and_nonce(shared_secret: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// (`limnifs-keywrap-v1`) and the v2 hybrid envelope
 /// ([`crate::key_wrap_pq`], `limnifs-keywrap-v2`), so both versions
 /// derive key and nonce identically once their KEM secret is fixed.
+///
+/// HKDF is RFC 5869 extract-then-expand over SHA-256, implemented
+/// locally in [`crate::hkdf`] so the `hkdf` crate (and its `hmac 0.13`
+/// → `ctutils` chain) stays out of the dependency tree (#542).
 pub(crate) fn derive_key_and_nonce_with_salt(
     salt: &[u8],
     shared_secret: &[u8],
 ) -> (Vec<u8>, Vec<u8>) {
-    let hk = Hkdf::<Sha256>::new(Some(salt), shared_secret);
+    let prk = hkdf::extract(salt, shared_secret);
     let mut aead_key = vec![0u8; AEAD_KEY_LEN];
     let mut aead_nonce = vec![0u8; AEAD_NONCE_LEN];
-    hk.expand(KEY_INFO, &mut aead_key)
-        .expect("32 <= 255 * Sha256 output");
-    hk.expand(NONCE_INFO, &mut aead_nonce)
-        .expect("24 <= 255 * Sha256 output");
+    hkdf::expand(&prk, KEY_INFO, &mut aead_key).expect("32 <= 255 * Sha256 output");
+    hkdf::expand(&prk, NONCE_INFO, &mut aead_nonce).expect("24 <= 255 * Sha256 output");
     (aead_key, aead_nonce)
 }
 
@@ -400,5 +401,32 @@ mod tests {
         // Last byte: high bit cleared, next-to-high bit set.
         assert_eq!(clamped[31] & 0x80, 0);
         assert_eq!(clamped[31] & 0x40, 0x40);
+    }
+
+    #[test]
+    fn derived_key_and_nonce_match_rfc5869_hkdf_sha256() {
+        // Reference values from an independent RFC 5869 HKDF-SHA256
+        // implementation; pin the byte-identical derivation the removed
+        // `hkdf` crate produced for both envelope versions.
+        let (v1_key, v1_nonce) = derive_key_and_nonce_with_salt(KEYWRAP_SALT, &[0x42u8; 32]);
+        assert_eq!(
+            crate::serde_hex::encode(&v1_key),
+            "170b13b84f8febb08d54da8ef46a561f0e8dadf74b48ab72c5dac04886ec4931"
+        );
+        assert_eq!(
+            crate::serde_hex::encode(&v1_nonce),
+            "bf05fba56d73527c1d078004f97db078ccb0d2c2da79e744"
+        );
+
+        let (v2_key, v2_nonce) =
+            derive_key_and_nonce_with_salt(b"limnifs-keywrap-v2", &[0x42u8; 32]);
+        assert_eq!(
+            crate::serde_hex::encode(&v2_key),
+            "37b999b8b806146b6ab94e662aa64bd144c50075f785c000beffb050e87bd887"
+        );
+        assert_eq!(
+            crate::serde_hex::encode(&v2_nonce),
+            "6fb678f594ff9062a6ab63958fb9566b89c83cb6c7242f6e"
+        );
     }
 }

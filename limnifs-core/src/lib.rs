@@ -68,6 +68,10 @@ pub mod fetch;
 pub mod gf256;
 pub mod header;
 pub mod history;
+#[cfg(feature = "key-wrap")]
+pub(crate) mod hkdf;
+#[cfg(any(feature = "key-wrap", feature = "s3-auth"))]
+pub(crate) mod hmac;
 #[cfg(feature = "http")]
 pub mod http_locator;
 pub mod inode;
