@@ -66,6 +66,41 @@ let bytes = read_file_via_locator(&toc, "/usr/bin/python3.12", &locator,
                                   "http://host:8080/slabs")?;
 ```
 
+## OCI artifact and registry distribution (#659)
+
+The TOC is also published as an **OCI 1.1 referrer artifact** alongside
+the `.lim` image:
+
+```console
+$ limni toc image.lim --oci-artifact --out toc-artifact.json --toc-out toc.json
+$ limni toc image.lim --oci-artifact --layout layout-dir/
+$ limni push image.lim registry.example.com/team/app:v1
+$ limni pull registry.example.com/team/app:v1 --dest ./image   # writes toc.json
+```
+
+- `limni toc --oci-artifact` emits an OCI image manifest with
+  `artifactType: application/vnd.limnifs.toc.v1+json` and `subject` =
+  the `.lim` image manifest descriptor; `--layout DIR` writes a complete
+  OCI image layout holding the `.lim` artifact (manifest + slab blobs)
+  and the TOC referrer.
+- `limni push` / `limni pull` speak the OCI distribution API (bearer /
+  basic auth, blob dedup + cross-repo mount, referrers API with the
+  `sha256-<hex>` tag fallback, retry) for the `.lim` media types — no
+  OCI image conversion. Every pulled blob is verified against its
+  SHA-256 digest and size before use; the TOC's `root` is checked
+  against the `.lim` `ManifestRoot`.
+- The TOC blob is also named by `org.limnifs.toc.digest` / `.size` /
+  `.name` annotations on the `.lim` manifest (the annotation/sidecar
+  form), so a reader without referrers support fetches it by digest and
+  `limni pull` writes it next to the image as `toc.json`.
+- Lazy reads over a registry use `RegistryClient::get_blob_range` (HTTP
+  `Range` on `GET /v2/<name>/blobs/<digest>`) for the covering drop
+  windows; every fetched window is decoded and verified against its
+  `DropId`, so a registry serving range bytes cannot forge content.
+
+Full media types, annotations, fail-closed rules, auth, compatibility
+and limits: [docs/oci-lazy-pull.md](oci-lazy-pull.md).
+
 ## Measurements
 
 See the scorecard ("Lazy-pull TOC — `limni toc` — 2026-12-28 (#561)"):
@@ -75,6 +110,15 @@ compact TOC is 1,264,390 B (3.5% of the image); first-file-read bytes
 over HTTP are 1,737,463 B (39 requests) for a 4.3 MB file vs
 2,359,296 B through the manifest-only path, and 1,979 B (1 request)
 vs 524,288 B for a 5 KB file.
+
+The OCI artifact route is measured in the scorecard section "OCI
+lazy-pull — TOC referrer and `.lim` artifacts (2027-01-01, #659)": on
+a same-corpus `balanced` image built with the current engine (24.58 MB
+image, TOC blob 768,773 B, OCI artifact total 25,355,571 B, +3.14%
+overhead), OCI lazy first-read is 6,346,633 B for the 4.3 MB file and
+2,861,788 B for a 1.4 MB / a 5 KB file vs 25,355,864 B eager
+(marginal after the TOC + manifest blobs are cached: 4,752,926 /
+1,268,081 B).
 
 ## Limits
 
@@ -94,3 +138,6 @@ vs 524,288 B for a 5 KB file.
 - **No encryption/dictionaries.** Sealed drops, dictionary-encoded
   drops and warm-start prefix drops (dictionary section v3) are out of
   scope for the TOC reader.
+- **One image in OCI too.** A layered image (drops referenced from a
+  base) cannot build a TOC, so `limni push` refuses it at TOC build
+  time; the OCI artifact carries one standalone `.lim` image.

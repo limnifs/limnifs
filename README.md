@@ -84,6 +84,22 @@ cargo build --release
   the manifest-only reader is the fallback
   (`read_file_via_locator_or_image`). See
   [docs/lazy-pull-toc.md](docs/lazy-pull-toc.md).
+- **OCI artifacts and registry push/pull.** A `.lim` image distributes
+  through OCI registries without image conversion: `limni push
+  <image.lim> <reference>` uploads the `.lim` manifest and slab sidecars
+  as content-addressed blobs described by one OCI image manifest
+  (`application/vnd.limnifs.image.v1+lim`) and attaches the lazy-pull
+  TOC as an OCI 1.1 referrer (`artifactType:
+  application/vnd.limnifs.toc.v1+json`, `subject` = the image manifest)
+  plus manifest annotations; `limni pull <reference>` (or
+  `oci-layout:<DIR>`) verifies every blob by SHA-256 digest and size and
+  writes the image with its `toc.json` sidecar. `limni toc --oci-artifact
+  [--layout DIR]` emits the referrer manifest or a complete OCI layout
+  offline. Registry auth covers bearer-token challenges, Basic, Docker
+  config / `LIMNI_REGISTRY_*` environment credentials, and optional
+  SigV4 (`s3-auth`); the network client is feature-gated behind `http`
+  (`http-tls` for `https://`), so default builds stay air-gapped. See
+  [docs/oci-lazy-pull.md](docs/oci-lazy-pull.md).
 - **FUSE mount.** Read-only mount on Linux and macOS.
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
   (mmap'd, staged, packed across cores — nothing materialised);
@@ -296,7 +312,7 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | Flag | Adds | Air-gapped safe? |
 |---|---|---|
 | (default) | BLAKE3, LZ4, ZSTD, Brotli, DEFLATE, Snappy, Ed25519 | yes |
-| `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`); enables the CLI's `--remote` read commands | network required |
+| `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`); enables the CLI's `--remote` read commands and the OCI distribution client (`limni push` / registry `limni pull`, `limnifs_core::oci::registry`) | network required |
 | `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store` or the CLI's `--ca-cert <PEM>`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
 | `s3-auth` | AWS SigV4 request signing for `s3://` remote slab locators (implies `http`; CLI `--s3-auth` / `--s3-region`, credentials from the AWS environment) | network required |
 | `fuse` | FUSE mount | system FUSE required |

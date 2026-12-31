@@ -426,6 +426,124 @@ impl Default for HttpLocator {
     }
 }
 
+/// One HTTP/1.1 response with its status line, headers, and body —
+/// the general request surface the OCI distribution client (#659)
+/// needs on top of the read-only locator operations.
+pub(crate) struct FullResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl FullResponse {
+    /// Look up a response header by case-insensitive name.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl HttpLocator {
+    /// Send one HTTP/1.1 request with an arbitrary method, headers,
+    /// and body over a fresh connection (`Connection: close`), reusing
+    /// the locator's TLS configuration for `https://` URIs.
+    ///
+    /// The caller supplies the complete header list except `Host`,
+    /// `User-Agent`, `Connection`, and `Content-Length`, which this
+    /// method writes itself. Header names and values are rejected if
+    /// they contain CR/LF or control characters (header injection).
+    /// Response headers are captured; the body is bounded by the
+    /// locator's `max_response_bytes`.
+    pub(crate) fn request(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<FullResponse, LocatorError> {
+        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
+            return Err(LocatorError::InvalidUri {
+                reason: format!("invalid HTTP method {method:?}"),
+            });
+        }
+        for (name, value) in headers {
+            if name.is_empty()
+                || name.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b':')
+                || value.bytes().any(|b| b < 0x20 || b == 0x7F)
+            {
+                return Err(LocatorError::InvalidUri {
+                    reason: format!("invalid HTTP header name or value for {name:?}"),
+                });
+            }
+        }
+        let (scheme, host, port, path) = parse_http_url(uri)?;
+        if scheme == Scheme::Https && !cfg!(feature = "http-tls") {
+            return Err(LocatorError::UnsupportedScheme {
+                scheme: "https".into(),
+            });
+        }
+        let target = format!("{host}:{port}");
+        let stream = TcpStream::connect_timeout(
+            &target
+                .to_socket_addrs_first()
+                .ok_or_else(|| LocatorError::InvalidUri {
+                    reason: format!("cannot resolve host:port {target}"),
+                })?,
+            self.timeout,
+        )?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        let mut transport = match scheme {
+            Scheme::Http => Transport::Plain(stream),
+            Scheme::Https => {
+                #[cfg(feature = "http-tls")]
+                {
+                    tls_connect(stream, &host, &self.tls_config()?)?
+                }
+                #[cfg(not(feature = "http-tls"))]
+                {
+                    let _ = stream;
+                    return Err(LocatorError::UnsupportedScheme {
+                        scheme: "https".into(),
+                    });
+                }
+            }
+        };
+        let host_header = host_header_value(scheme, &host, port);
+        let path = path.replace(' ', "%20");
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {agent}\r\n\
+             Connection: close\r\nContent-Length: {len}\r\n",
+            agent = self.agent,
+            len = body.len(),
+        );
+        for (name, value) in headers {
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        transport.write_all(request.as_bytes())?;
+        transport.write_all(body)?;
+        transport.flush()?;
+        let mut reader = BufReader::new(transport);
+        let captured = read_response_capturing(
+            &mut reader,
+            self.max_response_bytes,
+            None,
+            method.eq_ignore_ascii_case("HEAD"),
+        )?;
+        Ok(FullResponse {
+            status: captured.status,
+            headers: captured.headers,
+            body: captured.body,
+        })
+    }
+}
+
 impl Locator for HttpLocator {
     fn fetch(&self, uri: &str) -> Result<Vec<u8>, LocatorError> {
         let response = HttpRequest::new(uri, self.agent.clone(), self.timeout)?.send(self)?;
@@ -955,6 +1073,14 @@ fn scheme_of(uri: &str) -> &str {
     }
 }
 
+/// Parsed HTTP/1.1 response with its captured header list.
+struct CapturedResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
 /// Read and parse one HTTP/1.1 response from a buffered connection.
 /// Body is read until EOF unless `Content-Length` or chunked transfer
 /// encoding says where it ends.
@@ -966,6 +1092,10 @@ fn scheme_of(uri: &str) -> &str {
 /// [`MAX_ERROR_BODY_BYTES`]). A hostile server therefore cannot force
 /// an unbounded allocation or an unbounded buffer.
 ///
+/// `head` suppresses body reading for HEAD responses (the server may
+/// announce a `Content-Length` without sending a body); `204`, `304`,
+/// and `1xx` responses also carry no body.
+///
 /// Returns the response plus whether the connection is reusable for a
 /// follow-up request: HTTP/1.1 (or HTTP/1.0 with `Connection:
 /// keep-alive`), no `Connection: close` token, and a length-delimited
@@ -975,11 +1105,12 @@ fn scheme_of(uri: &str) -> &str {
 /// Over TLS a server that closes without a `close_notify` alert makes
 /// the EOF-terminated case an `UnexpectedEof` error — servers that
 /// answer with `Content-Length` (or chunked) are unaffected.
-fn read_response(
+fn read_response_capturing(
     reader: &mut impl BufRead,
     max_response_bytes: usize,
     range_len: Option<usize>,
-) -> Result<(RawResponse, bool), LocatorError> {
+    head: bool,
+) -> Result<CapturedResponse, LocatorError> {
     let mut header_bytes = 0usize;
     let status_line = read_header_line(reader, &mut header_bytes)?;
     if status_line.is_empty() {
@@ -994,6 +1125,7 @@ fn read_response(
     let mut chunked = false;
     let mut connection_close = false;
     let mut connection_keep_alive = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let header = read_header_line(reader, &mut header_bytes)?;
         if header.is_empty() {
@@ -1009,8 +1141,10 @@ fn read_response(
         let Some((name, value)) = trimmed.split_once(':') else {
             continue;
         };
-        let name_lower = name.to_ascii_lowercase();
+        let name = name.trim();
         let value = value.trim();
+        headers.push((name.to_owned(), value.to_owned()));
+        let name_lower = name.to_ascii_lowercase();
         if name_lower == "content-length" {
             let n = value.parse::<usize>().map_err(|_| {
                 LocatorError::Io(std::io::Error::new(
@@ -1041,7 +1175,11 @@ fn read_response(
         // Error bodies are only shown in error messages.
         _ => max_response_bytes.min(MAX_ERROR_BODY_BYTES),
     };
-    let body = if chunked {
+    let no_body =
+        head || status.code == 204 || status.code == 304 || (100..200).contains(&status.code);
+    let body = if no_body {
+        Vec::new()
+    } else if chunked {
         read_chunked(reader, body_limit)?
     } else if let Some(n) = content_length {
         if n > body_limit {
@@ -1068,12 +1206,27 @@ fn read_response(
     let length_delimited = chunked || content_length.is_some();
     let keep_alive =
         length_delimited && !connection_close && (status.http11 || connection_keep_alive);
+    Ok(CapturedResponse {
+        status: status.code,
+        headers,
+        body,
+        keep_alive,
+    })
+}
+
+/// [`read_response_capturing`] for the body-only `Locator` paths.
+fn read_response(
+    reader: &mut impl BufRead,
+    max_response_bytes: usize,
+    range_len: Option<usize>,
+) -> Result<(RawResponse, bool), LocatorError> {
+    let captured = read_response_capturing(reader, max_response_bytes, range_len, false)?;
     Ok((
         RawResponse {
-            status: status.code,
-            body,
+            status: captured.status,
+            body: captured.body,
         },
-        keep_alive,
+        captured.keep_alive,
     ))
 }
 

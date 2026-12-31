@@ -5,6 +5,92 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **OCI lazy-pull: TOC as an OCI 1.1 referrer, `.lim` artifacts, and
+  registry `limni push` / `limni pull` (#659)** — a `.lim` image now
+  distributes through OCI-compatible registries without image
+  conversion, with the lazy-pull TOC attached as an OCI 1.1 referrer
+  artifact (`artifactType: application/vnd.limnifs.toc.v1+json`,
+  `subject` = the `.lim` image manifest descriptor) and named by
+  `org.limnifs.toc.digest` / `.size` / `.name` annotations on the `.lim`
+  manifest (the annotation/sidecar form).
+  - **`limni toc --oci-artifact`** emits the referrer manifest JSON
+    (stdout or `--out FILE`; `--toc-out FILE` also writes the TOC blob;
+    `--subject DIGEST --subject-size N` attaches to an existing manifest
+    digest). `--layout DIR` writes a complete OCI image layout
+    (`oci-layout`, `index.json`, `blobs/sha256/`) holding the `.lim`
+    manifest + slab/metadata blobs, the `.lim` OCI image manifest
+    (`artifactType: application/vnd.limnifs.image.v1+lim`), the TOC
+    referrer manifest and the TOC blob. Works in every build (offline).
+  - **`limnifs_core::oci`** (always compiled; serde + sha2 only, no new
+    dependencies): media types and annotation constants, `Descriptor` /
+    `OciManifest` / `OciIndex`, `build_lim_artifact`,
+    `build_toc_artifact`, `lim_manifest_expectations`,
+    `parse_toc_for_manifest`, `verify_blob`, `write_oci_layout`,
+    `read_oci_layout`, `materialize_lim_artifact`, and SHA-256 digest
+    helpers. Every blob is checked against its descriptor's size and
+    digest; the TOC's `root` must match the `ManifestRoot` recomputed
+    from the `.lim` manifest; referrer `subject` must match the pulled
+    manifest; layer names must match the `.lim` manifest's slab/metadata
+    sidecars; sidecar names are validated as flat file names so a pull
+    cannot escape `--dest`.
+  - **`limnifs_core::oci::registry`** (behind the `http` feature;
+    `https://` under `http-tls`; SigV4 under `s3-auth`; default builds
+    stay air-gapped): OCI distribution API client —
+    `RegistryClient::{push, pull, get_blob, get_blob_range, referrers,
+    blob_exists}`, `parse_reference` (validated
+    `[scheme://]host[:port]/repository[:tag|@digest]`), Bearer token
+    challenge negotiation (realm/service/scope, cached token) and Basic
+    auth, credentials from `LIMNI_REGISTRY_USERNAME` /
+    `LIMNI_REGISTRY_PASSWORD` / `LIMNI_REGISTRY_TOKEN` or
+    `~/.docker/config.json` `auths.<host>` (`auth` / `identitytoken`),
+    optional `LIMNI_REGISTRY_SIGV4` signing, blob dedup (`HEAD` before
+    upload), `--mount-from` cross-repository mount, manifest
+    push/get with `Docker-Content-Digest` verification, the referrers
+    API with the OCI 1.1 `sha256-<hex>` referrer tag fallback, manifest
+    annotation fallback on pull, transient failure/HTTP 429/5xx retry
+    with bounded backoff, redirect following, and fail-closed size caps
+    (`--max-blob-bytes` 128 MiB default, 4 MiB manifest ceiling).
+  - **CLI `limni push <image.lim> <reference>`** uploads the `.lim`
+    manifest, slab sidecars and external metadata sidecar as blobs, the
+    `.lim` OCI image manifest, the TOC blob and the TOC referrer
+    manifest (by digest, with `subject`), and verifies/registers the
+    referrer (referrers API, else fallback tag index). **`limni pull
+    <reference>`** (registry reference or `oci-layout:<DIR>`) verifies
+    every blob and writes `image.lim`, the slab/metadata sidecars and
+    the `toc.json` sidecar (`--no-toc` skips the TOC); it discovers the
+    TOC via the referrers API, the referrer tag fallback, or the
+    manifest annotation, and fails closed on any digest/size/subject/root
+    mismatch. `--plain-http`, `--ca-cert`, `--max-blob-bytes`,
+    `--retries`.
+  - Each TOC drop window is still decoded and verified against its
+    `DropId` (plaintext BLAKE3) before use — including windows fetched
+    over OCI blob range requests (`RegistryClient::get_blob_range`,
+    HTTP `Range` → 206 / 200 fallback / 416).
+  - Tests: `limnifs-core/tests/oci_artifact.rs` (artifact shape,
+    layout round-trip, materialize + `ImageReader` + TOC read, tamper /
+    subject / missing-blob fail-closed, root mismatch) and
+    `limni/tests/oci_cli.rs` (in-process mock OCI distribution registry:
+    push/pull round-trip with referrer + `toc.json`, digest pull,
+    `--no-toc`, dedup + `--mount-from`, Bearer/Basic + static token auth,
+    retry on injected 5xx, referrer tag + annotation fallbacks, tampered
+    blob/TOC/oversize fail-closed, lazy range read; plus offline layout
+    CLI tests and the no-`http`-feature errors). Dated measurements:
+    [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md) "OCI
+    lazy-pull — TOC referrer and `.lim` artifacts (2027-01-01, #659)".
+    Docs: `docs/oci-lazy-pull.md`, `docs/lazy-pull-toc.md`,
+    `docs/read-api.md`, `README.md`.
+  - **Compatibility:** purely additive — no `.lim` wire-format change,
+    default writer output, built-in profiles, `v1_freeze_pin` and MSRV
+    1.85 untouched; the OCI media types and annotations live outside
+    the `.lim` manifest. The registry client adds no new dependencies
+    (the `tempfile` dev-dependency is already in the lockfile via
+    `limnifs-core`). Network code is gated behind the existing `http`
+    feature (`http-tls` for `https://`, `s3-auth` for SigV4).
+
 ## [0.4.15] — 2026-12-31
 
 **Internal security pre-audit fixes and the 2027 landscape memo.** The internal security pre-audit for #491 lands with the auditor package (`docs/security-audit-scope.md`) and regression-tested hardening: bounded allocations for wire-count metadata/xattr/slice/directory parsers, dense-ordinal slab sources, HTTP locator response/header caps and control-character URI rejection (path spaces percent-encoded for S3 keys), earlier LZ4/ZSTD decode checks and prealloc caps, byte-bounded seekable footer cache, vault checkpoint/WAL allocation guards, redacted `KeyPair` `Debug`, and the OCB3 input-size guard (256 MiB). Also adds the `docs/landscape-2027.md` research memo with the 2027 landscape assessment and priorities. No wire-format change; default output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.

@@ -69,6 +69,9 @@ limnifs-write = { workspace = true, features = ["key-wrap"] }
 # The mock S3 in `tests/cli_remote.rs` recomputes AWS SigV4 signatures
 # independently of the signer under test (#644).
 sha2 = { workspace = true }
+# Scratch directories for the OCI tests (`tests/oci_cli.rs`, #659); the
+# crate is already a dev-dependency of limnifs-core.
+tempfile = "3"
 
 [lints]
 workspace = true

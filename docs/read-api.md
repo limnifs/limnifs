@@ -864,6 +864,26 @@ against the footer with no frame decode. The CLI is
 `limni por challenge|respond|verify`. Protocol, sampling policy, and
 limits are in [por.md](por.md).
 
+## OCI artifacts and registry distribution
+
+`limnifs_core::oci` publishes a `.lim` image as an OCI artifact — no
+image conversion, no tar layer — with the lazy-pull TOC attached as an
+OCI 1.1 referrer (`application/vnd.limnifs.toc.v1+json`, `subject` =
+the `.lim` image manifest) and named by the manifest's
+`org.limnifs.toc.digest` / `.size` / `.name` annotations. Its offline
+core (`build_lim_artifact`, `build_toc_artifact`, `write_oci_layout`,
+`read_oci_layout`, `materialize_lim_artifact`, `verify_blob`,
+`lim_manifest_expectations`, `parse_toc_for_manifest`) is always
+compiled; the distribution client `limnifs_core::oci::registry`
+(`RegistryClient::{push, pull, get_blob, get_blob_range, referrers}`,
+Bearer/Basic/Docker-config/`LIMNI_REGISTRY_*` auth, optional SigV4 under
+`s3-auth`, blob dedup + mount, referrers API with the `sha256-<hex>`
+fallback, retry) sits behind the `http` feature so default builds stay
+air-gapped. The CLI surface is `limni toc --oci-artifact [--layout]`,
+`limni push <image.lim> <reference>`, and `limni pull <reference>`.
+Full contract, media types, fail-closed rules and limits:
+[docs/oci-lazy-pull.md](oci-lazy-pull.md).
+
 ## FUSE mount
 
 `limni mount` uses the same `CachedSlabStore` and windowed read path,
