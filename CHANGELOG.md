@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.12] — 2026-12-31
+
+**Write-scoped compression cache, omnizip 0.21.155 with clock-free wasm Brotli decode, an opt-in fast warm-start encoder, and the evaluated `brotli-lw` codec.** The writer's thread-local `COMPRESS_CACHE` is now scoped to one top-level write (#646), so a process writing the same bytes under a second profile/tunables no longer reuses the first write's compressed drops. `omnizip` moves to 0.21.155 across the workspace (exact warm-start output stays byte-identical; wasm32 Brotli decode now uses the first-party unified `omnizip::brotli` decoder and the third-party `brotli-decompressor` dependency is dropped; codec `0x04` encoding stays on the frozen `omnizip-brotli 0.21.117`). `LIMNIFS_WARM_FAST=1` opts into omnizip 0.21.155's fast warm-start xz encoder (default remains the exact API). Codec `0x38` (`brotli-lw`, Brotli q11 WBITS 25..=30) is registered and selectable through `tournament.codecs` but is not in any built-in profile after measurements showed it never beat `xml-xform` on valid groups (#640); the encoder self-checks its output because omnizip 0.21.155's q11 large-window encoder produced an invalid stream on one 32 MiB group (omnizip-rs#959). `WriteConfig::default_v0_1()` output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
