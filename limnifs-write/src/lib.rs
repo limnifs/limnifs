@@ -42,6 +42,7 @@ mod solid_budget;
 #[cfg(feature = "sparse-index")]
 pub mod sparse_index;
 pub mod stream;
+mod tournament_probe;
 pub mod turnover;
 mod warm_gate;
 
@@ -2486,6 +2487,37 @@ fn compress_group_with_tournament(
     WarmStart,
     Option<Box<GroupFallback>>,
 ) {
+    compress_group_with_tournament_probe(
+        chunk,
+        text_codec,
+        tunables,
+        tournament,
+        prefix_source,
+        dict_prefix,
+        !limnifs_core::codec::probe::disabled_from_env(),
+        tournament_probe::DEFAULT_LIMITS,
+    )
+}
+
+/// [`compress_group_with_tournament`] with the candidate probe explicit
+/// (`probe_enabled == false` is the unprobed full tournament; the
+/// public wrapper reads `LIMNIFS_TOURNAMENT_PROBE`).
+#[allow(clippy::too_many_arguments)]
+fn compress_group_with_tournament_probe(
+    chunk: &[u8],
+    text_codec: u8,
+    tunables: &limnifs_core::codec::CodecTunables,
+    tournament: &TournamentSpec,
+    prefix_source: Option<&[u8]>,
+    dict_prefix: Option<&[u8]>,
+    probe_enabled: bool,
+    limits: tournament_probe::ProbeLimits,
+) -> (
+    u8,
+    std::sync::Arc<[u8]>,
+    WarmStart,
+    Option<Box<GroupFallback>>,
+) {
     if text_codec == limnifs_core::codec::CODEC_STORE {
         return (
             limnifs_core::codec::CODEC_STORE,
@@ -2499,6 +2531,29 @@ fn compress_group_with_tournament(
         return (codec_id, compressed, WarmStart::None, None);
     }
 
+    // #663: rank the tournament candidates on a bounded deterministic
+    // sample of the group and skip full encodes of candidates clearly
+    // behind the sample leader (`tournament_probe`). The kept candidates
+    // run the unchanged full-tournament loop below — same order, same
+    // short-circuit rule, same cold/warm comparison — so when the probe
+    // ranks the same winner as the full comparison the output bytes are
+    // identical.
+    let probe_sizes: Option<Vec<Option<usize>>> =
+        if probe_enabled && chunk.len() >= limits.min_group_bytes && tournament.codec_ids.len() > 1
+        {
+            let sample = tournament_probe::sample_for(chunk, limits);
+            Some(tournament_probe::probe_sizes(
+                &tournament.codec_ids,
+                &sample,
+                tunables,
+            ))
+        } else {
+            None
+        };
+    let best_probe = probe_sizes
+        .as_deref()
+        .and_then(tournament_probe::best_probe);
+
     let mut best: Option<(u8, std::sync::Arc<[u8]>, WarmStart)> = None;
     // Best corpus-dictionary candidate, evaluated beside the baseline
     // and never feeding the baseline's short-circuit.
@@ -2507,33 +2562,65 @@ fn compress_group_with_tournament(
     // short-circuit fires (see `compress_chunk_with_tournament`);
     // #640: `brotli-lw` is exempt for the same reason.
     let mut short_circuited = false;
-    for &codec_id in &tournament.codec_ids {
+    for (ci, &codec_id) in tournament.codec_ids.iter().enumerate() {
         if codec_id == limnifs_core::codec::CODEC_STORE {
             continue;
         }
         if short_circuited && !is_short_circuit_exempt(codec_id) {
             continue;
         }
+        if let Some(sizes) = probe_sizes.as_deref() {
+            // #663 safety veto: a transform codec whose word/tag
+            // dictionary produces a shorter payload can beat plain xz
+            // by an amount a bounded sample cannot predict (the
+            // dictionary is built from the whole group), so it always
+            // competes in the full tournament. A transform codec with
+            // no candidate is plain xz on this input and is safe to
+            // probe like any other codec.
+            if !tournament_probe::candidate_kept(sizes[ci], best_probe, limits.margin_permille)
+                && !limnifs_core::codec::transform_has_candidate(codec_id, chunk)
+            {
+                continue;
+            }
+        }
         let cold = limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables)
             .ok()
             .filter(|c| c.len() < chunk.len());
+        // #663: derive the warm candidate from the cold winner when the
+        // cold stream is available (`warm_from_cold`). The transform
+        // codecs recover the cold winner's payload by decoding the cold
+        // stream instead of re-running their full candidate xz passes,
+        // and the result is byte-for-byte what `compress_with_prefix`
+        // returns. Fall back to the full warm encode when the cold
+        // stream is missing or cannot be decoded.
+        let warm_from = |source: &[u8]| -> Option<Vec<u8>> {
+            match cold.as_deref() {
+                Some(cold_bytes) => match limnifs_core::codec::warm_from_cold(
+                    codec_id, cold_bytes, chunk, tunables, source,
+                ) {
+                    Ok(warm) => warm,
+                    Err(_) => {
+                        limnifs_core::codec::compress_with_prefix(codec_id, chunk, tunables, source)
+                            .ok()
+                            .filter(|c| c.len() < chunk.len())
+                    }
+                },
+                None => {
+                    limnifs_core::codec::compress_with_prefix(codec_id, chunk, tunables, source)
+                        .ok()
+                        .filter(|c| c.len() < chunk.len())
+                }
+            }
+        };
         let warm = match (
             prefix_source,
             limnifs_core::codec::supports_prefix(codec_id),
         ) {
-            (Some(source), true) => {
-                limnifs_core::codec::compress_with_prefix(codec_id, chunk, tunables, source)
-                    .ok()
-                    .filter(|c| c.len() < chunk.len())
-            }
+            (Some(source), true) => warm_from(source),
             _ => None,
         };
         if let (Some(dict), true) = (dict_prefix, limnifs_core::codec::supports_prefix(codec_id)) {
-            if let Some(c) =
-                limnifs_core::codec::compress_with_prefix(codec_id, chunk, tunables, dict)
-                    .ok()
-                    .filter(|c| c.len() < chunk.len())
-            {
+            if let Some(c) = warm_from(dict) {
                 if best_dict.as_ref().is_none_or(|(_, b)| c.len() < b.len()) {
                     best_dict = Some((codec_id, c.into()));
                 }
@@ -4952,22 +5039,14 @@ impl WriteContext {
             weight_tunables.xz_pb = Some(2);
         }
         weight_tunables.xz_dict_mb = 0;
-        // #544: bound concurrent group encoders by the memory budget.
-        // The budget only bounds concurrency — results are still
+        // #544/#663: bound concurrent group encoders by the memory
+        // budget. The budget only bounds concurrency — results are still
         // re-sequenced by group order, so the output bytes are unchanged.
-        // Weight-class groups keep the LZMA default dictionary, so the
-        // estimate covers whichever class is wider.
-        let threads = rayon::current_num_threads();
-        let dict_mib = tunables.xz_dict_mb.max(solid_budget::LZMA_DEFAULT_DICT_MIB);
-        let dict_bytes = usize::try_from(dict_mib)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(1024 * 1024);
-        let gate = solid_budget::EncoderGate::new(solid_budget::solid_encoder_limit(
-            threads,
-            solid_budget::memory_budget_bytes(),
-            dict_bytes,
-            group_bytes,
-        ));
+        // Each encoder reserves its own estimate for the dictionary its
+        // class actually uses (weight groups keep the LZMA default 16 MiB
+        // dictionary, text groups the profile's dictionary) and its own
+        // group plaintext length, so the budget tracks the real footprint.
+        let gate = solid_budget::ByteBudgetGate::new(solid_budget::memory_budget_bytes());
         // #482: with `seekable.solid_groups` the group is emitted as a
         // frame container, so the monolithic tournament encode would be
         // discarded. Pick the group codec on a frame-sized probe
@@ -5015,13 +5094,17 @@ impl WriteContext {
             .par_iter()
             .enumerate()
             .map(|(gi, group)| {
-                let _permit = gate.acquire();
                 let class = classifier.classify_solid_majority(&group.buf);
                 let group_tunables = if class == classifier::Class::Binary {
                     &weight_tunables
                 } else {
                     tunables
                 };
+                let _permit = gate.acquire(solid_budget::group_encoder_estimate_bytes(
+                    class == classifier::Class::Binary,
+                    tunables.xz_dict_mb,
+                    group.buf.len(),
+                ));
                 if seekable.solid_groups
                     && group.buf.len()
                         > seekable
@@ -6608,6 +6691,206 @@ mod tests {
         );
         assert_eq!(codec_id, limnifs_core::codec::CODEC_STORE);
         assert_eq!(compressed.len(), chunk.len());
+    }
+
+    /// A float32-like weight payload: random sign, a narrow exponent
+    /// band and a random 23-bit mantissa — the gpt2 distribution where
+    /// `shuffle+xz` beats raw xz and `xml-xform` has no shorter
+    /// transform payload.
+    fn synthetic_weights(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut out = Vec::with_capacity(len + 4);
+        while out.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let sign = ((state >> 63) as u32) & 1;
+            let exp = 118 + (((state >> 55) as u32) & 0x07);
+            let mant = ((state >> 32) as u32) & 0x007F_FFFF;
+            out.extend_from_slice(&((sign << 31) | (exp << 23) | mant).to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// A markup-heavy text payload for the `xml-xform` candidate probe.
+    fn synthetic_markup(len: usize) -> Vec<u8> {
+        let mut out = String::with_capacity(len + 256);
+        let mut i = 0usize;
+        while out.len() < len {
+            out.push_str(&format!(
+                "<ATOM><NAME>Element_{n}</NAME><ATOMIC_WEIGHT>{w}</ATOMIC_WEIGHT><SYMBOL>E{i}</SYMBOL></ATOM>\n",
+                n = i % 23,
+                w = 100 + i,
+            ));
+            if i % 5 == 0 {
+                out.push_str("<BOILING_POINT UNITS=\"Kelvin\">3470</BOILING_POINT>\n");
+            }
+            i += 1;
+        }
+        out.truncate(len);
+        out.into_bytes()
+    }
+
+    fn small_probe_limits() -> tournament_probe::ProbeLimits {
+        tournament_probe::ProbeLimits {
+            min_group_bytes: 4096,
+            sample_bytes: 8192,
+            windows: 4,
+            margin_permille: tournament_probe::MARGIN_PERMILLE,
+        }
+    }
+
+    fn max_ratio_group_tournament() -> TournamentSpec {
+        let cfg = crate::profile::max_ratio();
+        tournament_spec_from_config(&cfg).expect("max-ratio tournament spec")
+    }
+
+    fn max_ratio_group_tunables() -> limnifs_core::codec::CodecTunables {
+        let mut tunables = crate::profile::max_ratio().to_core_tunables();
+        // The weight-class group overrides `apply_solid_groups` applies.
+        tunables.xz_pb = Some(2);
+        tunables.xz_dict_mb = 0;
+        tunables
+    }
+
+    #[test]
+    fn group_tournament_probe_matches_the_full_tournament_on_weights() {
+        let chunk = synthetic_weights(48 * 1024, 0x663);
+        let tunables = max_ratio_group_tunables();
+        let tournament = max_ratio_group_tournament();
+        let limits = small_probe_limits();
+        let (codec_full, full, warm_full, fallback_full) = compress_group_with_tournament_probe(
+            &chunk,
+            limnifs_core::codec::CODEC_XML_XFORM,
+            &tunables,
+            &tournament,
+            None,
+            None,
+            false,
+            limits,
+        );
+        let (codec_probe, probed, warm_probe, fallback_probe) =
+            compress_group_with_tournament_probe(
+                &chunk,
+                limnifs_core::codec::CODEC_XML_XFORM,
+                &tunables,
+                &tournament,
+                None,
+                None,
+                true,
+                limits,
+            );
+        assert_eq!(
+            codec_probe, codec_full,
+            "the probe must pick the full tournament's winner"
+        );
+        assert_eq!(
+            codec_probe,
+            limnifs_core::codec::CODEC_SHUFFLE_XZ,
+            "shuffle+xz is the weight-group winner"
+        );
+        assert_eq!(probed, full, "the winning stream must be byte-identical");
+        assert_eq!(warm_probe, warm_full);
+        assert!(fallback_full.is_none() && fallback_probe.is_none());
+        let back = limnifs_core::codec::decompress(
+            codec_probe,
+            &probed,
+            u32::try_from(chunk.len()).expect("fits u32"),
+        )
+        .expect("decode");
+        assert_eq!(back, chunk, "round-trip");
+    }
+
+    #[test]
+    fn group_tournament_probe_matches_the_full_tournament_on_markup() {
+        let chunk = synthetic_markup(48 * 1024);
+        let mut tunables = crate::profile::max_ratio().to_core_tunables();
+        // Small dictionary: the test fixture is 48 KiB and a debug build
+        // should not allocate a 64 MiB BT4 table.
+        tunables.xz_dict_mb = 4;
+        let tournament = max_ratio_group_tournament();
+        let limits = small_probe_limits();
+        let (codec_full, full, warm_full, _) = compress_group_with_tournament_probe(
+            &chunk,
+            limnifs_core::codec::CODEC_XML_XFORM,
+            &tunables,
+            &tournament,
+            None,
+            None,
+            false,
+            limits,
+        );
+        let (codec_probe, probed, warm_probe, _) = compress_group_with_tournament_probe(
+            &chunk,
+            limnifs_core::codec::CODEC_XML_XFORM,
+            &tunables,
+            &tournament,
+            None,
+            None,
+            true,
+            limits,
+        );
+        assert_eq!(
+            codec_probe,
+            limnifs_core::codec::CODEC_XML_XFORM,
+            "markup text is xml-xform's"
+        );
+        assert_eq!(codec_probe, codec_full);
+        assert_eq!(probed, full, "the winning stream must be byte-identical");
+        assert_eq!(warm_probe, warm_full);
+        let back = limnifs_core::codec::decompress(
+            codec_probe,
+            &probed,
+            u32::try_from(chunk.len()).expect("fits u32"),
+        )
+        .expect("decode");
+        assert_eq!(back, chunk, "round-trip");
+    }
+
+    #[test]
+    fn group_tournament_probe_matches_the_full_tournament_with_warm_start() {
+        // Warm-start the second markup group from the first: the probe
+        // still selects the same cold/warm pair and keeps the exact
+        // winner stream (`#557` output preserved).
+        let first = synthetic_markup(32 * 1024);
+        let chunk = synthetic_markup(48 * 1024);
+        let mut tunables = crate::profile::max_ratio().to_core_tunables();
+        tunables.xz_dict_mb = 4;
+        let tournament = max_ratio_group_tournament();
+        let limits = small_probe_limits();
+        let (codec_full, full, warm_full, _) = compress_group_with_tournament_probe(
+            &chunk,
+            limnifs_core::codec::CODEC_XML_XFORM,
+            &tunables,
+            &tournament,
+            Some(&first),
+            None,
+            false,
+            limits,
+        );
+        let (codec_probe, probed, warm_probe, _) = compress_group_with_tournament_probe(
+            &chunk,
+            limnifs_core::codec::CODEC_XML_XFORM,
+            &tunables,
+            &tournament,
+            Some(&first),
+            None,
+            true,
+            limits,
+        );
+        assert_eq!(codec_probe, codec_full);
+        assert_eq!(probed, full, "the winning stream must be byte-identical");
+        assert_eq!(warm_probe, warm_full);
+        // The warm-start must still decode with the same prefix view.
+        let back = limnifs_core::codec::decompress_with_prefix(
+            codec_probe,
+            &probed,
+            u32::try_from(chunk.len()).expect("fits u32"),
+            &first,
+        )
+        .expect("decode with prefix");
+        assert_eq!(back, chunk, "warm round-trip");
     }
 
     #[test]
