@@ -39,6 +39,8 @@
 pub mod aead;
 pub mod aead_ops;
 pub mod anchor;
+#[cfg(feature = "s3-auth")]
+pub mod aws_credentials;
 pub mod categorization_policy;
 pub mod chunking_config;
 pub mod codec;

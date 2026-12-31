@@ -94,6 +94,7 @@ enum InnerStore {
 /// for remote ones. The seekable-frame path reads only the footer and
 /// the covering frame's byte range through this abstraction, so a
 /// remote drop never materializes its whole compressed window.
+#[derive(Clone, Copy)]
 enum WindowReader<'a> {
     /// Local slab bytes (mmap/memory) — zero-copy slices.
     Slice(&'a [u8]),
@@ -475,6 +476,11 @@ pub struct CachedSlabStore {
     /// a file read. `0` (the default) disables prefetch; set from
     /// [`crate::read::RemoteFetchBudget::remote_prefetch_frames`].
     remote_prefetch_frames: usize,
+    /// Bound on concurrent fetched units during readahead prefetch
+    /// (#660): at most this many frames/drops are fetched in parallel.
+    /// `1` keeps prefetch sequential. Set from
+    /// [`crate::read::RemoteFetchBudget::prefetch_concurrency`].
+    remote_prefetch_concurrency: usize,
 }
 
 /// Bounded cache of parsed seekable-container footers. Cleared
@@ -745,6 +751,7 @@ impl CachedSlabStore {
             frames: Mutex::new(SieveCache::new(frame_entries, frame_byte_budget)),
             footers: Mutex::new(FooterCache::new(frame_byte_budget)),
             remote_prefetch_frames: 0,
+            remote_prefetch_concurrency: 1,
         }
     }
 
@@ -754,6 +761,21 @@ impl CachedSlabStore {
     /// frame/drop caches. `0` disables prefetch.
     pub fn set_remote_prefetch_frames(&mut self, frames: usize) {
         self.remote_prefetch_frames = frames;
+    }
+
+    /// Bound the concurrency of readahead prefetch (#660): fetch at
+    /// most `concurrency` planned frames/drops at the same time
+    /// (`0`/`1` = sequential). Values below 1 are treated as 1. Only
+    /// affects prefetch once [`Self::set_remote_prefetch_frames`] is
+    /// non-zero.
+    pub fn set_remote_prefetch_concurrency(&mut self, concurrency: usize) {
+        self.remote_prefetch_concurrency = concurrency.max(1);
+    }
+
+    /// The current prefetch concurrency bound.
+    #[must_use]
+    pub fn remote_prefetch_concurrency(&self) -> usize {
+        self.remote_prefetch_concurrency
     }
 
     /// Wrap `inner` with a cache of the given capacity (in entries)
@@ -1312,9 +1334,22 @@ impl CachedSlabStore {
         else {
             return;
         };
-        let mut budget = self.remote_prefetch_frames;
+
+        // Stage 1: collect slice candidates from metadata only (no
+        // network I/O) — the seekable drops whose footer must be parsed
+        // and the whole non-seekable drops to prefetch.
+        let mut probes: Vec<FooterProbe<'_>> = Vec::new();
+        let mut candidates: Vec<PrefetchCandidate<'_>> = Vec::new();
+        // The current slice may contribute no frame (its drop is
+        // already materialized), and every later candidate contributes
+        // at least one frame/drop — so at most `remote_prefetch_frames`
+        // candidates beyond the current slice can be reached within
+        // the budget. Cap the candidate list before probing footers so
+        // a small prefetch budget never turns into footer reads for
+        // every later drop.
+        let max_candidates = self.remote_prefetch_frames.saturating_add(1);
         for (index, slice) in slices.iter().enumerate().skip(start_slice) {
-            if budget == 0 {
+            if candidates.len() >= max_candidates {
                 break;
             }
             let is_current = index == start_slice;
@@ -1340,44 +1375,23 @@ impl CachedSlabStore {
                     base: location.start,
                     len: location.len,
                 };
-                let footer = match self.try_window_footer(drop_key, &window) {
-                    Ok(Some(footer)) => footer,
-                    // Budget refused a footer read (or the footer is
-                    // unreadable): stop prefetch silently.
-                    Ok(None) | Err(_) => return,
-                };
-                let total = footer.total_uncomp();
-                if slice_start >= total {
-                    continue;
-                }
-                let slice_end_clamped = slice_end.min(total);
-                let end_frame = footer.frame_containing(slice_end_clamped - 1);
-                let first_frame = if is_current {
-                    // Next frame after the one holding the last byte
-                    // the foreground read consumed.
-                    let delta = last_byte
-                        .saturating_sub(slice.file_byte_start)
-                        .min(u64::from(slice.drop_byte_len).saturating_sub(1));
-                    footer.frame_containing(slice_start.saturating_add(delta)) + 1
-                } else {
-                    footer.frame_containing(slice_start)
-                };
-                for i in first_frame..=end_frame {
-                    if budget == 0 {
-                        break;
-                    }
-                    let frame_start = footer.uncomp_offset(i);
-                    let frame_end = frame_start.saturating_add(u64::from(footer.uncomp_lens[i]));
-                    if frame_end <= slice_start || frame_start >= slice_end {
-                        continue;
-                    }
-                    budget -= 1;
-                    match self.prefetch_frame(drop_key, &window, location.record, &footer, i) {
-                        Ok(PrefetchOutcome::Done) => {}
-                        Ok(PrefetchOutcome::BudgetSkipped) => return,
-                        Err(_) => break,
-                    }
-                }
+                let probe = probes.len();
+                probes.push(FooterProbe {
+                    drop_id: *drop_key,
+                    window,
+                });
+                candidates.push(PrefetchCandidate::Seekable {
+                    probe,
+                    drop_id: *drop_key,
+                    window,
+                    record: location.record,
+                    is_current,
+                    slice_start,
+                    slice_end,
+                    last_byte,
+                    file_byte_start: slice.file_byte_start,
+                    drop_byte_len: slice.drop_byte_len,
+                });
             } else if !is_current {
                 // Non-seekable drop: one prefetch unit per slice's
                 // drop. The current slice's drop was already
@@ -1390,7 +1404,6 @@ impl CachedSlabStore {
                 if !covers_whole_drop {
                     continue;
                 }
-                budget -= 1;
                 let plaintext_len =
                     usize::try_from(location.record.plaintext_len).unwrap_or(usize::MAX);
                 {
@@ -1402,10 +1415,269 @@ impl CachedSlabStore {
                         continue;
                     }
                 }
-                match self.prefetch_drop(drop_key, remote) {
+                candidates.push(PrefetchCandidate::Drop { drop_id: *drop_key });
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        // Stage 2: parse the needed footers concurrently (#660) — the
+        // footer of a seekable drop is a small ranged read of the
+        // window tail; parsing them serially made a multi-drop
+        // prefetch pay one round trip per drop before any frame could
+        // start.
+        let footers = self.fetch_footers_parallel(&probes);
+
+        // Stage 3: build the frame/drop units in file order, bounded by
+        // `remote_prefetch_frames`, then execute them with bounded
+        // concurrency.
+        let mut units: Vec<PrefetchUnit<'_>> = Vec::new();
+        let mut budget = self.remote_prefetch_frames;
+        for candidate in &candidates {
+            if budget == 0 {
+                break;
+            }
+            match candidate {
+                PrefetchCandidate::Seekable {
+                    probe,
+                    drop_id,
+                    window,
+                    record,
+                    is_current,
+                    slice_start,
+                    slice_end,
+                    last_byte: last,
+                    file_byte_start,
+                    drop_byte_len,
+                } => {
+                    let Some(footer) = footers[*probe].as_ref() else {
+                        // Footer unreadable or budget-refused: skip
+                        // this drop silently.
+                        continue;
+                    };
+                    let total = footer.total_uncomp();
+                    if *slice_start >= total {
+                        continue;
+                    }
+                    let slice_end_clamped = (*slice_end).min(total);
+                    let end_frame = footer.frame_containing(slice_end_clamped - 1);
+                    let first_frame = if *is_current {
+                        // Next frame after the one holding the last
+                        // byte the foreground read consumed.
+                        let delta = last
+                            .saturating_sub(*file_byte_start)
+                            .min(u64::from(*drop_byte_len).saturating_sub(1));
+                        footer.frame_containing(slice_start.saturating_add(delta)) + 1
+                    } else {
+                        footer.frame_containing(*slice_start)
+                    };
+                    for i in first_frame..=end_frame {
+                        if budget == 0 {
+                            break;
+                        }
+                        let frame_start = footer.uncomp_offset(i);
+                        let frame_end =
+                            frame_start.saturating_add(u64::from(footer.uncomp_lens[i]));
+                        if frame_end <= *slice_start || frame_start >= *slice_end {
+                            continue;
+                        }
+                        budget -= 1;
+                        // A frame already decoded (foreground read or
+                        // an earlier prefetch) spends the budget like
+                        // before but needs no unit: a repeated read_at
+                        // re-plans the same upcoming frames on every
+                        // call and must do no work for cached ones.
+                        if self.frame_is_cached(drop_id, i) {
+                            continue;
+                        }
+                        units.push(PrefetchUnit::Frame {
+                            drop_id: *drop_id,
+                            window: *window,
+                            record: *record,
+                            footer: std::sync::Arc::clone(footer),
+                            index: i,
+                        });
+                    }
+                }
+                PrefetchCandidate::Drop { drop_id } => {
+                    budget -= 1;
+                    // Already-cached drops spend the budget as before
+                    // but need no fetch unit.
+                    let cached = {
+                        let cache = self.cache.lock().expect("cache mutex poisoned");
+                        cache.contains(drop_id)
+                    };
+                    if !cached {
+                        units.push(PrefetchUnit::Drop { drop_id: *drop_id });
+                    }
+                }
+            }
+        }
+        self.execute_prefetch(remote, &units);
+    }
+
+    /// Parse the footers of `probes` with at most
+    /// `remote_prefetch_concurrency` workers (#660). A footer that is
+    /// already cached costs nothing; a failed or budget-refused parse
+    /// yields `None` for that probe.
+    fn fetch_footers_parallel<'a>(
+        &self,
+        probes: &[FooterProbe<'a>],
+    ) -> Vec<Option<std::sync::Arc<crate::seekable::SeekFooter>>> {
+        let mut out: Vec<Option<std::sync::Arc<crate::seekable::SeekFooter>>> =
+            vec![None; probes.len()];
+        if probes.is_empty() {
+            return out;
+        }
+        let concurrency = self.remote_prefetch_concurrency.clamp(1, probes.len());
+        if concurrency <= 1 {
+            for (slot, probe) in out.iter_mut().zip(probes) {
+                *slot = self
+                    .try_window_footer(&probe.drop_id, &probe.window)
+                    .ok()
+                    .flatten();
+            }
+            return out;
+        }
+        let results = std::sync::Mutex::new(Vec::with_capacity(probes.len()));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let Some(probe) = probes.get(index) else {
+                        break;
+                    };
+                    let footer = self
+                        .try_window_footer(&probe.drop_id, &probe.window)
+                        .ok()
+                        .flatten();
+                    results
+                        .lock()
+                        .expect("footer results poisoned")
+                        .push((index, footer));
+                });
+            }
+        });
+        for (index, footer) in results.into_inner().expect("footer results poisoned") {
+            out[index] = footer;
+        }
+        out
+    }
+
+    /// Whether seekable frame `index` of `drop_id` is already decoded in
+    /// the frame cache (used to skip already-prefetched frames in the
+    /// prefetch plan, #660).
+    fn frame_is_cached(&self, drop_id: &[u8; 32], index: usize) -> bool {
+        let Ok(index) = u32::try_from(index) else {
+            return false;
+        };
+        let key = crate::seekable::frame_key(drop_id, index);
+        self.frames
+            .lock()
+            .expect("frame cache poisoned")
+            .contains(&key)
+    }
+
+    /// Execute a prefetch plan (#660).
+    ///
+    /// Phase 1 warms the compressed page runs a frame decode will need:
+    /// every unique 256 KiB slab page covered by a planned frame is
+    /// fetched once (deduplicated across frames that share a page),
+    /// with at most `self.remote_prefetch_concurrency` fetches in
+    /// flight. Phase 2 decodes the planned frames (page-cache hits, no
+    /// further network) and fetches whole non-seekable drops, again
+    /// bounded by the concurrency. Every fetch charges the shared fetch
+    /// budget softly; a budget refusal stops the whole prefetch without
+    /// failing the foreground read, and a failed unit is skipped
+    /// best-effort.
+    fn execute_prefetch<'a>(&self, remote: &'a PagedSlabSet, units: &[PrefetchUnit<'a>]) {
+        if units.is_empty() {
+            return;
+        }
+        let page_units = page_prefetch_units(units);
+        if !page_units.is_empty() && !self.run_prefetch_units(remote, &page_units) {
+            return;
+        }
+        // Frames decode from the warmed page cache; drops fetch whole.
+        let _ = self.run_prefetch_units(remote, units);
+    }
+
+    /// Run `units` with at most `remote_prefetch_concurrency` in
+    /// flight; returns `false` when the fetch budget refused a unit
+    /// (the remaining prefetch stops).
+    fn run_prefetch_units<'a>(&self, remote: &'a PagedSlabSet, units: &[PrefetchUnit<'a>]) -> bool {
+        if units.is_empty() {
+            return true;
+        }
+        let concurrency = self.remote_prefetch_concurrency.clamp(1, units.len());
+        if concurrency <= 1 {
+            for unit in units {
+                match self.run_prefetch_unit(remote, unit) {
                     Ok(PrefetchOutcome::Done) => {}
-                    Ok(PrefetchOutcome::BudgetSkipped) => return,
+                    Ok(PrefetchOutcome::BudgetSkipped) => return false,
                     Err(_) => {}
+                }
+            }
+            return true;
+        }
+        // Bounded concurrency with scoped std threads: workers pull the
+        // next planned unit from a shared counter; no extra dependency
+        // and no global thread pool. `stop` halts new units once the
+        // fetch budget refuses one.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                scope.spawn(|| loop {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let Some(unit) = units.get(index) else {
+                        break;
+                    };
+                    match self.run_prefetch_unit(remote, unit) {
+                        Ok(PrefetchOutcome::Done) => {}
+                        Ok(PrefetchOutcome::BudgetSkipped) => {
+                            stop.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                });
+            }
+        });
+        !stop.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Run one planned prefetch unit (a page run, a seekable frame
+    /// decode, or a whole drop).
+    fn run_prefetch_unit(
+        &self,
+        remote: &PagedSlabSet,
+        unit: &PrefetchUnit<'_>,
+    ) -> Result<PrefetchOutcome, CoreError> {
+        match unit {
+            PrefetchUnit::Frame {
+                drop_id,
+                window,
+                record,
+                footer,
+                index,
+            } => self.prefetch_frame(drop_id, window, record, footer, *index),
+            PrefetchUnit::Drop { drop_id } => self.prefetch_drop(drop_id, remote),
+            PrefetchUnit::Pages { slab, offset, len } => {
+                // A page already resident needs no read (and no copy):
+                // page units are deduplicated across frames, but a page
+                // can also be cached from a footer/foreground read.
+                if slab.page_is_cached(*offset) {
+                    return Ok(PrefetchOutcome::Done);
+                }
+                match slab.try_read_at(*offset, *len)? {
+                    Some(_) => Ok(PrefetchOutcome::Done),
+                    None => Ok(PrefetchOutcome::BudgetSkipped),
                 }
             }
         }
@@ -1526,6 +1798,117 @@ enum PrefetchOutcome {
     Done,
     /// The fetch budget refused a needed read: stop prefetching.
     BudgetSkipped,
+}
+
+/// One seekable drop whose footer the readahead prefetch must parse
+/// (#660): the footer is a small ranged read of the window tail and is
+/// fetched concurrently for every drop in the plan.
+struct FooterProbe<'a> {
+    drop_id: [u8; 32],
+    window: WindowReader<'a>,
+}
+
+/// A slice candidate for readahead prefetch, collected from the file's
+/// slice map before any speculative fetch runs (#660).
+enum PrefetchCandidate<'a> {
+    /// A seekable (`LMSK`) drop: its frames are planned from the parsed
+    /// footer (`probe` indexes into the `FooterProbe` list).
+    Seekable {
+        probe: usize,
+        drop_id: [u8; 32],
+        window: WindowReader<'a>,
+        record: &'a DropRecord,
+        is_current: bool,
+        slice_start: u64,
+        slice_end: u64,
+        last_byte: u64,
+        file_byte_start: u64,
+        drop_byte_len: u32,
+    },
+    /// A whole non-seekable drop to prefetch.
+    Drop { drop_id: [u8; 32] },
+}
+
+/// One planned readahead prefetch unit (#611/#660): a single seekable
+/// frame, a whole non-seekable drop, or a 256 KiB slab page run warmed
+/// ahead of a frame decode, planned from the file's slice map before
+/// any speculative fetch runs. Planning all units first lets
+/// [`CachedSlabStore::execute_prefetch`] run them with bounded
+/// concurrency over the remote locator's connection pool.
+enum PrefetchUnit<'a> {
+    Frame {
+        drop_id: [u8; 32],
+        window: WindowReader<'a>,
+        record: &'a DropRecord,
+        footer: std::sync::Arc<crate::seekable::SeekFooter>,
+        index: usize,
+    },
+    Drop {
+        drop_id: [u8; 32],
+    },
+    /// One slab page run to warm into the paged-slab cache before the
+    /// frame decode phase (deduplicated across frames sharing a page,
+    /// #660).
+    Pages {
+        slab: &'a PagedSlab,
+        offset: u64,
+        len: usize,
+    },
+}
+
+/// The unique slab page runs covered by the `Frame` units of `units`,
+/// in first-appearance order (#660). Concurrent frame prefetch of
+/// frames that share a 256 KiB slab page would otherwise fetch that
+/// page once per frame; warming each page once removes the duplicate
+/// requests without serializing the fetch phase.
+fn page_prefetch_units<'a>(units: &[PrefetchUnit<'a>]) -> Vec<PrefetchUnit<'a>> {
+    let mut seen: std::collections::HashSet<(usize, u64)> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let page = crate::paged_slab::PAGED_PAGE_SIZE;
+    for unit in units {
+        let PrefetchUnit::Frame {
+            window,
+            footer,
+            index,
+            ..
+        } = unit
+        else {
+            continue;
+        };
+        let WindowReader::Remote { slab, base, .. } = window else {
+            continue;
+        };
+        let slab: &'a PagedSlab = *slab;
+        let base: u64 = *base;
+        let comp_pos = u64::try_from(footer.compressed_offset_of(*index)).unwrap_or(u64::MAX);
+        let comp_len = u64::from(footer.comp_lens[*index]);
+        if comp_len == 0 {
+            continue;
+        }
+        let Some(abs_start) = base.checked_add(comp_pos) else {
+            continue;
+        };
+        let Some(abs_end) = abs_start.checked_add(comp_len) else {
+            continue;
+        };
+        let first_page = abs_start / page;
+        let last_page = (abs_end - 1) / page;
+        for page_index in first_page..=last_page {
+            let key = (std::ptr::from_ref(slab) as usize, page_index);
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(offset) = page_index.checked_mul(page) else {
+                continue;
+            };
+            out.push(PrefetchUnit::Pages {
+                slab,
+                offset,
+                len: usize::try_from(page).unwrap_or(usize::MAX),
+            });
+        }
+    }
+    out
 }
 
 impl crate::slab_source::SlabSource for CachedSlabStore {
@@ -1933,6 +2316,172 @@ mod tests {
             !frames.contains(&key(3)),
             "frame 3 (outside the file's slice) must not be prefetched"
         );
+    }
+
+    /// A positioned reader that records the peak number of overlapping
+    /// `read_at` calls (sleeping inside each so concurrent prefetch
+    /// workers really overlap).
+    struct ConcurrencyProbe {
+        bytes: Vec<u8>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+        delay: std::time::Duration,
+    }
+
+    impl ConcurrencyProbe {
+        fn new(bytes: Vec<u8>, delay: std::time::Duration) -> Self {
+            Self {
+                bytes,
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                delay,
+            }
+        }
+    }
+
+    impl crate::paged_slab::PositionedReader for ConcurrencyProbe {
+        fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, CoreError> {
+            use std::sync::atomic::Ordering;
+            let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::AcqRel);
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            let start = usize::try_from(offset)
+                .unwrap_or(self.bytes.len())
+                .min(self.bytes.len());
+            let end = start.saturating_add(len).min(self.bytes.len());
+            let out = self.bytes[start..end].to_vec();
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            Ok(out)
+        }
+    }
+
+    /// Frames whose uncompressed size is `frames × 256 KiB`, as one
+    /// seekable LZ4 container in a one-drop slab.
+    fn prefetch_parallel_fixture(frames: usize) -> (Vec<u8>, Vec<u8>, crate::seekable::SeekFooter) {
+        let frame = crate::seekable::SEEKABLE_FRAME_SIZE;
+        let mut state = 0x0BAD_C0DE_1234_5678u64;
+        let mut plaintext = Vec::with_capacity(frames * frame);
+        while plaintext.len() < frames * frame {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            plaintext.extend_from_slice(&state.to_le_bytes());
+        }
+        plaintext.truncate(frames * frame);
+        let (slab, footer) = seekable_slab(&plaintext, frame);
+        (plaintext, slab, footer)
+    }
+
+    fn prefetch_probe_store(
+        probe: &std::sync::Arc<ConcurrencyProbe>,
+        concurrency: usize,
+    ) -> CachedSlabStore {
+        let budget = std::sync::Arc::new(crate::paged_slab::FetchBudget::new(64 << 20, 64 << 20));
+        let bounded = std::sync::Arc::new(crate::paged_slab::BoundedPositionedReader::new(
+            std::sync::Arc::clone(probe) as std::sync::Arc<dyn crate::paged_slab::PositionedReader>,
+            budget,
+        ));
+        let set = crate::paged_slab::PagedSlabSet::open(vec![bounded]).expect("open set");
+        let mut store = CachedSlabStore::with_remote_frame_budget(
+            set,
+            1024,
+            DEFAULT_CACHE_BYTES,
+            DEFAULT_FRAME_CACHE_BYTES,
+        );
+        store.set_remote_prefetch_frames(8);
+        store.set_remote_prefetch_concurrency(concurrency);
+        store
+    }
+
+    fn whole_drop_inode(plaintext_len: usize) -> Inode {
+        Inode {
+            number: 1,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            nlink: 1,
+            atime_ns: None,
+            xattrs: Vec::new(),
+            content_handle: ContentHandle::SliceMap(vec![crate::inode::SliceRef {
+                file_byte_start: 0,
+                file_byte_end: plaintext_len as u64,
+                drop_id: limnifs_format::DropId::from_bytes([0x5Au8; 32]),
+                drop_byte_start: 0,
+                drop_byte_len: u32::try_from(plaintext_len).expect("len fits u32"),
+            }]),
+        }
+    }
+
+    /// Parallel readahead prefetch (#660) fetches several frames at
+    /// once, bounded by `prefetch_concurrency`; `1` stays sequential.
+    #[test]
+    fn parallel_prefetch_bounds_concurrency_and_prefetches_the_same_frames() {
+        const FRAME: usize = crate::seekable::SEEKABLE_FRAME_SIZE;
+        let (plaintext, slab, footer) = prefetch_parallel_fixture(8);
+        assert!(
+            footer.frame_count() >= 8,
+            "need at least eight frames, got {}",
+            footer.frame_count()
+        );
+        let inode = whole_drop_inode(plaintext.len());
+        let drop_id = [0x5Au8; 32];
+
+        // Parallel: four workers, eight planned frames -> overlap, but
+        // never more than four fetches in flight.
+        let probe = std::sync::Arc::new(ConcurrencyProbe::new(
+            slab.clone(),
+            std::time::Duration::from_millis(25),
+        ));
+        let store = prefetch_probe_store(&probe, 4);
+        assert_eq!(store.remote_prefetch_concurrency(), 4);
+        store.prefetch_after_read(&inode, 0, FRAME);
+        let max_parallel = probe
+            .max_in_flight
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(
+            max_parallel >= 2,
+            "parallel prefetch must overlap fetches (peak in flight {max_parallel})"
+        );
+        assert!(
+            max_parallel <= 4,
+            "prefetch concurrency bound must hold (peak in flight {max_parallel} > 4)"
+        );
+        {
+            let frames = store.frames.lock().expect("frame cache");
+            let key = |i: u32| crate::seekable::frame_key(&drop_id, i);
+            assert!(frames.contains(&key(1)), "frame 1 must be prefetched");
+            assert!(
+                frames.contains(&key(7)),
+                "the last planned frame must be prefetched"
+            );
+        }
+
+        // Sequential: same units, peak in flight is 1.
+        let probe = std::sync::Arc::new(ConcurrencyProbe::new(
+            slab,
+            std::time::Duration::from_millis(5),
+        ));
+        let sequential = prefetch_probe_store(&probe, 1);
+        assert_eq!(sequential.remote_prefetch_concurrency(), 1);
+        sequential.prefetch_after_read(&inode, 0, FRAME);
+        assert_eq!(
+            probe
+                .max_in_flight
+                .load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "concurrency 1 keeps prefetch sequential"
+        );
+        let frames = sequential.frames.lock().expect("frame cache");
+        let key = |i: u32| crate::seekable::frame_key(&drop_id, i);
+        assert!(frames.contains(&key(1)));
+        assert!(frames.contains(&key(7)));
     }
 
     #[test]

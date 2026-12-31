@@ -408,6 +408,26 @@ impl HttpLocator {
         let response = req.send(self)?;
         self.range_response(response, uri, offset, length)
     }
+
+    /// Crate-internal: send one unsigned request with an explicit method
+    /// (`GET` or `PUT`) and extra headers, returning the raw status code
+    /// and body without the `LocatorError` status mapping (#660). Used
+    /// by the AWS credential providers for IMDSv2's token `PUT` and the
+    /// two metadata `GET`s, where a 404 is a normal "no instance role"
+    /// answer rather than an error. Response bodies remain bounded by
+    /// the locator's `max_response_bytes` cap.
+    pub(crate) fn request_raw(
+        &self,
+        method: &'static str,
+        uri: &str,
+        headers: &[(String, String)],
+    ) -> Result<(u16, Vec<u8>), LocatorError> {
+        let req = HttpRequest::new(uri, self.agent.clone(), self.timeout)?
+            .with_method(method)
+            .with_headers(headers.to_vec());
+        let response = req.send(self)?;
+        Ok((response.status, response.body))
+    }
 }
 
 /// Install the headers (and canonical request target) from a signing
@@ -532,6 +552,9 @@ impl Write for Transport {
 
 /// A single HTTP/1.1 request, accumulated as a builder.
 struct HttpRequest {
+    /// HTTP method (`GET` for every locator fetch; `PUT` is used by
+    /// the IMDSv2 token request of the AWS credential chain, #660).
+    method: &'static str,
     host: String,
     port: u16,
     path: String,
@@ -541,7 +564,8 @@ struct HttpRequest {
     /// (bounds the accepted `206` response body).
     range_len: Option<usize>,
     /// Extra headers written verbatim after the built-in headers (used by
-    /// signed S3 requests: `x-amz-*` and `Authorization`).
+    /// signed S3 requests: `x-amz-*` and `Authorization`; and by the
+    /// crate-internal credential providers, #660).
     extra_headers: Vec<(String, String)>,
     agent: String,
     timeout: Duration,
@@ -559,6 +583,7 @@ impl HttpRequest {
             });
         }
         Ok(Self {
+            method: "GET",
             host,
             port,
             path,
@@ -574,6 +599,20 @@ impl HttpRequest {
     fn with_range(mut self, range: String, length: u64) -> Self {
         self.range = Some(range);
         self.range_len = Some(usize::try_from(length).unwrap_or(usize::MAX));
+        self
+    }
+
+    /// Override the HTTP method (`GET` by default).
+    #[cfg(feature = "s3-auth")]
+    fn with_method(mut self, method: &'static str) -> Self {
+        self.method = method;
+        self
+    }
+
+    /// Set the extra headers written verbatim after the built-in ones.
+    #[cfg(feature = "s3-auth")]
+    fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extra_headers = headers;
         self
     }
 
@@ -690,9 +729,15 @@ impl HttpRequest {
         // split the request line; percent-encode it. Signed requests
         // already carry the canonical percent-encoded path here.
         let path = self.path.replace(' ', "%20");
+        let content_length = if self.method == "GET" {
+            ""
+        } else {
+            "Content-Length: 0\r\n"
+        };
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\n\
-             Connection: keep-alive\r\nAccept: */*\r\n{range_header}{extra_headers}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\n\
+             Connection: keep-alive\r\nAccept: */*\r\n{content_length}{range_header}{extra_headers}\r\n",
+            method = self.method,
             host = self.host_header(),
             agent = self.agent,
         );
@@ -2372,5 +2417,159 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -------------------- parallel connections (#660) --------------------
+
+    /// A connection-per-request HTTP/1.1 server whose responses are
+    /// delayed by `delay`: each accepted connection is served on its
+    /// own thread, so concurrent fetches really are in flight together.
+    struct SlowHttpServer {
+        addr: SocketAddr,
+        accepts: std::sync::Arc<AtomicUsize>,
+        stop: std::sync::Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SlowHttpServer {
+        fn start(body: Vec<u8>, delay: Duration) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let body = std::sync::Arc::new(body);
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let thread_accepts = std::sync::Arc::clone(&accepts);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            thread_accepts.fetch_add(1, Ordering::AcqRel);
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let body = std::sync::Arc::clone(&body);
+                            std::thread::spawn(move || {
+                                std::thread::sleep(delay);
+                                serve_one(&mut stream, &body, false, true);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                accepts,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn accepts(&self) -> usize {
+            self.accepts.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for SlowHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Concurrent `fetch_range` calls each get their own HTTP/1.1
+    /// keep-alive connection from the locator's pool (the transport
+    /// parallel prefetch relies on, #660): all four complete with the
+    /// right bytes and the server sees more than one connection.
+    #[test]
+    fn concurrent_range_fetches_use_multiple_connections() {
+        let payload = keep_alive_payload();
+        let server = SlowHttpServer::start(payload.clone(), Duration::from_millis(40));
+        let uri = format!("http://{}/slab.bin", server.addr);
+        let locator = std::sync::Arc::new(HttpLocator::new());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for i in 0..4u64 {
+            let locator = std::sync::Arc::clone(&locator);
+            let uri = uri.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let payload = payload.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let offset = i * 4096;
+                let data = locator
+                    .fetch_range(&uri, offset, 1024)
+                    .expect("concurrent fetch_range");
+                let start = usize::try_from(offset).expect("offset fits usize");
+                assert_eq!(data, &payload[start..start + 1024]);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("concurrent fetch thread");
+        }
+        assert!(
+            server.accepts() >= 2,
+            "concurrent fetches must open multiple connections (got {})",
+            server.accepts()
+        );
+    }
+
+    /// `request_raw` (the crate-internal helper the AWS credential
+    /// providers use, #660) sends the requested method and headers and
+    /// returns a non-2xx status verbatim instead of a status error.
+    #[cfg(feature = "s3-auth")]
+    #[test]
+    fn request_raw_sends_method_headers_and_returns_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let thread_captured = std::sync::Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim_end().is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            *thread_captured.lock().expect("capture") = head;
+            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        });
+        let locator = HttpLocator::new();
+        let (status, body) = locator
+            .request_raw(
+                "PUT",
+                &format!("http://{addr}/latest/api/token"),
+                &[(
+                    "X-aws-ec2-metadata-token-ttl-seconds".to_owned(),
+                    "21600".to_owned(),
+                )],
+            )
+            .expect("raw request");
+        handle.join().unwrap();
+        assert_eq!(status, 404, "non-2xx status is returned verbatim");
+        assert!(body.is_empty());
+        let head = captured.lock().expect("capture").clone();
+        assert!(
+            head.starts_with("PUT /latest/api/token HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("X-aws-ec2-metadata-token-ttl-seconds: 21600\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("Content-Length: 0\r\n"), "{head}");
     }
 }

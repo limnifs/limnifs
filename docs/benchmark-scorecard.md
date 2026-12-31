@@ -5050,3 +5050,117 @@ multi-threaded chunk path.
   Interop verified both ways on xml: reference CLI decodes our `0x38`
   stream (`brotli -d --large_window=26`) byte-exactly, and our `0x38`
   decoder decodes the reference lw26 stream byte-exactly.
+
+
+## Remote cold-start — parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral — 2027-01-01 (#660)
+
+`limnifs-bench remote` (`remote` feature) measures the manifest-only
+remote read path against an in-process loopback HTTP/1.1 range server —
+no external network, no external server. Fixture: a synthetic 3 MiB file
+(each 32-byte xorshift block emitted twice; `zstd` tournament) packed by
+`write_directory_with_config` into 1 slab of 1,593,495 B, 4 drops, all
+4 seekable `LMSK` (~14 frames of 256 KiB). Each iteration opens a fresh
+`ImageReader::open_manifest_only` (cold caches) and times, from the open
+call: `open`, the first 8 KiB window read (`first_window_ms`, the
+lazy-pull time-to-first-response) and a complete sequential read of the
+file (`time_to_first_file_ms`). `--latency-ms L` delays every server
+response by L ms to model a WAN round trip (a real sleep in the loopback
+server thread). Reads use the normal manifest-only path — every
+drop/frame is decoded and verified against its `DropId`, and the harness
+compares the assembled bytes to the fixture (`verified = true` on every
+row).
+
+All rows share one manifest-only image and differ only in
+`RemoteFetchBudget::remote_prefetch_frames` / `prefetch_concurrency`
+(CLI `--prefetch-frames` / `--prefetch-concurrency`). `http1-sequential`
+is the default (prefetch off, concurrency 1); the `prefetch-*` rows plan
+up to 64 upcoming frames (the whole file) — footers parsed concurrently,
+unique slab pages warmed once, planned frames decoded — bounded by the
+concurrency (1 = serial, 2/4/8 = HTTP/1.1 keep-alive connections taken
+from the locator pool).
+
+11 fresh-reader iterations per scenario, min / median ms; host load
+~180–240 (shared agent host with other builds running), so wall times
+carry scheduling noise — `min` is the stable signal (the repo's
+convention for shared-host A/B rows) and bytes / requests / peak
+in-flight are exact server counters. Machine: macOS arm64. Raw JSON:
+`benchmarks/scorecard/2027-01-01-remote-660-latency0.json`,
+`benchmarks/scorecard/2027-01-01-remote-660-latency100.json`.
+
+### Simulated RTT 100 ms per response — `--latency-ms 100`
+
+| scenario | conc | open ms (min / median) | first-window ms (min / median) | bytes-on-first-read / req | to-first-file ms (min / median) | file bytes / req | peak in-flight |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `http1-sequential` | 1 | 108.43 / 111.82 | 211.88 / 218.31 | 524,288 / 2 | 747.56 / 760.46 | 1,593,495 / 7 | 1 |
+| `http1-prefetch-serial` | 1 | 107.16 / 109.91 | 754.37 / 772.30 | 1,593,495 / 7 | 755.56 / 773.33 | 1,593,495 / 7 | 1 |
+| `http1-prefetch-parallel-2` | 2 | 104.59 / 109.52 | 538.20 / 565.34 | 1,593,495 / 7 | 562.55 / 606.20 | 1,593,495 / 7 | 2 |
+| `http1-prefetch-parallel-4` | 4 | 103.47 / 117.80 | 428.90 / 479.72 | 1,593,495 / 7 | 475.06 / 550.01 | 1,593,495 / 7 | 3 |
+| `http1-prefetch-parallel-8` | 8 | 103.88 / 118.57 | 435.03 / 457.44 | 1,593,495 / 7 | 458.39 / 495.23 | 1,593,495 / 7 | 3 |
+
+### Raw loopback, 0 ms — `--latency-ms 0`
+
+| scenario | conc | open ms (min / median) | first-window ms (min / median) | bytes-on-first-read / req | to-first-file ms (min / median) | file bytes / req | peak in-flight |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `http1-sequential` | 1 | 0.93 / 2.04 | 1.67 / 3.00 | 524,288 / 2 | 4.97 / 8.76 | 1,593,495 / 7 | 1 |
+| `http1-prefetch-serial` | 1 | 1.23 / 1.67 | 3.75 / 4.89 | 1,593,495 / 7 | 4.80 / 6.25 | 1,593,495 / 7 | 1 |
+| `http1-prefetch-parallel-2` | 2 | 0.58 / 1.80 | 3.07 / 5.39 | 1,593,495 / 7 | 24.18 / 235.73 | 1,593,495 / 7 | 2 |
+| `http1-prefetch-parallel-4` | 4 | 0.64 / 1.39 | 3.46 / 5.25 | 1,593,495 / 7 | 20.93 / 86.99 | 1,593,495 / 7 | 2 |
+| `http1-prefetch-parallel-8` | 8 | 0.76 / 1.37 | 2.92 / 5.29 | 1,593,495 / 7 | 30.15 / 301.88 | 1,593,495 / 7 | 2 |
+
+- **Bytes-on-first-read is the default's win.** With prefetch off,
+  open + the first 8 KiB window fetch 524,288 B in 2 requests (the
+  256 KiB record-table page plus one page covering the drop footer and
+  covering frame); the prefetch configurations fetch 1,593,495 B
+  (7 requests — the whole slab, each 256 KiB page once) before the
+  first window returns, because `FileReader::read_at` runs prefetch
+  synchronously before returning. Prefetch stays opt-in for that
+  reason (`remote_prefetch_frames = 0` default).
+- **Parallel prefetch cuts time-to-first-file at RTT.** At 100 ms RTT,
+  sequential costs 747.56 ms (min) for the whole file (7 serialized
+  round trips) vs parallel-4 475.06 ms (−36%) and parallel-8 458.39 ms
+  (−39%). Serial prefetch is no faster than sequential (755.56 ms) —
+  the win comes from the parallel HTTP/1.1 connections, not readahead
+  alone. Dependencies set the floor: open → first-window footer/frame
+  pages → parallel footer probes → parallel page warming ≈ 4–5 round
+  trips.
+- **Page dedup keeps parallel bytes identical.** Without the page-warming
+  pass (deduplicating 256 KiB slab pages across frames sharing a page),
+  concurrent frame fetches re-requested shared pages — an earlier run of
+  this harness measured 10–11 requests and up to 2.64 MB for the same
+  file. With it every configuration fetches the slab exactly once
+  (1,593,495 B / 7 requests), and once frames are cached a repeated
+  `read_at` re-plans no fetch units (0 requests).
+- **At 0 ms simulated RTT parallel prefetch is slower** (min 20.93 ms
+  vs 4.97 ms sequential): there is no round trip to hide, and each
+  prefetch stage spawns scoped worker threads. Parallel prefetch is a
+  latency-hiding trade for real (≥ a few ms) RTT; the default stays
+  prefetch-off.
+- **HTTP/2 multiplexing: evaluated, deferred.** `h2 0.4.21` (MIT, MSRV
+  1.63) provides HTTP/2 framing but is an async engine: it needs an
+  executor + async I/O integration (tokio `rt`/`net`/`time`/`io-util`,
+  `tokio-util` codec, `bytes`, `http`, `futures-core`/`futures-sink`,
+  `indexmap`, `slab`, `tracing`) and, for `https://`, async TLS with
+  ALPN (`tokio-rustls`) — an async runtime inside the synchronous
+  `std::net::TcpStream` + rustls `StreamOwned` transport, ~11 new crates
+  behind the `http` feature, and a rewrite of the locator's connection
+  model into a shared multiplexed connection bridged from sync callers
+  (plus an in-process HTTP/2 test server such as `hyper`/`h2` server on
+  tokio). That contradicts the transport's pure-std, synchronous,
+  no-new-dependency design and the air-gapped default stance, so HTTP/2
+  is deferred. What ships instead is parallel ranged fetch over N
+  HTTP/1.1 keep-alive connections — the `prefetch_concurrency` knob
+  above (default 4, `1` = sequential) — and the acceptance items
+  "HTTP/1.1 vs HTTP/2 on the same image" and "local HTTP/2 server test"
+  are replaced by these HTTP/1.1 sequential-vs-parallel tables and the
+  in-process HTTP/1.1 tests (`network_first`, `locator_failover`,
+  `remote_cache`, `cli_remote`, plus the `slab_cache` concurrency-bound
+  test). An HTTP/2 follow-up would need a dedicated opt-in feature (or
+  an async locator backend) with the dependency/MSRV review that
+  implies.
+
+```sh
+cargo run --release -p limnifs-bench --features remote -- remote \
+  --size-kib 3072 --iterations 11 --latency-ms 100
+cargo run --release -p limnifs-bench --features remote -- remote \
+  --size-kib 3072 --iterations 11 --latency-ms 100 --json
+```

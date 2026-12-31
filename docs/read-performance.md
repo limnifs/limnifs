@@ -177,6 +177,43 @@ single-thread probe are in the
   class): 16 KiB avg chunks (≤ 64 KiB drops), zstd Fastest / LZ4, categorizers
   and dictionaries off, 1 MiB drop cap, 64 KiB frames.
 
+## Remote cold-start — sequential vs parallel prefetch (#660)
+
+The remote (manifest-only) read path fetches slab bytes over HTTP/1.1
+range requests. `limnifs-bench remote` (the `remote` feature) measures
+cold-start behaviour against a local loopback HTTP/1.1 range server —
+no network, bounded data: a synthetic 3 MiB file packed into seekable
+`LMSK` frames (12 frames over 1 slab). Each iteration opens a fresh
+reader (cold caches) and times `open` → first 8 KiB window
+(`first_window_ms`, bytes-on-first-read) → complete file read
+(`time_to_first_file_ms`). `--latency-ms` delays every server response
+to model a WAN round trip.
+
+| configuration | first-window ms (min) | first-window B / req | to-first-file ms (min) | file bytes / req |
+|---|---:|---:|---:|---:|
+| `--latency-ms 0` sequential (prefetch off) | 1.67 | 524,288 / 2 | 4.97 | 1,593,495 / 7 |
+| `--latency-ms 0` parallel prefetch, concurrency 4 | 3.46 | 1,593,495 / 7 | 20.93 | 1,593,495 / 7 |
+| `--latency-ms 100` sequential (prefetch off) | 211.88 | 524,288 / 2 | 747.56 | 1,593,495 / 7 |
+| `--latency-ms 100` parallel prefetch, concurrency 4 | 428.90 | 1,593,495 / 7 | 475.06 | 1,593,495 / 7 |
+
+Min of 11 fresh-reader iterations on a shared host (load ~180–240; the
+full min/median tables for concurrency 1/2/4/8 are in the scorecard).
+At a 100 ms simulated RTT, parallel prefetch (concurrency 4) cuts
+time-to-first-file from 747.56 ms to 475.06 ms (−36%) at identical
+bytes and requests (1,593,495 B / 7) — the readahead is synchronous, so
+it trades bytes-on-first-read (524,288 B → the whole slab) and
+first-window latency for cache-hot follow-up reads. At 0 ms simulated
+RTT the thread-spawn overhead makes parallel prefetch slower; the
+default stays prefetch-off.
+
+Full table (concurrency 1/2/4/8, `--json` stats) and the HTTP/2
+deferral note are in
+[`benchmark-scorecard.md`](benchmark-scorecard.md) ("Remote cold-start
+— parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral", 2027-01-01).
+The concurrency knob is `RemoteFetchBudget::prefetch_concurrency` /
+`--prefetch-concurrency` (default 4; `1` = sequential), paired with
+`remote_prefetch_frames` / `--prefetch-frames` (default 0 = off).
+
 ## Reproduce
 
 ```sh

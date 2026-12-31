@@ -16,11 +16,33 @@
 //! | `ipfs:` | _future_ | IPFS CAR (Phase 3) |
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::CoreError;
 use crate::paged_slab::PositionedReader;
+
+/// Deterministic exponential backoff for a failover retry (#660).
+///
+/// `failed_attempt` is the 1-based attempt number that just failed:
+/// `1` schedules the delay before attempt 2 (`base`), `2` before
+/// attempt 3 (`2 × base`), and so on, saturating at `max`. The
+/// schedule is **jitter-free** — the same attempt number always yields
+/// the same delay — so retry timing is reproducible in tests and in
+/// logs/metrics. A zero `base` (or `max`) disables the delay; a
+/// `failed_attempt` of `0` also yields zero.
+#[must_use]
+pub fn retry_backoff_delay(failed_attempt: usize, base: Duration, max: Duration) -> Duration {
+    if failed_attempt == 0 || base.is_zero() || max.is_zero() {
+        return Duration::ZERO;
+    }
+    let doublings = u32::try_from(failed_attempt.saturating_sub(1))
+        .unwrap_or(u32::MAX)
+        .min(31);
+    let factor = 1u32 << doublings;
+    base.saturating_mul(factor).min(max)
+}
 
 /// Error from a [`Locator`] operation.
 #[derive(Debug)]
@@ -424,7 +446,7 @@ impl FailoverTarget {
 ///
 /// | Class | Behaviour |
 /// |---|---|
-/// | [`RemoteErrorClass::Unavailable`] — transport I/O error, timeout, connection reset, truncated response, HTTP 408 / 429 / 5xx | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts, then advances to the next locator |
+/// | [`RemoteErrorClass::Unavailable`] — transport I/O error, timeout, connection reset, truncated response, HTTP 408 / 429 / 5xx | **transient**: retried on the same locator up to `max_attempts_per_locator` total attempts, then advances to the next locator. Between attempts the reader sleeps the deterministic exponential backoff ([`retry_backoff_delay`], configured with [`FailoverPositionedReader::with_backoff`]) |
 /// | [`RemoteErrorClass::NotFound`] — HTTP 404 / 410, missing object (`LocatorError::NotFound`) | **not on this mirror**: advances to the next locator immediately (no retry) |
 /// | [`RemoteErrorClass::BudgetExhausted`] — a `FetchBudget` per-request or lifetime refusal | returned immediately — failover never routes around the budget |
 /// | [`RemoteErrorClass::Corrupt`] — other HTTP statuses (e.g. 403), an over-delivering source, invalid response data | returned immediately — reported, never masked |
@@ -448,9 +470,17 @@ impl FailoverTarget {
 pub struct FailoverPositionedReader {
     targets: Vec<FailoverTarget>,
     max_attempts_per_locator: usize,
+    /// Base delay of the exponential backoff between retries on the
+    /// same locator (`0` = retry immediately).
+    retry_base_delay: Duration,
+    /// Cap on the exponential backoff delay (`0` = no delay).
+    retry_max_delay: Duration,
     /// Index of the target that last served a read; the next read
     /// starts there.
     preferred: AtomicUsize,
+    /// Retries performed so far (a transient failure followed by
+    /// another attempt on the same locator), for diagnostics/metrics.
+    retries: AtomicU64,
 }
 
 impl FailoverPositionedReader {
@@ -463,19 +493,48 @@ impl FailoverPositionedReader {
     /// [`crate::read::RemoteFetchBudget`]) retries a transient
     /// (`Unavailable`) failure once before moving on. Values below `1`
     /// are treated as `1`.
+    ///
+    /// Retries are immediate; chain [`FailoverPositionedReader::with_backoff`]
+    /// to space them out (the manifest-only open configures the
+    /// deterministic exponential backoff from
+    /// [`crate::read::RemoteFetchBudget::retry_base_delay_ms`]).
     #[must_use]
     pub fn new(targets: Vec<FailoverTarget>, max_attempts_per_locator: usize) -> Self {
         Self {
             targets,
             max_attempts_per_locator: max_attempts_per_locator.max(1),
+            retry_base_delay: Duration::ZERO,
+            retry_max_delay: Duration::ZERO,
             preferred: AtomicUsize::new(0),
+            retries: AtomicU64::new(0),
         }
+    }
+
+    /// Space retries on the same locator with a deterministic
+    /// exponential backoff (#660): after the first failed attempt the
+    /// reader sleeps `base_delay`, then `2 × base_delay`, and so on,
+    /// capped at `max_delay` (see [`retry_backoff_delay`]). No jitter
+    /// is applied, so retry timing is reproducible. A zero delay
+    /// keeps the immediate-retry behaviour of
+    /// [`FailoverPositionedReader::new`].
+    #[must_use]
+    pub fn with_backoff(mut self, base_delay: Duration, max_delay: Duration) -> Self {
+        self.retry_base_delay = base_delay;
+        self.retry_max_delay = max_delay;
+        self
     }
 
     /// The candidate locator URIs, in preference order.
     #[must_use]
     pub fn uris(&self) -> Vec<&str> {
         self.targets.iter().map(|t| t.uri.as_str()).collect()
+    }
+
+    /// Number of retries performed so far (same-locator re-attempts
+    /// after a transient failure). Not reset between reads.
+    #[must_use]
+    pub fn retry_count(&self) -> u64 {
+        self.retries.load(Ordering::Acquire)
     }
 }
 
@@ -491,6 +550,8 @@ impl PositionedReader for FailoverPositionedReader {
         }
         let start = self.preferred.load(Ordering::Acquire) % count;
         let max_attempts = self.max_attempts_per_locator;
+        let base_delay = self.retry_base_delay;
+        let max_delay = self.retry_max_delay;
         let mut tried: Vec<String> = Vec::with_capacity(count);
         let mut last: Option<CoreError> = None;
         for step in 0..count {
@@ -510,6 +571,11 @@ impl PositionedReader for FailoverPositionedReader {
                             // Transient: retry this locator up to the
                             // attempt bound, then advance to the next one.
                             RemoteErrorClass::Unavailable if attempts < max_attempts => {
+                                self.retries.fetch_add(1, Ordering::AcqRel);
+                                let delay = retry_backoff_delay(attempts, base_delay, max_delay);
+                                if !delay.is_zero() {
+                                    std::thread::sleep(delay);
+                                }
                                 last = Some(error);
                                 continue;
                             }
@@ -1160,5 +1226,82 @@ mod tests {
         let err = reader.read_at(0, 1).expect_err("single target fails");
         assert_eq!(classify_remote_error(&err), RemoteErrorClass::Unavailable);
         assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+
+    // -------------------- retry backoff (#660) --------------------
+
+    #[test]
+    fn retry_backoff_delay_is_deterministic_and_exponential() {
+        let base = Duration::from_millis(10);
+        let max = Duration::from_millis(50);
+        // 1-based failed-attempt numbering: attempt 1 -> base, then
+        // doubling, saturating at max.
+        assert_eq!(retry_backoff_delay(1, base, max), Duration::from_millis(10));
+        assert_eq!(retry_backoff_delay(2, base, max), Duration::from_millis(20));
+        assert_eq!(retry_backoff_delay(3, base, max), Duration::from_millis(40));
+        assert_eq!(retry_backoff_delay(4, base, max), Duration::from_millis(50));
+        assert_eq!(retry_backoff_delay(5, base, max), Duration::from_millis(50));
+        // Deterministic: repeating the call yields the same value.
+        for attempt in 1..=64 {
+            assert_eq!(
+                retry_backoff_delay(attempt, base, max),
+                retry_backoff_delay(attempt, base, max)
+            );
+            assert!(retry_backoff_delay(attempt, base, max) <= max);
+        }
+        // Degenerate inputs never produce a delay or overflow.
+        assert_eq!(retry_backoff_delay(0, base, max), Duration::ZERO);
+        assert_eq!(retry_backoff_delay(1, Duration::ZERO, max), Duration::ZERO);
+        assert_eq!(retry_backoff_delay(1, base, Duration::ZERO), Duration::ZERO);
+        assert_eq!(retry_backoff_delay(usize::MAX, base, max), max);
+    }
+
+    #[test]
+    fn failover_backoff_spaces_retries_and_counts_them() {
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&primary_calls, |_, _| Err(unavailable("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0x7B; len]));
+        let reader = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new("mem://primary", primary),
+                FailoverTarget::new("mem://secondary", secondary),
+            ],
+            3,
+        )
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(25));
+        let started = std::time::Instant::now();
+        assert_eq!(reader.read_at(0, 4).expect("secondary serves").len(), 4);
+        let elapsed = started.elapsed();
+        assert_eq!(primary_calls.load(Ordering::Acquire), 3);
+        assert_eq!(secondary_calls.load(Ordering::Acquire), 1);
+        // Attempt 1 -> 20 ms, attempt 2 -> min(40, 25) = 25 ms: 45 ms total.
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "two retries with backoff must sleep at least ~45 ms, took {elapsed:?}"
+        );
+        assert_eq!(reader.retry_count(), 2, "two same-locator retries");
+
+        // A reader without backoff performs the same retries immediately.
+        let primary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let secondary_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary = mock_reader(&primary_calls, |_, _| Err(unavailable("mem://primary")));
+        let secondary = mock_reader(&secondary_calls, |_, len| Ok(vec![0x7B; len]));
+        let immediate = FailoverPositionedReader::new(
+            vec![
+                FailoverTarget::new("mem://primary", primary),
+                FailoverTarget::new("mem://secondary", secondary),
+            ],
+            3,
+        );
+        assert_eq!(immediate.read_at(0, 4).expect("secondary serves").len(), 4);
+        assert_eq!(immediate.retry_count(), 2);
+        // Immediate retries schedule a zero delay (no sleep): the
+        // deterministic schedule is covered by
+        // `retry_backoff_delay_is_deterministic_and_exponential`.
+        assert_eq!(
+            retry_backoff_delay(1, Duration::ZERO, Duration::ZERO),
+            Duration::ZERO
+        );
     }
 }
