@@ -323,8 +323,14 @@ impl<'a> StreamWriter<'a> {
                 );
                 drops.push((drop_id, chunk.clone(), compressed, codec_id, 0));
             }
-            self.ctx
-                .merge_chunked_file(&pf, crate::ChunkedFileResult { drops, slices });
+            self.ctx.merge_chunked_file(
+                &pf,
+                crate::ChunkedFileResult {
+                    drops,
+                    slices,
+                    tensor_drops: false,
+                },
+            );
             // merge_chunked_file read file_len from the placeholder;
             // correct the just-pushed inode now that it is known.
             if let Some(inode) = self.ctx.inodes.last_mut() {
@@ -533,7 +539,11 @@ impl<'a> StreamWriter<'a> {
                     );
                     drops.push((drop_id, (*chunk).to_vec(), compressed, codec_id, 0));
                 }
-                crate::ChunkedFileResult { drops, slices }
+                crate::ChunkedFileResult {
+                    drops,
+                    slices,
+                    tensor_drops: false,
+                }
             })
             .collect();
         for (entry, result) in staged.iter().zip(results) {

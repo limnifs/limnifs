@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::error::CoreError;
 use crate::slab_reader::{parse_slab, SlabView};
@@ -121,6 +122,56 @@ impl std::fmt::Debug for PrefixResolver {
 impl std::panic::UnwindSafe for PrefixResolver {}
 impl std::panic::RefUnwindSafe for PrefixResolver {}
 
+/// Resolves a base tensor drop referenced by an `ml-tensor-delta`
+/// drop (codec `0x39`, #656) to its plaintext. Attached to single-slab
+/// stores whose base drop may live in another slab or image (the
+/// vault's per-slab stores, the layer read chain).
+#[derive(Clone)]
+pub struct BaseResolver(
+    pub std::sync::Arc<dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for BaseResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BaseResolver")
+    }
+}
+
+impl std::panic::UnwindSafe for BaseResolver {}
+impl std::panic::RefUnwindSafe for BaseResolver {}
+
+/// Maximum depth of a base-drop chain (delta → base delta → ...): a
+/// chain of snapshots deltas can be several hops deep. Going deeper
+/// fails the lookup closed like a missing base.
+const MAX_BASE_CHAIN: usize = 64;
+
+thread_local! {
+    static BASE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII depth guard for base-drop resolution.
+pub(crate) struct BaseDepthGuard;
+
+impl BaseDepthGuard {
+    pub(crate) fn enter() -> Option<Self> {
+        BASE_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur >= MAX_BASE_CHAIN {
+                None
+            } else {
+                d.set(cur + 1);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for BaseDepthGuard {
+    fn drop(&mut self) {
+        BASE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// All slabs for one image, with a `DropId → slab_ordinal` index for
 /// O(1) lookup. Slab ordinals match the order of the manifest's
 /// `slab_index` entries.
@@ -158,6 +209,11 @@ pub struct SlabStore {
     /// Per-drop keys for drops sealed with per-drop key envelopes
     /// (#498). Looked up by drop id when `vault_key` is absent.
     drop_keyring: Option<crate::vault_crypto::DropKeyring>,
+    /// Cross-store base-drop resolver for `ml-tensor-delta` drops
+    /// (#656). `OnceLock` so a chain of stores can share one
+    /// `Arc<Vec<SlabStore>>` and install the resolver after the
+    /// vector exists (see [`attach_chain_base_resolvers`]).
+    base_resolver: OnceLock<BaseResolver>,
 }
 
 /// Parse one slab and derive its owned index entries: the record
@@ -188,6 +244,7 @@ fn decode_drop(
     record: &crate::drop_record::DropRecord,
     raw: &[u8],
     dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
+    base_lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
     vault_key: Option<&crate::vault_crypto::VaultKey>,
     drop_keyring: Option<&crate::vault_crypto::DropKeyring>,
     slab_id: &limnifs_format::SlabId,
@@ -267,7 +324,12 @@ fn decode_drop(
         });
     }
     if record.dict_id == crate::drop_record::NO_DICT {
-        crate::codec::decompress(record.representation.codec, raw, record.plaintext_len)
+        crate::codec::decompress_with_base(
+            record.representation.codec,
+            raw,
+            record.plaintext_len,
+            base_lookup,
+        )
     } else {
         let Some(dict_bytes) = dict_lookup(record.dict_id) else {
             return Err(CoreError::Corrupt {
@@ -349,8 +411,8 @@ impl SlabStore {
             prefix_resolver: None,
             hints: None,
             vault_key: None,
-
             drop_keyring: None,
+            base_resolver: OnceLock::new(),
         })
     }
 
@@ -474,8 +536,8 @@ impl SlabStore {
             prefix_resolver: None,
             hints: None,
             vault_key: None,
-
             drop_keyring: None,
+            base_resolver: OnceLock::new(),
         })
     }
 
@@ -501,8 +563,8 @@ impl SlabStore {
             prefix_resolver: None,
             hints: None,
             vault_key: None,
-
             drop_keyring: None,
+            base_resolver: OnceLock::new(),
         })
     }
 
@@ -530,8 +592,8 @@ impl SlabStore {
             prefix_resolver: None,
             hints: None,
             vault_key: None,
-
             drop_keyring: None,
+            base_resolver: OnceLock::new(),
         })
     }
 
@@ -600,6 +662,7 @@ impl SlabStore {
             record,
             raw,
             &|id| self.dict_bytes(id),
+            &|id| self.base_plaintext_for(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,
@@ -689,6 +752,7 @@ impl SlabStore {
             record,
             raw,
             &|id| self.dict_bytes(id),
+            &|id| self.base_plaintext_for(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,
@@ -850,6 +914,7 @@ impl SlabStore {
             record,
             raw,
             &|id| self.dict_bytes(id),
+            &|id| self.base_plaintext_for(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,
@@ -894,6 +959,25 @@ impl SlabStore {
             record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0
                 && record.representation.aead == 0,
         )
+    }
+
+    /// Install the cross-store base-drop resolver for
+    /// `ml-tensor-delta` drops (#656). Later calls are ignored.
+    pub fn set_base_resolver(&self, resolver: BaseResolver) {
+        let _ = self.base_resolver.set(resolver);
+    }
+
+    /// Resolve a base-drop reference of an `ml-tensor-delta` drop:
+    /// this store first, then the installed [`BaseResolver`]. Bounded
+    /// by [`MAX_BASE_CHAIN`] so a cyclic reference fails closed.
+    fn base_plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
+        let _guard = BaseDepthGuard::enter()?;
+        if let Some(found) = self.plaintext_for(drop_id) {
+            return Some(found);
+        }
+        self.base_resolver
+            .get()
+            .and_then(|resolver| (resolver.0)(drop_id))
     }
 
     /// Set the dictionary table parsed from the manifest's
@@ -1029,6 +1113,7 @@ impl SlabStore {
             record,
             raw,
             &|id| self.dict_bytes(id),
+            &|id| self.base_plaintext_for(id),
             self.vault_key.as_ref(),
             self.drop_keyring.as_ref(),
             slab_id,
@@ -1112,6 +1197,25 @@ impl crate::drop_registry::DropRegistry for SlabStore {
             }
         }
     }
+}
+
+/// Attach cross-store base-drop resolvers to a chain of stores
+/// (layer reads, deep verify): store `i` resolves a base drop from
+/// itself first, then stores `i + 1..` (innermost image to outermost
+/// base). Each resolver holds strong `Arc` handles to the later
+/// stores only, so the chain is acyclic and frees when the last
+/// handle drops.
+#[must_use]
+pub fn attach_chain_base_resolvers(stores: Vec<SlabStore>) -> Vec<std::sync::Arc<SlabStore>> {
+    let arcs: Vec<std::sync::Arc<SlabStore>> =
+        stores.into_iter().map(std::sync::Arc::new).collect();
+    for i in 0..arcs.len() {
+        let later: Vec<std::sync::Arc<SlabStore>> = arcs[i + 1..].to_vec();
+        arcs[i].set_base_resolver(BaseResolver(std::sync::Arc::new(
+            move |drop_id: &[u8; 32]| later.iter().find_map(|store| store.plaintext_for(drop_id)),
+        )));
+    }
+    arcs
 }
 
 #[cfg(test)]

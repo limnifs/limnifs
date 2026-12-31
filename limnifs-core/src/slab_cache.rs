@@ -83,6 +83,10 @@ pub struct CacheStats {
 /// decode path are identical for local and remote slabs.
 enum InnerStore {
     Local(SlabStore),
+    /// A shared handle to one store of a base-resolved chain (#656):
+    /// the cache logic is identical to `Local`, but the store is
+    /// owned elsewhere (the chain) so its base resolver stays valid.
+    Shared(std::sync::Arc<SlabStore>),
     Remote(PagedSlabSet),
     Mixed {
         local: SlabStore,
@@ -298,6 +302,7 @@ impl InnerStore {
     fn plaintext_for(&self, drop_id: &[u8; 32]) -> Option<Result<Vec<u8>, CoreError>> {
         match self {
             Self::Local(store) => store.plaintext_for(drop_id),
+            Self::Shared(store) => store.plaintext_for(drop_id),
             Self::Remote(set) => set.plaintext_for(drop_id),
             Self::Mixed { local, remote } => local
                 .plaintext_for(drop_id)
@@ -308,6 +313,7 @@ impl InnerStore {
     fn drop_is_seekable(&self, drop_id: &[u8; 32]) -> Option<bool> {
         match self {
             Self::Local(store) => store.drop_is_seekable(drop_id),
+            Self::Shared(store) => store.drop_is_seekable(drop_id),
             Self::Remote(set) => set.drop_is_seekable(drop_id),
             Self::Mixed { local, remote } => local
                 .drop_is_seekable(drop_id)
@@ -324,6 +330,9 @@ impl InnerStore {
     ) -> Option<Result<(WindowReader<'a>, &'a DropRecord), CoreError>> {
         match self {
             Self::Local(store) => store
+                .raw_window(drop_id)
+                .map(|(raw, record)| Ok((WindowReader::Slice(raw), record))),
+            Self::Shared(store) => store
                 .raw_window(drop_id)
                 .map(|(raw, record)| Ok((WindowReader::Slice(raw), record))),
             Self::Remote(set) => set.window_location(drop_id).map(|res| {
@@ -368,6 +377,7 @@ impl InnerStore {
     ) -> Option<Result<bool, CoreError>> {
         match self {
             Self::Local(store) => SlabStore::decode_slice_to_file(store, drop_id, off, len, file),
+            Self::Shared(store) => SlabStore::decode_slice_to_file(store, drop_id, off, len, file),
             // Remote slabs have no direct-to-file streaming fast path;
             // callers fall back to `slice_plaintext`, which fetches and
             // decodes through the same paged path as local reads.
@@ -378,6 +388,7 @@ impl InnerStore {
     fn slab_count(&self) -> usize {
         match self {
             Self::Local(store) => store.slab_count(),
+            Self::Shared(store) => store.slab_count(),
             Self::Remote(set) => set.slab_count(),
             Self::Mixed { local, remote } => local.slab_count() + remote.slab_count(),
         }
@@ -386,6 +397,7 @@ impl InnerStore {
     fn drop_count(&self) -> usize {
         match self {
             Self::Local(store) => store.drop_count(),
+            Self::Shared(store) => store.drop_count(),
             Self::Remote(set) => set.drop_count(),
             Self::Mixed { local, remote } => local.drop_count() + remote.drop_count(),
         }
@@ -394,6 +406,7 @@ impl InnerStore {
     fn drop_ids(&self) -> Vec<[u8; 32]> {
         match self {
             Self::Local(store) => store.drop_index_keys().copied().collect(),
+            Self::Shared(store) => store.drop_index_keys().copied().collect(),
             Self::Remote(set) => remote_drop_ids(set),
             Self::Mixed { local, remote } => {
                 let mut ids: Vec<[u8; 32]> = store_drop_ids(local);
@@ -406,6 +419,7 @@ impl InnerStore {
     fn contains(&self, drop_id: &[u8; 32]) -> bool {
         match self {
             Self::Local(store) => store.contains(drop_id),
+            Self::Shared(store) => store.contains(drop_id),
             Self::Remote(set) => set.contains(drop_id),
             Self::Mixed { local, remote } => local.contains(drop_id) || remote.contains(drop_id),
         }
@@ -414,6 +428,9 @@ impl InnerStore {
     fn set_dictionaries(&mut self, dictionaries: HashMap<u8, Vec<u8>>) {
         match self {
             Self::Local(store) => store.set_dictionaries(dictionaries),
+            // Shared chain members installed their dictionaries before
+            // being shared (the resolver chain owns them).
+            Self::Shared(_) => {}
             Self::Remote(set) => set.set_dictionaries(dictionaries),
             Self::Mixed { local, remote } => {
                 local.set_dictionaries(dictionaries.clone());
@@ -428,6 +445,7 @@ impl InnerStore {
     ) {
         match self {
             Self::Local(store) => store.set_prefix_sources(sources),
+            Self::Shared(_) => {}
             Self::Remote(set) => set.set_prefix_sources(sources),
             Self::Mixed { local, remote } => {
                 local.set_prefix_sources(sources.clone());
@@ -767,6 +785,19 @@ impl CachedSlabStore {
     #[must_use]
     pub fn with_default_capacity(inner: SlabStore) -> Self {
         Self::new(inner, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Wrap a shared store handle (one member of a base-resolved
+    /// chain, #656) with the default capacity, drop-cache byte budget
+    /// and frame-cache byte budget.
+    #[must_use]
+    pub fn with_shared_default(inner: std::sync::Arc<SlabStore>) -> Self {
+        Self::with_inner(
+            InnerStore::Shared(inner),
+            DEFAULT_CACHE_CAPACITY,
+            DEFAULT_CACHE_BYTES,
+            DEFAULT_FRAME_CACHE_BYTES,
+        )
     }
 
     /// Fetch `drop_id`'s plaintext as a shared, zero-copy handle.
@@ -1294,7 +1325,7 @@ impl CachedSlabStore {
         let remote = match &self.inner {
             InnerStore::Remote(set) => set,
             InnerStore::Mixed { remote, .. } => remote,
-            InnerStore::Local(_) => return,
+            InnerStore::Local(_) | InnerStore::Shared(_) => return,
         };
         let local = match &self.inner {
             InnerStore::Mixed { local, .. } => Some(local),

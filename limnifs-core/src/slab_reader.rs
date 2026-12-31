@@ -111,6 +111,17 @@ impl SlabView<'_> {
         drop_id: &[u8; 32],
         dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
     ) -> Option<Result<Vec<u8>, CoreError>> {
+        self.plaintext_for_with_lookups(drop_id, dict_lookup, &|_| None)
+    }
+
+    /// [`SlabView::plaintext_for_with_dict_lookup`] plus a base-drop
+    /// lookup for base-referenced codecs (`ml-tensor-delta`, #656).
+    pub fn plaintext_for_with_lookups(
+        &self,
+        drop_id: &[u8; 32],
+        dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
+        base_lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
+    ) -> Option<Result<Vec<u8>, CoreError>> {
         let record = self.find_record(drop_id)?;
         if let Err(e) = check_drop_readable(record) {
             return Some(Err(e));
@@ -131,6 +142,7 @@ impl SlabView<'_> {
             record,
             &self.bytes[start..end],
             dict_lookup,
+            base_lookup,
         ))
     }
 
@@ -249,6 +261,7 @@ pub(crate) fn decode_drop_bytes(
     record: &DropRecord,
     raw: &[u8],
     dict_lookup: &dyn Fn(u8) -> Option<Vec<u8>>,
+    base_lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
 ) -> Result<Vec<u8>, CoreError> {
     if record.flags & crate::seekable::DROP_FLAG_SEEKABLE != 0 {
         if record.dict_id != crate::drop_record::NO_DICT {
@@ -263,7 +276,12 @@ pub(crate) fn decode_drop_bytes(
         );
     }
     if record.dict_id == crate::drop_record::NO_DICT {
-        crate::codec::decompress(record.representation.codec, raw, record.plaintext_len)
+        crate::codec::decompress_with_base(
+            record.representation.codec,
+            raw,
+            record.plaintext_len,
+            base_lookup,
+        )
     } else {
         // Dictionary-compressed drop: resolve the dictionary entry
         // (trained ZSTD dictionary or warm-start prefix view) and use
@@ -579,9 +597,13 @@ mod tests {
             dict_id: 2,
             flags: 0,
         };
-        let decoded =
-            decode_drop_bytes(&record, &compressed, &|id| (id == 2).then(|| view.clone()))
-                .expect("warm drop decodes through the resolved prefix view");
+        let decoded = decode_drop_bytes(
+            &record,
+            &compressed,
+            &|id| (id == 2).then(|| view.clone()),
+            &|_| None,
+        )
+        .expect("warm drop decodes through the resolved prefix view");
         assert_eq!(decoded, plain);
     }
 }

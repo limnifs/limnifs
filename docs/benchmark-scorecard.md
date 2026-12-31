@@ -5657,3 +5657,153 @@ random offset; xz rows decode the frame with the stock `decompress` path.
   absolute ratio (17.7–18.3%) is not the corpus ratio; the slice is used
   only for the frame-size *delta* and per-frame decode CPU, which are
   data-scale independent.
+## ML tensor-level dedup and delta — fine-tune, GGUF quantization and cross-container families — 2026-12-31 (#656)
+
+Measured the opt-in tensor path (`ml-tensor-delta`, codec `0x39`;
+[`docs/ml-tensor-dedup.md`](ml-tensor-dedup.md)) against the existing
+byte-chunk writer (the CDC baseline) on real model families with the
+`balanced` profile (the CLI default, the profile used by
+[`docs/real-workloads.md`](real-workloads.md) §3). Harness:
+`limnifs-bench mldedup` (`limnifs-bench/src/mldedup.rs`). Runs share the
+host with other CI agents; wall times are inflated and wall/CPU ratios
+are not meaningful — CPU time and RSS are reported.
+
+Data (Hugging Face public repositories; sizes below; sha256 of each
+downloaded file recorded with the run):
+
+| Family | Files | Size |
+|---|---|---:|
+| Fine-tune / training checkpoints | `HuggingFaceTB/SmolLM2-135M-intermediate-checkpoints` `step-240000`, `step-480000`, `step-720000`, `step-960000` (`model.safetensors` each) | 269,060,552 B × 4 |
+| GGUF quantization | `bartowski/SmolLM2-135M-Instruct-GGUF`: `f16` base (270,885,952), `Q8_0` (144,811,360), `Q6_K` (138,383,200), `Q5_K_M` (112,103,776), `Q4_K_M` (105,454,432), `Q4_0` (91,893,088) | 863,531,808 B |
+| Cross-container | Whisper-tiny `model.safetensors` (151,061,672), `pytorch_model.bin` (151,095,027), `tf_model.h5` (151,253,960), one in-tree path | 453,410,659 B |
+
+Snapshots are written at one in-tree path per family (the delta base is
+the previous snapshot's same-path file). "Vault cumulative" = vault
+directory bytes + thin manifests; each snapshot is restored through
+`VaultSlabSource` and compared against the source tree by per-file
+BLAKE3. "Layer" = one layer over the snapshot-0 standalone base image
+(CDC: `write_layer`; tensor: `write_layer_with_ml_tensor_dedup`), with
+every layer drop decoded and its BLAKE3 checked plus a per-file BLAKE3
+read through the layer+base chain.
+
+### Fine-tune family (4 snapshots)
+
+| Snapshot | CDC vault new | tensor vault new | CDC cum | tensor cum |
+|---|---:|---:|---:|---:|
+| v0 step-240000 | 269,648,444 | 210,345,832 | 269,648,533 | 210,345,921 |
+| v1 step-480000 | 269,640,961 | 193,838,484 | 539,289,494 | 404,184,405 |
+| v2 step-720000 | 269,662,437 | 192,041,692 | 808,951,931 | 596,226,097 |
+| v3 step-960000 | 269,645,888 | 190,883,978 | 1,078,597,819 | 787,110,075 |
+
+- **Cumulative: 787,110,075 B vs CDC 1,078,597,819 B — 73.0% of CDC
+  (−27.0%)**; update bytes v1–v3 576,764,154 B vs 808,949,286 B (71.3%).
+- The base snapshot is already 78.0% of CDC: `balanced`'s chunk
+  classifier routes these weight chunks through STORE (269.6 MB of
+  ~269 MB stored), while the tensor path runs the profile tournament
+  per tensor (zstd) over the same bytes.
+- Delta snapshots are ~192–194 MB each: consecutive checkpoints
+  240,000 training steps apart (~250 B tokens) have drifted far — in a
+  sampled tensor 78–83% of bytes differ, and the byte-shuffled XOR
+  residual compresses to ~71% of raw against ~73–74% for the raw
+  tensor (a small delta gain; the rest of the win is the per-tensor
+  tournament). Tight fine-tunes (same weights, small updates) would
+  compress much further; the public checkpoint family is the
+  conservative case available here.
+- Restore verified byte-exact on all 4 snapshots (per-file BLAKE3
+  digest match). Commit CPU 2.9 / 53.7 / 67.5 / 79.0 s; peak RSS 3.2 GiB
+  (tensor path holds the base file plus per-tensor residuals) vs
+  1.4 GiB (CDC). Restore 6.5 / 49.5 / 97.1 / 121.8 s (delta chains
+  decode through the vault resolver).
+
+### GGUF quantization family (6 snapshots: f16 base + 5 quantisations)
+
+| Snapshot | CDC vault new | tensor vault new | CDC cum | tensor cum |
+|---|---:|---:|---:|---:|
+| v0 f16 | 270,653,731 | 207,155,795 | 270,653,820 | 207,155,884 |
+| v1 Q8_0 | 143,487,337 | 10,056,306 | 414,141,157 | 217,212,190 |
+| v2 Q6_K | 26,320,095 | 4,304,115 | 440,461,252 | 221,516,305 |
+| v3 Q5_K_M | 71,673,050 | 13,864,812 | 512,134,302 | 235,381,117 |
+| v4 Q4_K_M | 64,728,856 | 23,526,267 | 576,863,158 | 258,907,384 |
+| v5 Q4_0 | 60,374,514 | 22,744,351 | 637,237,672 | 281,651,735 |
+
+- **Cumulative: 281,651,735 B vs CDC 637,237,672 B — 44.2% of CDC
+  (2.26× smaller)**; update bytes v1–v5 74,495,851 B vs 366,583,852 B
+  (20.3%, 4.92× smaller).
+- The f16 base is 197.56 MiB under the tensor path (per-tensor zstd)
+  vs 258.12 MiB CDC; the 61 byte-identical F32 norm tensors are
+  referenced (`CODEC_REFERENCED`) in every quantisation. Q6_K's 181
+  Q8_0 tensors are exact `DropId` matches against Q8_0 (v2 adds only
+  4.30 MB, 31 drops). The remaining quantised tensors use the
+  quantization-aware delta (`MTD1` op 2): the Q8_0/Q5_0 predictors
+  match the stored codes on 99.4% / 98.9% of elements (measured on
+  `blk.0.attn_q.weight`), so the residuals are dominated by the
+  verbatim block scale bytes. Q4_K_M adds 23.5 MB (183 new drops:
+  166 Q5_0 + 16 Q4_K tensors, the shared Q8_0/Q6_K/F32 tensors
+  referenced), Q4_0 22.7 MB (211 new drops: 207 Q4_0 + 3 Q4_1 +
+  1 Q8_0 tensors).
+- **Layer over the f16 base image** (`write_layer_with_ml_tensor_dedup`):
+  cumulative 260,236,138 B vs CDC layer 858,158,163 B — 30.3% of CDC;
+  layer update bytes 53,089,252 B vs 588,679,557 B (9.0%). All layer
+  drops deep-verified (BLAKE3) and per-file digests matched.
+- **Random access**: on the last snapshot's vault (268.5 MiB) a cold
+  8 KiB window at a mid-file slice decoded in **3.19 ms** and touched
+  **one covering tensor drop of 62,208 B** (a 110,592-element Q4_K
+  tensor: 432 blocks × 144 B) — the decode unit is one tensor, not the
+  snapshot. (Tensor and delta drops never join a solid group; drops
+  are monolithic.)
+- Commit CPU per snapshot 1.7 / 6.4 / 5.1 / 9.6 / 12.9 / 15.0 s
+  (tensor) vs 4.2 s total (CDC, which stores the incompressible
+  weights raw); peak RSS 2.4 GiB vs 1.3 GiB. Restore (per-file BLAKE3
+  verified) 6.8 / 20.7 / 5.3 / 6.9 / 9.4 / 12.3 s.
+- CLI deep verification: `limni verify --deep` on the tensor-path base
+  image — `273 drops — all content hashes match`;
+  `limni verify --deep --base base.lim layer1/layer.lim` — `273 drops
+  — all content hashes match` (same for the whisper layer below, 168
+  drops).
+
+### Whisper-tiny cross-container family (3 snapshots)
+
+| Snapshot | CDC vault new | tensor vault new | CDC cum | tensor cum |
+|---|---:|---:|---:|---:|
+| v0 safetensors | 144,579,518 | 82,714,400 | 144,579,607 | 82,714,489 |
+| v1 pytorch_model.bin | 8,291,326 | 44,937 | 152,870,933 | 82,759,426 |
+| v2 tf_model.h5 | 67,043,457 | 66,280 | 219,914,390 | 82,825,706 |
+
+- **Cumulative: 82,825,706 B vs CDC 219,914,390 B — 37.7% of CDC
+  (2.66× smaller)**; update bytes 111,217 B vs 75,334,783 B (0.15%).
+- The safetensors base is 78.9 MiB (per-tensor tournament). The PyTorch
+  serialization's tensors are byte-identical → all 167 referenced
+  (`CODEC_REFERENCED`); only its ZIP literal segments are new (44,937
+  B). The HDF5 `tf_model.h5` tensors are the same canonical weights
+  with reversed axes → XOR delta against the base with the reverse-axes
+  layout gives a zero residual (66,280 B of delta headers).
+- **Layer over the base image**: 82,809,820 B cumulative vs CDC layer
+  370,969,815 B — 22.3% of CDC; layer updates 100,959 B vs
+  288,098,415 B. `limni verify --deep` on base (168 drops) and
+  `--deep --base` on layer1 (168 drops): all content hashes match.
+- Restore verified byte-exact for all 3 snapshots.
+
+### What this does and does not establish
+
+- On all three corpora the tensor path's vault cumulative and update
+  bytes are below the CDC baseline (73.0% / 44.2% / 37.7% of CDC
+  cumulative; 71.3% / 20.3% / 0.15% of CDC update bytes), with
+  byte-exact restore and BLAKE3 deep verification.
+- The quantization family is the strongest case: 4.92× smaller updates
+  and a 30.3% layer footprint from the quantization-aware predictor;
+  the cross-container case is near-zero updates for re-serialised
+  weights.
+- The fine-tune corpus is a pretraining-checkpoint family with large
+  weight drift; the delta residual only contributes a few percent
+  there, so most of the win is the per-tensor tournament compressing
+  weight tensors that `balanced`'s byte-chunk path stores raw. No
+  public tightly-related fine-tune family was available locally;
+  the GGUF family is real data.
+- Costs: the tensor path pays compression CPU (and up to ~2× RSS)
+  where CDC stores incompressible chunks; wall times here are
+  distorted by shared-host load (32-thread runs; single large tensors
+  are the tail).
+- Limits: ONNX is not parsed; GGUF names are not mapped to HF names
+  (cross-family deltas only within one naming scheme); quant types
+  without a predictor fall back to plain tensor drops; base resolution
+  is local-chain only (no manifest-only remote base images).

@@ -31,6 +31,7 @@ pub mod delta_builder;
 pub mod dictionary;
 pub mod erofs;
 pub mod file_categorizer;
+mod ml_tensor;
 use file_categorizer::FileCategorizer;
 pub mod flatten;
 pub mod plan;
@@ -569,6 +570,53 @@ pub fn write_layer_with_profile(
     config: &WriteConfig,
     profile_name: Option<&str>,
 ) -> Result<WriteArtifact, WriteError> {
+    write_layer_inner(base_image, root, config, profile_name, false)
+}
+
+/// Opt-in tensor-level ML dedup/delta layer (#656): like
+/// [`write_layer_with_profile`], but model containers are written as
+/// per-tensor content-addressed drops and changed tensors are
+/// delta-encoded against the base image's same-path model file
+/// (`ml-tensor-delta`, codec `0x39`). Identical tensors become
+/// `CODEC_REFERENCED` base hits. Additive: the default writer paths and
+/// `v1_freeze_pin` are untouched.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on the same conditions as
+/// [`write_layer_with_profile`].
+pub fn write_layer_with_ml_tensor_dedup(
+    base_image: &Path,
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+) -> Result<WriteArtifact, WriteError> {
+    write_layer_inner(base_image, root, config, profile_name, true)
+}
+
+fn write_layer_inner(
+    base_image: &Path,
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+    ml_tensor_dedup: bool,
+) -> Result<WriteArtifact, WriteError> {
+    // The opt-in tensor path disables ZSTD dictionary training: delta
+    // chains resolve base tensor drops across snapshots whose dictionary
+    // tables are snapshot-scoped, and the tensor drops themselves are
+    // tournament-compressed (shuffle+xz/xz/zstd) weight data where the
+    // dictionary pass has no history to offer.
+    let ml_cfg;
+    let config = if ml_tensor_dedup {
+        ml_cfg = {
+            let mut c = config.clone();
+            c.dictionaries.enabled = false;
+            c
+        };
+        &ml_cfg
+    } else {
+        config
+    };
     // Load the base image's drop set + manifest root.
     let base_root = load_base_drop_index(base_image)?.1;
     let base_drop_index: std::sync::Arc<dyn BaseDropSet> = {
@@ -622,6 +670,13 @@ pub fn write_layer_with_profile(
         ctx.carry_index = Some(std::sync::Arc::new(carry));
     }
     ctx.base_root = Some(base_root);
+    if ml_tensor_dedup {
+        ctx.ml_tensor_dedup = true;
+        // The base image's files feed the tensor-delta reference; an
+        // unreadable base just means no delta (per-tensor split only).
+        ctx.base_models = ml_tensor::ImageBaseModels::open(base_image, root)
+            .map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn ml_tensor::BaseModelProvider>);
+    }
 
     // Rest is identical to write_directory_with_config.
     let root_inode_number = ctx.walk(root)?;
@@ -737,9 +792,20 @@ pub fn write_against_registry(
     prev_manifest: Option<(&[u8], &Path)>,
     config: &WriteConfig,
 ) -> Result<WriteArtifact, WriteError> {
-    write_against_registry_impl(root, registry, prev_manifest, config, None, None, None)
+    write_against_registry_impl(
+        root,
+        registry,
+        prev_manifest,
+        config,
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_against_registry_impl(
     root: &Path,
     registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry>,
@@ -748,6 +814,8 @@ fn write_against_registry_impl(
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
     seal: Option<VaultSeal<'_>>,
     profile_name: Option<&str>,
+    ml_tensor_dedup: bool,
+    base_models: Option<std::sync::Arc<dyn ml_tensor::BaseModelProvider>>,
 ) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
@@ -764,6 +832,8 @@ fn write_against_registry_impl(
     ctx.dms = config.dms.clone();
     ctx.profile_name = profile_name.map(str::to_owned);
     ctx.base_drop_index = Some(std::sync::Arc::new(RegistryDropSet(registry)));
+    ctx.ml_tensor_dedup = ml_tensor_dedup;
+    ctx.base_models = base_models;
     if config.carry_forward {
         if let Some((prev_bytes, base_anchor)) = prev_manifest {
             let carry = carry_index_from_manifest(prev_bytes, base_anchor)?;
@@ -796,6 +866,28 @@ pub fn commit_vault_snapshot(
     commit_vault_snapshot_with_progress(vault, root, prev_manifest, config, &mut noop)
 }
 
+/// Opt-in tensor-level ML dedup/delta snapshot (#656): like
+/// [`commit_vault_snapshot`], but recognised model containers
+/// (`safetensors`, PyTorch zip, HDF5, GGUF) are written as per-tensor
+/// content-addressed drops, changed tensors are delta-encoded against
+/// the previous snapshot's same-path model file (`ml-tensor-delta`,
+/// codec `0x39`), and unchanged tensors dedupe by `DropId` against the
+/// vault registry. Additive: the default writer paths and
+/// `v1_freeze_pin` are untouched. Not combinable with the sealed
+/// (encrypted) vault variants.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem, WAL, or format errors.
+pub fn commit_vault_snapshot_with_ml_tensor_dedup(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+) -> Result<VaultSnapshot, WriteError> {
+    commit_vault_snapshot_inner(vault, root, prev_manifest, config, None, None, None, true)
+}
+
 /// [`commit_vault_snapshot`] with progress reporting and cancellation
 /// (#363). `on_progress` receives a [`WriteProgress`] snapshot at
 /// least ~once per second while files are compressed and returns
@@ -823,6 +915,7 @@ pub fn commit_vault_snapshot_with_progress(
         Some(on_progress),
         None,
         None,
+        false,
     )
 }
 
@@ -867,6 +960,7 @@ pub fn commit_vault_snapshot_with_slab_uri_prefix(
         None,
         None,
         Some(&prefix),
+        false,
     )
 }
 
@@ -898,6 +992,7 @@ pub fn commit_vault_snapshot_with_key(
         None,
         Some(VaultSeal::Master(key)),
         None,
+        false,
     )
 }
 
@@ -946,6 +1041,7 @@ pub fn commit_vault_snapshot_with_drop_keys(
             recipients,
         }),
         None,
+        false,
     )
 }
 
@@ -989,9 +1085,11 @@ pub fn commit_vault_snapshot_with_hybrid_drop_keys(
             recipients,
         }),
         None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_vault_snapshot_inner(
     vault: &mut limnifs_core::vault::VaultStore,
     root: &Path,
@@ -1000,7 +1098,22 @@ fn commit_vault_snapshot_inner(
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
     seal: Option<VaultSeal<'_>>,
     slab_uri_prefix: Option<&str>,
+    ml_tensor_dedup: bool,
 ) -> Result<VaultSnapshot, WriteError> {
+    // The opt-in tensor path disables ZSTD dictionary training (see
+    // `write_layer_inner`): base tensor drops must decode without a
+    // snapshot-scoped dictionary table.
+    let ml_cfg;
+    let config = if ml_tensor_dedup {
+        ml_cfg = {
+            let mut c = config.clone();
+            c.dictionaries.enabled = false;
+            c
+        };
+        &ml_cfg
+    } else {
+        config
+    };
     // Merge any other host's committed entries into the registry
     // before dedup consults it (cheap: two size stats when unchanged).
     vault.refresh().map_err(io_core)?;
@@ -1016,6 +1129,21 @@ fn commit_vault_snapshot_inner(
     // LMSK v1 for reader compatibility.
     let mut vault_cfg = config.clone();
     vault_cfg.defaults.seekable_v2 = true;
+    // Opt-in tensor delta base (#656): the previous snapshot's
+    // same-path model files, decoded through the vault's own slabs.
+    let base_models: Option<std::sync::Arc<dyn ml_tensor::BaseModelProvider>> = if ml_tensor_dedup {
+        prev_manifest.and_then(|m| {
+            ml_tensor::VaultBaseModels::from_manifest(
+                std::sync::Arc::clone(&shared),
+                vault.dir(),
+                m,
+                root,
+            )
+            .map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn ml_tensor::BaseModelProvider>)
+        })
+    } else {
+        None
+    };
     let write_res = write_against_registry_impl(
         root,
         registry,
@@ -1024,6 +1152,8 @@ fn commit_vault_snapshot_inner(
         on_progress,
         seal,
         None,
+        ml_tensor_dedup,
+        base_models,
     );
     // Restore VaultIndex before propagating any error so the caller's
     // VaultStore is never left empty.
@@ -1351,6 +1481,8 @@ fn write_directory_body(
     let seekable = config.defaults.seekable_policy();
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
+    let ml_tensor_dedup = ctx.ml_tensor_dedup;
+    let base_models = ctx.base_models.clone();
     // Process files in parallel batches so the progress callback can
     // run on this thread between batches and cancel cleanly (#363).
     const PROGRESS_BATCH: usize = 64;
@@ -1400,6 +1532,8 @@ fn write_directory_body(
                 carry_index.as_deref(),
                 csv_segment_target,
                 pcm_xform_eager,
+                ml_tensor_dedup,
+                base_models.as_deref(),
             )
         };
         // Bounded rayon sizing: a one-file batch stays on the calling
@@ -1541,6 +1675,49 @@ pub fn write_directory_with_config_and_profile_and_corpus_dictionary(
     Ok(ctx.assemble())
 }
 
+/// Opt-in tensor-level ML dedup/delta directory image (#656): like
+/// [`write_directory_with_config_and_profile_and_corpus_dictionary`]
+/// (same streaming writer, `profile_name` recorded when `Some`), but
+/// recognised model containers are written as per-tensor
+/// content-addressed drops so identical tensors dedupe by `DropId`
+/// inside the image. No base snapshot exists for a standalone
+/// directory write, so no delta drops are emitted (use
+/// [`write_layer_with_ml_tensor_dedup`] or
+/// [`commit_vault_snapshot_with_ml_tensor_dedup`] for deltas against a
+/// base). Additive: the default writer paths and `v1_freeze_pin` are
+/// untouched.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem or configuration errors.
+pub fn write_directory_with_ml_tensor_dedup(
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+) -> Result<WriteArtifact, WriteError> {
+    // No ZSTD dictionary training on the opt-in tensor path (see
+    // `write_layer_inner`).
+    let ml_cfg = {
+        let mut c = config.clone();
+        c.dictionaries.enabled = false;
+        c
+    };
+    let config = &ml_cfg;
+    let mut ctx = WriteContext::new();
+    ctx.chunker = chunker_from_config(config)?;
+    ctx.categorizers_disabled = config.categorizers.is_empty();
+    ctx.rw_mode = matches!(config.mode, crate::config::ImageMode::ReadWrite(_));
+    ctx.auto_turnover = config.turnover_threshold > 0;
+    ctx.collect_dict_samples = config.dictionaries.enabled;
+    ctx.slab_hints = config.slab_hints.clone();
+    ctx.ec = config.ec;
+    ctx.dms = config.dms.clone();
+    ctx.profile_name = profile_name.map(str::to_owned);
+    ctx.ml_tensor_dedup = true;
+    write_directory_streaming(&mut ctx, root, config)?;
+    Ok(ctx.assemble())
+}
+
 /// Walk + compress with producer/consumer overlap (TODO.perf/15).
 ///
 /// The tree walk runs on a scoped producer thread and forwards each
@@ -1586,6 +1763,8 @@ fn write_directory_streaming(
     let seekable = config.defaults.seekable_policy();
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
+    let ml_tensor_dedup = ctx.ml_tensor_dedup;
+    let base_models = ctx.base_models.clone();
 
     ctx.inline_threshold = inline_threshold;
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
@@ -1695,6 +1874,8 @@ fn write_directory_streaming(
                         carry_index.as_deref(),
                         csv_segment_target,
                         pcm_xform_eager,
+                        ml_tensor_dedup,
+                        base_models.as_deref(),
                     );
                     (base + k, pf, r)
                 };
@@ -1782,6 +1963,10 @@ pub(crate) type RawDrop = ([u8; 32], Vec<u8>, std::sync::Arc<[u8]>, u8, u8);
 pub(crate) struct ChunkedFileResult {
     drops: Vec<RawDrop>, // (id, plaintext, compressed, codec, flags)
     slices: Vec<PendingSlice>,
+    /// True when every drop came from the opt-in tensor-level ML path
+    /// (#656): those drops stay standalone (one tensor per decode
+    /// unit) and never join a solid group.
+    tensor_drops: bool,
 }
 
 /// Resolved tournament configuration passed to per-chunk compression.
@@ -2009,6 +2194,7 @@ fn referenced_whole_file_drop(drop_id: [u8; 32], file_len: usize) -> ChunkedFile
     ChunkedFileResult {
         drops: vec![(drop_id, Vec::new(), Vec::new().into(), CODEC_REFERENCED, 0)],
         slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len as u64)],
+        tensor_drops: false,
     }
 }
 
@@ -2156,6 +2342,7 @@ fn process_whole_file_drop(
     Ok(ChunkedFileResult {
         drops: vec![(drop_id, data.to_vec(), best_compressed, best_codec, flags)],
         slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len)],
+        tensor_drops: false,
     })
 }
 
@@ -2251,7 +2438,11 @@ fn segmented_csv_drops(
             offset(end)?,
         ));
     }
-    Ok(ChunkedFileResult { drops, slices })
+    Ok(ChunkedFileResult {
+        drops,
+        slices,
+        tensor_drops: false,
+    })
 }
 
 /// Process a single file's contents (CPU-heavy work that runs in a
@@ -2744,6 +2935,8 @@ fn process_file(
     carry_index: Option<&std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
     csv_segment_target: usize,
     pcm_xform_eager: bool,
+    ml_tensor_dedup: bool,
+    base_models: Option<&dyn ml_tensor::BaseModelProvider>,
 ) -> Result<ChunkedFileResult, WriteError> {
     // Stat-tuple carry-forward (#317): a file whose (size, mtime,
     // ctime) matches the previous snapshot is referenced from the
@@ -2776,7 +2969,11 @@ fn process_file(
                         )
                     })
                     .collect();
-                return Ok(ChunkedFileResult { drops, slices });
+                return Ok(ChunkedFileResult {
+                    drops,
+                    slices,
+                    tensor_drops: false,
+                });
             }
             // Inline content here means the base used a larger inline
             // threshold than this build: fall through to a normal read.
@@ -2852,7 +3049,26 @@ fn process_file(
         return Ok(ChunkedFileResult {
             drops: vec![(drop_id, data.to_vec(), compressed, codec_id, flags)],
             slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len as u64)],
+            tensor_drops: false,
         });
+    }
+
+    // Opt-in tensor-level ML path (#656): split a recognised model
+    // container into per-tensor drops (and delta drops against the
+    // base snapshot's same-path file). Falls through unchanged when
+    // the file does not parse or a segment exceeds the drop ceiling.
+    if ml_tensor_dedup {
+        if let Some(result) = ml_tensor::process_ml_tensor_file(
+            &pf.path,
+            data,
+            base_models,
+            base_drop_index,
+            tunables,
+            text_codec,
+            tournament,
+        ) {
+            return Ok(result);
+        }
     }
 
     if use_categorizers {
@@ -3144,7 +3360,11 @@ fn process_file(
         .collect();
 
     let _ = file_len;
-    Ok(ChunkedFileResult { drops, slices })
+    Ok(ChunkedFileResult {
+        drops,
+        slices,
+        tensor_drops: false,
+    })
 }
 
 struct PendingDrop {
@@ -3172,6 +3392,10 @@ struct PendingDrop {
     flags: u8,
     /// AEAD id sealing `compressed` (0x00 = plaintext; #369).
     aead: u8,
+    /// In-memory only: drop from the opt-in tensor-level ML path
+    /// (#656). Never joins a solid group, so its decode unit stays one
+    /// tensor. Not a wire field.
+    no_solid: bool,
 }
 
 impl PendingDrop {
@@ -4093,6 +4317,15 @@ struct WriteContext {
     /// so readers know which image provides the referenced drops.
     /// `None` for standalone writes.
     base_root: Option<[u8; 32]>,
+    /// Opt-in tensor-level ML dedup/delta (#656): split recognised
+    /// model containers into per-tensor content-addressed drops and
+    /// delta-encode changed tensors against `base_models`. Set only
+    /// by the `*_with_ml_tensor_dedup` entry points; false leaves
+    /// every existing writer path byte-identical.
+    ml_tensor_dedup: bool,
+    /// Base snapshot file bytes for the tensor delta reference
+    /// (`Some` only when `ml_tensor_dedup` is on and a base exists).
+    base_models: Option<std::sync::Arc<dyn ml_tensor::BaseModelProvider>>,
     /// Compressed-metadata size above which the blob is externalized
     /// to a sidecar (issue #187). Defaults to
     /// [`METADATA_EXTERNALIZE_THRESHOLD`]; overridable via
@@ -4193,6 +4426,8 @@ impl WriteContext {
             corpus_dictionary: None,
             base_drop_index: None,
             base_root: None,
+            ml_tensor_dedup: false,
+            base_models: None,
             pending_sink: None,
             carry_index: None,
             slab_hints: None,
@@ -4388,6 +4623,7 @@ impl WriteContext {
             None
         };
         let mut dup = 0usize;
+        let no_solid = result.tensor_drops;
         for (drop_id, plaintext, compressed, codec, flags) in result.drops {
             if self.drop_index.insert(drop_id) {
                 dup += 1;
@@ -4423,6 +4659,7 @@ impl WriteContext {
                     },
                     flags,
                     aead: 0,
+                    no_solid,
                 });
             }
         }
@@ -4478,6 +4715,7 @@ impl WriteContext {
             plaintext: None,
             flags: 0,
             aead: 0,
+            no_solid: false,
         }
     }
 
@@ -4786,6 +5024,7 @@ impl WriteContext {
                 // standalone so grouping never spends codec time on
                 // incompressible data.
                 if drop.flags != 0
+                    || drop.no_solid
                     || drop.dict_id != limnifs_core::drop_record::NO_DICT
                     || drop.plaintext_len == 0
                     || (!deferred
@@ -4904,6 +5143,7 @@ impl WriteContext {
                     plaintext: None,
                     flags: 0,
                     aead: 0,
+                    no_solid: false,
                 },
             );
         }
@@ -5305,6 +5545,7 @@ impl WriteContext {
                             plaintext: None,
                             flags: 0,
                             aead: 0,
+                            no_solid: false,
                         });
                     }
                 } else {
@@ -5609,6 +5850,7 @@ impl WriteContext {
                 plaintext: None,
                 flags: 0,
                 aead: 0,
+                no_solid: false,
             });
         }
     }

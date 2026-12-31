@@ -1400,6 +1400,35 @@ fn vault_prefix_resolver(
     }))
 }
 
+/// Build the cross-slab base-drop resolver for `ml-tensor-delta`
+/// drops (#656): the base tensor drop may live in any vault slab.
+fn vault_base_resolver(
+    index: &Arc<VaultIndex>,
+    dir: &Path,
+    dictionaries: &HashMap<u8, Vec<u8>>,
+    prefix_sources: &HashMap<u8, crate::dictionary_section::PrefixSource>,
+    vault_key: Option<&crate::vault_crypto::VaultKey>,
+    drop_keyring: Option<&crate::vault_crypto::DropKeyring>,
+) -> crate::slab_store::BaseResolver {
+    let index = Arc::clone(index);
+    let dir = dir.to_path_buf();
+    let dictionaries = dictionaries.clone();
+    let prefix_sources = prefix_sources.clone();
+    let vault_key = vault_key.cloned();
+    let drop_keyring = drop_keyring.cloned();
+    crate::slab_store::BaseResolver(Arc::new(move |drop_id: &[u8; 32]| {
+        vault_decode_drop(
+            &index,
+            &dir,
+            &dictionaries,
+            &prefix_sources,
+            vault_key.as_ref(),
+            drop_keyring.as_ref(),
+            drop_id,
+        )
+    }))
+}
+
 /// Decode one drop from the vault's slabs: open its slab's store
 /// (lazy mmap) with the snapshot's dictionary table, prefix sources
 /// and the same cross-slab resolver attached.
@@ -1445,6 +1474,14 @@ fn vault_decode_drop(
             drop_keyring,
         ));
     }
+    store.set_base_resolver(vault_base_resolver(
+        index,
+        dir,
+        dictionaries,
+        prefix_sources,
+        vault_key,
+        drop_keyring,
+    ));
     store.plaintext_for(drop_id)
 }
 
@@ -1628,6 +1665,16 @@ impl VaultSlabSource {
                 self.drop_keyring.as_ref(),
             ));
         }
+        // Base-drop resolution for `ml-tensor-delta` drops (#656):
+        // the base tensor drop may live in another vault slab.
+        store.set_base_resolver(vault_base_resolver(
+            &self.index,
+            &self.dir,
+            &self.dictionaries,
+            &self.prefix_sources,
+            self.vault_key.as_ref(),
+            self.drop_keyring.as_ref(),
+        ));
         Some(store)
     }
 
