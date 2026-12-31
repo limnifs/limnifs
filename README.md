@@ -424,6 +424,20 @@ cargo build --release
 limnifs-core = "0.3"
 ```
 
+### Bindings, packages and containers
+
+- **Python** — `pip install limnifs`: open/list/stat/read/extract/verify/create
+  over the C ABI, with a pure-Python manifest fallback (stdlib only).
+- **C ABI** — `limnifs-capi` builds `liblimnifs` plus the versioned header
+  `limnifs-capi/include/limnifs.h` (ABI version 1).
+- **Homebrew** — `packaging/homebrew/limnifs.rb` (prebuilt release binaries).
+- **Debian/apt and RPM** — `packaging/nfpm.yaml` (nfpm).
+- **Nix** — root `flake.nix` / `packaging/nix/limnifs.nix`.
+- **Container** — `packaging/Dockerfile` (multi-stage, non-root; image name `ghcr.io/limnifs/limni`).
+
+See [docs/bindings.md](docs/bindings.md) for the API, ownership rules, ABI
+policy, packaging recipes and the offline/air-gapped story.
+
 ## License
 
 Apache-2.0 OR MIT.
@@ -432,5 +446,6 @@ Apache-2.0 OR MIT.
 
 - [Format specification](https://github.com/limnifs/spec) and the [versioned v1 spec entry point](docs/format-spec.md)
 - [Python reference reader](https://github.com/limnifs/limnifs-py)
+- [Bindings and packaging guide](docs/bindings.md)
 - [Website](https://limnifs.org)
 - [omnizip-rs](https://github.com/omnizip/omnizip-rs) — pure-Rust codec ports

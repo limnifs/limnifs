@@ -727,6 +727,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "limnifs-capi"
+version = "0.4.17"
+dependencies = [
+ "limnifs-core",
+ "limnifs-format",
+ "limnifs-write",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "limnifs-conformance"
 version = "0.4.17"
 dependencies = [
