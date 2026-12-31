@@ -1,14 +1,26 @@
-//! HTTP range-streaming locator — fetches slab bytes via HTTP/1.1
+//! HTTP range-streaming locator — fetches slab bytes via HTTP
 //! byte-range requests.
 //!
 //! ## Design
 //!
-//! Hand-rolled HTTP/1.1 client over `std::net::TcpStream`. No async,
-//! no external HTTP crate. The request/response code is generic over
-//! any `Read + Write` transport ([`Transport`]), so plain TCP and TLS
-//! share one code path. The wire format is small enough that a focused
-//! implementation is both clearer and dependency-free than wrapping
-//! `reqwest` or `ureq`.
+//! The default transport is a hand-rolled HTTP/1.1 client over
+//! `std::net::TcpStream`. No async, no external HTTP crate. The
+//! request/response code is generic over any `Read + Write` transport
+//! ([`Transport`]), so plain TCP and TLS share one code path. The wire
+//! format is small enough that a focused implementation is both
+//! clearer and dependency-free than wrapping `reqwest` or `ureq`.
+//!
+//! ## HTTP/2 (`http2` / `http2-tls` features, #660)
+//!
+//! With the opt-in `http2` feature a locator configured through
+//! [`HttpLocator::with_http2`] (CLI `--http2`) instead multiplexes
+//! concurrent requests for one authority as streams over a single
+//! HTTP/2 connection (`crate::http2`, built on the `h2` crate and a
+//! lazily started tokio runtime): `http://` uses h2c prior knowledge,
+//! and with `http2-tls` `https://` negotiates ALPN `h2` over the same
+//! rustls configuration (falling back to the HTTP/1.1 path here when
+//! the server does not select `h2`). Default builds link no HTTP/2
+//! code and the HTTP/1.1 keep-alive pool stays the default transport.
 //!
 //! ## TLS (`http-tls` feature, #515)
 //!
@@ -85,13 +97,13 @@ const MAX_IDLE_CONNECTIONS: usize = 8;
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Largest single status/header line accepted from a server.
-const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 
 /// Largest total status-line + header block accepted from a server.
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Largest error-response body kept for an error message.
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// TLS sessions remembered per locator for session resumption
 /// (server names whose TLS 1.3 tickets / TLS 1.2 session ids stay in
@@ -130,6 +142,13 @@ pub struct HttpLocator {
     tls_config: Arc<Mutex<Option<Arc<rustls::ClientConfig>>>>,
     /// Bounded idle keep-alive connection pool (#611).
     pool: Arc<Mutex<ConnectionPool>>,
+    /// Multiplexed HTTP/2 connection pool (#660), shared by clones.
+    #[cfg(feature = "http2")]
+    http2_pool: Arc<crate::http2::Http2Pool>,
+    /// Whether eligible requests route through HTTP/2 (#660). Off by
+    /// default; enabled with [`HttpLocator::with_http2`].
+    #[cfg(feature = "http2")]
+    http2: bool,
 }
 
 impl std::fmt::Debug for HttpLocator {
@@ -162,6 +181,10 @@ impl HttpLocator {
             #[cfg(feature = "http-tls")]
             tls_config: Arc::new(Mutex::new(None)),
             pool: Arc::new(Mutex::new(ConnectionPool::default())),
+            #[cfg(feature = "http2")]
+            http2_pool: Arc::new(crate::http2::Http2Pool::new()),
+            #[cfg(feature = "http2")]
+            http2: false,
         }
     }
 
@@ -185,6 +208,31 @@ impl HttpLocator {
     #[must_use]
     pub fn with_max_response_bytes(mut self, bytes: usize) -> Self {
         self.max_response_bytes = bytes;
+        self
+    }
+
+    /// Enable (or disable) multiplexed HTTP/2 for this locator's
+    /// requests (#660, feature `http2`). Off by default: the
+    /// synchronous HTTP/1.1 keep-alive client above stays the default
+    /// transport.
+    ///
+    /// When enabled, every `fetch` / `fetch_range` (and signing/raw
+    /// requests built on them) for one authority is multiplexed as
+    /// concurrent streams over a single HTTP/2 connection, instead of
+    /// one keep-alive connection per in-flight request. `http://` uses
+    /// h2c prior knowledge; `https://` additionally needs the
+    /// `http2-tls` feature to negotiate ALPN `h2` (with `http2` alone,
+    /// or against a TLS server that selects HTTP/1.1, requests stay on
+    /// the HTTP/1.1 transport). Clones of the locator share the
+    /// HTTP/2 connection pool.
+    ///
+    /// The compile-time `http2` feature is opt-in so default builds
+    /// stay air-gapped and dependency-free; without it this method
+    /// does not exist.
+    #[cfg(feature = "http2")]
+    #[must_use]
+    pub fn with_http2(mut self, enabled: bool) -> Self {
+        self.http2 = enabled;
         self
     }
 
@@ -425,6 +473,10 @@ impl HttpLocator {
         let req = HttpRequest::new(uri, self.agent.clone(), self.timeout)?
             .with_method(method)
             .with_headers(headers.to_vec());
+        // Control-plane credential probes (IMDSv2) stay on HTTP/1.1:
+        // the link-local metadata endpoint does not speak h2c.
+        #[cfg(feature = "http2")]
+        let req = req.with_http1_only();
         let response = req.send(self)?;
         Ok((response.status, response.body))
     }
@@ -593,11 +645,11 @@ impl Locator for HttpLocator {
 }
 
 /// The authority a pooled connection is bound to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConnectionKey {
-    scheme: Scheme,
-    host: String,
-    port: u16,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ConnectionKey {
+    pub(crate) scheme: Scheme,
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 /// One established HTTP/1.1 connection: the authority it belongs to
@@ -687,6 +739,12 @@ struct HttpRequest {
     extra_headers: Vec<(String, String)>,
     agent: String,
     timeout: Duration,
+    /// Force the HTTP/1.1 path even when the locator enabled HTTP/2:
+    /// used for crate-internal control-plane probes (the IMDSv2 token
+    /// and metadata requests), whose link-local endpoint speaks
+    /// HTTP/1.1 only.
+    #[cfg(feature = "http2")]
+    no_http2: bool,
 }
 
 impl HttpRequest {
@@ -711,6 +769,8 @@ impl HttpRequest {
             extra_headers: Vec::new(),
             agent,
             timeout,
+            #[cfg(feature = "http2")]
+            no_http2: false,
         })
     }
 
@@ -734,6 +794,15 @@ impl HttpRequest {
         self
     }
 
+    /// Keep this request on the HTTP/1.1 transport even when the
+    /// locator enabled HTTP/2 (crate-internal control-plane requests
+    /// such as the IMDSv2 credential probes, #660).
+    #[cfg(feature = "http2")]
+    fn with_http1_only(mut self) -> Self {
+        self.no_http2 = true;
+        self
+    }
+
     /// The `Host` header value: the host name, plus `:port` when the port
     /// is not the scheme default. SigV4 signs this exact value.
     fn host_header(&self) -> String {
@@ -749,12 +818,91 @@ impl HttpRequest {
         }
     }
 
-    /// Send the request over an idle pooled connection for the same
-    /// authority when one is available, otherwise over a fresh
-    /// connection. Reusing a connection the server closed while idle
-    /// fails the exchange; that falls back to one fresh connection
-    /// (a `GET` range request is idempotent).
+    /// Whether this request routes through the multiplexed HTTP/2
+    /// transport (#660): the locator enabled it and the scheme is
+    /// supported by the compiled feature set (`http://` with `http2`,
+    /// `https://` additionally with `http2-tls`). Everything else
+    /// stays on the synchronous HTTP/1.1 path below.
+    #[cfg(feature = "http2")]
+    fn http2_eligible(&self, locator: &HttpLocator) -> bool {
+        locator.http2
+            && !self.no_http2
+            && match self.scheme {
+                Scheme::Http => true,
+                Scheme::Https => cfg!(feature = "http2-tls"),
+            }
+    }
+
+    /// Route this request through the locator's HTTP/2 pool (#660).
+    /// Takes `&self` so an ALPN mismatch (`Http2Error::NotHttp2`) can
+    /// fall back to the HTTP/1.1 path.
+    #[cfg(feature = "http2")]
+    fn send_http2(&self, locator: &HttpLocator) -> Result<RawResponse, crate::http2::Http2Error> {
+        let tls = self.http2_tls_config(locator)?;
+        let req = crate::http2::Http2Request {
+            key: self.connection_key(),
+            method: self.method,
+            path: self.path.replace(' ', "%20"),
+            range: self.range.clone(),
+            range_len: self.range_len,
+            extra_headers: self.extra_headers.clone(),
+            agent: self.agent.clone(),
+            timeout: self.timeout,
+            max_response_bytes: locator.max_response_bytes,
+        };
+        locator.http2_pool.fetch(req, tls)
+    }
+
+    /// The TLS configuration for an HTTP/2 `https://` connection: the
+    /// locator's rustls configuration (roots, crypto provider, session
+    /// store) with ALPN `h2` and `http/1.1` offered, so a server that
+    /// does not speak HTTP/2 still completes the handshake with
+    /// `http/1.1` and the caller can fall back cleanly.
+    #[cfg(all(feature = "http2", feature = "http2-tls"))]
+    fn http2_tls_config(
+        &self,
+        locator: &HttpLocator,
+    ) -> Result<Option<crate::http2::Http2TlsConfig>, crate::http2::Http2Error> {
+        if self.scheme != Scheme::Https {
+            return Ok(None);
+        }
+        let base = locator
+            .tls_config()
+            .map_err(crate::http2::Http2Error::Failed)?;
+        let mut config = (*base).clone();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(Some(Arc::new(config)))
+    }
+
+    /// Without `http2-tls` only cleartext `http://` is HTTP/2
+    /// eligible (see [`Self::http2_eligible`]).
+    #[cfg(all(feature = "http2", not(feature = "http2-tls")))]
+    fn http2_tls_config(
+        &self,
+        _locator: &HttpLocator,
+    ) -> Result<Option<crate::http2::Http2TlsConfig>, crate::http2::Http2Error> {
+        Ok(None)
+    }
+
+    /// Send the request over the multiplexed HTTP/2 connection when the
+    /// locator enabled it (#660), otherwise over an idle pooled
+    /// HTTP/1.1 connection for the same authority when one is available
+    /// and falling back to a fresh connection. Reusing an HTTP/1.1
+    /// connection the server closed while idle fails the exchange; that
+    /// falls back to one fresh connection (a `GET` range request is
+    /// idempotent).
     fn send(self, locator: &HttpLocator) -> Result<RawResponse, LocatorError> {
+        // Multiplexed HTTP/2 when the locator asked for it (#660). A
+        // TLS server that does not negotiate `h2` falls through to the
+        // HTTP/1.1 transport below.
+        #[cfg(feature = "http2")]
+        if self.http2_eligible(locator) {
+            match self.send_http2(locator) {
+                Ok(response) => return Ok(response),
+                Err(crate::http2::Http2Error::NotHttp2) => {}
+                Err(crate::http2::Http2Error::Failed(e)) => return Err(e),
+            }
+        }
         let key = self.connection_key();
         let max_response_bytes = locator.max_response_bytes;
         let range_len = self.range_len;
@@ -867,7 +1015,7 @@ impl HttpRequest {
 
 /// The HTTP `Host` header value for a request: `host` alone when the port
 /// is the scheme default, `host:port` otherwise.
-fn host_header_value(scheme: Scheme, host: &str, port: u16) -> String {
+pub(crate) fn host_header_value(scheme: Scheme, host: &str, port: u16) -> String {
     let default_port = match scheme {
         Scheme::Http => 80,
         Scheme::Https => 443,
@@ -880,8 +1028,8 @@ fn host_header_value(scheme: Scheme, host: &str, port: u16) -> String {
 }
 
 /// URI scheme of a locator URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scheme {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Scheme {
     Http,
     Https,
 }
@@ -1393,9 +1541,9 @@ fn parse_status_line(line: &str) -> Result<StatusLine, LocatorError> {
 }
 
 /// Raw HTTP response: status code + body bytes.
-struct RawResponse {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct RawResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 impl RawResponse {
@@ -2724,5 +2872,42 @@ mod tests {
             "{head}"
         );
         assert!(head.contains("Content-Length: 0\r\n"), "{head}");
+    }
+
+    /// IMDSv2 credential probes stay on HTTP/1.1 even when the locator
+    /// has HTTP/2 enabled (the link-local metadata endpoint does not
+    /// speak h2c), #660.
+    #[cfg(all(feature = "s3-auth", feature = "http2"))]
+    #[test]
+    fn request_raw_credential_probes_stay_on_http11_with_http2_enabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return String::new();
+            };
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            let _ = reader.read_line(&mut request_line);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim_end().is_empty() {
+                    break;
+                }
+            }
+            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            request_line
+        });
+        let locator = HttpLocator::new().with_http2(true);
+        let (status, body) = locator
+            .request_raw("PUT", &format!("http://{addr}/latest/api/token"), &[])
+            .expect("credential probe over HTTP/1.1");
+        assert_eq!(status, 404);
+        assert!(body.is_empty());
+        let request_line = handle.join().expect("join");
+        assert!(
+            request_line.starts_with("PUT /latest/api/token HTTP/1.1\r\n"),
+            "{request_line}"
+        );
     }
 }

@@ -39,6 +39,44 @@ jobs:
       # enforces it on every PR.
       msrv: "1.85"
 
+  # HTTP/2 multiplexed remote read transport (#660): exercises
+  # `limnifs-core/tests/network_first_http2.rs` against an in-process
+  # loopback HTTP/2 server (no external network) — multiplexed ranged
+  # GETs on one connection, response caps, fail-closed behavior,
+  # Range/206/200 semantics, ALPN h2 over TLS and the HTTP/1.1
+  # fallback. The same tests also run inside the `--all-features`
+  # matrix above; this job pins the feature-gated test plus an MSRV
+  # 1.85 check of the new `h2`/`tokio`/`tokio-rustls` feature set.
+  http2:
+    name: HTTP/2 transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: http2-transport
+      - name: cargo test -p limnifs-core (HTTP/2 integration tests)
+        run: >-
+          cargo test -p limnifs-core --locked
+          --features http,http2,http-tls,http2-tls,s3-auth
+          --test network_first_http2
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      # Library target only: dev-dependencies (rcgen -> time) are not
+      # part of the MSRV contract and drift past 1.85; the new optional
+      # dependencies (h2, tokio, tokio-rustls, rustls, aws-lc-rs) are
+      # what this leg proves at the floor.
+      - name: cargo check (HTTP/2 features, MSRV 1.85)
+        env:
+          RUSTUP_TOOLCHAIN: "1.85.0"
+        run: >-
+          cargo check -p limnifs-core --lib --locked
+          --features http,http2,http-tls,http2-tls,s3-auth
+
   # API stability gate (#488, docs/api-stability.md). Compares the
   # published library crates (limnifs-format, limnifs-ocb3,
   # limnifs-core, limnifs-write) against their latest crates.io release
@@ -103,7 +141,7 @@ jobs:
         # ARM64.
         run: >-
           cargo check --workspace --all-targets
-          --features            limnifs-core/http,limni/http,limni/http-tls,limni/key-wrap-pq,limni/mount-windows,limni/s3-auth,limni/signing-mldsa,limni/tar,limni/xattr,limnifs-bench/key-wrap-pq,limnifs-bench/remote,limnifs-conformance/key-wrap-pq,limnifs-core/http-tls,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/s3-auth,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr
+          --features            limnifs-core/http,limnifs-core/http-tls,limnifs-core/http2,limnifs-core/http2-tls,limni/http,limni/http-tls,limni/http2,limni/http2-tls,limni/key-wrap-pq,limni/mount-windows,limni/s3-auth,limni/signing-mldsa,limni/tar,limni/xattr,limnifs-bench/key-wrap-pq,limnifs-bench/remote,limnifs-conformance/key-wrap-pq,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/s3-auth,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr
       - name: cargo test (default features)
         # Check proves compilation; tests prove behavior — path
         # separators, mmap semantics, and hard-link fallbacks can all

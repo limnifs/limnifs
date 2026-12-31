@@ -202,10 +202,12 @@ enum Command {
         #[arg(long, default_value_t = 500)]
         iters: usize,
     },
-    /// Cold-start remote-read benchmark (#660): a local loopback
-    /// HTTP/1.1 range server in front of a manifest-only synthetic
-    /// image; sequential vs parallel prefetch (bytes-on-first-read,
-    /// time-to-first-file). Requires the `remote` feature.
+    /// Cold-start remote-read benchmark (#660): local loopback
+    /// HTTP/1.1 and HTTP/2 range servers in front of the same
+    /// manifest-only synthetic image; sequential vs parallel prefetch
+    /// over HTTP/1.1 keep-alive connections vs HTTP/2 multiplexed
+    /// streams (bytes-on-first-read, time-to-first-file). Requires the
+    /// `remote` feature.
     Remote {
         /// Directory for the synthetic fixture and exported manifest
         /// (default: <workspace cache>/remote-bench).

@@ -67,7 +67,9 @@ cargo build --release
   `--max-total-bytes`, `--s3-endpoint`, `--s3-auth`, `--s3-region`,
   `--ipfs-gateway`, `--cache-dir`
   with `--cache-max-bytes` for a persistent on-disk cache of fetched
-  remote slab ranges, and `--ca-cert <PEM>` with `http-tls`). S3 SigV4
+  remote slab ranges, `--ca-cert <PEM>` with `http-tls`, and `--http2`
+  with the opt-in `http2` / `http2-tls` features to multiplex ranged
+  reads over HTTP/2). S3 SigV4
   signing for `s3://` locators is the opt-in `s3-auth` feature
   (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, optional
   `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`). Emit the
@@ -329,6 +331,8 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | (default) | BLAKE3, LZ4, ZSTD, Brotli, DEFLATE, Snappy, Ed25519 | yes |
 | `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`); enables the CLI's `--remote` read commands and the OCI distribution client (`limni push` / registry `limni pull`, `limnifs_core::oci::registry`) | network required |
 | `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store` or the CLI's `--ca-cert <PEM>`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
+| `http2` | Multiplexed HTTP/2 for `http://` remote slab locators (h2c prior knowledge; `HttpLocator::with_http2(true)`, CLI `--http2`); pure-Rust `h2` + `tokio` + `http` + `bytes` | network required |
+| `http2-tls` | HTTP/2 over TLS for `https://` slab locators: ALPN `h2` via `tokio-rustls` over the `http-tls` rustls config, falling back to HTTP/1.1 when the server does not select `h2` (implies `http2` + `http-tls`) | network required, C toolchain |
 | `s3-auth` | AWS SigV4 request signing for `s3://` remote slab locators (implies `http`; CLI `--s3-auth` / `--s3-region`, credentials from the AWS environment) | network required |
 | `fuse` | FUSE mount (Unix; `limni mount`) | system FUSE required |
 | `mount-windows` | ProjFS read-only mount on Windows (`limni mount`; built-in `ProjectedFSLib.dll`, no dependency) | Windows 10 1809+ / Server 2019+ |

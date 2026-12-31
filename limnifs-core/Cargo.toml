@@ -93,6 +93,16 @@ serde_json.workspace = true
 sha2.workspace = true
 sha3 = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
+# Multiplexed HTTP/2 transport (#660): `http2` adds the `h2` client
+# over a tokio runtime (cleartext h2c prior knowledge for `http://`);
+# `http2-tls` adds ALPN `h2` over TLS via tokio-rustls with the same
+# rustls config/roots as `http-tls`. Pure Rust, opt-in — default
+# builds stay air-gapped and dependency-free.
+bytes = { workspace = true, optional = true }
+h2 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2.workspace = true
@@ -130,6 +140,17 @@ http = []
 # (#515, #522). Builds C/assembly via aws-lc-rs — opt-in, never in the
 # default set.
 http-tls = ["http", "dep:rustls", "dep:aws-lc-rs", "dep:webpki-roots"]
+# Multiplexed HTTP/2 for `http://` locators (#660): h2c prior knowledge
+# (cleartext) with concurrent streams over one connection, enabled at
+# runtime by `HttpLocator::with_http2(true)` (CLI `--http2`). Pure Rust
+# (`h2` + `tokio` + `http` + `bytes`); opt-in, default builds stay
+# air-gapped.
+http2 = ["http", "dep:h2", "dep:tokio", "dep:http", "dep:bytes"]
+# HTTP/2 over TLS for `https://` locators (#660): ALPN `h2` via
+# tokio-rustls over the same rustls config/webpki-roots as `http-tls`;
+# a server that selects HTTP/1.1 (or no ALPN) falls back to the
+# HTTP/1.1 transport.
+http2-tls = ["http2", "http-tls", "dep:tokio-rustls"]
 # AWS SigV4 request signing for `s3://` locators — private buckets,
 # IAM-role credentials and STS session tokens (#638). Pure Rust over the
 # existing `sha2` dependency (HMAC-SHA256 per RFC 2104, shared with

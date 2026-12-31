@@ -280,41 +280,54 @@ stable column; a cold window decodes the one frame covering its range).
   class): 16 KiB avg chunks (≤ 64 KiB drops), zstd Fastest / LZ4, categorizers
   and dictionaries off, 1 MiB drop cap, 64 KiB frames.
 
-## Remote cold-start — sequential vs parallel prefetch (#660)
+## Remote cold-start — sequential vs parallel prefetch, HTTP/1.1 vs HTTP/2 (#660)
 
-The remote (manifest-only) read path fetches slab bytes over HTTP/1.1
+The remote (manifest-only) read path fetches slab bytes over HTTP
 range requests. `limnifs-bench remote` (the `remote` feature) measures
-cold-start behaviour against a local loopback HTTP/1.1 range server —
-no network, bounded data: a synthetic 3 MiB file packed into seekable
-`LMSK` frames (12 frames over 1 slab). Each iteration opens a fresh
-reader (cold caches) and times `open` → first 8 KiB window
-(`first_window_ms`, bytes-on-first-read) → complete file read
-(`time_to_first_file_ms`). `--latency-ms` delays every server response
-to model a WAN round trip.
+cold-start behaviour against local loopback HTTP/1.1 keep-alive and
+HTTP/2 (h2c) range servers — no network, bounded data: a synthetic
+3 MiB file packed into seekable `LMSK` frames (14 frames over 1 slab).
+Each iteration opens a fresh reader (cold caches, fresh locator) and
+times `open` → first 8 KiB window (`first_window_ms`,
+bytes-on-first-read) → complete file read (`time_to_first_file_ms`).
+`--latency-ms` delays every server response to model a WAN round trip.
+The HTTP/2 rows use `HttpLocator::with_http2(true)` (features `http2`
+/ `http2-tls`, CLI `--http2`): parallel prefetch fetches are
+multiplexed as streams over one connection.
 
-| configuration | first-window ms (min) | first-window B / req | to-first-file ms (min) | file bytes / req |
-|---|---:|---:|---:|---:|
-| `--latency-ms 0` sequential (prefetch off) | 1.67 | 524,288 / 2 | 4.97 | 1,593,495 / 7 |
-| `--latency-ms 0` parallel prefetch, concurrency 4 | 3.46 | 1,593,495 / 7 | 20.93 | 1,593,495 / 7 |
-| `--latency-ms 100` sequential (prefetch off) | 211.88 | 524,288 / 2 | 747.56 | 1,593,495 / 7 |
-| `--latency-ms 100` parallel prefetch, concurrency 4 | 428.90 | 1,593,495 / 7 | 475.06 | 1,593,495 / 7 |
+| configuration | first-window ms (min) | first-window B / req | to-first-file ms (min) | file bytes / req | connections |
+|---|---:|---:|---:|---:|---:|
+| `--latency-ms 0` HTTP/1.1 sequential (prefetch off) | 1.30 | 524,288 / 2 | 6.30 | 1,593,495 / 7 | 1 |
+| `--latency-ms 0` HTTP/1.1 parallel prefetch, concurrency 4 | 3.01 | 1,593,495 / 7 | 12.42 | 1,593,495 / 7 | 3 |
+| `--latency-ms 0` HTTP/2 sequential (prefetch off) | 0.69 | 524,288 / 2 | 3.16 | 1,593,495 / 7 | 1 |
+| `--latency-ms 0` HTTP/2 parallel prefetch, concurrency 4 | 1.99 | 1,593,495 / 7 | 12.51 | 1,593,495 / 7 | 1 |
+| `--latency-ms 100` HTTP/1.1 sequential (prefetch off) | 207.01 | 524,288 / 2 | 730.68 | 1,593,495 / 7 | 1 |
+| `--latency-ms 100` HTTP/1.1 parallel prefetch, concurrency 4 | 420.64 | 1,593,495 / 7 | 456.94 | 1,593,495 / 7 | 3 |
+| `--latency-ms 100` HTTP/2 sequential (prefetch off) | 202.96 | 524,288 / 2 | 718.07 | 1,593,495 / 7 | 1 |
+| `--latency-ms 100` HTTP/2 parallel prefetch, concurrency 4 | 408.87 | 1,593,495 / 7 | 431.87 | 1,593,495 / 7 | 1 |
 
-Min of 11 fresh-reader iterations on a shared host (load ~180–240; the
-full min/median tables for concurrency 1/2/4/8 are in the scorecard).
-At a 100 ms simulated RTT, parallel prefetch (concurrency 4) cuts
-time-to-first-file from 747.56 ms to 475.06 ms (−36%) at identical
-bytes and requests (1,593,495 B / 7) — the readahead is synchronous, so
-it trades bytes-on-first-read (524,288 B → the whole slab) and
-first-window latency for cache-hot follow-up reads. At 0 ms simulated
-RTT the thread-spawn overhead makes parallel prefetch slower; the
-default stays prefetch-off.
+Min of 11 fresh-reader iterations on a shared host (the full
+min/median tables for both transports and concurrency 1/2/4/8 are in
+the scorecard). At a 100 ms simulated RTT, parallel prefetch
+(concurrency 4) cuts time-to-first-file from 730.68 ms to 456.94 ms
+over HTTP/1.1 (−37%) and to 431.87 ms over HTTP/2 (−41%) at identical
+bytes and requests (1,593,495 B / 7) — the readahead is synchronous,
+so it trades bytes-on-first-read (524,288 B → the whole slab) and
+first-window latency for cache-hot follow-up reads. HTTP/2 does the
+same 7 requests as concurrent streams on ONE connection (peak 3
+in-flight) instead of 3 HTTP/1.1 keep-alive connections, and is the
+fastest row by ~25 ms min / ~48 ms median at RTT. At 0 ms simulated
+RTT the transports are at parity (numbers dominated by per-run
+scheduling on the shared host) and thread-spawn overhead makes
+parallel prefetch slower than sequential; the default stays
+prefetch-off on HTTP/1.1.
 
-Full table (concurrency 1/2/4/8, `--json` stats) and the HTTP/2
-deferral note are in
+Full tables and the HTTP/2 limits note are in
 [`benchmark-scorecard.md`](benchmark-scorecard.md) ("Remote cold-start
-— parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral", 2027-01-01).
-The concurrency knob is `RemoteFetchBudget::prefetch_concurrency` /
-`--prefetch-concurrency` (default 4; `1` = sequential), paired with
+— HTTP/2 multiplexing vs HTTP/1.1 — 2027-01-01 (#660)" and the
+HTTP/1.1-tables section before it). The concurrency knob is
+`RemoteFetchBudget::prefetch_concurrency` / `--prefetch-concurrency`
+(default 4; `1` = sequential), paired with
 `remote_prefetch_frames` / `--prefetch-frames` (default 0 = off).
 ## Recommendation table
 

@@ -181,7 +181,7 @@ not the whole drop. Decoded drops and frames live in bounded SIEVE caches
 ### Feature flags
 
 `http` (HTTP/S3/IPFS locators), `http-tls` (`https://` locators via rustls +
-aws-lc-rs + webpki-roots; opt-in because aws-lc-rs builds C/asm), `fuse` (Unix read-only mount, `limni mount`), `mount-windows` (Windows read-only mount via the built-in ProjFS `ProjectedFSLib.dll`; no dependency; `limni mount`), `serve` (always compiled, std-only read-only WebDAV on localhost; macFUSE-free path), `tar` (tar streaming),
+aws-lc-rs + webpki-roots; opt-in because aws-lc-rs builds C/asm), `http2` (multiplexed HTTP/2 over h2c for `http://` locators via `h2` + `tokio`, `HttpLocator::with_http2(true)` / CLI `--http2`), `http2-tls` (ALPN `h2` over TLS via `tokio-rustls`; implies `http2` + `http-tls`), `fuse` (Unix read-only mount, `limni mount`), `mount-windows` (Windows read-only mount via the built-in ProjFS `ProjectedFSLib.dll`; no dependency; `limni mount`), `serve` (always compiled, std-only read-only WebDAV on localhost; macFUSE-free path), `tar` (tar streaming),
 `sparse-index` (layer-build Bloom fast path), `xattr` (extended attributes), `key-wrap`
 (HPKE X25519), `key-wrap-pq` (hybrid X25519 + ML-KEM-768 envelopes, version 2;
 opt-in, pulls pure-Rust `fips203` + `sha3`), `signing` (Ed25519 manifests), `signing-mldsa` (ML-DSA-65/87 manifest

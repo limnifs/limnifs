@@ -74,6 +74,8 @@ pub mod history;
 pub(crate) mod hkdf;
 #[cfg(any(feature = "key-wrap", feature = "s3-auth"))]
 pub(crate) mod hmac;
+#[cfg(all(feature = "http", feature = "http2"))]
+pub(crate) mod http2;
 #[cfg(feature = "http")]
 pub mod http_locator;
 pub mod inode;
