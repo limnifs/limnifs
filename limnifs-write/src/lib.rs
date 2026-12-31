@@ -5021,11 +5021,68 @@ impl WriteContext {
                 } else {
                     tunables
                 };
+                // #658: per-class adaptive frames. Weight-class
+                // (Binary) groups: `shuffle+zstd` at the profile's zstd
+                // quality, in `seekable.binary_frame_bytes` frames —
+                // byte-shuffled zstd is smaller than `shuffle+xz` on
+                // weight data and decodes at >500 MB/s (~4 ms per
+                // 2 MiB frame). Text-class groups: `brotli-lw` in
+                // `seekable.frame_bytes` frames — Brotli's
+                // metablock-local entropy coding keeps the frame-size
+                // ratio cost to a fraction of xz's and its decoder is
+                // ~4x faster than LZMA. Deterministic from the group's
+                // majority class.
+                let adaptive_plan = if seekable.adaptive_groups {
+                    Some(match class {
+                        classifier::Class::Binary => (
+                            limnifs_core::codec::CODEC_SHUFFLE_ZSTD,
+                            seekable.binary_frame_bytes,
+                        ),
+                        _ => (
+                            limnifs_core::codec::CODEC_BROTLI_LW,
+                            seekable.frame_bytes,
+                        ),
+                    })
+                } else {
+                    None
+                };
+                let effective_frame_bytes =
+                    adaptive_plan.map_or(seekable.frame_bytes, |(_, frame)| frame);
                 if seekable.solid_groups
                     && group.buf.len()
-                        > seekable
-                            .emission_threshold(limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD)
+                        > limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD
+                            .max(effective_frame_bytes)
                 {
+                    if let Some((adaptive_codec, frame_bytes)) = adaptive_plan {
+                        let encoded = if seekable.v2 {
+                            limnifs_core::seekable::encode_seekable_v2_with_frame_size(
+                                adaptive_codec,
+                                &group.buf,
+                                group_tunables,
+                                frame_bytes,
+                            )
+                        } else {
+                            limnifs_core::seekable::encode_seekable_with_frame_size(
+                                adaptive_codec,
+                                &group.buf,
+                                group_tunables,
+                                frame_bytes,
+                            )
+                        };
+                        if let Ok(container) = encoded {
+                            return SolidGroupEncode {
+                                class,
+                                codec_id: adaptive_codec,
+                                compressed: container.into(),
+                                framed: true,
+                                warm: WarmStart::None,
+                                fallback: None,
+                            };
+                        }
+                        // Encoder failure degrades to the probe path
+                        // below — a container problem never fails the
+                        // write.
+                    }
                     let probe_len = group.buf.len().min(seekable.frame_bytes);
                     let (codec_id, _) = compress_chunk_with_tournament(
                         &group.buf[..probe_len],
