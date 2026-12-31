@@ -399,3 +399,6 @@ Apache-2.0 OR MIT.
 - [Python reference reader](https://github.com/limnifs/limnifs-py)
 - [Website](https://limnifs.org)
 - [omnizip-rs](https://github.com/omnizip/omnizip-rs) — pure-Rust codec ports
+- [Security policy](SECURITY.md), [threat model](docs/threat-model.md),
+  [security audit scope](docs/security-audit-scope.md) and the
+  [2027 codec-advisory CVE review](docs/cve-review-2027.md)

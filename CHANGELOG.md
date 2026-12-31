@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+<<<<<<< HEAD
 ### Added
 
 - **Benchmark dashboard — `benchmarks/build_dashboard.py` and `docs/prominence/benchmark-dashboard.{md,html}` (#666)** — reads the committed raw JSON only (`benchmarks/scorecard/*.json` raw `limnifs-bench` runs; `benchmarks/matrix/competitor-matrix-2026-12-28-*.json` raw `competitor_matrix.py` outputs; `benchmarks/scorecard/run-notes.json` engine/host notes) and deterministically emits `docs/prominence/benchmark-summary.json` (`limnifs-benchmark-summary/v1`), a static Markdown dashboard, a standalone HTML dashboard with SVG figures (`docs/prominence/figures/`), and the canonical competitor matrix (`docs/prominence/competitor-matrix.json`, `competitor-matrix.md`). Every table carries dates, hosts, exact flags and tool versions; losses are published alongside wins (ratio losses from the raw 2026-12-14 baseline and the strong-competitor matrix, create/extract throughput gaps vs tar+xz-6, and documented losses: text ratio vs brotli large-window, archive random read, ML extract, extract wall vs unsquashfs, ratio-tier create cost). `--check` detects drift; unit tests in `benchmarks/tests/test_build_dashboard.py`; `benchmarks/run_it_yourself.sh` prints and runs the reproduction commands. `.github/workflows/benchmark-dashboard.yml` runs an informational, non-blocking PR drift check and scheduled artifact refresh; `benchmark-scorecard.yml` builds a dashboard artifact from fresh raw runs. No hand-typed numbers: documented rows are transcribed from dated `docs/benchmark-scorecard.md` sections in `benchmarks/matrix/limnifs-rows.json` with their section citations.
@@ -62,6 +63,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   round trip, object store layout, whiteout/ACL/escaping), and unit
   tests (XXH3-64 reference vectors, FSST, hand-built SquashFS image,
   xxh32 + fs-verity digest vectors).
+=======
+**Security hardening for the 0.4 surface (#667, W13).** Adds fuzz coverage
+and valid seed vectors for the 0.4 codecs/transforms, fixes a reachable
+ZSTD FSE zero-run infinite loop in the in-tree decoder found by the 2027
+zstd-1.6 CVE review, and documents the threat model and dependency
+advisory verdicts. No wire-format change; default writer output,
+built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.
+
+### Added
+
+- **Fuzz coverage for the 0.4 codecs/transforms (#667)** — new
+  `codec_decode` cargo-fuzz target: a decode-only direct-call harness
+  (`Codec::decompress` without the registry's `catch_unwind`, so a
+  decoder panic aborts the fuzzer) over `precomp-deflate`
+  (`PCD1`/`PCD2`), `precomp-jpeg` (`PCJ1`/`PCJ2`/`PCJ3`), `ml-xform`
+  (`MLF1`), `shuffle+xz`, `text-xform`, `xml-xform` and `brotli-lw`;
+  `lmsk_frames` now also selects the 0.4 transform codec ids (0x32–0x38)
+  reachable from a seekable-flagged malicious drop record. New
+  target-shaped seed generation
+  (`limnifs_conformance::fuzz_seeds`, `dump_fuzz_seeds`) and committed
+  seed vectors under `fuzz/seeds/<target>/` for `codec_decode`,
+  `slab_decode`, `lmsk_frames` and `metadata_blob` — valid containers
+  for every new codec/transform (incl. `PCD1`, `PCD2` exact/predictor/
+  stored, forward `PCD2` meta mode 2 from #657, `PCJ1`, `PCJ2`/`PCJ3`
+  raw and xz, `MLF1` canonical/raw, text/XML modes), valid `LIM1` slabs
+  carrying them and valid `LMSK` v1/v2 containers for every selector
+  codec. Nightly CI copies the committed seeds into each corpus and runs
+  the 18-target matrix; `fuzz/README.md` and
+  `docs/security-audit-scope.md` §8.2 updated. `codec::shuffle_xz` is
+  now a public module so the harness can call its decoder directly.
+- **Threat model (#667)** — `docs/threat-model.md`: assets, attacker
+  levels (malicious image author, malicious locator/server, SSRF via
+  manifest locators, compromised signing key, hostile registry, local
+  hostile process), trust boundaries, fail-closed guarantees, remote-read
+  trust model, crypto stack, unsafe-code surface, assurance, and
+  residual risks/open items linked to #491 and
+  `docs/security-audit-scope.md`. Linked from `README.md` and
+  `SECURITY.md`.
+- **2027 codec-advisory CVE review (#667)** — `docs/cve-review-2027.md`
+  plus a `SECURITY.md` section: per-advisory verdicts for zstd 1.6.0
+  (CVE-2026-124851 streaming uninitialised memory — not affected;
+  dictionary handling — not affected; sequence-context/FSE fixes — in-tree
+  `zstd_fast`/`zstd_seq` decoder fixed, `limnifs-reader` fixed by the
+  `omnizip` bump), Brotli 1.2.1 (not affected) and 7-Zip 26
+  (not applicable), cross-referenced with
+  [omnizip-rs#998](https://github.com/omnizip/omnizip-rs/issues/998) /
+  [PR #1013](https://github.com/omnizip/omnizip-rs/pull/1013).
+
+### Changed
+
+- **`omnizip` 0.21.158 → 0.21.162 (#667)** across `limnifs-core`,
+  `limnifs-write`, `limnifs-reader` and `limni` (and both lockfiles):
+  0.21.161 brings the zstd 1.6 decoder hardening from
+  [omnizip-rs PR #1013](https://github.com/omnizip/omnizip-rs/pull/1013)
+  (FSE zero-run hang fix, FSE/Huffman table validation,
+  `Frame_Content_Size` equality with the 4-byte FCS parser fix,
+  raw/RLE `Block_Maximum_Size`, bounded reserve) to the
+  `limnifs-reader` zstd path; 0.21.162 fixes the XZ block-header size
+  byte 0xFF overflow ([omnizip-rs#1024](https://github.com/omnizip/omnizip-rs/issues/1024),
+  found by the new `codec_decode` fuzz target). Decoder-only: encoder
+  output, `v1_freeze_pin` and MSRV 1.85 unchanged; no wire-format
+  change.
+
+### Fixed
+
+- **ZSTD decoder hardening from the 2027 advisory review (#667)** — the
+  in-tree `read_fse_table_mapped_into` replicated upstream's `previous0`
+  zero-run infinite loop on a malformed FSE normalized-counts header
+  whose refill window stays all-zero/all-ones (CPU DoS reachable from a
+  crafted frame's Huffman-weights or sequences table); it now fails once
+  the 256-symbol alphabet is exhausted (regression
+  `fse_zero_run_terminates_with_error`). Parity with upstream
+  PR #1013 in `zstd_fast`: raw and RLE blocks over
+  `Block_Maximum_Size = min(Window_Size, 128 KiB)` are rejected;
+  frames must decode to their declared `Frame_Content_Size`; one-shot
+  output reserve is bounded by the reachable block capacity. Tests
+  `raw_and_rle_blocks_over_block_max_size_are_rejected`,
+  `frame_content_size_mismatch_is_rejected`. The `codec_decode` fuzz
+  smoke run also found an XZ block-header size byte 0xFF `u8` overflow
+  panic in omnizip 0.21.161 (fixed upstream in 0.21.162, issue
+  [omnizip-rs#1024](https://github.com/omnizip/omnizip-rs/issues/1024));
+  the crash input is committed as
+  `fuzz/seeds/codec_decode/regression-xz-block-header-ff.bin` with
+  regression test `xz_block_header_size_byte_0xff_does_not_panic`.
+  Decoder-only: encoder output, `v1_freeze_pin` and MSRV are unchanged.
+>>>>>>> origin/feat/667-security-hardening
 
 ## [0.4.15] — 2026-12-31
 

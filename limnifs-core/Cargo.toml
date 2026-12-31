@@ -24,6 +24,13 @@ getrandom.workspace = true
 # through this one pin. `default-features = false` keeps the
 # archive/container crypto and flate2 deps out (omnizip-rs#917).
 #
+# 0.21.161 carries the zstd 1.6 decoder hardening from omnizip-rs PR
+# #1013 (#667 CVE review): FSE zero-run/FCS/Block_Maximum_Size fixes and
+# the 4-byte Frame_Content_Size parser fix; 0.21.162 fixes the XZ block
+# header size byte 0xFF overflow (omnizip-rs#1024, found by the #667
+# codec_decode fuzz target). Decoder-only; encoder output is unchanged
+# (v1 freeze pin stays green).
+#
 # `brotli` enables the unified `omnizip::brotli` encoder/decoder
 # (0.21.158: clock-free on wasm32, large-window WBITS 25..=30 with the
 # u16 block-type switch code fix for #959). It backs
@@ -35,7 +42,7 @@ getrandom.workspace = true
 # 0x04. `omnizip-brotli` pulls the per-module `omnizip-codecs` 0.21.136
 # for its `Codec` trait — the same trait crate the frozen LZ4 wrapper
 # uses; that is why `omnizip-codecs` remains a direct dependency.
-omnizip = { version = "0.21.158", default-features = false, features = [
+omnizip = { version = "0.21.162", default-features = false, features = [
     "brotli",
     "bzip2",
     "codecs",

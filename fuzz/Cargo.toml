@@ -88,4 +88,8 @@ path = "fuzz_targets/key_wrap_envelope.rs"
 name = "remote_read"
 path = "fuzz_targets/remote_read.rs"
 
+[[bin]]
+name = "codec_decode"
+path = "fuzz_targets/codec_decode.rs"
+
 [workspace]

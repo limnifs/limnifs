@@ -376,7 +376,8 @@ are the review checklist. `fill_dict`'s fallback path has an explicit
 
 ### 8.2 Fuzz targets
 
-`fuzz/README.md` documents **17 cargo-fuzz targets**:
+`fuzz/README.md` documents **18 cargo-fuzz targets** (17 from #572 plus
+`codec_decode`, the 0.4 codecs/transforms decode-only harness from #667):
 
 | Target | Path exercised |
 |---|---|
@@ -397,6 +398,7 @@ are the review checklist. `fill_dict`'s fallback path has an explicit
 | `ocb3_decrypt` | OCB3 decrypt/tag verify and encrypt round-trip |
 | `key_wrap_envelope` | `key_wrap::unwrap_key` over fuzzed `WrappedKey` |
 | `remote_read` | `BoundedPositionedReader` + `parse_slab_record_table` + `PagedSlab::open` over a fuzzed `PositionedReader` |
+| `codec_decode` | 0.4 codecs/transforms decode-only harness (`Codec::decompress` directly, no catch_unwind): precomp-deflate `PCD1`/`PCD2` (incl. forward mode 2), precomp-jpeg `PCJ1`/`PCJ2`/`PCJ3`, ml-xform `MLF1`, shuffle+xz, text/xform, xml-xform, brotli-lw |
 
 Seeding: `.github/workflows/nightly-fuzz.yml` (daily 08:00 UTC, or
 `workflow_dispatch` with `duration`, default 600 s) runs each target with
@@ -420,7 +422,7 @@ are kept as unit tests.
   checks** (`cargo semver-checks --workspace --all-features`), **Windows**
   native check + tests on x86_64 and arm64 (all features except `fuse`),
   **WASM** native tests + wasm32 check + Node smoke.
-- `.github/workflows/nightly-fuzz.yml`: 17-target fuzz matrix (§8.2).
+- `.github/workflows/nightly-fuzz.yml`: 18-target fuzz matrix (§8.2).
 - `.github/workflows/differential-gate.yml`: cross-reader differential
   gate against `limnifs-py`.
 - `.github/workflows/cross-version.yml`: older-reader compatibility gate.
