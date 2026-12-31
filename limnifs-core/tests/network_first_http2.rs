@@ -420,7 +420,7 @@ fn send_plan(
                 declared_length = Some(1024);
                 reset_mid_body = true;
             }
-            Mode::ServerError => unreachable!("handled above"),
+            Mode::ServerError => panic!("server-error mode is handled above"),
         }
     } else {
         status = 404;
