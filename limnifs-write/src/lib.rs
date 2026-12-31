@@ -31,6 +31,7 @@ pub mod delta_builder;
 pub mod dictionary;
 pub mod erofs;
 pub mod file_categorizer;
+mod ml_tensor;
 use file_categorizer::FileCategorizer;
 pub mod flatten;
 pub mod plan;
@@ -569,6 +570,53 @@ pub fn write_layer_with_profile(
     config: &WriteConfig,
     profile_name: Option<&str>,
 ) -> Result<WriteArtifact, WriteError> {
+    write_layer_inner(base_image, root, config, profile_name, false)
+}
+
+/// Opt-in tensor-level ML dedup/delta layer (#656): like
+/// [`write_layer_with_profile`], but model containers are written as
+/// per-tensor content-addressed drops and changed tensors are
+/// delta-encoded against the base image's same-path model file
+/// (`ml-tensor-delta`, codec `0x39`). Identical tensors become
+/// `CODEC_REFERENCED` base hits. Additive: the default writer paths and
+/// `v1_freeze_pin` are untouched.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on the same conditions as
+/// [`write_layer_with_profile`].
+pub fn write_layer_with_ml_tensor_dedup(
+    base_image: &Path,
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+) -> Result<WriteArtifact, WriteError> {
+    write_layer_inner(base_image, root, config, profile_name, true)
+}
+
+fn write_layer_inner(
+    base_image: &Path,
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+    ml_tensor_dedup: bool,
+) -> Result<WriteArtifact, WriteError> {
+    // The opt-in tensor path disables ZSTD dictionary training: delta
+    // chains resolve base tensor drops across snapshots whose dictionary
+    // tables are snapshot-scoped, and the tensor drops themselves are
+    // tournament-compressed (shuffle+xz/xz/zstd) weight data where the
+    // dictionary pass has no history to offer.
+    let ml_cfg;
+    let config = if ml_tensor_dedup {
+        ml_cfg = {
+            let mut c = config.clone();
+            c.dictionaries.enabled = false;
+            c
+        };
+        &ml_cfg
+    } else {
+        config
+    };
     // Load the base image's drop set + manifest root.
     let base_root = load_base_drop_index(base_image)?.1;
     let base_drop_index: std::sync::Arc<dyn BaseDropSet> = {
@@ -622,6 +670,13 @@ pub fn write_layer_with_profile(
         ctx.carry_index = Some(std::sync::Arc::new(carry));
     }
     ctx.base_root = Some(base_root);
+    if ml_tensor_dedup {
+        ctx.ml_tensor_dedup = true;
+        // The base image's files feed the tensor-delta reference; an
+        // unreadable base just means no delta (per-tensor split only).
+        ctx.base_models = ml_tensor::ImageBaseModels::open(base_image, root)
+            .map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn ml_tensor::BaseModelProvider>);
+    }
 
     // Rest is identical to write_directory_with_config.
     let root_inode_number = ctx.walk(root)?;
@@ -737,9 +792,20 @@ pub fn write_against_registry(
     prev_manifest: Option<(&[u8], &Path)>,
     config: &WriteConfig,
 ) -> Result<WriteArtifact, WriteError> {
-    write_against_registry_impl(root, registry, prev_manifest, config, None, None, None)
+    write_against_registry_impl(
+        root,
+        registry,
+        prev_manifest,
+        config,
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_against_registry_impl(
     root: &Path,
     registry: std::sync::Arc<dyn limnifs_core::drop_registry::DropRegistry>,
@@ -748,6 +814,8 @@ fn write_against_registry_impl(
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
     seal: Option<VaultSeal<'_>>,
     profile_name: Option<&str>,
+    ml_tensor_dedup: bool,
+    base_models: Option<std::sync::Arc<dyn ml_tensor::BaseModelProvider>>,
 ) -> Result<WriteArtifact, WriteError> {
     let mut ctx = WriteContext::new();
     ctx.chunker = chunker_from_config(config)?;
@@ -764,6 +832,8 @@ fn write_against_registry_impl(
     ctx.dms = config.dms.clone();
     ctx.profile_name = profile_name.map(str::to_owned);
     ctx.base_drop_index = Some(std::sync::Arc::new(RegistryDropSet(registry)));
+    ctx.ml_tensor_dedup = ml_tensor_dedup;
+    ctx.base_models = base_models;
     if config.carry_forward {
         if let Some((prev_bytes, base_anchor)) = prev_manifest {
             let carry = carry_index_from_manifest(prev_bytes, base_anchor)?;
@@ -796,6 +866,28 @@ pub fn commit_vault_snapshot(
     commit_vault_snapshot_with_progress(vault, root, prev_manifest, config, &mut noop)
 }
 
+/// Opt-in tensor-level ML dedup/delta snapshot (#656): like
+/// [`commit_vault_snapshot`], but recognised model containers
+/// (`safetensors`, PyTorch zip, HDF5, GGUF) are written as per-tensor
+/// content-addressed drops, changed tensors are delta-encoded against
+/// the previous snapshot's same-path model file (`ml-tensor-delta`,
+/// codec `0x39`), and unchanged tensors dedupe by `DropId` against the
+/// vault registry. Additive: the default writer paths and
+/// `v1_freeze_pin` are untouched. Not combinable with the sealed
+/// (encrypted) vault variants.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem, WAL, or format errors.
+pub fn commit_vault_snapshot_with_ml_tensor_dedup(
+    vault: &mut limnifs_core::vault::VaultStore,
+    root: &Path,
+    prev_manifest: Option<&[u8]>,
+    config: &WriteConfig,
+) -> Result<VaultSnapshot, WriteError> {
+    commit_vault_snapshot_inner(vault, root, prev_manifest, config, None, None, None, true)
+}
+
 /// [`commit_vault_snapshot`] with progress reporting and cancellation
 /// (#363). `on_progress` receives a [`WriteProgress`] snapshot at
 /// least ~once per second while files are compressed and returns
@@ -823,6 +915,7 @@ pub fn commit_vault_snapshot_with_progress(
         Some(on_progress),
         None,
         None,
+        false,
     )
 }
 
@@ -867,6 +960,7 @@ pub fn commit_vault_snapshot_with_slab_uri_prefix(
         None,
         None,
         Some(&prefix),
+        false,
     )
 }
 
@@ -898,6 +992,7 @@ pub fn commit_vault_snapshot_with_key(
         None,
         Some(VaultSeal::Master(key)),
         None,
+        false,
     )
 }
 
@@ -946,6 +1041,7 @@ pub fn commit_vault_snapshot_with_drop_keys(
             recipients,
         }),
         None,
+        false,
     )
 }
 
@@ -989,9 +1085,11 @@ pub fn commit_vault_snapshot_with_hybrid_drop_keys(
             recipients,
         }),
         None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_vault_snapshot_inner(
     vault: &mut limnifs_core::vault::VaultStore,
     root: &Path,
@@ -1000,7 +1098,22 @@ fn commit_vault_snapshot_inner(
     on_progress: Option<&mut dyn FnMut(WriteProgress) -> bool>,
     seal: Option<VaultSeal<'_>>,
     slab_uri_prefix: Option<&str>,
+    ml_tensor_dedup: bool,
 ) -> Result<VaultSnapshot, WriteError> {
+    // The opt-in tensor path disables ZSTD dictionary training (see
+    // `write_layer_inner`): base tensor drops must decode without a
+    // snapshot-scoped dictionary table.
+    let ml_cfg;
+    let config = if ml_tensor_dedup {
+        ml_cfg = {
+            let mut c = config.clone();
+            c.dictionaries.enabled = false;
+            c
+        };
+        &ml_cfg
+    } else {
+        config
+    };
     // Merge any other host's committed entries into the registry
     // before dedup consults it (cheap: two size stats when unchanged).
     vault.refresh().map_err(io_core)?;
@@ -1016,6 +1129,21 @@ fn commit_vault_snapshot_inner(
     // LMSK v1 for reader compatibility.
     let mut vault_cfg = config.clone();
     vault_cfg.defaults.seekable_v2 = true;
+    // Opt-in tensor delta base (#656): the previous snapshot's
+    // same-path model files, decoded through the vault's own slabs.
+    let base_models: Option<std::sync::Arc<dyn ml_tensor::BaseModelProvider>> = if ml_tensor_dedup {
+        prev_manifest.and_then(|m| {
+            ml_tensor::VaultBaseModels::from_manifest(
+                std::sync::Arc::clone(&shared),
+                vault.dir(),
+                m,
+                root,
+            )
+            .map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn ml_tensor::BaseModelProvider>)
+        })
+    } else {
+        None
+    };
     let write_res = write_against_registry_impl(
         root,
         registry,
@@ -1024,6 +1152,8 @@ fn commit_vault_snapshot_inner(
         on_progress,
         seal,
         None,
+        ml_tensor_dedup,
+        base_models,
     );
     // Restore VaultIndex before propagating any error so the caller's
     // VaultStore is never left empty.
@@ -1351,6 +1481,8 @@ fn write_directory_body(
     let seekable = config.defaults.seekable_policy();
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
+    let ml_tensor_dedup = ctx.ml_tensor_dedup;
+    let base_models = ctx.base_models.clone();
     // Process files in parallel batches so the progress callback can
     // run on this thread between batches and cancel cleanly (#363).
     const PROGRESS_BATCH: usize = 64;
@@ -1400,6 +1532,8 @@ fn write_directory_body(
                 carry_index.as_deref(),
                 csv_segment_target,
                 pcm_xform_eager,
+                ml_tensor_dedup,
+                base_models.as_deref(),
             )
         };
         // Bounded rayon sizing: a one-file batch stays on the calling
@@ -1541,6 +1675,49 @@ pub fn write_directory_with_config_and_profile_and_corpus_dictionary(
     Ok(ctx.assemble())
 }
 
+/// Opt-in tensor-level ML dedup/delta directory image (#656): like
+/// [`write_directory_with_config_and_profile_and_corpus_dictionary`]
+/// (same streaming writer, `profile_name` recorded when `Some`), but
+/// recognised model containers are written as per-tensor
+/// content-addressed drops so identical tensors dedupe by `DropId`
+/// inside the image. No base snapshot exists for a standalone
+/// directory write, so no delta drops are emitted (use
+/// [`write_layer_with_ml_tensor_dedup`] or
+/// [`commit_vault_snapshot_with_ml_tensor_dedup`] for deltas against a
+/// base). Additive: the default writer paths and `v1_freeze_pin` are
+/// untouched.
+///
+/// # Errors
+///
+/// Returns [`WriteError`] on filesystem or configuration errors.
+pub fn write_directory_with_ml_tensor_dedup(
+    root: &Path,
+    config: &WriteConfig,
+    profile_name: Option<&str>,
+) -> Result<WriteArtifact, WriteError> {
+    // No ZSTD dictionary training on the opt-in tensor path (see
+    // `write_layer_inner`).
+    let ml_cfg = {
+        let mut c = config.clone();
+        c.dictionaries.enabled = false;
+        c
+    };
+    let config = &ml_cfg;
+    let mut ctx = WriteContext::new();
+    ctx.chunker = chunker_from_config(config)?;
+    ctx.categorizers_disabled = config.categorizers.is_empty();
+    ctx.rw_mode = matches!(config.mode, crate::config::ImageMode::ReadWrite(_));
+    ctx.auto_turnover = config.turnover_threshold > 0;
+    ctx.collect_dict_samples = config.dictionaries.enabled;
+    ctx.slab_hints = config.slab_hints.clone();
+    ctx.ec = config.ec;
+    ctx.dms = config.dms.clone();
+    ctx.profile_name = profile_name.map(str::to_owned);
+    ctx.ml_tensor_dedup = true;
+    write_directory_streaming(&mut ctx, root, config)?;
+    Ok(ctx.assemble())
+}
+
 /// Walk + compress with producer/consumer overlap (TODO.perf/15).
 ///
 /// The tree walk runs on a scoped producer thread and forwards each
@@ -1586,6 +1763,8 @@ fn write_directory_streaming(
     let seekable = config.defaults.seekable_policy();
     let csv_segment_target = config.csv_segment_target();
     let pcm_xform_eager = config.pcm_xform_eager;
+    let ml_tensor_dedup = ctx.ml_tensor_dedup;
+    let base_models = ctx.base_models.clone();
 
     ctx.inline_threshold = inline_threshold;
     ctx.metadata_externalize_threshold = config.defaults.metadata_externalize_threshold;
@@ -1695,6 +1874,8 @@ fn write_directory_streaming(
                         carry_index.as_deref(),
                         csv_segment_target,
                         pcm_xform_eager,
+                        ml_tensor_dedup,
+                        base_models.as_deref(),
                     );
                     (base + k, pf, r)
                 };
@@ -1782,6 +1963,10 @@ pub(crate) type RawDrop = ([u8; 32], Vec<u8>, std::sync::Arc<[u8]>, u8, u8);
 pub(crate) struct ChunkedFileResult {
     drops: Vec<RawDrop>, // (id, plaintext, compressed, codec, flags)
     slices: Vec<PendingSlice>,
+    /// True when every drop came from the opt-in tensor-level ML path
+    /// (#656): those drops stay standalone (one tensor per decode
+    /// unit) and never join a solid group.
+    tensor_drops: bool,
 }
 
 /// Resolved tournament configuration passed to per-chunk compression.
@@ -2009,6 +2194,7 @@ fn referenced_whole_file_drop(drop_id: [u8; 32], file_len: usize) -> ChunkedFile
     ChunkedFileResult {
         drops: vec![(drop_id, Vec::new(), Vec::new().into(), CODEC_REFERENCED, 0)],
         slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len as u64)],
+        tensor_drops: false,
     }
 }
 
@@ -2156,6 +2342,7 @@ fn process_whole_file_drop(
     Ok(ChunkedFileResult {
         drops: vec![(drop_id, data.to_vec(), best_compressed, best_codec, flags)],
         slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len)],
+        tensor_drops: false,
     })
 }
 
@@ -2251,7 +2438,11 @@ fn segmented_csv_drops(
             offset(end)?,
         ));
     }
-    Ok(ChunkedFileResult { drops, slices })
+    Ok(ChunkedFileResult {
+        drops,
+        slices,
+        tensor_drops: false,
+    })
 }
 
 /// Process a single file's contents (CPU-heavy work that runs in a
@@ -2317,6 +2508,12 @@ pub(crate) fn compress_chunk_with_tournament(
         if codec_id == limnifs_core::codec::CODEC_STORE {
             continue;
         }
+        // #655: the large-group candidates (PPMd7) are solid-group
+        // only — a chunk or seekable frame is too small for the
+        // context model to pay for its arena.
+        if is_large_group_codec(codec_id) {
+            continue;
+        }
         // #614: the container transforms are exempt from the ratio
         // short-circuit. A general codec under the threshold says
         // nothing about whether the chunk embeds deflate streams (a
@@ -2358,6 +2555,38 @@ fn is_precomp_codec(codec_id: u8) -> bool {
         codec_id,
         limnifs_core::codec::CODEC_PRECOMP_DEFLATE | limnifs_core::codec::CODEC_PRECOMP_JPEG
     )
+}
+
+/// Smallest solid-group plaintext (in bytes) the PPMd7 group candidate
+/// competes on (#655). `max-ratio` groups are 64 MiB; 8 MiB is the fast
+/// solid-group window, below which the context model pays its arena and
+/// warm-up for less ratio than the LZMA transform. Chunks, seekable
+/// frames and small test inputs therefore never run PPMd7.
+pub(crate) const PPMD7_MIN_GROUP_BYTES: usize = 8 * 1024 * 1024;
+
+/// Codecs that compete only on large solid-group payloads (#655):
+/// currently PPMd7 (`ppmd`, 0x0C). The chunk tournament and the
+/// seekable-frame probe skip them; [`compress_group_with_tournament`]
+/// runs them for large non-binary groups, exempt from the ratio
+/// short-circuit (the LZMA transform solves a text group below 40% and
+/// would otherwise hide the PPMd candidate).
+fn is_large_group_codec(codec_id: u8) -> bool {
+    codec_id == limnifs_core::codec::CODEC_PPMD
+}
+
+/// Whether `codec_id` may compete on a solid group of `group_class`
+/// and `len` bytes in the large-group tournament (#655): large-group
+/// codecs need a large non-binary group; every other codec is
+/// unrestricted here.
+fn large_group_codec_eligible(codec_id: u8, len: usize, group_class: classifier::Class) -> bool {
+    if !is_large_group_codec(codec_id) {
+        return true;
+    }
+    len >= PPMD7_MIN_GROUP_BYTES
+        && matches!(
+            group_class,
+            classifier::Class::Text | classifier::Class::Code | classifier::Class::Sparse
+        )
 }
 
 /// Codecs the ratio short-circuit does not skip. The container
@@ -2461,8 +2690,14 @@ struct GroupFallback {
 /// (`limnifs_core::codec::compress_with_prefix`); the smaller stream
 /// wins, a tie keeping the cold stream. The short-circuit rule and the
 /// small-chunk / store preambles match [`compress_chunk_with_tournament`]
-/// with `Class::Text`, so with both sources `None` the result equals
-/// it byte for byte.
+/// with `Class::Text`, so with both sources `None` and no eligible
+/// large-group codec the result equals it byte for byte.
+///
+/// #655: large-group codecs (`PPMd7`) are skipped here unless the
+/// group is at least [`PPMD7_MIN_GROUP_BYTES`] and `group_class` is
+/// non-binary, and they are exempt from the ratio short-circuit (the
+/// LZMA transform takes a text group below 40% and would otherwise
+/// hide the PPMd candidate).
 ///
 /// The corpus-dictionary candidate (#564) is evaluated **independently**
 /// of the baseline (cold + previous-group) tournament: it does not
@@ -2474,6 +2709,7 @@ struct GroupFallback {
 /// `(codec, bytes, warm, None)`.
 fn compress_group_with_tournament(
     chunk: &[u8],
+    group_class: classifier::Class,
     text_codec: u8,
     tunables: &limnifs_core::codec::CodecTunables,
     tournament: &TournamentSpec,
@@ -2504,13 +2740,18 @@ fn compress_group_with_tournament(
     let mut best_dict: Option<(u8, std::sync::Arc<[u8]>)> = None;
     // #614: the precomp transforms stay in the running after the
     // short-circuit fires (see `compress_chunk_with_tournament`);
-    // #640: `brotli-lw` is exempt for the same reason.
+    // #640: `brotli-lw` is exempt for the same reason; #655: eligible
+    // large-group codecs are exempt too.
     let mut short_circuited = false;
     for &codec_id in &tournament.codec_ids {
         if codec_id == limnifs_core::codec::CODEC_STORE {
             continue;
         }
-        if short_circuited && !is_short_circuit_exempt(codec_id) {
+        if is_large_group_codec(codec_id) {
+            if !large_group_codec_eligible(codec_id, chunk.len(), group_class) {
+                continue;
+            }
+        } else if short_circuited && !is_short_circuit_exempt(codec_id) {
             continue;
         }
         let cold = limnifs_core::codec::compress_with_tunables(codec_id, chunk, tunables)
@@ -2694,6 +2935,8 @@ fn process_file(
     carry_index: Option<&std::collections::BTreeMap<PathBuf, limnifs_core::query::CarryEntry>>,
     csv_segment_target: usize,
     pcm_xform_eager: bool,
+    ml_tensor_dedup: bool,
+    base_models: Option<&dyn ml_tensor::BaseModelProvider>,
 ) -> Result<ChunkedFileResult, WriteError> {
     // Stat-tuple carry-forward (#317): a file whose (size, mtime,
     // ctime) matches the previous snapshot is referenced from the
@@ -2726,7 +2969,11 @@ fn process_file(
                         )
                     })
                     .collect();
-                return Ok(ChunkedFileResult { drops, slices });
+                return Ok(ChunkedFileResult {
+                    drops,
+                    slices,
+                    tensor_drops: false,
+                });
             }
             // Inline content here means the base used a larger inline
             // threshold than this build: fall through to a normal read.
@@ -2802,7 +3049,26 @@ fn process_file(
         return Ok(ChunkedFileResult {
             drops: vec![(drop_id, data.to_vec(), compressed, codec_id, flags)],
             slices: vec![PendingSlice::whole_drop(drop_id, 0, file_len as u64)],
+            tensor_drops: false,
         });
+    }
+
+    // Opt-in tensor-level ML path (#656): split a recognised model
+    // container into per-tensor drops (and delta drops against the
+    // base snapshot's same-path file). Falls through unchanged when
+    // the file does not parse or a segment exceeds the drop ceiling.
+    if ml_tensor_dedup {
+        if let Some(result) = ml_tensor::process_ml_tensor_file(
+            &pf.path,
+            data,
+            base_models,
+            base_drop_index,
+            tunables,
+            text_codec,
+            tournament,
+        ) {
+            return Ok(result);
+        }
     }
 
     if use_categorizers {
@@ -3094,7 +3360,11 @@ fn process_file(
         .collect();
 
     let _ = file_len;
-    Ok(ChunkedFileResult { drops, slices })
+    Ok(ChunkedFileResult {
+        drops,
+        slices,
+        tensor_drops: false,
+    })
 }
 
 struct PendingDrop {
@@ -3122,6 +3392,10 @@ struct PendingDrop {
     flags: u8,
     /// AEAD id sealing `compressed` (0x00 = plaintext; #369).
     aead: u8,
+    /// In-memory only: drop from the opt-in tensor-level ML path
+    /// (#656). Never joins a solid group, so its decode unit stays one
+    /// tensor. Not a wire field.
+    no_solid: bool,
 }
 
 impl PendingDrop {
@@ -4043,6 +4317,15 @@ struct WriteContext {
     /// so readers know which image provides the referenced drops.
     /// `None` for standalone writes.
     base_root: Option<[u8; 32]>,
+    /// Opt-in tensor-level ML dedup/delta (#656): split recognised
+    /// model containers into per-tensor content-addressed drops and
+    /// delta-encode changed tensors against `base_models`. Set only
+    /// by the `*_with_ml_tensor_dedup` entry points; false leaves
+    /// every existing writer path byte-identical.
+    ml_tensor_dedup: bool,
+    /// Base snapshot file bytes for the tensor delta reference
+    /// (`Some` only when `ml_tensor_dedup` is on and a base exists).
+    base_models: Option<std::sync::Arc<dyn ml_tensor::BaseModelProvider>>,
     /// Compressed-metadata size above which the blob is externalized
     /// to a sidecar (issue #187). Defaults to
     /// [`METADATA_EXTERNALIZE_THRESHOLD`]; overridable via
@@ -4143,6 +4426,8 @@ impl WriteContext {
             corpus_dictionary: None,
             base_drop_index: None,
             base_root: None,
+            ml_tensor_dedup: false,
+            base_models: None,
             pending_sink: None,
             carry_index: None,
             slab_hints: None,
@@ -4338,6 +4623,7 @@ impl WriteContext {
             None
         };
         let mut dup = 0usize;
+        let no_solid = result.tensor_drops;
         for (drop_id, plaintext, compressed, codec, flags) in result.drops {
             if self.drop_index.insert(drop_id) {
                 dup += 1;
@@ -4373,6 +4659,7 @@ impl WriteContext {
                     },
                     flags,
                     aead: 0,
+                    no_solid,
                 });
             }
         }
@@ -4428,6 +4715,7 @@ impl WriteContext {
             plaintext: None,
             flags: 0,
             aead: 0,
+            no_solid: false,
         }
     }
 
@@ -4736,6 +5024,7 @@ impl WriteContext {
                 // standalone so grouping never spends codec time on
                 // incompressible data.
                 if drop.flags != 0
+                    || drop.no_solid
                     || drop.dict_id != limnifs_core::drop_record::NO_DICT
                     || drop.plaintext_len == 0
                     || (!deferred
@@ -4854,6 +5143,7 @@ impl WriteContext {
                     plaintext: None,
                     flags: 0,
                     aead: 0,
+                    no_solid: false,
                 },
             );
         }
@@ -5021,11 +5311,68 @@ impl WriteContext {
                 } else {
                     tunables
                 };
+                // #658: per-class adaptive frames. Weight-class
+                // (Binary) groups: `shuffle+zstd` at the profile's zstd
+                // quality, in `seekable.binary_frame_bytes` frames —
+                // byte-shuffled zstd is smaller than `shuffle+xz` on
+                // weight data and decodes at >500 MB/s (~4 ms per
+                // 2 MiB frame). Text-class groups: `brotli-lw` in
+                // `seekable.frame_bytes` frames — Brotli's
+                // metablock-local entropy coding keeps the frame-size
+                // ratio cost to a fraction of xz's and its decoder is
+                // ~4x faster than LZMA. Deterministic from the group's
+                // majority class.
+                let adaptive_plan = if seekable.adaptive_groups() {
+                    Some(match class {
+                        classifier::Class::Binary => (
+                            limnifs_core::codec::CODEC_SHUFFLE_ZSTD,
+                            seekable.binary_frame_bytes(),
+                        ),
+                        _ => (
+                            limnifs_core::codec::CODEC_BROTLI_LW,
+                            seekable.frame_bytes,
+                        ),
+                    })
+                } else {
+                    None
+                };
+                let effective_frame_bytes =
+                    adaptive_plan.map_or(seekable.frame_bytes, |(_, frame)| frame);
                 if seekable.solid_groups
                     && group.buf.len()
-                        > seekable
-                            .emission_threshold(limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD)
+                        > limnifs_core::seekable::SEEKABLE_EMISSION_THRESHOLD
+                            .max(effective_frame_bytes)
                 {
+                    if let Some((adaptive_codec, frame_bytes)) = adaptive_plan {
+                        let encoded = if seekable.v2 {
+                            limnifs_core::seekable::encode_seekable_v2_with_frame_size(
+                                adaptive_codec,
+                                &group.buf,
+                                group_tunables,
+                                frame_bytes,
+                            )
+                        } else {
+                            limnifs_core::seekable::encode_seekable_with_frame_size(
+                                adaptive_codec,
+                                &group.buf,
+                                group_tunables,
+                                frame_bytes,
+                            )
+                        };
+                        if let Ok(container) = encoded {
+                            return SolidGroupEncode {
+                                class,
+                                codec_id: adaptive_codec,
+                                compressed: container.into(),
+                                framed: true,
+                                warm: WarmStart::None,
+                                fallback: None,
+                            };
+                        }
+                        // Encoder failure degrades to the probe path
+                        // below — a container problem never fails the
+                        // write.
+                    }
                     let probe_len = group.buf.len().min(seekable.frame_bytes);
                     let (codec_id, _) = compress_chunk_with_tournament(
                         &group.buf[..probe_len],
@@ -5109,6 +5456,7 @@ impl WriteContext {
                 };
                 let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
                     &group.buf,
+                    class,
                     text_codec,
                     group_tunables,
                     tournament,
@@ -5159,7 +5507,13 @@ impl WriteContext {
                 let dict_hash = hash_section(dict);
                 let dict_known = self.drop_index.contains(&dict_hash);
                 let (dict_codec, dict_compressed, _, _) = compress_group_with_tournament(
-                    dict, text_codec, tunables, tournament, None, None,
+                    dict,
+                    classifier::Class::Text,
+                    text_codec,
+                    tunables,
+                    tournament,
+                    None,
+                    None,
                 );
                 let section_entry = 34 * seeded_groups
                     + if self.prefix_dictionaries.is_empty() {
@@ -5191,6 +5545,7 @@ impl WriteContext {
                             plaintext: None,
                             flags: 0,
                             aead: 0,
+                            no_solid: false,
                         });
                     }
                 } else {
@@ -5495,6 +5850,7 @@ impl WriteContext {
                 plaintext: None,
                 flags: 0,
                 aead: 0,
+                no_solid: false,
             });
         }
     }
@@ -6522,6 +6878,7 @@ mod tests {
         };
         let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
             &chunk,
+            classifier::Class::Text,
             limnifs_core::codec::CODEC_BROTLI_LW,
             &tunables,
             &tournament,
@@ -6537,6 +6894,169 @@ mod tests {
             u32::try_from(chunk.len()).expect("fits u32"),
         )
         .expect("brotli-lw decode");
+        assert_eq!(back, chunk);
+    }
+
+    #[test]
+    fn large_group_codec_eligibility_gates_size_and_class() {
+        // #655: PPMd7 competes only on large non-binary solid groups.
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES,
+            classifier::Class::Text
+        ));
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES * 8,
+            classifier::Class::Code
+        ));
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES * 8,
+            classifier::Class::Sparse
+        ));
+        assert!(!large_group_codec_eligible(
+            limnifs_core::codec::CODEC_PPMD,
+            PPMD7_MIN_GROUP_BYTES - 1,
+            classifier::Class::Text
+        ));
+        for class in [
+            classifier::Class::Binary,
+            classifier::Class::Compressed,
+            classifier::Class::Media,
+            classifier::Class::Incompressible,
+        ] {
+            assert!(
+                !large_group_codec_eligible(
+                    limnifs_core::codec::CODEC_PPMD,
+                    PPMD7_MIN_GROUP_BYTES * 8,
+                    class
+                ),
+                "PPMd7 must stay out of a {class:?} group"
+            );
+        }
+        // Non-large-group codecs are unrestricted.
+        assert!(large_group_codec_eligible(
+            limnifs_core::codec::CODEC_XML_XFORM,
+            1,
+            classifier::Class::Binary
+        ));
+    }
+
+    #[test]
+    fn chunk_tournament_never_runs_large_group_codecs() {
+        // #655: the chunk tournament skips PPMd7 even when named — only
+        // the solid-group tournament runs it.
+        let chunk = b"word word word line\n".repeat(4000);
+        let mut tunables = limnifs_core::codec::CodecTunables::default();
+        tunables.ppmd_order = 8;
+        tunables.ppmd7_budget = 16 * 1024 * 1024;
+        let tournament = TournamentSpec {
+            codec_ids: vec![limnifs_core::codec::CODEC_PPMD],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 0,
+        };
+        let (codec_id, _compressed) = compress_chunk_with_tournament(
+            &chunk,
+            classifier::Class::Text,
+            limnifs_core::codec::CODEC_PPMD,
+            limnifs_core::codec::CODEC_LZ4,
+            &tunables,
+            &tournament,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_STORE);
+    }
+
+    #[test]
+    fn group_tournament_skips_ppmd_below_the_large_group_floor() {
+        // #655: a solid-group payload below the size floor does not run
+        // PPMd7 (small groups keep the transform winner).
+        let chunk = b"word word word line\n".repeat(4000);
+        let mut tunables = limnifs_core::codec::CodecTunables::default();
+        tunables.ppmd_order = 8;
+        tunables.ppmd7_budget = 16 * 1024 * 1024;
+        let tournament = TournamentSpec {
+            codec_ids: vec![limnifs_core::codec::CODEC_PPMD],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 0,
+        };
+        let (codec_id, _compressed, _warm, _fallback) = compress_group_with_tournament(
+            &chunk,
+            classifier::Class::Text,
+            limnifs_core::codec::CODEC_PPMD,
+            &tunables,
+            &tournament,
+            None,
+            None,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_STORE);
+    }
+
+    #[test]
+    fn group_tournament_skips_ppmd_for_binary_groups() {
+        // #655: a large binary-class group does not run PPMd7.
+        let chunk = vec![0u8; PPMD7_MIN_GROUP_BYTES];
+        let tournament = TournamentSpec {
+            codec_ids: vec![limnifs_core::codec::CODEC_PPMD],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 0,
+        };
+        let (codec_id, _compressed, _warm, _fallback) = compress_group_with_tournament(
+            &chunk,
+            classifier::Class::Binary,
+            limnifs_core::codec::CODEC_PPMD,
+            &limnifs_core::codec::CodecTunables::default(),
+            &tournament,
+            None,
+            None,
+        );
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_STORE);
+    }
+
+    #[test]
+    fn group_tournament_runs_ppmd_on_large_text_groups() {
+        // #655: at or above the size floor a text-class group runs
+        // PPMd7 even after another codec short-circuits the tournament,
+        // and the PPMd stream wins and round-trips.
+        let unit = b"the quick brown fox jumps over the lazy dog 0123456789. ";
+        let repeat = PPMD7_MIN_GROUP_BYTES / unit.len() + 1;
+        let chunk = unit.repeat(repeat);
+        assert!(chunk.len() >= PPMD7_MIN_GROUP_BYTES);
+        let mut tunables = limnifs_core::codec::CodecTunables::default();
+        tunables.ppmd_order = 8;
+        tunables.ppmd7_budget = 16 * 1024 * 1024;
+        let tournament = TournamentSpec {
+            codec_ids: vec![
+                limnifs_core::codec::CODEC_LZ4,
+                limnifs_core::codec::CODEC_PPMD,
+            ],
+            min_size: 16,
+            skip_for_binary: false,
+            short_circuit_permille: 400,
+        };
+        let (codec_id, compressed, warm, fallback) = compress_group_with_tournament(
+            &chunk,
+            classifier::Class::Text,
+            limnifs_core::codec::CODEC_LZ4,
+            &tunables,
+            &tournament,
+            None,
+            None,
+        );
+        // LZ4 hits the 40% short-circuit first; PPMd7 is exempt and its
+        // stream is smaller on this text.
+        assert_eq!(codec_id, limnifs_core::codec::CODEC_PPMD);
+        assert!(matches!(warm, WarmStart::None));
+        assert!(fallback.is_none());
+        let back = limnifs_core::codec::decompress(
+            limnifs_core::codec::CODEC_PPMD,
+            &compressed,
+            u32::try_from(chunk.len()).expect("fits u32"),
+        )
+        .expect("ppmd7 decode");
         assert_eq!(back, chunk);
     }
 

@@ -42,8 +42,11 @@ mod ppmd;
 mod ppmd8;
 mod precomp_common;
 pub mod precomp_deflate;
+mod precomp_deflate_enc;
 #[cfg(test)]
 mod precomp_deflate_fixtures;
+#[cfg(test)]
+mod precomp_deflate_reencode_fixtures;
 mod precomp_deflate_v2;
 pub mod precomp_jpeg;
 mod precomp_jpeg_arith;
@@ -253,6 +256,18 @@ pub const CODEC_PRECOMP_JPEG: u8 = 0x37;
 /// large-window-aware Brotli decoders (`brotli -d --large_window=26`).
 /// Old readers report `0x38` as an unsupported codec.
 pub const CODEC_BROTLI_LW: u8 = 0x38;
+
+/// Codec id `0x39`: tensor-level ML delta (`ml-tensor-delta`, `MTD1`
+/// container, #656) — encodes one per-tensor drop against a base
+/// tensor drop named by a 32-byte `DropId` in the payload; identical
+/// tensors are skipped by content-addressed dedup, changed tensors use
+/// an XOR / float-conversion / quantization-aware residual computed in
+/// canonical tensor order. Decode resolves the base drop through the
+/// store's base lookup (`decompress_with_base`), verifies its BLAKE3
+/// commitment, and rebuilds the target bytes exactly. Opt-in: only
+/// emitted by the tensor-dedup writer path; old readers report `0x39`
+/// as an unsupported codec.
+pub const CODEC_ML_TENSOR_DELTA: u8 = 0x39;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -651,6 +666,10 @@ impl Default for CodecRegistry {
         registry.register(Box::new(transform_xml::XmlXformCodec));
         // ML model-container canonicalization transform (`0x35`, #560).
         registry.register(Box::new(transform_ml::MlXformCodec));
+        // Tensor-level ML delta (`0x39`, #656): base-referenced; the
+        // real entry points are the writer's encode helpers and
+        // `decompress_with_base`.
+        registry.register(Box::new(transform_ml::tensor_delta::MlTensorDeltaCodec));
 
         // Precomp deflate-stream recompression (`0x36`, #562).
         registry.register(Box::new(precomp_deflate::PrecompDeflateCodec));
@@ -774,6 +793,32 @@ pub fn decompress(
     expected_len: u32,
 ) -> Result<Vec<u8>, CoreError> {
     default_registry().decompress(codec_id, compressed, expected_len)
+}
+
+/// Decode a drop whose codec may reference a **base drop** by
+/// `DropId` (codec `0x39`, `ml-tensor-delta`, #656). `base_lookup`
+/// resolves a base drop id to its plaintext (the caller's store, then
+/// its layer/vault resolver); the codec verifies `BLAKE3(base) ==
+/// base_drop_id` before using it. Every other codec delegates to
+/// [`decompress`] and ignores the lookup.
+///
+/// # Errors
+///
+/// Same as [`decompress`], plus [`CoreError::Corrupt`] when a delta
+/// drop's base drop is missing, fails to decode, or fails its
+/// commitment check.
+pub fn decompress_with_base(
+    codec_id: u8,
+    compressed: &[u8],
+    expected_len: u32,
+    base_lookup: &dyn Fn(&[u8; 32]) -> Option<Result<Vec<u8>, CoreError>>,
+) -> Result<Vec<u8>, CoreError> {
+    match codec_id {
+        CODEC_ML_TENSOR_DELTA => {
+            transform_ml::tensor_delta::decompress_with_base(compressed, expected_len, base_lookup)
+        }
+        other => decompress(other, compressed, expected_len),
+    }
 }
 
 /// Codecs whose inner xz stream accepts an LZMA preset dictionary

@@ -4364,8 +4364,8 @@ acceptance target (mozilla ≥ 2% relative) is not met.**
   gains need either a byte-exact re-encoder for the common zlib /
   Java Deflater encoders (recompress-and-verify — the classic precomp
   method) or a parse predictor that stores only deviations; the parse
-  predictor lands in the #614 section below, the re-encoder remains
-  open.
+  predictor lands in the #614 section below, and the byte-exact zlib
+  re-encoder lands in the #657 section below.
 - PNG `IDAT` streams are parsed and rebuilt byte-exactly (including
   streams split across consecutive chunks) but the sampled PNGs did
   not beat the general codec, and the intermediate-payload bound (4×
@@ -4607,9 +4607,10 @@ the single-group `mozilla` image above verifies clean as well.
 ### What remains
 
 - Resolved by #635 (15 zlib configurations: levels 1–9 default and
-  levels 4–9 `Z_FILTERED`; see the #635 section below). A byte-exact
-  re-encoder and libdeflate/miniz_oxide/zlib-ng parsers remain out of
-  scope.
+  levels 4–9 `Z_FILTERED`; see the #635 section below). Resolved by
+  #657: the byte-exact zlib re-encoder (`PCD2` meta mode 2; see the
+  #657 section below). libdeflate/miniz_oxide/zlib-ng parsers remain out
+  of scope.
 - Resolved by #635: PNG `IDAT` corpus tables are in the #635 section
   below.
 
@@ -4821,7 +4822,9 @@ Encode 7–910 ms per jar on the shared host.
 - libdeflate, miniz_oxide and zlib-ng parse algorithms are still not
   modelled; streams from those encoders fall back to exact metadata or,
   where the default L6 predictor deviates sparsely, keep the id-1
-  deviation layout.
+  deviation layout. zlib streams the predictor reproduces with zero
+  deviations now use the single-byte re-encoder metadata (`PCD2` meta
+  mode 2, #657).
 - No new container mode was needed: the configuration id fits in the
   existing metadata's leading `predictor_id` byte additively.
 - High-expansion PNG corpora still hit the #562 intermediate-payload
@@ -5050,3 +5053,757 @@ multi-threaded chunk path.
   Interop verified both ways on xml: reference CLI decodes our `0x38`
   stream (`brotli -d --large_window=26`) byte-exactly, and our `0x38`
   decoder decodes the reference lw26 stream byte-exactly.
+
+## PPMd7 solid-group candidate and the text-ratio frontier — 2026-12-31 (#655)
+
+`max-ratio` now runs the registered PPMd7 codec (`ppmd`, id `0x0C`) on
+large solid groups: the group tournament tries it cold after
+`xml-xform`, exempt from the 40% short-circuit, for a group of at least
+8 MiB whose majority class is not binary (`Text` / `Code` / `Sparse`).
+Chunks, seekable frames and small groups never run it
+(`is_large_group_codec` / `large_group_codec_eligible` in
+`limnifs-write/src/lib.rs`). It is the only codec this issue adds to a
+built-in profile; `max-ratio`'s derived profiles inherit the list,
+`WriteConfig::default_v0_1()` and `v1_freeze_pin` are unchanged.
+PPMd8 (`0x12`) loses on every group measured (below) and is not added.
+
+| | |
+|---|---|
+| Engine | `main` @ `be34f0a` (v0.4.14) + this change; release probes against `limnifs-core` |
+| Machine | macOS 14, arm64 (Apple Silicon, 10 cores), shared dev host at load average 400–660; wall time is unusable, CPU is `/usr/bin/time -l` user+sys and RSS is the process peak |
+| Baselines | recorded 0.4.9 `max-ratio` images (`enwik9.lim` 209,588,658 B, `php.lim` 12,294,933 B, `python.lim` 20,109,609 B, from #557) and the xml-xform linux image (`linux-after`, 134,222,553 B, from #568 and the 0.4.9 scorecard row) |
+| Accounting | image = manifest + slab sidecars + metadata sidecar; group deltas are `ppmd7 − stored-stream` on the decoded group plaintext |
+| Codec settings | PPMd7 order 8, 256 MiB budget (= `max-ratio`'s `ppmd7` tunables via `to_core_tunables`: `ppmd_order` = max(ppmd7 6, ppmd8 8) = 8, `ppmd7_budget` = 256 MiB) |
+
+### Candidate probe on a 64 MiB text group (enwik9-00, 67,108,864 B)
+
+Single-group codec probe (`compress_with_tunables` on the first 64 MiB
+enwik9 slice), plus reference tools on the same slice / its word-only
+payload:
+
+| method | output B | ratio | enc user+sys CPU | peak RSS |
+|---|---:|---:|---:|---:|
+| `xml-xform` max-ratio (0x34) | 16,214,689 | 24.1618% | 128.04 + 5.30 s | 810 MB |
+| PPMd7 o8 m256 (0x0C) | 14,898,913 | 22.2011% | 16.88 + 0.48 s | 338 MB |
+| PPMd7 o16 m256 (0x0C) | 15,414,998 | 22.9701% | 20.55 + 1.44 s | 338 MB |
+| PPMd8 o8 m128 (0x12) | 17,814,977 | 26.5464% | 110.87 + 3.57 s | 587 MB |
+| 7z PPMd o8 mem256 (reference) | 14,899,029 (.7z archive) | — | 15.62 + 0.37 s | 275 MB |
+| 7z PPMd o16 mem1g (reference) | 14,588,517 (.7z archive) | — | 20.52 + 0.95 s | 1,079 MB |
+| 7z PPMd o16 mem512 on the word-only payload | 14,739,296 (.7z archive) | — | 14.38 + 0.52 s | 542 MB |
+| reference xz max-ratio options on the word-only payload (38,901,710 B) | 16,220,632 | 24.1748% of slice | 27.07 + 0.82 s | 419 MB |
+
+- **PPMd7 beats `xml-xform` by 1.96 pp on the slice** (14,898,913 vs
+  16,214,689) and matches 7-Zip's PPMd7 size (14,899,029 archive
+  includes the ~116 B 7z header) at 16.9 s CPU — cheaper than
+  `xml-xform`'s 128 s, at 338 MB against its 810 MB. Order 16 with the
+  256 MiB budget is worse (15,414,998): the arena is too small for the
+  order-16 context tree (7-Zip's order 16 needed 1 GiB). PPMd8's
+  standalone model loses badly (26.55%).
+- PPMd on the word-only payload is worse than on plaintext (7-Zip
+  order 16: 14,739,296 vs 14,588,517), so the candidate is raw PPMd7,
+  not a transform + PPMd composite.
+
+### Transform and warm-start probes (evaluated, not shipped)
+
+Word-dictionary variants of the `xml-xform` word payload compressed
+with reference `xz -c -T1 --lzma2=preset=5,nice=64,lc=4,pb=0,dict=64MiB`
+on the enwik9-00 slice:
+
+| word payload variant | payload B | xz B | Δ vs baseline |
+|---|---:|---:|---:|
+| baseline: 16,384 words, lexicographic ids, ranked by count | 38,901,710 | 16,220,632 | — |
+| 32,512 words (16,384 two-byte + 16,128 three-byte `0x7F hi lo`), lex, count | 36,852,443 | 16,172,376 | −48,256 (−0.072 pp) |
+| 16,384 words, frequency ids, ranked by count | 38,901,710 | 16,181,688 | −38,944 (−0.058 pp) |
+| 16,384 words, frequency ids, ranked by saving | 38,524,077 | 16,142,200 | −78,432 (−0.117 pp) |
+| 32,512-word mixed tier, frequency ids, ranked by saving | 36,750,644 | not completed | — |
+
+None of these transform changes is shipped: the best measured delta is
+−0.12 pp on one group, the 32,512-word extension needs a new container
+format (an old reader rejects `0x7F hi` with `hi` 0x40..0x7E), and the
+frequency-id ordering contradicts the spec's lexicographic dictionary
+order. They were not measured on the other three corpora. A warm-start
+prefix-dictionary 128 MiB probe (64 MiB gave 15,963,856 B on
+`enwik9-01`'s word payload, 86.71 s CPU, 801 MB) was stopped before
+the 128 MiB run finished; no result is claimed for it.
+
+### Group-level candidate on the recorded max-ratio images
+
+Each baseline solid-group drop was decoded (reader warm chains
+included), compressed with PPMd7 at the max-ratio tunables, and compared
+against the stored stream; the smaller stream wins.
+
+**enwik9** (baseline 209,588,658 B, 15 groups, 14 warm-started in the
+baseline): 13 of 15 groups measured, **all 13 win**:
+
+| drop | stored B (baseline winner) | PPMd7 B | Δ B |
+|---|---:|---:|---:|
+| 38baab71 | 15,252,785 | 14,289,395 | −963,390 |
+| 6c645e15 | 15,267,529 | 14,263,661 | −1,003,868 |
+| d3bd82eb | 6,537,837 | 5,874,246 | −663,591 |
+| a228e448 | 16,205,377 | 14,890,251 | −1,315,126 |
+| a6ec3698 | 12,955,989 | 12,122,963 | −833,026 |
+| 4ba7c4e9 | 15,945,313 | 14,817,698 | −1,127,615 |
+| 0d11d93e | 13,528,413 | 12,617,579 | −910,834 |
+| 9d5ea2c6 | 15,050,673 | 13,954,736 | −1,095,937 |
+| 223c5371 | 15,717,693 | 14,645,868 | −1,071,825 |
+| 9c8eab7f | 15,174,005 | 14,160,089 | −1,013,916 |
+| 64a85c4c | 14,777,097 | 13,922,359 | −854,738 |
+| 18943a7b | 15,934,473 | 14,798,618 | −1,135,855 |
+| 879cdee0 | 8,728,353 | 7,814,491 | −913,862 |
+| **13 measured** | | | **−12,903,583** |
+| 275d6593 | 14,763,177 | not run | — |
+| 45fb7698 | 13,697,501 | not run | — |
+
+**Conservative enwik9 total** (the two unmeasured drops left unchanged;
+manifest shrink ignored): 209,588,658 − 12,903,583 = **196,685,075 B =
+19.6685%**. At the 13-group average win (−992,583 B) the two remaining
+groups would bring it to ≈ 194.7 MB (19.47%). 12 of the 13 replaced
+drops were warm-started, so the manifest's v3 dictionary section also
+shrinks by 34 B per dropped entry (≤ 476 B).
+
+**Other corpora** (summary; per-group rows in the scratch logs):
+
+| corpus | baseline image B | eligible groups | measured | wins | Δ B |
+|---|---:|---:|---:|---:|---:|
+| enwik9 | 209,588,658 | 15 | 13 | 13 | −12,903,583 |
+| php | 12,294,933 | 2 | 2 | 0 | 0 (loses by +889,213 / +1,296,525) |
+| python | 20,109,609 | 2 | 2 | 0 | 0 (loses by +515,955 / +436,320) |
+| linux (xml-xform image) | 134,222,553 | 20 | 18 | 1 | −32,727 (win 6208b11d; 17 losses) |
+| silesia (557 image) | 49,337,031 | 4 | 0 | — | not run (3 of 4 groups classify Binary: skipped) |
+
+- php: PPMd7 loses on both groups (group 0 5.5080% vs 4.1801%; group 1
+  18.1884% vs 16.6000%). python: loses on both (group 0 19.9211% vs
+  19.1519%; group 1 18.1884% vs 16.6000%).
+- linux: the xmlbench `linux-after` image is the pre-warm #568 image
+  (the 0.4.9 scorecard's linux row); 18 of 20 groups measured, PPMd7
+  wins one by −32,727 B and loses 17 (2 groups not run). The 0.4.9+
+  warm-start pass (#557) was never recorded for linux, so the
+  current-engine baseline may be lower than 134,222,553 B; that delta
+  is unmeasured here.
+- Non-text rows: `classify_solid_majority` reads gpt2, whisper-tiny and
+  resnet50 groups as `Binary`, so PPMd7 is skipped entirely and their
+  output is byte-identical; silesia's 3 Binary groups are skipped and
+  its 1 Text group competes with the smallest-stream-wins rule, so it
+  cannot regress.
+
+### Head-to-head on the four text corpora
+
+Strongest same-class settings from the 2026-12-28 competitor matrix
+(#556; `benchmarks/competitor_matrix.py`: tar stream, tools xz 5.8.4
+`-9e --lzma2=dict=64MiB -T1`, 7-Zip 17.05 `-mx=9 -md=256m`, zstd 1.6.0
+`--ultra -22 --long=31`, brotli 1.2.1 `-q 11 --large_window=30`; not
+re-run today) against the corpus ratios:
+
+| corpus | max-ratio (0.4.9) | max-ratio + PPMd7 | brotli q11 lw | 7z -mx9 | xz -9e | zstd -22 long | gap to best |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| enwik9 | 20.9589% | **≤19.6685%** | 19.9103% | 21.0644% | 21.3370% | 21.1525% | **−0.24 pp (first)** |
+| php | 8.3726% | 8.3726% | **8.2849%** | 8.3703% | 8.4420% | 8.5900% | +0.088 pp |
+| python | 20.1440% | 20.1440% | **19.8659%** | 19.9454% | 20.0252% | 20.2957% | +0.278 pp |
+| linux | 9.9167% | 9.9143% | **9.6155%** | 9.9638% | 9.9731% | 10.0476% | +0.299 pp |
+
+- **enwik9: the winner.** The conservative total (two unmeasured groups
+  unchanged) is 0.24 pp below brotli q11 lw, the strongest tool on all
+  four corpora; 13 of 13 measured groups win and the per-group average
+  projects ≈ 19.47%.
+- **php:** unchanged and already within 0.2 pp of brotli (+0.088 pp):
+  PPMd7 loses on both groups, so the tournament keeps `xml-xform`.
+- **python and linux: documented losses.** python stays 0.278 pp behind
+  brotli (PPMd7 loses both groups); linux is 0.299 pp behind on the
+  latest recorded max-ratio row (the 0.4.5-era xml-xform image — the
+  0.4.15 warm-start delta is unmeasured; PPMd7 wins 1 of 18 measured
+  groups). No other measured candidate closed them: the word-transform
+  variants moved enwik9 by ≤ 0.12 pp, and PPMd8 lost by 2.4 pp on the
+  enwik9 slice.
+- **Create CPU and memory.** A PPMd7 trial costs ~17 s CPU and 338 MB
+  peak RSS per eligible 64 MiB group (measured 16.9 s on the enwik9
+  slice) against `xml-xform`'s 128 s / 810 MB; the arena is
+  `ppmd7.memory_budget_mb` (256 MiB) and the peak stays under the
+  solid-group memory-budget model's per-encoder estimate (0.81 GB at a
+  64 MiB dictionary), so the existing knobs bound it. The additive CPU
+  on the 0.4.9 create-CPU rows is about +250 s on enwik9 (15 groups,
+  4,223 s), +340 s on linux (20 groups), +20 s on php/python (2 groups
+  each) — estimates from the per-group probes, not full `framewrite`
+  runs: full-corpus create runs with the new profile and the two
+  remaining enwik9 / two linux groups were not completed on this host
+  (load average 400–660; the marathon probes were stopped for disk
+  budget).
+- **Unchanged:** `WriteConfig::default_v0_1()` output and
+  `v1_freeze_pin` (green), MSRV 1.85, no dependency changes.
+
+## format-aware transforms wave 2 — byte-exact zlib re-encoder, candidate go/no-go — 2026-12-31 (#657)
+
+**Shipped: `precomp-deflate` (`0x36`, `PCD2` meta mode 2), the
+byte-exact zlib re-encoder.** `precomp-deflate` still scans ZIP/GZIP/PNG
+for RFC 1951 streams, but when the #635 parse predictor reproduces a
+stream's whole token stream with zero deviations the encoder now runs a
+complete zlib-equivalent DEFLATE encoder over the decoded bytes — the
+same 15 zlib configurations (levels 1–9, levels 4–9 `Z_FILTERED`;
+`windowBits = 15`, `memLevel = 8`), with zlib's block buffering (16 383
+symbols), `trees.c` heap Huffman construction (`build_tree` /
+`gen_bitlen` / `gen_codes`), code-length RLE (`scan_tree` / `send_tree`),
+stored/static/dynamic block choice (`_tr_flush_block`) and 16-bit
+LSB-first bit writer (`precomp_deflate_enc.rs`). The encoder selects
+meta mode 2 only after re-encoding the decoded payload and comparing the
+result byte-for-byte with the original stream; the per-stream metadata
+collapses to a single `config_id` byte. All other streams keep the
+predictor (`meta_mode = 1`) or exact (`meta_mode = 0`) layouts, `PCD1`
+and existing `PCD2` payloads decode unchanged, and the writer falls back
+to its normal codecs on any mismatch. The other candidates below were
+measured and recorded with a go/no-go decision; none ships in this wave.
+
+Method unless noted: codec-level with the `max-ratio` xz tunables
+(preset 5, `nice` 64, `lc` 4, `pb` 0, `greedy_match_len` 64,
+`skip_insert_stride` 2, 64 MiB dictionary) through the scratch probe
+`m657` (release build, shared macOS arm64 host); every `precomp-deflate`
+result was decoded with the same codec and compared to the input
+byte-for-byte. CPU figures are `/usr/bin/time -l` user+sys where given,
+or probe wall milliseconds on the shared host (contended; treat those as
+relative).
+
+### Mozilla JAR corpus — re-encoder vs the #635 predictor (19 jars, 3,754,400 B)
+
+| jar | orig | xz | precomp | Δ vs xz | meta modes 0/1/2 | meta bytes 0/1/2 |
+|---|---:|---:|---:|---:|---|---|
+| US.jar | 22,892 | 17,204 | 6,825 | −60.33% | 0/0/26 | 0/0/26 |
+| chatzilla.jar | 106,693 | 99,940 | 70,885 | −29.07% | 0/3/46 | 0/475/46 |
+| classic.jar | 291,073 | 214,740 | 127,605 | −40.58% | 0/2/338 | 0/393/338 |
+| comm.jar | 887,074 | 815,328 | 414,665 | −49.14% | 0/9/414 | 0/1,371/414 |
+| content-packs.jar | 3,576 | 3,316 | 2,957 | −10.83% | 0/0/3 | 0/0/3 |
+| embed-sample.jar | 10,934 | 9,220 | 5,561 | −39.69% | 0/0/13 | 0/0/13 |
+| en-US.jar | 683,232 | 610,828 | 394,669 | −35.39% | 0/3/461 | 0/302/461 |
+| en-mac.jar | 2,758 | 1,948 | 1,505 | −22.74% | 0/0/6 | 0/0/6 |
+| en-unix.jar | 4,680 | 2,960 | 2,009 | −32.13% | 0/0/10 | 0/0/10 |
+| en-win.jar | 3,855 | 2,520 | 1,681 | −33.29% | 0/0/9 | 0/0/9 |
+| forms.jar | 21,390 | 18,848 | 8,373 | −55.58% | 0/0/18 | 0/0/18 |
+| help.jar | 12,060 | 11,592 | 10,049 | −13.31% | 0/1/5 | 0/140/5 |
+| inspector.jar | 191,085 | 155,156 | 67,033 | −56.80% | 0/0/147 | 0/0/147 |
+| messenger.jar | 467,203 | 439,884 | 220,325 | −49.91% | 0/2/199 | 0/327/199 |
+| modern.jar | 550,643 | 453,000 | 344,101 | −24.04% | 0/6/368 | 0/883/368 |
+| pipnss.jar | 485 | 484 | 509 | +5.17% | 0/0/1 | 0/0/1 |
+| pippki.jar | 92,213 | 83,628 | 29,521 | −64.70% | 0/0/65 | 0/0/65 |
+| toolkit.jar | 227,227 | 216,592 | 123,885 | −42.80% | 0/1/96 | 0/153/96 |
+| venkman.jar | 175,327 | 148,976 | 92,341 | −38.02% | 0/3/99 | 0/454/99 |
+| **TOTAL** | **3,754,400** | **3,306,164** | **1,924,499** | **−41.79%** | **0/30/2,324** | **0/4,498/2,324** |
+
+- **vs the #635 predictor** (recorded total 2,040,211 B): the
+  re-encoder output is **1,924,499 B, −115,712 B (−5.67%)**. Of 2,354
+  accepted streams, 2,324 (98.7%) now carry the single config-id byte;
+  30 remain predictor mode (deviating tokens, 4,498 metadata bytes) and
+  0 remain exact — the 7 exact-mode streams of the 4 jars that had them
+  (chatzilla, en-US, en-win, toolkit) moved to mode 2 with the
+  zero-config search slack; the other 15 jars have no exact-mode stream
+  and are unchanged. Raw metadata across the corpus is 6,822 B total
+  (4,498 predictor + 2,324 re-encoder); the #614 L6-only predictor
+  layout recorded 129,787 B, and the #635 15-config predictor layout's
+  recorded precomp output was 2,040,211 B.
+- All 19 jars decode byte-exactly; every probe per-file result asserts
+  `decompress(precomp) == input`.
+- CPU (bounded re-run, `US.jar` + `classic.jar`, 313,965 B, `/usr/bin/time
+  -l`): 0.25 s user + 0.03 s sys for xz baseline + precomp encode +
+  decode in one process; the probe's contended wall fields were 4.2 s
+  xz, 10.9 s precomp encode, 2.5 s decode on the shared host.
+
+### Fixture parity (bounded sanity, 12 reference streams)
+
+`precomp_deflate_reencode_fixtures.rs` pins Python-zlib raw streams
+(`wbits = -15`, `memLevel = 8`): empty, 1/3/10/32-byte inputs at levels
+4/6/9, 20 KB incompressible xorshift (stored blocks + 16 383-token block
+boundary), 134 KB text at levels 1/6/9 and `Z_FILTERED` (multi-block
+dynamic headers), 79 KB random/text mix, and a 6.4 MB periodic payload
+(long matches crossing block flush boundaries). Every stream is
+reproduced byte-for-byte by `encode_deflate_stream` (unit test); the
+gzip-wrapped fixtures that pass the 64-byte threshold and the scanner's
+bounded expansion budget (134 KB text at levels 1/6/9 and `Z_FILTERED`,
+79 KB mix, 20 KB xorshift) select meta mode 2 through
+`compress(CODEC_PRECOMP_DEFLATE, ...)` and round-trip byte-exactly. The
+6.4 MB periodic stream exceeds the scanner's raw budget (by design) and
+is covered by the direct encoder test; empty/tiny inputs are
+direct-encoder-only too. The spec's appendix C.11 pins a 67-byte GZIP
+input to a 149-byte PCD2 mode-2 container (`config_id = 1`).
+
+### WOFF2 (Brotli-inside font tables) — NO-GO
+
+Corpus: 7 system TrueType fonts converted with reference
+`woff2_compress` (Brotli q11 **font mode**, lgwin 22, the WOFF2
+default) — 1,458,424 B of WOFF2 total. The table stream is at
+`[48 + directory .. + totalCompressedSize]`; decoding it with
+`brotli -d` gives the font tables.
+
+| font | WOFF2 | xz(WOFF2) | xz(directory + decoded tables) | Δ |
+|---|---:|---:|---:|---:|
+| Arial | 319,964 | 319,136 | 316,040 | −0.97% |
+| Geneva | 213,260 | 211,868 | 207,416 | −2.10% |
+
+Method: `xz -6 -T1` (the remaining 5 fonts not tabulated after the two
+largest showed the same pattern). A transform would need the decoded
+tables recompressed by the outer xz stream **and** the original Brotli
+stream rebuilt byte-exactly. Two independent blockers:
+
+- **Headroom is tiny**: xz on the decoded tables plus directory is only
+  −0.97% / −2.10% vs xz on the WOFF2 file itself; the Brotli q11 font
+  mode is already at or better than xz on this data.
+- **No pure-Rust byte-exact Brotli re-encoder**: Python `brotli` 1.0.9
+  `compress(raw, mode=MODE_FONT, quality=11, lgwin=22)` reproduces the
+  WOFF2 stream byte-exactly (verified on Arial: 319,843 B), but the
+  omnizip 0.21.158 encoder rejects `BrotliMode::Font`/WBITS 22
+  (`Unsupported`; from-spec encoder emits generic WBITS 24 and different
+  output). A precomp-style Brotli command/Huffman metadata layout would
+  cost far more than the 1–2% headroom.
+  Go/no-go: **no-go** (the headroom is zero once rebuild metadata is
+  counted; decode-only recompression cannot be byte-exact).
+
+### WebP lossless and JPEG XL lossless — NO-GO
+
+Corpus: 9 local photo PNGs (8.7 MB) converted with `cwebp -lossless -z 6`
+and `cjxl -d 0` (effort 7): 5,523,146 B of WebP lossless and 4,872,411 B
+of JXL lossless. Method: `xz -1` on the files and on the 4-byte-per-pixel
+RGBA rasters decoded from the same PNGs.
+
+| | files | xz -1(files) | Δ | xz -1(RGBA) |
+|---|---:|---:|---:|---:|
+| WebP lossless | 5,523,146 | 5,521,832 | −0.02% | 10,093,736 (1.83×) |
+| JPEG XL lossless | 4,872,411 | 4,873,264 | +0.02% | 10,093,736 (2.07×) |
+
+- General xz sees essentially no entropy in either compressed format
+  (slightly larger, header overhead), and the pixel-domain representation
+  is ~2× larger — a general-codec transform has negative headroom.
+- Byte-exact rebuilding would require re-encoding in the original VP8L
+  bitstream (Huffman/LZ77 with color transforms) or JXL modular ANS
+  stream; no pure-Rust lossless encoder exists (`image-webp` decode only;
+  JXL modular encoder not ported).
+  Go/no-go: **no-go** for this wave (no headroom via the general codec;
+  a future lepton-class bitstream coder would be a separate project).
+
+### SQLite page/record format — measured headroom, NOT SHIPPED (deferred)
+
+Corpus: two deterministic synthetic databases built with `sqlite3`
+(page_size 4096, `users`/`orders` with indexes; `app.sqlite` 3,211,264 B,
+`events.sqlite` 5,382,144 B). Prototype transform (`sqlite_build_proto.py`):
+on eligible leaf pages (cells packed from `cell_content_start` to page
+end), split page skeleton (header + cell-pointer array) from cells,
+parse each record's varint header and serial-type values, group rows by
+value-class shape, and emit per-shape column streams (raw value bytes,
+length varints, rowid varints) plus a one-byte per-cell shape-id stream.
+
+| db | orig | prototype payload | xz -1(payload) | xz -1(orig) | Δ | xz -1 CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| app.sqlite | 3,211,264 | 3,321,556 (683/784 pages, 62,206 cells) | 994,544 | 1,165,832 | −14.69% | 0.46 s vs 0.66 s |
+
+- The full prototype payload includes the skeleton (583,663 B of page
+  headers/pointer arrays/non-eligible pages); an earlier estimate that
+  compressed only the column streams (excluding the skeleton) was
+  −34.0%, which overstated the win. The simple prototype does not yet
+  normalise integers (uniform width + delta) or omit per-row record
+  headers — those are expected to widen the gap but are not counted.
+  events.sqlite has the same shape (1,127/1,314 pages, 96,850 cells,
+  5,565,964 B prototype payload) and was not xz-measured here.
+- Not shipped in this wave: it needs a new codec id/container, spec
+  document + conformance vector, a `file_categorizer` entry, and
+  canonical-varint/overflow-chain rebuild gates — a full
+  transform-sized change best done as its own issue with the measured
+  headroom now recorded.
+
+### Parquet column chunks — NO-GO (in scope)
+
+Corpus: synthetic 60,000-row table (`id`, `name`, `email`, `created_at`,
+`score`, `active`, `product`, `qty`, `price`, `status`) written by
+pyarrow with `row_group_size=20000`, one file per codec:
+`none` 4,292,051 B, `snappy` 2,210,660 B, `zstd` 1,608,197 B, `gzip`
+1,537,114 B. Method: `xz -5` on each parquet file (and the raw-column xz
+target = `none` file's xz, 1,041,264 B, 24.26%).
+
+| parquet | file | xz -5(file) | ratio | with `precomp-deflate` (`0x36`) |
+|---|---:|---:|---:|---:|
+| none | 4,292,051 | 1,041,264 | 24.26% | — |
+| gzip | 1,537,114 | 1,250,368 | 81.34% | **1,048,205 (−16.34% vs xz, 60 streams mode 2)** |
+| zstd | 1,608,197 | 1,303,024 | 81.02% | — |
+| snappy | 2,210,660 | 1,373,056 | 62.11% | — |
+
+- The existing `precomp-deflate` scanner already handles Parquet GZIP
+  pages (they are gzip members): codec-level probe on
+  `orders_gzip.parquet` selected meta mode 2 for all 60 streams and
+  reached **1,048,205 B**, −16.34% vs plain xz (1,252,932 B) and within
+  0.7% of the raw-column xz target (1,041,264 B) — no new code needed.
+- For Snappy/ZSTD files the remaining headroom is 1.25–1.37 MB → 1.04 MB
+  (~20% before metadata), but a transform needs a Thrift
+  compact-protocol footer parser, page/encoding decoding, and byte-exact
+  rebuild of each column chunk's Snappy/ZSTD stream using pure-Rust
+  encoders matching libsnappy/libzstd output (omnizip's encoders are
+  independent implementations), the same blocker as precomp-zstd below.
+  Go/no-go: **no-go** for this wave for the Snappy/ZSTD path; the GZIP
+  path is already covered by shipped `0x36`.
+
+### Precomp for ZSTD and Brotli streams — NO-GO
+
+Bounded corpus: tar of four PHP 8.3 source files (`subset.tar`,
+2,312,192 B; `Zend/zend_vm_execute.h`, `zend_vm_opcodes.h`,
+`zend_language_parser.y`, `zend_language_scanner.l`); zstd `-9` →
+127,963 B; brotli `-q 9` → 111,162 B; `xz --lzma2=preset=5,nice=64,
+lc=4,pb=0,dict=64MiB` on the raw tar → 108,672 B.
+A precomp transform would store the decoded bytes under xz plus metadata
+to rebuild the original ZSTD/Brotli frame byte-for-byte:
+
+| stream | file | xz(max-ratio, raw tar) | Δ vs compressed file | rebuild |
+|---|---:|---:|---:|---|
+| zstd -9 | 127,963 | 108,672 | −15.08% | full ZSTD frame tokens/FSE tables, or libzstd-exact encoder |
+| brotli -q 9 | 111,162 | 108,672 | −2.24% | full Brotli commands/Huffman tables, or libbrotli-exact encoder |
+
+- **Brotli**: xz on the raw bytes is only 2.24% smaller than the Brotli
+  file — metadata for commands/Huffman tables (the precomp-deflate v1
+  lesson) exceeds that immediately; and no pure-Rust Brotli re-encoder
+  reproduces libbrotli q11 streams (WOFF2 measurement above).
+- **ZSTD**: 15.08% headroom before metadata; a libzstd-produced frame's
+  block literals/sequences/FSE tables would have to be stored (or
+  reproduced by a byte-exact libzstd encoder; omnizip's ZSTD encoder is
+  independent and does not match libzstd output). This is the same
+  metadata-cost trade that made `PCD1` lose and needed the zlib
+  re-encoder; no libzstd-exact encoder exists in pure Rust.
+  Go/no-go: **no-go** for this wave (both measured; rebuild cost exceeds
+  headroom).
+
+### Zero-regression and verification
+
+- `precomp-deflate` returns `Err("no deflate streams found")` for
+  non-ZIP/GZIP/PNG inputs (`reencode_does_not_change_non_matching_data`
+  test); the re-encoder path runs only after a stream parses, a
+  zero-deviation predictor config exists, and its output compares equal
+  to the original stream bytes. Every fallback (mode 1 predictor, mode 0
+  exact) is unchanged; `PCD1` and old `PCD2` payloads decode byte-exactly.
+- `cargo test -p limnifs-core --lib codec::precomp_deflate`: **33 passed,
+  0 failed** — re-encode parity for 12 fixed zlib streams, multi-block /
+  stored / filtered fixtures, container gzip round-trip, fail-closed on
+  bad/truncated mode-2 metadata and wrong-length payloads, and an
+  exhaustive truncation + single-byte-mutation sweep over a mode-2
+  container.
+- `cargo test -p limnifs-write --test v1_freeze_pin`: **1 passed** —
+  `default_writer_output_is_frozen_for_v1` (default v1 writer output
+  unchanged).
+- `cargo test -p limnifs-write --test issue_562_precomp`: **2 passed** —
+  the precomp transform writer integration reads back byte-exact and the
+  choice is reproducible.
+- `cargo fmt --all -- --check`: clean. `cargo clippy -p limnifs-core
+  --lib`: clean (exit 0, no warnings). `cargo check --workspace`: clean
+  (exit 0, 11m shared-host build).
+## Archive-tier bounded random access — per-class adaptive LMSK frames — 2026-12-31 (#658)
+
+Issue #658 asks for bounded random access at archive ratio: on python and
+gpt2, `archive` / `max-ratio-blocks` within **≤ 0.3 pp** of `max-ratio`
+and a cold 8 KiB read at **≤ 50 ms CPU** (single thread), `limni verify
+--deep` clean, and the default writer output unchanged. The #555 section
+above measured the pure xz frame-size curve (`max-ratio` python 20.3317% /
+1.14 s; 32 MiB frames 20.5865% / 0.41 s; 4 MiB 21.3465% / 0.06 s): **no
+xz frame size meets both targets**, because LZMA's per-frame ratio cost
+grows as the frame shrinks while its decode speed stays ~47–56 MB/s on
+source text and ~18 MB/s on shuffled weights (a 50 ms budget caps an xz
+frame at ~2 MiB on python / ~1 MiB on gpt2, where per-frame resets cost
++1 pp or more).
+
+### What changed
+
+- **`archive` / `max-ratio-blocks`** (the latter now an alias of the
+  former) emit each solid group as an **LMSK v2** container of per-class
+  adaptive frames (#658):
+  - text-class groups (`Text`/`Code`/`Sparse` majority) → `brotli-lw`
+    (0x38, q11, WBITS 26) in **4 MiB** frames (`seekable_frame_bytes`);
+    Brotli's metablock-local entropy coding makes the frame-size ratio
+    cost a fraction of xz's, and the omnizip decoder is ~4× faster than
+    LZMA's (~180 MB/s vs ~47 MB/s). 8 MiB text frames were measured first
+    (46–53 ms cold window — over the 50 ms budget on some content) and
+    reduced to 4 MiB (21–35 ms, +0.08 pp);
+  - weight-class (`Binary` majority) groups → `shuffle+zstd` (0x0E, the
+    profile's zstd-19 reaching the inner stream) in **2 MiB** frames
+    (`frame_bytes / 2`, derived); zstd decodes at >500 MB/s, and
+    byte-shuffled zstd is *smaller* than `max-ratio`'s `shuffle+xz` on
+    weight data.
+  - The choice is deterministic from the group's majority class
+    (`seekable_solid_groups && seekable_v2`, as set by `archive`; no
+    new public config field).
+  - LMSK v2 per-frame BLAKE3 commitments make every ranged frame decode
+    independently verifiable (PoR-lite `limni por` works on archive
+    images); 32 B/frame is < 0.01 pp at these frame sizes. The global
+    `defaults.seekable_v2` default stays `false` (major-release decision
+    per `docs/format-stability.md`); only the opt-in `archive` profile
+    emits v2. Archive images need a reader that knows LMSK v2 (≥ 0.3.67)
+    and codec 0x38.
+- **`shuffle+zstd` (0x0E)** now forwards the profile's zstd quality to
+  its inner stream and picks its item size per plaintext like
+  `shuffle+xz` (0x33). Same composite wire layout (`[filtered_len: u32
+  LE][zstd]`, shuffle self-describing `[tag][item_size]`); existing
+  images (item_size 4) decode unchanged and no profile used 0x0E before.
+- **`is_seekable_codec`** now covers the stateless transforms/composites
+  (`text-xform` 0x32, `shuffle+xz` 0x33, `xml-xform` 0x34,
+  `brotli-lw` 0x38, `shuffle+zstd` 0x0E, `shuffle+lz4` 0x0A,
+  `bitshuffle+lz4` 0x0F; `precomp-deflate`/`precomp-jpeg` stay
+  group-level — they reject frames without a transformable stream). On
+  main before this change a seekable-group profile whose frame-sized
+  probe picked a transform codec (`xml-xform` in `max-ratio`'s tournament
+  since #568, `shuffle+xz` for weights) fell back to an unframed
+  monolithic group — `max-ratio-seekable` / `archive` / `max-ratio-blocks`
+  emitted no LMSK containers at all on source trees and weights (a
+  bounded `max-ratio-seekable` write of a 14 MB python subset on
+  pre-change main produced a 4 MiB slab with no seekable frame layout).
+  The probe winner is now framed at the configured frame size.
+- **Parallel frame encode**: `encode_seekable*` encodes multi-frame
+  containers of ≥ 4 MiB plaintext on the rayon pool with an indexed
+  collect — byte-identical to the sequential loop (determinism unchanged).
+
+### Group-dump measurements
+
+32 MiB plaintext solid-group dumps from `.scratch/454-xz-dict/groups`
+(release build, 2026-12-31; shared host under heavy load — CPU time is the
+stable column). "Cold window" = decode of the single frame covering a
+random offset; xz rows decode the frame with the stock `decompress` path.
+
+| input | codec / framing | ratio | Δ vs max-ratio codec | one cold window (decode CPU) |
+|---|---|---:|---:|---:|
+| python-00 (33,622,491 B) | `xml-xform` mono (max-ratio's pick) | 20.3459% | — | 0.554 s (whole group) |
+| python-00 | `brotli-lw` q11 mono (documented, 0.21.158 #640) | 20.3321% | −0.01 pp | — |
+| python-00 (8 MiB slice) | `xml-xform` mono | 17.6983% | — | 0.133 s |
+| python-00 (8 MiB slice) | `brotli-lw` mono | 18.3496% | +0.65 pp (slice-only, content-dependent) | 0.043 s |
+| python-00 (8 MiB slice) | `brotli-lw` 8 MiB frame | 18.3498% | +0.00 pp vs its mono | **46.4 ms** |
+| python-00 (8 MiB slice) | `brotli-lw` 4 MiB frames | 18.4316% | +0.08 pp vs 8 MiB | **30.6 ms** |
+| python-00 (8 MiB slice) | `xz` mono / 4 MiB / 2 MiB frames | 18.3977 / 18.7417 / 19.1891% | +0.34 / +0.79 pp | 73 / 34.5 ms |
+| python-00 (8 MiB slice) | `xml-xform` 4 MiB frames | 18.0973% | +0.40 pp vs mono | 86.0 ms |
+| python-00 (8 MiB slice) | `text-xform` mono / 4 MiB frames | 17.7485 / 18.1551% | +0.41 pp | 84.7 ms |
+| gpt2, 17 group dumps (548,105,171 B) | `shuffle+zstd`-19 mono | 77.1567% | **−0.29 pp** vs max-ratio's documented 77.4483% | 0.04 s per group |
+| gpt2-00 (33,598,225 B) | `shuffle+zstd`-19 mono / 2 MiB / 4 MiB frames | 85.0974 / 85.0609 / 85.0492% | −0.04 / −0.05 pp vs mono | 3.7 / 7.0 ms |
+| gpt2-00 | `shuffle+xz` mono (max-ratio's pick) | 85.3766% | — | 1.79 s (whole group) |
+| gpt2-00 | `shuffle+xz` 4 MiB / 2 MiB frames | 85.6519 / 85.7485% | +0.28 / +0.37 pp | 222 / 114 ms |
+| gpt2-00 (8 MiB slice) | `shuffle+zstd` mono / 2 MiB / 4 MiB frames | 85.4168 / 85.4239 / 85.4164% | frames ≈ mono | 2.1 / 5.7 ms |
+| gpt2-00 (8 MiB slice) | `shuffle+brotli-lw` mono / 4 MiB frames | 84.2129 / 84.4066% | −1.2 pp vs shuffle+xz; encode 15.7 s/8 MiB | 54 ms (4 MiB) |
+
+- **gpt2 `shuffle+zstd` beats `shuffle+xz` on every group measured
+  directly** (gpt2-00/01/08/16: −0.28 / −0.25 / −0.26 / −0.44 pp) and
+  across all 17 dumps (sum 422,899,607 B = 77.1567% of the 548,105,171 B
+  input; the documented `max-ratio` image is 424,497,913 B = 77.4483%,
+  including manifest/sidecar overhead the sum excludes). 2 MiB frames
+  cost < 0.01 pp against mono and decode in 3.7 ms; 4 MiB frames 7.0 ms.
+  (`max-ratio`'s tournament tries plain `zstd-19`, never shuffled zstd —
+  that is why the weight groups picked `shuffle+xz`.)
+- **python** — `brotli-lw` mono matches `xml-xform` on the full 33.6 MB
+  group (−0.01 pp at equal xz-verbosity; `xml-xform` itself measures
+  6,840,793 B = 20.3459% and the documented `brotli-lw` stream
+  6,836,149 B = 20.3321% on the same dump) but loses 0.65 pp on the
+  first 8 MiB slice, where the word/tag transform is strong. The
+  frame-size loss is tiny: +0.00 pp at 8 MiB frames and +0.08 pp at
+  4 MiB frames on the slice (vs +0.34 pp for 4 MiB `xz` frames and
+  +0.40 pp for 4 MiB `xml-xform` frames), because brotli's entropy
+  model resets per metablock anyway. 8 MiB frames decode in 46.4 ms
+  CPU, 4 MiB in 30.6 ms.
+- **Not chosen** — `shuffle+brotli-lw` is 1.2 pp smaller than
+  `shuffle+xz` on gpt2 but encodes at ~15.7 s CPU per 8 MiB (~1,000 s
+  for the corpus) and its 4 MiB frame decodes at 54 ms; `shuffle+zstd`
+  is already smaller than `max-ratio` and 100× cheaper to encode/decode.
+  LMSK v2 verification adds a BLAKE3 of the decoded frame (~1 ms per
+  2 MiB) and 32 B/frame.
+
+### Bounded subset images end-to-end
+
+| tree (input B) | profile | image B | ratio | Δ vs max-ratio | create CPU | readbench cold 8 KiB CPU | frames/window |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| python rep. 615 files (10,983,539) | `max-ratio` | 1,971,484 | 17.94% | — | 15.28 s | 206 ms (0 frames) | 0 |
+| python rep. | `archive` (4 MiB `brotli-lw` / 2 MiB `shuffle+zstd`, v2) | 2,141,096 | 19.49% | **+1.54 pp** | 16.08 s | **21.4 ms** | 1.00 |
+| python largest files (12,523,674) | `max-ratio` | 4,095,837 | 32.70% | — | 25.51 s | — | — |
+| python largest files | `archive` (4 MiB text frames) | 4,340,380 | 34.66% | **+1.95 pp** | 19.72 s | **35.5 ms** | 1.00 |
+| python largest files | `max-ratio-blocks` | 4,340,380 | 34.66% | +1.95 pp (byte-identical image to `archive`, 8 MiB-frame build 4,338,570 B) | 19.65 s | same | 1.00 |
+| python largest files | `max-ratio-seekable` (4 MiB, precomp winner → monolithic) | 4,095,837 | 32.70% | 0.00 pp | 33.20 s | — | — |
+| gpt2 8 MiB slice (8,388,608) | `max-ratio` | 7,182,693 | 85.62% | — | 5.83 s | — | — |
+| gpt2 8 MiB slice | `archive` (2 MiB `shuffle+zstd`, v2) | 7,167,301 | 85.44% | **−0.18 pp** | 0.38 s | **7.3 ms** | 1.25 |
+| gpt2 8 MiB slice | `max-ratio-blocks` | 7,167,301 | 85.44% | −0.18 pp (byte-identical to `archive`) | 0.38 s | same | 1.25 |
+| gpt2 8 MiB slice | `max-ratio-seekable` (4 MiB `shuffle+xz`, v1, framed since #658) | 7,186,291 | 85.67% | +0.05 pp | 5.08 s | ~222 ms (probe) | 1.00 |
+| python largest files | `archive` with 8 MiB text frames (earlier build) | 4,338,570 | 34.64% | +1.93 pp | 20.48 s | 52.7 ms (over 50 ms) | 1.00 |
+
+- **Latency target met on both corpora**: with 4 MiB text frames, a cold
+  8 KiB window costs 21.4 ms CPU (representative python tree) / 35.5 ms
+  (largest-files python tree) / 7.3 ms (gpt2) — all ≤ 50 ms single
+  thread, vs 206 ms–1.1 s for the whole-group `max-ratio` path. The 8 MiB
+  text frames first tried cost 46–53 ms and were reduced to 4 MiB for
+  margin (+0.08 pp).
+- **gpt2 ratio target met with margin**: `archive` is 0.18 pp *smaller*
+  than `max-ratio` on the bounded gpt2 tree (and 0.29 pp smaller over the
+  17-dump aggregate) at 7.3 ms cold reads; `max-ratio-blocks` produces a
+  byte-identical image.
+- **python ratio target NOT met on the bounded trees (+1.54 / +1.95 pp)**.
+  In both bounded trees `max-ratio`'s solid-group tournament picked
+  `precomp-deflate` (the group carried a wheel/PNG deflate stream and/or
+  `xml-xform` beat `brotli-lw` on transform-friendly text): on the
+  representative 10.5 MB group `max-ratio` = 1,776,041 B vs `archive`
+  `brotli-lw` = 1,945,653 B; on the largest-files 11.5 MB group
+  3,301,289 B (`precomp-deflate`) vs 3,544,022 B (`brotli-lw`). On the
+  full 33.6 MB python-00 group dump `brotli-lw` mono is 20.3321% vs
+  `xml-xform` 20.3459% (−0.01 pp), so the gap is content-dependent: it
+  appears when `max-ratio`'s group winner is `precomp-deflate` (not
+  framable per frame — it rejects frames without deflate streams) or on
+  text where the word/tag transform beats brotli. Closing python to
+  ≤ 0.3 pp needs either a per-group probe that detects deflate-carrying
+  content and falls back to a small-frame `xml-xform` (2 MiB frames ≈
+  43 ms, +0.6–0.7 pp) or a new transform+brotli composite codec; both are
+  follow-ups, not in this change.
+- `limni verify --deep` is clean on all bounded images (1–7 drops each).
+- `max-ratio`'s 0 frames for the representative python bounded image is
+  the precomp-deflate monolithic group decode (whole 10.5 MB group).
+
+
+### Limits
+
+- The bench host was at load 500–650 with its data volume at 100%
+  capacity during this measurement session; whole-corpus `framewrite`
+  re-runs (python 99.8 MB, gpt2 548 MB) were stopped per coordinator
+  instruction and are not reported here. Corpus-level statements above
+  are the exact 17-dump gpt2 aggregate and the python-00 group dump plus
+  the documented `max-ratio` whole-corpus numbers (#557 python 20.1440%,
+  #568 gpt2 77.4483%); no fresh whole-corpus image total is claimed.
+- The python 8 MiB-slice numbers are a bounded slice of python-00: its
+  absolute ratio (17.7–18.3%) is not the corpus ratio; the slice is used
+  only for the frame-size *delta* and per-frame decode CPU, which are
+  data-scale independent.
+## ML tensor-level dedup and delta — fine-tune, GGUF quantization and cross-container families — 2026-12-31 (#656)
+
+Measured the opt-in tensor path (`ml-tensor-delta`, codec `0x39`;
+[`docs/ml-tensor-dedup.md`](ml-tensor-dedup.md)) against the existing
+byte-chunk writer (the CDC baseline) on real model families with the
+`balanced` profile (the CLI default, the profile used by
+[`docs/real-workloads.md`](real-workloads.md) §3). Harness:
+`limnifs-bench mldedup` (`limnifs-bench/src/mldedup.rs`). Runs share the
+host with other CI agents; wall times are inflated and wall/CPU ratios
+are not meaningful — CPU time and RSS are reported.
+
+Data (Hugging Face public repositories; sizes below; sha256 of each
+downloaded file recorded with the run):
+
+| Family | Files | Size |
+|---|---|---:|
+| Fine-tune / training checkpoints | `HuggingFaceTB/SmolLM2-135M-intermediate-checkpoints` `step-240000`, `step-480000`, `step-720000`, `step-960000` (`model.safetensors` each) | 269,060,552 B × 4 |
+| GGUF quantization | `bartowski/SmolLM2-135M-Instruct-GGUF`: `f16` base (270,885,952), `Q8_0` (144,811,360), `Q6_K` (138,383,200), `Q5_K_M` (112,103,776), `Q4_K_M` (105,454,432), `Q4_0` (91,893,088) | 863,531,808 B |
+| Cross-container | Whisper-tiny `model.safetensors` (151,061,672), `pytorch_model.bin` (151,095,027), `tf_model.h5` (151,253,960), one in-tree path | 453,410,659 B |
+
+Snapshots are written at one in-tree path per family (the delta base is
+the previous snapshot's same-path file). "Vault cumulative" = vault
+directory bytes + thin manifests; each snapshot is restored through
+`VaultSlabSource` and compared against the source tree by per-file
+BLAKE3. "Layer" = one layer over the snapshot-0 standalone base image
+(CDC: `write_layer`; tensor: `write_layer_with_ml_tensor_dedup`), with
+every layer drop decoded and its BLAKE3 checked plus a per-file BLAKE3
+read through the layer+base chain.
+
+### Fine-tune family (4 snapshots)
+
+| Snapshot | CDC vault new | tensor vault new | CDC cum | tensor cum |
+|---|---:|---:|---:|---:|
+| v0 step-240000 | 269,648,444 | 210,345,832 | 269,648,533 | 210,345,921 |
+| v1 step-480000 | 269,640,961 | 193,838,484 | 539,289,494 | 404,184,405 |
+| v2 step-720000 | 269,662,437 | 192,041,692 | 808,951,931 | 596,226,097 |
+| v3 step-960000 | 269,645,888 | 190,883,978 | 1,078,597,819 | 787,110,075 |
+
+- **Cumulative: 787,110,075 B vs CDC 1,078,597,819 B — 73.0% of CDC
+  (−27.0%)**; update bytes v1–v3 576,764,154 B vs 808,949,286 B (71.3%).
+- The base snapshot is already 78.0% of CDC: `balanced`'s chunk
+  classifier routes these weight chunks through STORE (269.6 MB of
+  ~269 MB stored), while the tensor path runs the profile tournament
+  per tensor (zstd) over the same bytes.
+- Delta snapshots are ~192–194 MB each: consecutive checkpoints
+  240,000 training steps apart (~250 B tokens) have drifted far — in a
+  sampled tensor 78–83% of bytes differ, and the byte-shuffled XOR
+  residual compresses to ~71% of raw against ~73–74% for the raw
+  tensor (a small delta gain; the rest of the win is the per-tensor
+  tournament). Tight fine-tunes (same weights, small updates) would
+  compress much further; the public checkpoint family is the
+  conservative case available here.
+- Restore verified byte-exact on all 4 snapshots (per-file BLAKE3
+  digest match). Commit CPU 2.9 / 53.7 / 67.5 / 79.0 s; peak RSS 3.2 GiB
+  (tensor path holds the base file plus per-tensor residuals) vs
+  1.4 GiB (CDC). Restore 6.5 / 49.5 / 97.1 / 121.8 s (delta chains
+  decode through the vault resolver).
+
+### GGUF quantization family (6 snapshots: f16 base + 5 quantisations)
+
+| Snapshot | CDC vault new | tensor vault new | CDC cum | tensor cum |
+|---|---:|---:|---:|---:|
+| v0 f16 | 270,653,731 | 207,155,795 | 270,653,820 | 207,155,884 |
+| v1 Q8_0 | 143,487,337 | 10,056,306 | 414,141,157 | 217,212,190 |
+| v2 Q6_K | 26,320,095 | 4,304,115 | 440,461,252 | 221,516,305 |
+| v3 Q5_K_M | 71,673,050 | 13,864,812 | 512,134,302 | 235,381,117 |
+| v4 Q4_K_M | 64,728,856 | 23,526,267 | 576,863,158 | 258,907,384 |
+| v5 Q4_0 | 60,374,514 | 22,744,351 | 637,237,672 | 281,651,735 |
+
+- **Cumulative: 281,651,735 B vs CDC 637,237,672 B — 44.2% of CDC
+  (2.26× smaller)**; update bytes v1–v5 74,495,851 B vs 366,583,852 B
+  (20.3%, 4.92× smaller).
+- The f16 base is 197.56 MiB under the tensor path (per-tensor zstd)
+  vs 258.12 MiB CDC; the 61 byte-identical F32 norm tensors are
+  referenced (`CODEC_REFERENCED`) in every quantisation. Q6_K's 181
+  Q8_0 tensors are exact `DropId` matches against Q8_0 (v2 adds only
+  4.30 MB, 31 drops). The remaining quantised tensors use the
+  quantization-aware delta (`MTD1` op 2): the Q8_0/Q5_0 predictors
+  match the stored codes on 99.4% / 98.9% of elements (measured on
+  `blk.0.attn_q.weight`), so the residuals are dominated by the
+  verbatim block scale bytes. Q4_K_M adds 23.5 MB (183 new drops:
+  166 Q5_0 + 16 Q4_K tensors, the shared Q8_0/Q6_K/F32 tensors
+  referenced), Q4_0 22.7 MB (211 new drops: 207 Q4_0 + 3 Q4_1 +
+  1 Q8_0 tensors).
+- **Layer over the f16 base image** (`write_layer_with_ml_tensor_dedup`):
+  cumulative 260,236,138 B vs CDC layer 858,158,163 B — 30.3% of CDC;
+  layer update bytes 53,089,252 B vs 588,679,557 B (9.0%). All layer
+  drops deep-verified (BLAKE3) and per-file digests matched.
+- **Random access**: on the last snapshot's vault (268.5 MiB) a cold
+  8 KiB window at a mid-file slice decoded in **3.19 ms** and touched
+  **one covering tensor drop of 62,208 B** (a 110,592-element Q4_K
+  tensor: 432 blocks × 144 B) — the decode unit is one tensor, not the
+  snapshot. (Tensor and delta drops never join a solid group; drops
+  are monolithic.)
+- Commit CPU per snapshot 1.7 / 6.4 / 5.1 / 9.6 / 12.9 / 15.0 s
+  (tensor) vs 4.2 s total (CDC, which stores the incompressible
+  weights raw); peak RSS 2.4 GiB vs 1.3 GiB. Restore (per-file BLAKE3
+  verified) 6.8 / 20.7 / 5.3 / 6.9 / 9.4 / 12.3 s.
+- CLI deep verification: `limni verify --deep` on the tensor-path base
+  image — `273 drops — all content hashes match`;
+  `limni verify --deep --base base.lim layer1/layer.lim` — `273 drops
+  — all content hashes match` (same for the whisper layer below, 168
+  drops).
+
+### Whisper-tiny cross-container family (3 snapshots)
+
+| Snapshot | CDC vault new | tensor vault new | CDC cum | tensor cum |
+|---|---:|---:|---:|---:|
+| v0 safetensors | 144,579,518 | 82,714,400 | 144,579,607 | 82,714,489 |
+| v1 pytorch_model.bin | 8,291,326 | 44,937 | 152,870,933 | 82,759,426 |
+| v2 tf_model.h5 | 67,043,457 | 66,280 | 219,914,390 | 82,825,706 |
+
+- **Cumulative: 82,825,706 B vs CDC 219,914,390 B — 37.7% of CDC
+  (2.66× smaller)**; update bytes 111,217 B vs 75,334,783 B (0.15%).
+- The safetensors base is 78.9 MiB (per-tensor tournament). The PyTorch
+  serialization's tensors are byte-identical → all 167 referenced
+  (`CODEC_REFERENCED`); only its ZIP literal segments are new (44,937
+  B). The HDF5 `tf_model.h5` tensors are the same canonical weights
+  with reversed axes → XOR delta against the base with the reverse-axes
+  layout gives a zero residual (66,280 B of delta headers).
+- **Layer over the base image**: 82,809,820 B cumulative vs CDC layer
+  370,969,815 B — 22.3% of CDC; layer updates 100,959 B vs
+  288,098,415 B. `limni verify --deep` on base (168 drops) and
+  `--deep --base` on layer1 (168 drops): all content hashes match.
+- Restore verified byte-exact for all 3 snapshots.
+
+### What this does and does not establish
+
+- On all three corpora the tensor path's vault cumulative and update
+  bytes are below the CDC baseline (73.0% / 44.2% / 37.7% of CDC
+  cumulative; 71.3% / 20.3% / 0.15% of CDC update bytes), with
+  byte-exact restore and BLAKE3 deep verification.
+- The quantization family is the strongest case: 4.92× smaller updates
+  and a 30.3% layer footprint from the quantization-aware predictor;
+  the cross-container case is near-zero updates for re-serialised
+  weights.
+- The fine-tune corpus is a pretraining-checkpoint family with large
+  weight drift; the delta residual only contributes a few percent
+  there, so most of the win is the per-tensor tournament compressing
+  weight tensors that `balanced`'s byte-chunk path stores raw. No
+  public tightly-related fine-tune family was available locally;
+  the GGUF family is real data.
+- Costs: the tensor path pays compression CPU (and up to ~2× RSS)
+  where CDC stores incompressible chunks; wall times here are
+  distorted by shared-host load (32-thread runs; single large tensors
+  are the tail).
+- Limits: ONNX is not parsed; GGUF names are not mapped to HF names
+  (cross-family deltas only within one naming scheme); quant types
+  without a predictor fall back to plain tensor drops; base resolution
+  is local-chain only (no manifest-only remote base images).

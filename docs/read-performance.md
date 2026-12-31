@@ -34,9 +34,12 @@ vs seekable fixture) and `limnifs-bench readperf` (canaries).
   it: `max-speed` 4 KiB average chunks (LZ4/STORE), `balanced` 8 MiB zstd-6
   solid group (#637; 64 KiB average chunks before), `max-ratio-fast` 8 MiB
   zstd-19 solid group, `max-ratio` 64 MiB xz solid group (32 MiB until
-  2026-12-26), and `web` / `embedded` keep small chunk decode units
-  (32 KiB / 16 KiB average chunks; solid groups off). A small decode unit is
-  fast to read randomly; a large one buys ratio.
+  2026-12-26), `archive` / `max-ratio-blocks` one 4 MiB `brotli-lw` frame
+  (text-class groups) or 2 MiB `shuffle+zstd` frame (weight-class groups)
+  (#658), `max-ratio-seekable` one 4 MiB frame, and `web` / `embedded` keep
+  small chunk decode units (32 KiB / 16 KiB average chunks; solid groups
+  off). A small decode unit is fast to read randomly; a large one buys
+  ratio.
 
 ## The profile trade-off — gpt2 `model.safetensors` (548,105,171 B / 522.7 MiB)
 
@@ -144,6 +147,101 @@ instruction/cycle win did not reproduce on this target (details and the
 single-thread probe are in the
 [scorecard](benchmark-scorecard.md#omnizip-lzma-021139-adoption--2026-12-26)).
 
+## Archive-tier bounded random reads — per-class adaptive frames (#658, 2026-12-31)
+
+`max-ratio`'s 64 MiB solid group is the archive tier's whole point and its
+random-access penalty: a cold 8 KiB read decodes the whole group — 1.14 s CPU
+on the python sample, 3.3 s on gpt2 weights. The frame-size sweep above
+shows that no xz frame size meets both of the archive tier's read targets
+(≤ 0.3 pp over `max-ratio` and ≤ 50 ms CPU per cold window): LZMA decodes at
+~47–56 MB/s on source text and ~18 MB/s on shuffled weights, so a 50 ms
+budget caps an xz frame at ~2 MiB (python) / ~1 MiB (gpt2), where the
+per-frame LZMA resets cost +1 pp or more; 8 MiB xz frames already decode at
+0.17 s CPU and +0.74 pp.
+
+`archive` (and its historical name `max-ratio-blocks`) replaces the xz
+frames with **per-class adaptive frames** inside each solid group's LMSK v2
+container:
+
+- **text-class** groups (`Text`/`Code`/`Sparse` majority) → `brotli-lw`
+  (0x38, q11, WBITS 26) in 4 MiB frames. Brotli's entropy coding is
+  metablock-local, so frame independence is nearly free in ratio, and its
+  decoder is ~4× faster than the LZMA decoder (omnizip ~180 MB/s vs ~47 MB/s
+  on the python sample).
+- **weight-class** (`Binary`) groups → `shuffle+zstd` (0x0E, the profile's
+  zstd-19 reaching the inner stream) in 2 MiB frames. The byte shuffle
+  supplies the weight structure and zstd decodes at >500 MB/s; on the gpt2
+  groups `shuffle+zstd` is also *smaller* than `max-ratio`'s `shuffle+xz`.
+- **LMSK v2** (per-frame BLAKE3 commitments): every ranged frame decode is
+  independently verifiable, so the PoR-lite audit (`limni por
+  challenge|respond|verify`) works on archive images; the 40-byte footer
+  entries cost < 0.01 pp at these frame sizes. An archive image therefore
+  needs a reader that knows LMSK v2 (limnifs-core ≥ 0.3.67) — the default
+  writer output and `v1_freeze_pin` stay LMSK v1.
+
+### Bounded subset readings (2026-12-31)
+
+`limnifs-bench framewrite` → `readbench` (8 cold windows) on bounded trees
+(the host's whole-corpus writes were cut off — see the
+[scorecard](benchmark-scorecard.md#archive-tier-bounded-random-access--per-class-adaptive-lmsk-frames--2026-12-31-658)):
+
+| tree | profile | ratio | Δ vs max-ratio | cold 8 KiB CPU |
+|---|---|---:|---:|---:|
+| python, 615-file stride sample (10.98 MB) | `max-ratio` / `archive` | 17.94% / 19.49% | +1.54 pp | 206 ms / **21.4 ms** |
+| python, largest files (12.52 MB) | `max-ratio` / `archive` | 32.70% / 34.66% | +1.95 pp | — / **35.5 ms** |
+| gpt2, 8 MiB slice | `max-ratio` / `archive` | 85.62% / 85.44% | **−0.18 pp** | — / **7.3 ms** |
+
+- The **cold-window target is met on both corpora** (21–36 ms python,
+  7.3 ms gpt2; ≤ 50 ms) with 4 MiB text frames / 2 MiB weight frames.
+- **gpt2 ratio is better than `max-ratio`** (−0.18 pp bounded; −0.29 pp
+  over the 17 group dumps).
+- **python ratio is content-dependent and missed the ≤ 0.3 pp target on
+  the bounded trees** (+1.5–1.9 pp): `max-ratio`'s group winner there was
+  `precomp-deflate` (which cannot be framed — it rejects frames without
+  deflate streams), and on transform-friendly text `xml-xform` can beat
+  `brotli-lw` (on the 33.6 MB python-00 group dump they tie at 20.35% /
+  20.33%). Closing the gap needs a deflate-aware per-group fallback or a
+  transform+brotli composite (follow-ups). `max-ratio-blocks` is
+  byte-identical to `archive`.
+
+### Group-dump measurements
+
+32 MiB plaintext solid-group dumps from `.scratch/454-xz-dict/groups`
+(release build, 2026-12-31; shared host under heavy load — CPU time is the
+stable column; a cold window decodes the one frame covering its range).
+
+| input | codec / framing | ratio | Δ vs max-ratio codec | one cold window (decode CPU) |
+|---|---|---:|---:|---:|
+| python-00 (33,622,491 B) | `xml-xform` mono (max-ratio's pick) | 20.3459% | — | 0.554 s (whole group) |
+| python-00 | `brotli-lw` q11 mono (#640, 0.21.158) | 20.3321% | −0.01 pp | — |
+| python-00 (8 MiB slice) | `xml-xform` mono | 17.6983% | — | 0.133 s |
+| python-00 (8 MiB slice) | `brotli-lw` mono | 18.3496% | +0.65 pp (slice-only) | 0.043 s |
+| python-00 (8 MiB slice) | `brotli-lw` 8 MiB frame | 18.3498% | +0.00 pp vs its mono | 46.4 ms |
+| python-00 (8 MiB slice) | `brotli-lw` 4 MiB frames | 18.4316% | +0.08 pp vs 8 MiB | 30.6 ms |
+| python-00 (8 MiB slice) | `xz` mono / 4 MiB / 2 MiB frames | 18.3977 / 18.7417 / 19.1891% | +0.34 / +0.79 pp | 73 / 34.5 ms |
+| python-00 (8 MiB slice) | `xml-xform` 4 MiB frames | 18.0973% | +0.40 pp vs mono | 86.0 ms |
+| gpt2, 17 group dumps (548,105,171 B) | `shuffle+zstd`-19 mono | 77.1567% | −0.29 pp vs max-ratio's documented 77.4483% | 0.04 s per group |
+| gpt2-00 (33,598,225 B) | `shuffle+zstd`-19 2 MiB / 4 MiB frames | 85.0609% / 85.0492% | −0.04 / −0.05 pp vs mono 85.0974% | 3.7 / 7.0 ms |
+| gpt2-00 | `shuffle+xz` mono (max-ratio's pick) | 85.3766% | — | 1.79 s (whole group) |
+| gpt2-00 (8 MiB slice) | `shuffle+brotli-lw` mono / 4 MiB frames | 84.2129% / 84.4066% | −1.2 pp vs shuffle+xz | 54 ms (4 MiB) |
+| gpt2-00 (8 MiB slice) | `shuffle+zstd` mono / 2 MiB / 4 MiB frames | 85.4168% / 85.4239% / 85.4164% | frames ≈ mono | 2.1 / 5.7 ms |
+| gpt2-00 (8 MiB slice) | `shuffle+xz` mono / 2 MiB / 4 MiB frames | 85.6091% / 85.7485% / 85.6519% | — | 114 / 222 ms |
+
+- **Python** — `brotli-lw` mono matches `xml-xform` on the full 33.6 MB
+  group (−0.01 pp) but loses ~0.65 pp on the first 8 MiB slice (content is
+  transform-friendly there): the frame loss itself is tiny (+0.00 pp at
+  8 MiB, +0.08 pp at 4 MiB on the slice), because brotli's context model
+  resets per metablock anyway.
+- **gpt2** — `shuffle+zstd`-19 beats `shuffle+xz` on all four groups
+  measured directly (gpt2-00/01/08/16: −0.28 / −0.25 / −0.26 / −0.44 pp)
+  and across all 17 dumps aggregated (77.1567% vs the documented 77.4483%
+  `max-ratio`); 2 MiB frames cost < 0.01 pp against mono and decode in
+  3.7 ms. `shuffle+brotli-lw` is ~1.2 pp smaller still (and 4 MiB frames
+  decode at 54 ms) but encodes at ~15.7 s CPU per 8 MiB — not chosen.
+- **Not chosen** — `shuffle+brotli-lw` as above; per-frame LMSK v2 BLAKE3
+  verification adds ~0.5–1.5 ms to a frame decode (hash of the decoded
+  frame) and 32 B/frame to the footer, both well inside the budget.
+
 ## Picking a profile
 
 - **balanced** (default) — 8 MiB zstd-6 solid group decode unit (#637; one
@@ -157,10 +255,17 @@ single-thread probe are in the
 - **max-ratio** — smallest disk, but a random read decodes a 64 MiB xz solid
   group (1.1 s CPU class; 0.6 s at the 32 MiB groups this table was measured
   at). Archive / cold tier: write fast with `balanced` and `limni deepen`
-  later, or use `archive` / `max-ratio-seekable` for bounded reads.
-- **max-ratio-seekable** — `max-ratio` with solid groups as 4 MiB LMSK frames
-  (#481): python 21.36% / 0.14 s random 8 KiB, between max-ratio-fast and
-  max-ratio (table above).
+  later, or use `archive` for bounded reads at ~max-ratio size.
+- **archive** / **max-ratio-blocks** — the archive tier with bounded random
+  reads at `max-ratio` size (#658): text-class groups as 4 MiB `brotli-lw`
+  frames (~30–35 ms CPU per cold 8 KiB read), weight-class groups as 2 MiB
+  `shuffle+zstd` frames (~4–7 ms CPU, smaller than
+  `max-ratio`'s `shuffle+xz`); LMSK v2 containers (per-frame commitments,
+  `limni por` works; needs a reader ≥ 0.3.67). Use this for virtual
+  filesystems / lazy pull / cold archives with random reads.
+- **max-ratio-seekable** — `max-ratio` with solid groups as 4 MiB LMSK v1
+  frames (#481): the xz-frame trade point (python 21.36% / 0.14 s at the
+  2026-12-28 measurement; now frames transform-codec winners too, #658).
 - **max-ratio-fast** — 8 MiB zstd-19 groups, 20–34 ms random reads — in
   between.
 - **balanced-solid** — `max-ratio-fast` (ZSTD-19 over 8 MiB solid groups) with
@@ -171,11 +276,21 @@ single-thread probe are in the
   4–128 KiB, plus 64 KiB seekable frames; solid groups off, fast chunk
   encoder ZSTD q2 / 40% short-circuit): the serving preset for
   static-site / web-asset trees (fast cold windows, fast create).
-- **archive** — the archive tier: `max-ratio-seekable` (smallest output with
-  bounded random reads, 4 MiB frames).
 - **embedded** — tiny decode footprint for constrained readers (tebiki/tebako
   class): 16 KiB avg chunks (≤ 64 KiB drops), zstd Fastest / LZ4, categorizers
   and dictionaries off, 1 MiB drop cap, 64 KiB frames.
+
+## Recommendation table
+
+| workload | profile | decode unit | cold 8 KiB (CPU) | ratio |
+|---|---|---|---:|---|
+| general mixed source/binary trees (default) | `balanced` | 8 MiB zstd-6 group | 23.5 ms (python) / 0.4 ms (gpt2 STORE) | python 24.74% |
+| smallest archive, sequential reads | `max-ratio` | 64 MiB xz group | 1.1 s (python) / 3.3 s (gpt2) | python 20.14–20.35%, gpt2 77.45% |
+| archive / virtual FS / lazy pull, bounded random reads | `archive` (= `max-ratio-blocks`) | 4 MiB `brotli-lw` frame (text) or 2 MiB `shuffle+zstd` frame (weights) | 21–36 ms (python, bounded) / 7 ms (gpt2) | gpt2 −0.18 to −0.29 pp; python content-dependent (+1.5–1.9 pp on the bounded trees where `max-ratio`'s group winner is `precomp-deflate`/`xml-xform`) |
+| xz-frame variant, 4 MiB LMSK v1 frames | `max-ratio-seekable` | 4 MiB frame | ~86 ms (python, xz) / ~222 ms (gpt2, shuffle+xz) | +0.4–1.0 pp vs `max-ratio` |
+| static-site / web assets | `web` | 64 KiB zstd frame | ~µs–ms | balanced-class |
+| constrained readers (tebiki/tebako) | `embedded` | 64 KiB frames, 16 KiB chunks | ~µs | fast-tier |
+| fast create, decent ratio | `max-ratio-fast` / `balanced-solid` | 8 MiB zstd-19 group | 20–34 ms | python 24.0% / 23.8% |
 
 ## Reproduce
 

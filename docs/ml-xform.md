@@ -186,6 +186,17 @@ Real pinned fixtures (sha256-verified as in `docs/real-workloads.md`
   section; the canonical tensor stream inside is the same bytes. The
   default profile and `v1_freeze_pin` are untouched.
 
+## Tensor-level dedup and delta (#656)
+
+`ml-xform` canonicalises the representation only. The opt-in
+tensor-level path (`docs/ml-tensor-dedup.md`, codec `0x39`,
+`ml-tensor-delta`) splits a container into per-tensor content-addressed
+drops (`transform_ml::tensor::file_segments`, which also parses GGUF)
+and delta-encodes changed tensors against a base snapshot's tensor
+drop. It reuses the parsers and canonical tensor rules described here;
+the `ml-xform` codec, its container and the default writer output are
+unchanged.
+
 ## Limits
 
 - The transform canonicalizes the **representation**; drop identity is

@@ -28,7 +28,7 @@ use std::collections::HashSet;
 
 use super::{
     checked_payload_len, plan_from_extents, reverse_axes, DtypeCode, Layout, ParsedContainer,
-    ParsedTensor, FORMAT_HDF5, MAX_NAME_LEN, MAX_RANK, MAX_TENSORS,
+    ParsedTensor, TensorPayload, FORMAT_HDF5, MAX_NAME_LEN, MAX_RANK, MAX_TENSORS,
 };
 
 const SIG: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
@@ -452,18 +452,22 @@ fn dataset_tensor(data: &[u8], oh_addr: u64, path: &str) -> Option<Option<Parsed
         Some(v) => v,
         None => return Some(None),
     };
-    let (canon_shape, canon_payload, tensor_layout) = if kernel {
+    let (canon_shape, payload, tensor_layout) = if kernel {
         let payload = reverse_axes(raw, &shape, dtype.elem_size())?;
         let canon_shape = shape.iter().rev().copied().collect();
-        (canon_shape, payload, Layout::ReverseAxes)
+        (
+            canon_shape,
+            TensorPayload::Owned(payload),
+            Layout::ReverseAxes,
+        )
     } else {
-        (shape, raw.to_vec(), Layout::Direct)
+        (shape, TensorPayload::Extent, Layout::Direct)
     };
     Some(Some(ParsedTensor {
         name,
         dtype,
         shape: canon_shape,
-        payload: canon_payload,
+        payload,
         layout: tensor_layout,
         extent: (start, end),
     }))

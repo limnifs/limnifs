@@ -234,10 +234,15 @@ The `balanced` row is the #637 solid-window profile re-measured 2026-12-30
 the grouped bands raise the average random 8 KiB read; `web` keeps the 64 KiB
 chunk decode unit).
 
-- **Archive tier with bounded random reads** — `max-ratio-seekable` is `max-ratio` with its
-  solid groups emitted as 4 MiB LMSK frames: on the python corpus 21.35% (vs 20.33%) with
-  random 8 KiB 0.14 s CPU (vs 1.14 s) and a 4.3 MB file read at 0.21 s CPU (vs 1.06 s);
-  see [docs/read-performance.md](docs/read-performance.md).
+- **Archive tier with bounded random reads** — `archive` (a.k.a. `max-ratio-blocks`) is
+  `max-ratio` with each solid group emitted as an LMSK v2 container of per-class adaptive
+  frames: `brotli-lw` 4 MiB frames for text-class groups and `shuffle+zstd` 2 MiB frames for
+  weight-class (`Binary`) groups. On the 32 MiB group dumps (2026-12-31) a cold 8 KiB read
+  decodes one frame: ~30–35 ms CPU (python, 4 MiB brotli-lw frame) / 7 ms CPU (gpt2, readbench, 2 MiB
+  shuffle+zstd frame; 3.7 ms per frame decode) instead of 1.1 s / 3.3 s for the 64 MiB xz group, at ~max-ratio size
+  (python group 20.33% vs 20.35% for `xml-xform`; gpt2 aggregate 77.16% vs 77.45% for
+  `shuffle+xz` — `shuffle+zstd` is smaller). `max-ratio-seekable` remains the 4 MiB
+  LMSK-v1-framed variant. See [docs/read-performance.md](docs/read-performance.md).
 
 **Profile ladder** (current defaults):
 
@@ -250,9 +255,9 @@ chunk decode unit).
 | `max-ratio` | Smallest output | cross-group warm-start (#557: each group after the first also competes warm-started from the previous group's plaintext — LZMA preset dictionary via dictionary section v3; the reader re-derives the prefix from the source group's plaintext), xz preset 5 (nice 64, lc 4, pb 0, greedy 64, stride 2) over 64 MiB solid groups, run through `xml-xform` (#568: `text-xform`'s word transform — frequent words become 2-byte codes — plus frequent `<...>` XML tag tokens as 3-byte codes in a separate dictionary; the encoder compresses the raw, word-only and word+tag payloads and keeps the smallest, and the word-only payload is `text-xform`'s byte for byte — enwik9 21.1822 → 21.1568%, silesia −3 KB, php and python byte-identical, at the cost of a second xz pass, a third when tag tokens are present), with `shuffle+xz` (#568) competing for the weight bands the word form cannot take (gpt2 83.34 → 77.45%, whisper-tiny 45.16 → 43.01%, resnet50 92.31 → 85.11%) — 64 MiB dict for text groups, pb 2 for weight groups; 16 MiB CSV segments; metadata-xform; coalesced incompressible drops; no seekable containers. Peak RSS scales with `cores × dictionary`, so the pass runs at most `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (default: half the installed RAM, 2–8 GiB) worth of concurrent group encoders |
 | `max-ratio-ultra` | Ratio-tier maximum (opt-in, slow) | `max-ratio` with LZMA pushed to the xz `-9e` class: preset 9 (deepest chain the tuning table exposes), nice_match 273, every position inserted (stride 1), lc 4, pb 0, 64 MiB dict — same 64 MiB solid groups and format, same decode path (the registered `brotli-lw` codec, 0x38, is opt-in only via `tournament.codecs`; it is in no built-in profile — #640) |
 | `balanced-solid` | Fast-tier solid compression | `max-ratio-fast` (ZSTD-19 over 8 MiB solid groups) with the metadata blob through `metadata-xform` at xz preset 1 |
-| `max-ratio-blocks` | Archive tier, block-indexed groups | `max-ratio` with each solid group emitted as an LMSK container of two 32 MiB frames — the frame footer is the block index; a cold random read decodes one frame (2.8× less CPU than the 64 MiB group) at +0.25 pp on python |
-| `archive` | Archive tier, bounded random reads | alias of `max-ratio-seekable`: `max-ratio` with its solid groups emitted as 4 MiB seekable frames |
-| `max-ratio-seekable` | Archive tier, bounded random reads | `max-ratio` with its solid groups emitted as 4 MiB seekable frames (`seekable_frame_bytes` 4 MiB + `seekable_solid_groups`) |
+| `max-ratio-blocks` | Archive tier, bounded random reads | `archive` under its #555 name: per-class adaptive LMSK v2 frames (`brotli-lw` 4 MiB for text-class groups, `shuffle+zstd` 2 MiB for weight-class groups) |
+| `archive` | Archive tier, bounded random reads | `max-ratio` with per-class adaptive LMSK v2 solid-group frames: text-class groups `brotli-lw` (0x38, q11) 4 MiB frames (~30–35 ms CPU per cold 8 KiB read), weight-class groups `shuffle+zstd` (0x0E, zstd-19) 2 MiB frames (~4–7 ms CPU); measured ratio ≈ `max-ratio` (better on gpt2) |
+| `max-ratio-seekable` | Archive tier, bounded random reads | `max-ratio` with its solid groups emitted as 4 MiB seekable frames (`seekable_frame_bytes` 4 MiB + `seekable_solid_groups`); transform-codec winners now frame instead of falling back to a monolithic group (#658) |
 | `embedded` | Tiny decode footprint (tebiki/tebako class readers) | zstd Fastest / LZ4, 16 KiB avg chunks (2–64 KiB), categorizers and dictionaries off, 1 MiB `max_drop_size`, 64 KiB frames |
 | `competitive`, `max-read`, `max-write`, `*-rw` | workload profiles | see [docs/configuration.md](docs/configuration.md) |
 

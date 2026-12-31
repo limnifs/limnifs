@@ -263,7 +263,11 @@ fn process_file_inline(
 
     let _ = file_len;
     let _ = TryRecvError::Empty;
-    Ok(ChunkedFileResult { drops, slices })
+    Ok(ChunkedFileResult {
+        drops,
+        slices,
+        tensor_drops: false,
+    })
 }
 
 fn process_whole_file_drop_inline(
@@ -331,5 +335,6 @@ fn process_whole_file_drop_inline(
             file_byte_start: 0,
             file_byte_end: file_len,
         }],
+        tensor_drops: false,
     })
 }
