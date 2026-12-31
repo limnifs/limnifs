@@ -5,6 +5,38 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Platform mount parity and a macFUSE-free macOS path (#662)** — one
+  platform-neutral read-only adapter (`limni/src/mount_core.rs`) now
+  defines lookup, attributes, paginated readdir, read clamping, xattr
+  and error classification for every mount frontend, with host-inode
+  mapping that keeps the root at inode `1` even when the image's root
+  is not inode `1` (streaming-writer images). Unix FUSE is refactored
+  onto it with unchanged reply behavior. Windows gains a ProjFS
+  backend behind the opt-in `mount-windows` feature
+  (`limni/src/projfs_core.rs` pure projection primitives — path
+  validation, case-insensitive lookup fallback, FILETIME conversion,
+  placeholder info, enumeration sessions with wildcard filtering, file
+  data, read-only security descriptor, HRESULT mapping — plus the
+  `ProjectedFSLib.dll` FFI layer in `limni/src/projfs.rs`, no new
+  dependency; the Windows CI feature check compiles it on x86_64 and
+  ARM64). All platforms gain `limni serve <image> [--bind ADDR]`, a
+  std-only read-only WebDAV server on localhost (OPTIONS/PROPFIND/
+  GET/HEAD/Range; mutating and locking methods refused with `405`;
+  path traversal rejected) so macOS can mount an image without macFUSE
+  via the OS WebDAV client. Default builds stay minimal and air-gapped
+  (no new dependency; `serve` binds only when invoked). Docs:
+  `docs/platform-mounts.md`. Tests: `mount_core`, `projfs_core` and
+  `webdav` unit tests plus `limni/tests/webdav_smoke.rs` (spawns
+  `limni serve` on `127.0.0.1:0` and exercises list/cat/stat/range/
+  refused writes), all run on the Linux, macOS and Windows runners.
+  Not yet automated: a live ProjFS mount on the Windows runner
+  (`Client-ProjFS` optional feature); native ProjFS reparse-point
+  symlinks and FSKit remain follow-ups.
+
 ## [0.4.15] — 2026-12-31
 
 **Internal security pre-audit fixes and the 2027 landscape memo.** The internal security pre-audit for #491 lands with the auditor package (`docs/security-audit-scope.md`) and regression-tested hardening: bounded allocations for wire-count metadata/xattr/slice/directory parsers, dense-ordinal slab sources, HTTP locator response/header caps and control-character URI rejection (path spaces percent-encoded for S3 keys), earlier LZ4/ZSTD decode checks and prealloc caps, byte-bounded seekable footer cache, vault checkpoint/WAL allocation guards, redacted `KeyPair` `Debug`, and the OCB3 input-size guard (256 MiB). Also adds the `docs/landscape-2027.md` research memo with the 2027 landscape assessment and priorities. No wire-format change; default output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.

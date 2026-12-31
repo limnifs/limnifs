@@ -25,8 +25,11 @@ cargo build --release
 # Extract
 ./target/release/limni extract my-project.lim output/
 
-# Mount (requires FUSE; Linux/macOS)
+# Mount (Unix: requires FUSE; Windows: requires --features mount-windows)
 ./target/release/limni --features fuse mount my-project.lim /mnt/limnifs
+
+# macFUSE-free / all-platform read-only browse: serve over WebDAV on localhost
+./target/release/limni serve my-project.lim   # http://127.0.0.1:8080/
 ```
 
 ## Features
@@ -84,7 +87,14 @@ cargo build --release
   the manifest-only reader is the fallback
   (`read_file_via_locator_or_image`). See
   [docs/lazy-pull-toc.md](docs/lazy-pull-toc.md).
-- **FUSE mount.** Read-only mount on Linux and macOS.
+- **Platform mounts and WebDAV serving.** Read-only mount on Linux and
+  macOS via `limni mount` (`fuse` feature, libfuse/macFUSE), on Windows
+  via the built-in Projected File System (`mount-windows` feature:
+  `ProjectedFSLib`, no driver install, Windows 10 1809+), and a
+  macFUSE-free path on every OS via `limni serve <image>`, a built-in
+  read-only WebDAV server on localhost (no dependency, no kernel
+  extension; mount the URL with the OS WebDAV client). See
+  [docs/platform-mounts.md](docs/platform-mounts.md).
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
   (mmap'd, staged, packed across cores — nothing materialised);
   `limni tar` streams an image back out as a tar. Unix modes,
@@ -299,7 +309,8 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`); enables the CLI's `--remote` read commands | network required |
 | `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store` or the CLI's `--ca-cert <PEM>`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
 | `s3-auth` | AWS SigV4 request signing for `s3://` remote slab locators (implies `http`; CLI `--s3-auth` / `--s3-region`, credentials from the AWS environment) | network required |
-| `fuse` | FUSE mount | system FUSE required |
+| `fuse` | FUSE mount (Unix; `limni mount`) | system FUSE required |
+| `mount-windows` | ProjFS read-only mount on Windows (`limni mount`; built-in `ProjectedFSLib.dll`, no dependency) | Windows 10 1809+ / Server 2019+ |
 | `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (CLI) | yes |
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |
 | `xattr` | capture/restore extended attributes | unix filesystems |
@@ -309,7 +320,10 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | `signing-mldsa` | ML-DSA-65 / ML-DSA-87 post-quantum manifest signing (FIPS 204) | yes |
 
 Official release binaries are built with `tar`, `sparse-index`, and
-`xattr` enabled; the default `cargo build` stays minimal.
+`xattr` enabled; the default `cargo build` stays minimal. `limni serve`
+(WebDAV) is always compiled and needs no dependency or feature; the
+mount backends (`fuse`, `mount-windows`) are opt-in. See
+[docs/platform-mounts.md](docs/platform-mounts.md).
 
 ## Manifest signing
 
