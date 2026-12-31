@@ -13,7 +13,7 @@ Three CLI entry points plus a library module (`limnifs_core::oci`):
 | Command | What it does |
 |---|---|
 | `limni toc <image> --oci-artifact` | Emit the OCI 1.1 referrer artifact manifest for the TOC (stdout or `--out FILE`); `--layout DIR` writes a complete OCI image layout instead. Works in every build (no network). |
-| `limni push <image.lim> <reference>` | Upload the `.lim` manifest, slab sidecars and external metadata sidecar as blobs, push the `.lim` OCI image manifest and the TOC referrer, and verify/register the referrer. Requires the `http` feature. |
+| `limni push <image.lim> <reference>` | Upload the `.lim` manifest, slab sidecars and external metadata sidecar as blobs, push the `.lim` OCI image manifest and the TOC referrer, and verify/register the referrer. With `--with-attestation <bundle.json>` (alias `--bundle`) a Sigstore provenance bundle is attached to the pushed image manifest as an OCI 1.1 referrer. Requires the `http` feature. |
 | `limni pull <reference>` | Pull a `.lim` artifact (registry reference or `oci-layout:<DIR>`) into a local directory, verifying every blob's SHA-256 digest and size, and write the attached TOC sidecar (`toc.json`). Registry sources require the `http` feature. |
 
 ## Media types and annotations
@@ -141,6 +141,12 @@ matches the pushed manifest. `--layout` cannot be combined with
 limni push image.lim registry.example.com/team/app:v1
 limni push image.lim 127.0.0.1:5000/limnifs/test:v1 --plain-http
 limni push image.lim registry.example.com/team/app:v1 --mount-from library/base
+
+# Attach a Sigstore provenance bundle as an OCI 1.1 referrer of the
+# pushed image manifest (`--bundle` is an alias):
+limni limn src image.lim --sign-bundle signing.pem   # writes image.lim.sigstore.json
+limni push image.lim registry.example.com/team/app:v1 \
+  --with-attestation image.lim.sigstore.json
 ```
 
 The reference grammar is `[http(s)://]host[:port]/repository[:tag|@sha256:<hex>]`
@@ -153,6 +159,21 @@ mount `POST .../blobs/uploads/?mount=<digest>&from=<repo>` → `POST`
 upload + `PUT <location>?digest=<digest>`), the TOC referrer manifest
 (by digest), the `.lim` image manifest at the reference, then referrer
 registration (referrers API check; fallback tag index when absent).
+
+With `--with-attestation <bundle.json>` the bundle is validated first
+(a Sigstore bundle JSON with a known media type whose in-toto statement
+subject `sha256` matches the `.lim` manifest — the image's `.lim` layer
+blob; a malformed bundle, a bundle for another image, or a tampered
+statement payload fails before anything is uploaded). After the image
+push, the bundle blob and the OCI 1.1 empty config blob are uploaded,
+an OCI 1.1 referrer manifest is pushed by digest —
+`artifactType`/layer `mediaType` = the bundle's Sigstore media type,
+`subject` = the pushed OCI image manifest descriptor (`digest` = image
+manifest digest, `size` = manifest JSON length), layer `digest` =
+bundle SHA-256 — and registration is verified through the referrers
+API or appended to the same `sha256-<hex>` fallback tag index as the
+TOC referrer descriptor. See
+[provenance.md](provenance.md#oci-11-referrers).
 
 ### `limni pull`
 
@@ -311,6 +332,7 @@ Network (`http` feature; `https://` under `http-tls`; SigV4 under `s3-auth`):
 | `registry::parse_reference(input, plain_http)` | Parse `[scheme://]host[:port]/repository[:tag|@digest]` (validated before network I/O). |
 | `registry::RegistryClient::{new, with_locator, with_sigv4}` | Build a client (default webpki roots, private CA via `with_locator`, optional SigV4 signer). |
 | `RegistryClient::{push, pull}` | Push/pull a `.lim` artifact + TOC referrer (`PushReport`, `PullResult`). |
+| `RegistryClient::push_attestation` | Attach an attestation bundle (e.g. a Sigstore provenance bundle) as an OCI 1.1 referrer of an already-pushed image manifest: bundle blob + empty config blob + referrer manifest by digest, referrers API check with `sha256-<hex>` fallback tag index (`AttestationReport`). |
 | `RegistryClient::pull_toc` | Lazy header pull (`LazyArtifact`): verified OCI image manifest + `.lim` manifest expectations + layer descriptors + TOC attachment, **no slab blobs** downloaded. |
 | `RegistryClient::{blob_exists, get_blob, get_blob_range, referrers}` | Individual distribution operations. |
 | `registry::{RegistryConfig, RegistryAuth}` | Size caps, retry attempts/backoff, mount source, credentials. |
@@ -338,7 +360,9 @@ feature; `limni pull oci-layout:<DIR>` and `limni toc --oci-artifact
 - **Referrers discovery** uses the referrers API, then the `sha256-<hex>`
   fallback tag, then the manifest annotation. On push, the fallback tag
   index is written whenever the referrers API does not list the TOC
-  referrer.
+  referrer; an attestation attached with `--with-attestation` is
+  appended to the same fallback tag index (the index keeps every
+  referrer descriptor of the subject manifest).
 - **Registry blob `Range` support is optional.** A lazy reader falls
   back to fetching the full blob (bounded by the blob cap) when a
   registry answers `200` instead of `206`.
