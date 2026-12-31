@@ -941,6 +941,7 @@ impl WriteConfig {
         registry.insert("ml-xform", 0x35);
         registry.insert("precomp-deflate", 0x36);
         registry.insert("precomp-jpeg", 0x37);
+        registry.insert("brotli-lw", 0x38);
 
         if !registry.contains_name(&self.defaults.text_codec) {
             return Err(ConfigError::UnknownCodec(self.defaults.text_codec.clone()));
@@ -1146,6 +1147,19 @@ mod tests {
         let mut config = WriteConfig::default_v0_1();
         config.defaults.text_codec = "does-not-exist".into();
         assert!(config.codec_registry().is_err());
+    }
+
+    #[test]
+    fn brotli_lw_is_a_valid_custom_tournament_codec() {
+        // #640: max-ratio users can add the wide-window Brotli codec to
+        // a custom config by name; it resolves to 0x38 in the writer's
+        // tournament spec.
+        let mut config = WriteConfig::default_v0_1();
+        config.tournament.codecs = vec!["brotli-lw".into()];
+        config.validate().expect("brotli-lw validates");
+        let spec = crate::tournament_spec_from_config(&config).expect("tournament spec");
+        assert_eq!(spec.codec_ids, vec![limnifs_core::codec::CODEC_BROTLI_LW]);
+        assert_eq!(spec.codec_ids, vec![0x38]);
     }
 
     #[test]

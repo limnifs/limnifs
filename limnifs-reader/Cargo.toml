@@ -11,7 +11,7 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
-omnizip = { version = "0.21.154", default-features = false, features = [
+omnizip = { version = "0.21.155", default-features = false, features = [
     "codecs",
     "lz4",
     "lzma",

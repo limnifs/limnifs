@@ -4900,3 +4900,130 @@ processes.
   random-read decode unit matters; `max-ratio` / `archive` remain the
   smallest-output tier. The decode-unit trade for `balanced` is one
   8 MiB group drop per read (as `max-ratio-fast`).
+
+## brotli-lw — the wide-window Brotli candidate in max-ratio-ultra (#640) — 2026-12-31
+
+`brotli-lw` (codec `0x38`) is a standard Brotli stream using the RFC 7932
+large-window extension (WBITS 25..=30; encoder default quality 11, WBITS 26
+= 64 MiB — the `max-ratio` solid-group window). It is encoded and decoded
+through the unified `omnizip` 0.21.155 `brotli` module (codec `0x04` stays
+on the frozen `omnizip-brotli = "=0.21.117"` crate for the v1 freeze pin).
+It joins only the `max-ratio-ultra` tournament (as the last entry, exempt
+from the 40% short-circuit so it still runs after `xml-xform` meets the
+threshold); the default `max-ratio` profile and `WriteConfig::default_v0_1`
+are unchanged, and custom configs can add `"brotli-lw"` to
+`tournament.codecs` by name. `brotli-lw` is a single standard Brotli frame
+(no container), so old readers report `0x38` as an unsupported codec.
+
+Harness: release probe calling `limnifs_core::codec::compress_with_tunables`
+for `brotli-lw` (flat quality 11 → WBITS 26 default), `xml-xform` with
+`max-ratio` and `max-ratio-ultra` tunables, and reference `brotli 1.2.1`
+(`-q 11 --large_window=26`, plus `--large_window=30` and `-w 24` spot
+checks). 32 MiB solid-group payload dumps from `.scratch/454-xz-dict/groups`
+(`php-00`, `python-00`, `linux-00`) and silesia files (dickens 10.2 MB,
+xml 5.3 MB). Single-shot runs on a shared 10-core arm64 dev host whose
+load average was 59–165 during the runs (dozens of concurrent cargo
+builds/tests): **wall time is unusable** (e.g. php-00 `xml-xform` 51.6 s
+wall for 15.7 s CPU); times below are process CPU (user+sys,
+`/usr/bin/time -l`), decode CPU is measured in a separate process, and
+peak RSS is the probe's maximum resident set size (includes the ~30 MB
+input).
+
+| corpus (input B) | method | output B | ratio | enc CPU | dec CPU | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| xml (5,345,280) | xml-xform max-ratio | 426,409 | 7.9773% | 2.37 s | 0.03 s | 194 MB |
+| xml | xml-xform max-ratio-ultra | 425,345 | 7.9574% | 2.71 s | 0.03 s | 189 MB |
+| xml | brotli-lw q11 w26 | 431,157 | 8.0661% | 5.92 s | 0.01 s | 332 MB |
+| xml | brotli 1.2.1 q11 lw26 | 430,568 | 8.0551% | 5.92 s | 0.00 s | 145 MB |
+| xml | brotli 1.2.1 q11 w24 | 430,566 | 8.0551% | 6.13 s | — | 152 MB |
+| dickens (10,192,446) | xml-xform max-ratio | 2,694,461 | 26.4359% | 10.13 s | 0.18 s | 321 MB |
+| dickens | xml-xform max-ratio-ultra | 2,694,741 | 26.4386% | 9.00 s | 0.19 s | 315 MB |
+| dickens | brotli-lw q11 w26 | 2,827,715 | 27.7432% | 16.99 s | 0.05 s | 658 MB |
+| dickens | brotli 1.2.1 q11 lw26 | 2,827,779 | 27.7439% | 17.92 s | 0.02 s | 310 MB |
+| php-00 (33,691,726) | xml-xform max-ratio | 2,529,953 | 7.5091% | 15.72 s | 0.26 s | 1,079 MB |
+| php-00 | xml-xform max-ratio-ultra | 2,520,333 | 7.4806% | 21.49 s | 0.24 s | 1,079 MB |
+| php-00 | brotli-lw q11 w26 | 2,540,117 | 7.5393% | 65.48 s | 0.06 s | 3,040 MB |
+| php-00 | brotli 1.2.1 q11 lw26 | 2,522,823 | 7.4880% | 30.88 s | 0.04 s | 485 MB |
+| php-00 | brotli 1.2.1 q11 lw30 | 2,522,823 | 7.4880% | 31.48 s | — | 485 MB |
+| php-00 | brotli 1.2.1 q11 w24 | 2,528,064 | 7.5035% | 29.61 s | — | 351 MB |
+| python-00 (33,622,491) | xml-xform max-ratio | 6,840,793 | 20.3459% | 30.04 s | 0.54 s | 1,010 MB |
+| python-00 | xml-xform max-ratio-ultra | 6,837,689 | 20.3367% | 35.23 s | 0.54 s | 1,002 MB |
+| python-00 | brotli-lw q11 w26 (invalid stream) | 6,836,148 | 20.3321% | 80.67 s | — | 3,137 MB |
+| python-00 | brotli 1.2.1 q11 lw26 | 6,832,698 | 20.3218% | 55.44 s | 0.08 s | 590 MB |
+| linux-00 (33,558,134) | xml-xform max-ratio | 6,362,653 | 18.9601% | 32.60 s | 0.50 s | 995 MB |
+| linux-00 | xml-xform max-ratio-ultra | 6,356,037 | 18.9404% | 35.70 s | 0.50 s | 1,018 MB |
+| linux-00 | brotli-lw q11 w26 | 6,520,422 | 19.4302% | 100.04 s | 0.15 s | 3,474 MB |
+| linux-00 | brotli 1.2.1 q11 lw26 | 6,514,973 | 19.4140% | 61.17 s | 0.08 s | 594 MB |
+
+**python-00 `brotli-lw` is not a valid stream.** omnizip 0.21.155's q11
+large-window encoder emitted 6,836,148 B that both decoders reject:
+omnizip's own decoder returns `metablock overran mlen` and reference
+`brotli -d --large_window=26` prints `corrupt input`. That stream would
+have been 4,645 B smaller than `xml-xform` max-ratio (3,541 B smaller than
+ultra) — the only measured group where the encoder candidate was the
+smallest. The codec's encoder therefore verifies its output by decoding
+it again and comparing the plaintext before returning; a failed check is
+a candidate `Err`, so `max-ratio-ultra` keeps its `xml-xform` winner and
+never writes an undecodable `0x38` drop. The verification decode is <1%
+of the q11 encode CPU. With the guard, `brotli-lw` fails on python-00 and
+the tournament selects `xml-xform` ultra (6,837,689 B).
+
+**Upstream bug characterization (omnizip 0.21.155, `brotli` feature).**
+First 16 MiB of python-00: encodes and decodes. First 24 MiB: OK. First
+32 MiB: `metablock overran mlen` in both decoders. 2 MiB and 8 MiB slices
+with `BROTLI_CHUNK=1048576` (8 smaller metablocks): OK. php-00
+(33,691,726 B, also three 16 MiB metablocks) is fine, so the failure is
+content/parse-dependent, not a pure size threshold. `BROTLI_NO_MT=1`
+produces byte-identical output with the same failure, so it is not the
+multi-threaded chunk path.
+
+- **Encoder parity when valid**: omnizip's size is close to reference
+  brotli 1.2.1 at the same window: dickens −64 B (−0.002%), xml +589 B
+  (+0.14%), linux-00 +5,449 B (+0.084%; upstream measured +0.085% at
+  32 MiB), php-00 +17,294 B (+0.69%). Encoding CPU is 0.95× (dickens) to
+  2.0× (php-00) reference and 2.1–3.1× `xml-xform` max-ratio on the
+  32 MiB groups. Peak RSS is 3.0–3.5 GB for a 32 MiB group (~3×
+  `xml-xform`'s 1.0–1.1 GB and ~5–6× reference brotli's 0.5–0.6 GB) and
+  is not covered by the solid-group memory budget's xz-dictionary
+  estimate — a `max-ratio-ultra` write on a multi-group tree must be run
+  with `RAYON_NUM_THREADS` / `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` in
+  mind. Reference `-w 24` (16 MiB, the standard Brotli maximum) on php-00
+  is 2,528,064 B, so the 64 MiB window buys reference brotli 5,241 B
+  (−0.016 pp) over 16 MiB on that group; `--large_window=30` (1 GiB) is
+  byte-length-identical to lw26 on these inputs (all < 64 MiB) and on xml
+  (5.3 MB) `-w 24` even edges lw26 by 2 header bytes.
+- **It never wins on valid streams.** Against `xml-xform` max-ratio:
+  php-00 +10,164 B (+0.030 pp), linux-00 +157,769 B (+0.470 pp), dickens
+  +133,254 B (+1.307 pp), xml +4,748 B (+0.089 pp); against `xml-xform`
+  max-ratio-ultra the deficits are larger. Reference brotli lw26 itself
+  would only beat `xml-xform` max-ratio on php-00 (−7,130 B, −0.021 pp)
+  and python-00 (−8,095 B, −0.024 pp), loses to ultra on php-00
+  (+2,490 B) and python-00 (+4,991 B), and loses to ultra by 158,936 B
+  (0.474 pp) on linux-00.
+- **What it means vs the 2026-12-28 competitor matrix.** That matrix
+  measured reference brotli `-q 11 --large_window=30` (1 GiB window) on
+  whole-corpus tars (146 MB php, 99 MB python, 1 GB enwik9), where brotli
+  led `max-ratio` by 0.09–1.05 pp. Inside `max-ratio`'s 64 MiB
+  solid-group decode unit — and on the ~32 MiB dumps measured here — the
+  window is bounded by the group, and `xml-xform` + xz (especially
+  ultra's `-9e`-class preset) is already at or above reference brotli's
+  64 MiB-window ratio on every measured group: ref-brotli vs `xml-xform`
+  max-ratio is −0.021 pp (php-00), +0.454 pp (linux-00), −0.024 pp
+  (python-00); versus ultra ref brotli is +0.007 pp behind (php-00),
+  +0.015 pp ahead (python-00) and +0.474 pp behind (linux-00). The
+  matrix's 0.3–1.05 pp corpus gap is therefore the 1 GiB window crossing
+  solid-group boundaries plus whole-corpus tar framing, not something a
+  64 MiB-window per-group codec can recover; enwik9 was not measured
+  here (no enwik9 group dumps locally), and the same per-group ceiling
+  applies to it. Per the issue's acceptance: the candidate stays in the
+  slowest profile's tournament (it costs nothing when it loses and a
+  valid win would still be kept), but it does not close the corpus-level
+  gap and the default `max-ratio` profile deliberately leaves it out; a
+  true wide-window comparison needs a cross-group/dictionary path rather
+  than a wider per-group window.
+- **References**: `brotli` CLI 1.2.1 (`/opt/homebrew/bin/brotli`);
+  omnizip 0.21.155 `src/brotli/mod.rs` (`BrotliOptions { quality,
+  window_size }`, `MAX_WINDOW_SIZE = 30`, decoder large-window support).
+  Interop verified both ways on xml: reference CLI decodes our `0x38`
+  stream (`brotli -d --large_window=26`) byte-exactly, and our `0x38`
+  decoder decodes the reference lw26 stream byte-exactly.

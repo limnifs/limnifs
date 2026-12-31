@@ -25,6 +25,7 @@ pub mod ao_range;
 mod bcj_composites;
 mod bitshuffle_lz4;
 mod brotli;
+pub mod brotli_lw;
 mod bzip2;
 mod composite;
 mod deflate;
@@ -231,6 +232,16 @@ pub const CODEC_PRECOMP_DEFLATE: u8 = 0x36;
 /// coefficients. Other JPEG variants (arithmetic-coded, lossless,
 /// 12-bit) are rejected and fall back to opaque bytes.
 pub const CODEC_PRECOMP_JPEG: u8 = 0x37;
+
+/// Codec id `0x38`: Brotli large-window (`brotli-lw`, #640) — a
+/// standard Brotli stream using the RFC 7932 large-window extension
+/// (WBITS 25..=30; default quality 11, WBITS 26 = 64 MiB, the
+/// max-ratio solid-group window). Encoded and decoded through the
+/// unified `omnizip` 0.21.155 `brotli` module (codec 0x04 stays on the
+/// frozen `omnizip-brotli` 0.21.117 crate); decodable by standard
+/// large-window-aware Brotli decoders (`brotli -d --large_window=26`).
+/// Old readers report `0x38` as an unsupported codec.
+pub const CODEC_BROTLI_LW: u8 = 0x38;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -634,6 +645,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(precomp_deflate::PrecompDeflateCodec));
         // Precomp lossless JPEG recompression (`0x37`, #562).
         registry.register(Box::new(precomp_jpeg::PrecompJpegCodec));
+        // Brotli large-window (`0x38`, #640).
+        registry.register(Box::new(brotli_lw::BrotliLwCodec));
         registry
     }
 }

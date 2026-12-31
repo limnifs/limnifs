@@ -25,13 +25,16 @@ hkdf = { workspace = true, optional = true }
 # through this one pin. `default-features = false` keeps the
 # archive/container crypto and flate2 deps out (omnizip-rs#917).
 #
-# `brotli` is deliberately NOT enabled: the 0.21.136+ encoder changed
-# output and the v1 default-output freeze pin fails (omnizip-rs#919).
-# Codec 0x04 stays on the frozen `omnizip-brotli = "=0.21.117"` crate,
-# which pulls the per-module `omnizip-codecs` 0.21.136 for its `Codec`
-# trait — the same trait crate the frozen LZ4 wrapper uses; that is why
-# `omnizip-codecs` remains a direct dependency.
-omnizip = { version = "0.21.154", default-features = false, features = [
+# The unified `brotli` feature is enabled for the large-window codec
+# 0x38 (`brotli-lw`, omnizip 0.21.155, #640) only. Codec 0x04 stays on
+# the frozen `omnizip-brotli = "=0.21.117"` crate: the 0.21.136+
+# encoder changed output and the v1 default-output freeze pin fails
+# (omnizip-rs#919), so the unified brotli encoder must not be wired
+# into 0x04. `omnizip-brotli` pulls the per-module `omnizip-codecs`
+# 0.21.136 for its `Codec` trait — the same trait crate the frozen LZ4
+# wrapper uses; that is why `omnizip-codecs` remains a direct dependency.
+omnizip = { version = "0.21.155", default-features = false, features = [
+    "brotli",
     "bzip2",
     "codecs",
     "deflate",
