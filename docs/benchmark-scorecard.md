@@ -6052,3 +6052,188 @@ layer with tar-split/TOC metadata. Kubernetes Image Volumes (KEP-4639)
 / ModelPack can consume the `.lim` artifact read-only by its media
 types and annotations (documented in `docs/oci-lazy-pull.md`); no
 Kubernetes cluster was available to run an integration test.
+
+## Deflate-aware archive frames — python ratio gap closed — 2027-01-01 (#658)
+
+Issue #658 asks for bounded random access at archive ratio: on python
+and gpt2, `archive` / `max-ratio-blocks` within **≤ 0.3 pp** of
+`max-ratio` and a cold 8 KiB read at **≤ 50 ms CPU** (single thread),
+`limni verify --deep` clean, and the default writer output unchanged.
+The wave-1 change (previous section, 2026-12-31) framed text-class
+groups with plain `brotli-lw` and met the gpt2 target (ratio −0.18 pp,
+7.3 ms) but missed the bounded python trees by **+1.54 / +1.95 pp**:
+`max-ratio`'s group winner on both bounded python trees is
+`precomp-deflate` (0x36), which cannot be framed per frame because it
+rejects frames without a transformable deflate stream, and on those
+trees the gap is entirely the deflate-stream transform — the word/tag
+transforms are a no-op there (`xml-xform` mono == `text-xform` mono ==
+`xz` mono to within 0.001 pp on the py-rep group).
+
+### Why the gap is deflate streams
+
+The python tree embeds PNGs, zip/whl archives and gzip members. On the
+bounded trees, `precomp-deflate`'s win is the decoded payload the
+ratio codecs cannot see otherwise:
+
+| group (plaintext B) | `precomp-deflate` mono (0x36) | `brotli-lw` mono | `xml-xform` mono | `xz` mono |
+|---|---:|---:|---:|---:|
+| py-rep (10,498,022; 1 PNG, 331,737 B IDAT -> 20.97 MB raster) | **1,774,113** | 1,904,488 | 1,907,089 | 1,907,076 |
+| py-sub (11,470,731; 308 wheel streams, 1.03 MB deflate) | **3,249,085** | 3,553,426 | 3,537,221 | 3,537,208 |
+
+The transform's win is also why a raw 4 MiB frame's `brotli-lw` size
+does not match it: the 332 KB PNG's deflate bytes are opaque to
+`brotli-lw` (the py-rep frame carrying it is 1,022,432 B) while the
+decoded raster compresses to 114,012 B under `brotli-lw` (q11, WBITS
+26; decode 16 ms for 21 MB). On the 32 MiB python group dumps
+(probe, release build, max-ratio tunables) `precomp-deflate` mono is
+the group winner too — python-00 6,332,313 B (18.8336%; prior recorded
+`xml-xform` mono 6,840,793 B = 20.3459%), python-01 6,282,629 B
+(18.6738%), python-02 4,169,737 B (15.3198%) — so the bounded-tree
+gap is not a sampling artifact.
+
+### What changed — codec `precomp-deflate-lw` (`0x3A`, `PDL1`)
+
+A new archive frame codec: per frame, the `precomp-deflate` transform
+(same ZIP/GZIP/PNG scanner and `PCD2` payload as 0x36) over a
+`brotli-lw` inner stream, with a raw `brotli-lw` fallback.
+
+- **Wire format `PDL1`:** magic `PDL1` (4 B) + mode u8 + `plaintext_len`
+  u32 LE. Mode 0 = `brotli-lw` stream of the plaintext. Mode 1 = six
+  u32 LE lengths (`head_len`, `raw_len`, `meta_len`, then their three
+  compressed lengths) + three `brotli-lw` streams: `head` is the `PCD2`
+  stream table + skeleton, `raw` the decoded deflate payload pool,
+  `meta` the per-stream metadata pool. The decoder decompresses the
+  regions and runs 0x36's payload decoder, so the transform is
+  byte-exact and `DropId(plaintext)` is unchanged.
+- **Region-split compression matters:** compressing the three regions
+  as separate `brotli-lw` streams beats one stream over the whole
+  payload — py-rep frame 0 880,398 B vs 887,589 B (−7,191 B), py-sub
+  frame 0 1,067,591 B vs 1,078,205 B (−10,614 B).
+- **Best-of guard:** when the transform fires the encoder also encodes
+  plain `brotli-lw` and keeps the smaller (ties -> raw), so a stream
+  that recompresses poorly (e.g. a photo PNG whose decoded raster is
+  larger) can never make a frame bigger than the wave-1 `brotli-lw`
+  frame. Deterministic.
+- **Decode bound:** declared payload regions must sum to at most
+  `8 × plaintext + 1 MiB`, capped at 256 MiB (a 4 MiB frame carrying
+  the 63×-expanding PNG needs a 24.8 MiB payload = 5.9× the frame;
+  the encoder's scanner keeps 0x36's anti-bomb 8× + 1 MiB raw budget).
+- **Writer rule:** the adaptive text-class plan (`SeekablePolicy::
+  adaptive_groups`, `solid_groups && v2`) now selects
+  `CODEC_PRECOMP_DEFLATE_LW` with `seekable.frame_bytes` (4 MiB);
+  weight-class groups stay `shuffle+zstd` (0x0E) in
+  `binary_frame_bytes()` (2 MiB). No new public config field.
+- `is_seekable_codec` includes `0x3A`; the `lmsk_frames` fuzz codec list
+  adds it. `precomp-deflate` (0x36) is unchanged: its payload builder
+  and decoder were refactored to share code but the 0x36 output is
+  byte-identical (bounded py-rep max-ratio group 1,774,113 B, same as
+  the pre-change probe).
+- **Rejected alternatives (measured):**
+  - *Unframed `precomp-deflate` group fallback (option a/d):* ratio
+    = `max-ratio` exactly, but a cold 8 KiB read is the whole group —
+    241.3 ms (py-rep) / 416.4 ms (py-sub) CPU, over the 50 ms budget.
+  - *`precomp-deflate` xz-inner frames:* 4 MiB frame decode 165 ms
+    (py-rep, xz 124 ms + rebuild 41 ms) / 218 ms (py-sub); py-rep total
+    group 1,818,129 B = +0.40 pp (over budget), py-sub 3,282,903 B =
+    +0.27 pp.
+  - *`precomp-deflate-lw` without region split:* py-rep +0.335 pp
+    (over the 0.3 pp budget by 3.8 KB); the region split brings it to
+    +0.272 pp.
+  - *`transform+brotli` composite for text only (option b):* the
+    word/tag transform is a no-op on these groups (see table) and does
+    not touch the deflate-stream gap (2.5–2.7 pp of the group).
+  - *Larger text frames (option c):* 6 MiB brotli-lw frames save
+    14,076 B on py-rep text (worst frame 35.2 ms) but py-sub's 4 MiB
+    text frame already decodes in 47 ms CPU; a larger frame breaches
+    the 50 ms budget. 8 MiB frames were already rejected in wave 1
+    (46–53 ms). 2 MiB `xml-xform` frames (~43 ms) cost +0.6–0.7 pp on
+    transform-friendly text and still cannot see deflate streams.
+  - *`zstd` as the inner stream:* payload 1,020,855 B vs 887,589 B
+    `brotli-lw` on py-rep frame 0 (decode 15 ms vs 36 ms); the +133 KB
+    fails the ratio budget.
+  - *`brotli-lw` over the PNG raster alone as its own frame:* the
+    scanner's anti-bomb budget rejects a 332 KB block expanding 63×
+    (needs ~2.5 MiB of frame plaintext), and the frame decode is
+    still dominated by the transform rebuild.
+
+### Bounded subset images end-to-end (2027-01-01)
+
+`limnifs-bench framewrite <tree> --out img.lim --profile P` on the
+wave-1 bounded trees (`/Users/mulgogi/src/limnifs/.scratch/658-random-access/bounded`),
+then `limni verify --deep` and `limnifs-bench readbench --file <file>
+--windows 8 --warm-windows 8` (release build, shared host, CPU column).
+
+| tree (input B) | profile | image B | ratio | Δ vs max-ratio | create CPU | cold 8 KiB CPU | frames/window |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| python 615-file stride sample (10,983,539) | `max-ratio` | 1,969,556 | 17.9319% | — | 17.56 s | 241.3 ms (`datetimetester.py`) | 0 |
+| python 615-file stride sample | `archive` | 1,999,393 | 18.2035% | **+0.2717 pp** | 32.44 s | **26.0 ms** | 1.00 |
+| python largest files (12,523,674) | `max-ratio` | 4,028,533 | 32.1673% | — | 26.84 s | 416.4 ms (`svnmap.txt`) | 0 |
+| python largest files | `archive` | 4,046,241 | 32.3087% | **+0.1414 pp** | 34.38 s | **42.9 ms** | 1.00 |
+| gpt2 8 MiB slice (8,388,608) | `max-ratio` | 7,182,693 | 85.6244% | — | 5.63 s | 674.3 ms | 0 |
+| gpt2 8 MiB slice | `archive` | 7,167,301 | 85.4409% | **−0.1835 pp** | 0.34 s | **7.9 ms** | 1.25 |
+
+Group drops: py-rep `max-ratio` 1,774,113 B (precomp-deflate) vs
+`archive` 1,803,950 B (LMSK v2, 3 frames: frame 0 = 4,194,304 B of
+text + the PNG, `precomp-deflate-lw` mode 1; frames 1–2 raw
+`brotli-lw`); py-sub 3,249,085 B vs 3,266,793 B (frame 0 mode 1 with
+308 transform streams); gpt2 7,181,408 B (`shuffle+xz`) vs 7,166,016 B
+(`shuffle+zstd`, 2 MiB frames — unchanged from wave 1).
+
+- **Ratio acceptance met on both bounded python trees** (+0.2717 pp
+  and +0.1414 pp, ≤ 0.3 pp) and on gpt2 (−0.1835 pp).
+- **Cold 8 KiB on the bounded-tree readbench files is ≤ 50 ms CPU**:
+  26.0 ms (py-rep `Lib/test/datetimetester.py`, frame 1 text),
+  42.9 ms (py-sub `Misc/svnmap.txt`, frames 1–2 text), 7.9 ms (gpt2) —
+  vs 241–674 ms for the whole-group `max-ratio` path.
+- **Latency limit — frames carrying a transformed deflate stream:**
+  readbench on a file in the py-rep PNG frame (`Doc/library/base64.rst`,
+  slice offset 507,886) measures **76.6 ms CPU** per cold 8 KiB window;
+  a file in the py-sub wheel frame (`Doc/data/python3.12.abi` at
+  offset 0) measures **158.6 ms CPU** (308 streams, 1.03 MB deflate,
+  rebuild ~139 ms). These frames are the ones that buy the ratio
+  parity; their cost is the `PCD2` byte-exact stream rebuild
+  (`precomp_deflate_enc` zlib re-encoder, ~24 MB/s on source-like
+  streams; the PNG raster rebuilds at ~512 MB/s but its frame also
+  brotli-decodes the 21 MB raster). 256 KiB wheel sub-frames were
+  measured for the follow-up: 29–44 ms decode and 726,732 B compressed
+  (vs 1,067,591 B for the 4 MiB wheel frame's sections), i.e. a
+  variable-frame writer that splits deflate-stream spans into
+  ≤ 256 KiB frames is the route to a strict ≤ 50 ms bound everywhere;
+  it needs its own encoder path and is not part of this change.
+- `limni verify --deep`: **all content hashes match** on all six
+  images (4 / 4 / 7 / 7 / 1 / 1 drops).
+- Determinism: two `archive` framewrite runs of the py-rep tree
+  produced byte-identical manifests (sha256 `a89ec53c…`) and slabs
+  (`dc027191…`).
+- Tests: `cargo test --release -p limnifs-core --lib precomp_deflate_lw`
+  **3 passed** (raw-mode round-trip, transformed-mode round-trip with
+  embedded gzip, corrupt headers); `-p limnifs-core --lib seekable`
+  (includes `seekable_codec_classification` with 0x3A);
+  `cargo test --release -p limnifs-write --test
+  issue_658_adaptive_archive` **5 passed** (text-class frames are
+  `precomp-deflate-lw` raw-mode brotli-lw; embedded-deflate frame
+  transforms and beats raw `brotli-lw` by > 4 KB; weight-class frames
+  `shuffle+zstd`; max-ratio-seekable frames xml-xform; policy/TOML;
+  determinism; byte-exact round-trip; one-frame cold-window decode);
+  `cargo test --release -p limnifs-write --test v1_freeze_pin`
+  **1 passed**; `cargo fmt --all -- --check` clean; `cargo clippy` on
+  `limnifs-core` and `limnifs-write` clean; `cargo check --workspace`
+  clean. Old readers reject `0x3A` as an unsupported codec; only the
+  opt-in `archive` profile emits it. Spec registry row for `0x3A`
+  follows in the sibling spec repo (`registries/11-codec.md`).
+
+### Limits
+
+- The host remained heavily loaded (load average ~90 on 10 cores
+  during the session); CPU times are the stable column, wall times
+  are inflated. Whole-corpus python/gpt2 `framewrite` runs were not
+  attempted; the bounded trees (10.98 MB / 12.52 MB / 8 MiB) and the
+  32 MiB python dumps are the data reported, matching the wave-1
+  methodology.
+- The cold-window ≤ 50 ms bound holds for text-class frames and the
+  measured bounded-tree files (26.0 / 42.9 ms) but not for frames
+  carrying a large transformed deflate stream (76.6 / 158.6 ms); this
+  is the documented trade for the python ratio parity and is bounded
+  by the transform rebuild, not by cache state. The follow-up is
+  variable frame sizing that splits deflate-stream spans into
+  ≤ 256 KiB frames (measured 29–44 ms per 256 KiB wheel frame).

@@ -1265,8 +1265,20 @@ fn build_payload(
     streams: &[FoundStream],
     with_modes: bool,
 ) -> Result<Vec<u8>, CoreError> {
+    let bound = super::precomp_common::max_payload_len(buf.len());
+    build_payload_with_bound(buf, streams, with_modes, bound)
+}
+
+/// [`build_payload`] with an explicit payload bound (the frame codec
+/// `0x3A` allows a wider bound than `0x36`; see
+/// [`super::precomp_common::max_frame_payload_len`]).
+fn build_payload_with_bound(
+    buf: &[u8],
+    streams: &[FoundStream],
+    with_modes: bool,
+    bound: usize,
+) -> Result<Vec<u8>, CoreError> {
     let plaintext_len = buf.len();
-    let bound = super::precomp_common::max_payload_len(plaintext_len);
     // Stream table first.
     let mut table = Vec::new();
     write_varint(&mut table, streams.len() as u64);
@@ -1342,17 +1354,29 @@ struct DecodedStream {
     meta_mode: u8,
 }
 
-/// Decode a transformed payload back to the exact input bytes.
-/// `with_modes` reads the `PCD2` per-stream mode byte (`PCD1` payloads
-/// carry no mode byte and are always exact-token mode 0).
-fn decode_payload(
-    payload: &[u8],
+/// Parsed stream table of a transformed payload (`PCD2` layout).
+struct PayloadTable {
+    streams: Vec<DecodedStream>,
+    /// Bytes of skeleton (plaintext minus every slice).
+    skeleton_len: usize,
+    /// Total raw-pool bytes.
+    raw_total: usize,
+    /// Total metadata-pool bytes.
+    meta_total: usize,
+}
+
+/// Parse the stream table at the start of `c` (leaving the cursor at
+/// the first skeleton byte) and validate the slice ranges against
+/// `expected_len`. `budget` bounds the stream/slice counts a crafted
+/// payload can claim (the table's containing buffer length).
+fn parse_payload_table(
+    c: &mut Cursor<'_>,
     expected_len: usize,
+    budget: usize,
     with_modes: bool,
-) -> Result<Vec<u8>, CoreError> {
-    let mut c = Cursor::new(payload);
+) -> Result<PayloadTable, CoreError> {
     let n_streams = c.read_varint_usize("stream count")?;
-    if n_streams > payload.len().saturating_add(1) {
+    if n_streams > budget.saturating_add(1) {
         return Err(corrupt("precomp-deflate: stream count out of range"));
     }
     let mut streams: Vec<DecodedStream> = Vec::with_capacity(n_streams.min(1024));
@@ -1361,7 +1385,7 @@ fn decode_payload(
     let mut meta_total = 0usize;
     for _ in 0..n_streams {
         let n_slices = c.read_varint_usize("slice count")?;
-        if n_slices == 0 || n_slices > payload.len() {
+        if n_slices == 0 || n_slices > budget {
             return Err(corrupt("precomp-deflate: slice count out of range"));
         }
         let mut slices = Vec::with_capacity(n_slices.min(256));
@@ -1421,25 +1445,27 @@ fn decode_payload(
     let skeleton_len = expected_len
         .checked_sub(slice_total)
         .ok_or_else(|| corrupt("precomp-deflate: slices exceed expected length"))?;
-    let body = c.rest();
-    let body_expected = skeleton_len
-        .checked_add(raw_total)
-        .and_then(|v| v.checked_add(meta_total))
-        .ok_or_else(|| corrupt("precomp-deflate: payload body overflow"))?;
-    if body.len() != body_expected {
-        return Err(corrupt(format!(
-            "precomp-deflate: payload body {} bytes, expected {body_expected}",
-            body.len()
-        )));
-    }
-    let skeleton = &body[..skeleton_len];
-    let raw_pool = &body[skeleton_len..skeleton_len + raw_total];
-    let meta_pool = &body[skeleton_len + raw_total..];
+    Ok(PayloadTable {
+        streams,
+        skeleton_len,
+        raw_total,
+        meta_total,
+    })
+}
 
+/// Reassemble the plaintext from a parsed table and the three payload
+/// body regions (skeleton, raw pool, meta pool).
+fn reconstruct_payload(
+    table: &PayloadTable,
+    skeleton: &[u8],
+    raw_pool: &[u8],
+    meta_pool: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, CoreError> {
     let mut out: Vec<u8> = Vec::with_capacity(expected_len);
     let mut skel_pos = 0usize;
     let mut prev_end = 0usize;
-    for stream in &streams {
+    for stream in &table.streams {
         let raw = raw_pool
             .get(stream.raw_off..stream.raw_off.saturating_add(stream.raw_len))
             .ok_or_else(|| corrupt("precomp-deflate: raw range out of bounds"))?;
@@ -1476,6 +1502,108 @@ fn decode_payload(
         return Err(corrupt("precomp-deflate: decoded length mismatch"));
     }
     Ok(out)
+}
+
+/// Decode a transformed payload back to the exact input bytes.
+/// `with_modes` reads the `PCD2` per-stream mode byte (`PCD1` payloads
+/// carry no mode byte and are always exact-token mode 0).
+fn decode_payload(
+    payload: &[u8],
+    expected_len: usize,
+    with_modes: bool,
+) -> Result<Vec<u8>, CoreError> {
+    let mut c = Cursor::new(payload);
+    let table = parse_payload_table(&mut c, expected_len, payload.len(), with_modes)?;
+    let body = c.rest();
+    let body_expected = table
+        .skeleton_len
+        .checked_add(table.raw_total)
+        .and_then(|v| v.checked_add(table.meta_total))
+        .ok_or_else(|| corrupt("precomp-deflate: payload body overflow"))?;
+    if body.len() != body_expected {
+        return Err(corrupt(format!(
+            "precomp-deflate: payload body {} bytes, expected {body_expected}",
+            body.len()
+        )));
+    }
+    let skeleton = &body[..table.skeleton_len];
+    let raw_pool = &body[table.skeleton_len..table.skeleton_len + table.raw_total];
+    let meta_pool = &body[table.skeleton_len + table.raw_total..];
+    reconstruct_payload(&table, skeleton, raw_pool, meta_pool, expected_len)
+}
+
+/// Decode a transformed payload (`PCD2` layout) whose three body
+/// regions arrive as separate decompressed slices — the frame codec
+/// (`0x3A`, `precomp-deflate-lw`) path (#658), which avoids
+/// reassembling them into one buffer.
+pub(crate) fn decode_payload_parts(
+    head: &[u8],
+    raw_pool: &[u8],
+    meta_pool: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let mut c = Cursor::new(head);
+    let table = parse_payload_table(&mut c, expected_len, head.len(), true)?;
+    let skeleton = c.rest();
+    if skeleton.len() != table.skeleton_len {
+        return Err(corrupt("precomp-deflate: skeleton section length mismatch"));
+    }
+    if raw_pool.len() != table.raw_total {
+        return Err(corrupt("precomp-deflate: raw pool length mismatch"));
+    }
+    if meta_pool.len() != table.meta_total {
+        return Err(corrupt("precomp-deflate: meta pool length mismatch"));
+    }
+    reconstruct_payload(&table, skeleton, raw_pool, meta_pool, expected_len)
+}
+
+/// Build the transformed payload for the frame codec (`0x3A`):
+/// `Ok(None)` when `buf` holds no transformable deflate stream,
+/// otherwise the same payload `0x36` produces under the wider frame
+/// bound ([`super::precomp_common::max_frame_payload_len`]).
+pub(crate) fn transform_payload_for_frame(buf: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+    if buf.len() < MIN_TRANSFORM_LEN {
+        return Ok(None);
+    }
+    let streams = find_deflate_streams(buf);
+    if streams.is_empty() {
+        return Ok(None);
+    }
+    let bound = super::precomp_common::max_frame_payload_len(buf.len());
+    build_payload_with_bound(buf, &streams, true, bound).map(Some)
+}
+
+/// Split a transformed payload (built by [`build_payload`]) into its
+/// three body regions: `head` (the stream table + skeleton), the raw
+/// pool (decoded deflate payload bytes), and the metadata pool. The
+/// frame codec compresses the regions as separate streams (#658).
+pub(crate) fn split_payload<'a>(
+    payload: &'a [u8],
+    expected_len: usize,
+) -> Result<(&'a [u8], &'a [u8], &'a [u8]), CoreError> {
+    let mut c = Cursor::new(payload);
+    let table = parse_payload_table(&mut c, expected_len, payload.len(), true)?;
+    let head_len = c
+        .pos()
+        .checked_add(table.skeleton_len)
+        .ok_or_else(|| corrupt("precomp-deflate: head length overflow"))?;
+    let raw_end = head_len
+        .checked_add(table.raw_total)
+        .ok_or_else(|| corrupt("precomp-deflate: raw pool overflow"))?;
+    let meta_end = raw_end
+        .checked_add(table.meta_total)
+        .ok_or_else(|| corrupt("precomp-deflate: meta pool overflow"))?;
+    if meta_end != payload.len() {
+        return Err(corrupt(format!(
+            "precomp-deflate: payload body {} bytes, expected {meta_end}",
+            payload.len()
+        )));
+    }
+    Ok((
+        &payload[..head_len],
+        &payload[head_len..raw_end],
+        &payload[raw_end..meta_end],
+    ))
 }
 
 /// Encode `plaintext` with the transform.
