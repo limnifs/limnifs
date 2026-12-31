@@ -35,7 +35,7 @@ trap 'rm -rf "$tmp"' EXIT
 build() {
   local target_dir="$1"
   local dest="$2"
-  local args=(build --release --locked --bin limni --features tar,sparse-index,xattr)
+  local args=(build --release --locked --bin limni --features tar,sparse-index,xattr,mount-windows)
   if [ -n "$target" ]; then
     args+=(--target "$target")
   fi

@@ -14,6 +14,16 @@
 //! `unsafe` block carries a SAFETY comment naming the ProjFS contract
 //! it relies on.
 //!
+//! `ProjectedFSLib.dll` is loaded at runtime with `LoadLibraryExW`
+//! (`LOAD_LIBRARY_SEARCH_SYSTEM32`) and `GetProcAddress`, not imported
+//! at link time. The DLL is only present in System32 when the
+//! `Client-ProjFS` optional Windows feature is enabled; a link-time
+//! import would stop every `limni` command from starting on a stock
+//! Windows install (`STATUS_DLL_NOT_FOUND` before `main`), and it
+//! would make the build depend on the Windows SDK import library
+//! `ProjectedFSLib.lib`. Loading at mount time keeps `limni` runnable
+//! everywhere and turns a missing feature into an actionable error.
+//!
 //! ## Read-only enforcement
 //!
 //! Placeholder files are marked `FILE_ATTRIBUTE_READONLY`, and the
@@ -188,52 +198,160 @@ struct PrjCallbacks {
     cancel_command_callback: Option<unsafe extern "system" fn(*const PrjCallbackData)>,
 }
 
-// `ProjectedFSLib.lib` is part of the Windows SDK; `ProjectedFSLib.dll`
-// ships in System32 on Windows 10 1809+.
+// `kernel32.dll` is present in every Windows process. These functions
+// load `ProjectedFSLib.dll` at runtime instead of importing it: the
+// DLL is only present in System32 when the `Client-ProjFS` optional
+// Windows feature is enabled, and a link-time import would stop every
+// `limni` command from starting on a stock Windows install
+// (`STATUS_DLL_NOT_FOUND` before `main`). No Windows SDK import
+// library is needed to build `limni`.
 #[allow(unsafe_code)]
-#[link(name = "ProjectedFSLib")]
+#[link(name = "kernel32")]
 unsafe extern "system" {
-    fn PrjStartVirtualizing(
-        virtualization_root_path: *const u16,
-        callbacks: *const PrjCallbacks,
-        instance_context: *const c_void,
-        options: *const PrjStartVirtualizingOptions,
-        namespace_virtualization_context: *mut PrjNamespaceVirtualizationContext,
-    ) -> i32;
-    fn PrjMarkDirectoryAsPlaceholder(
-        root_path_name: *const u16,
-        target_path_name: *const u16,
-        version_info: *const PrjPlaceholderVersionInfo,
-        virtualization_instance_id: *const Guid,
-    ) -> i32;
-    fn PrjWritePlaceholderInfo(
-        namespace_virtualization_context: PrjNamespaceVirtualizationContext,
-        destination_file_name: *const u16,
-        placeholder_info: *const PrjPlaceholderInfo,
-        placeholder_info_size: u32,
-    ) -> i32;
-    fn PrjWriteFileData(
-        namespace_virtualization_context: PrjNamespaceVirtualizationContext,
-        data_stream_id: *const Guid,
-        buffer: *mut c_void,
-        byte_offset: u64,
-        length: u32,
-    ) -> i32;
-    fn PrjAllocateAlignedBuffer(
-        namespace_virtualization_context: PrjNamespaceVirtualizationContext,
-        size: usize,
-    ) -> *mut c_void;
-    fn PrjFreeAlignedBuffer(buffer: *mut c_void);
-    fn PrjFillDirEntryBuffer(
-        file_name: *const u16,
-        file_basic_info: *mut PrjFileBasicInfo,
-        dir_entry_buffer_handle: PrjDirEntryBufferHandle,
-    ) -> i32;
+    fn LoadLibraryExW(file_name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
+}
+
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32`: resolve `ProjectedFSLib.dll` from
+/// System32 only, never from the current directory or `PATH`.
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+type StartVirtualizingFn = unsafe extern "system" fn(
+    virtualization_root_path: *const u16,
+    callbacks: *const PrjCallbacks,
+    instance_context: *const c_void,
+    options: *const PrjStartVirtualizingOptions,
+    namespace_virtualization_context: *mut PrjNamespaceVirtualizationContext,
+) -> i32;
+type MarkDirectoryAsPlaceholderFn = unsafe extern "system" fn(
+    root_path_name: *const u16,
+    target_path_name: *const u16,
+    version_info: *const PrjPlaceholderVersionInfo,
+    virtualization_instance_id: *const Guid,
+) -> i32;
+type WritePlaceholderInfoFn = unsafe extern "system" fn(
+    namespace_virtualization_context: PrjNamespaceVirtualizationContext,
+    destination_file_name: *const u16,
+    placeholder_info: *const PrjPlaceholderInfo,
+    placeholder_info_size: u32,
+) -> i32;
+type WriteFileDataFn = unsafe extern "system" fn(
+    namespace_virtualization_context: PrjNamespaceVirtualizationContext,
+    data_stream_id: *const Guid,
+    buffer: *mut c_void,
+    byte_offset: u64,
+    length: u32,
+) -> i32;
+type AllocateAlignedBufferFn = unsafe extern "system" fn(
+    namespace_virtualization_context: PrjNamespaceVirtualizationContext,
+    size: usize,
+) -> *mut c_void;
+type FreeAlignedBufferFn = unsafe extern "system" fn(buffer: *mut c_void);
+type FillDirEntryBufferFn = unsafe extern "system" fn(
+    file_name: *const u16,
+    file_basic_info: *mut PrjFileBasicInfo,
+    dir_entry_buffer_handle: PrjDirEntryBufferHandle,
+) -> i32;
+
+/// The seven `ProjectedFSLib.dll` entry points, resolved once at mount
+/// time with `LoadLibraryExW` + `GetProcAddress`.
+struct ProjFsApi {
+    start_virtualizing: StartVirtualizingFn,
+    mark_directory_as_placeholder: MarkDirectoryAsPlaceholderFn,
+    write_placeholder_info: WritePlaceholderInfoFn,
+    write_file_data: WriteFileDataFn,
+    allocate_aligned_buffer: AllocateAlignedBufferFn,
+    free_aligned_buffer: FreeAlignedBufferFn,
+    fill_dir_entry_buffer: FillDirEntryBufferFn,
+}
+
+/// Resolve one `ProjectedFSLib.dll` export to its typed function
+/// pointer, or `None` when the DLL does not export the symbol.
+///
+/// # Safety
+///
+/// `module` must be a valid `HMODULE` returned by `LoadLibraryExW`,
+/// and `name` must be a NUL-terminated symbol name. `T` must be the
+/// `unsafe extern "system" fn` type declared for that entry point.
+#[allow(unsafe_code)]
+unsafe fn resolve_proc<T: Copy>(module: *mut c_void, name: &[u8]) -> Option<T> {
+    // SAFETY: the caller guarantees `module` is a valid HMODULE and
+    // `name` is a NUL-terminated symbol name.
+    let symbol = unsafe { GetProcAddress(module, name.as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees T is the matching `extern "system"`
+    // function-pointer type for this entry point; the pointer size is
+    // that of a function pointer and the null result was rejected.
+    Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&symbol) })
+}
+
+impl ProjFsApi {
+    /// Load `ProjectedFSLib.dll` from System32 and resolve every entry
+    /// point. Fails with the enable instructions when the optional
+    /// `Client-ProjFS` feature is not enabled (the DLL is absent).
+    #[allow(unsafe_code)]
+    fn load() -> std::io::Result<Self> {
+        let library_name = wide_null("ProjectedFSLib.dll");
+        // SAFETY: `library_name` is NUL-terminated and the search flag
+        // restricts resolution to System32.
+        let module = unsafe {
+            LoadLibraryExW(
+                library_name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ProjectedFSLib.dll is not available: the Windows Projected File System \
+                 optional feature is not enabled. Enable it with \
+                 `Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart` \
+                 (a reboot may be required) and retry",
+            ));
+        }
+        macro_rules! resolve {
+            ($name:literal, $ty:ty) => {
+                match unsafe { resolve_proc::<$ty>(module, concat!($name, "\0").as_bytes()) } {
+                    Some(function) => function,
+                    None => {
+                        // SAFETY: `module` is the handle from the
+                        // successful LoadLibraryExW above.
+                        unsafe { FreeLibrary(module) };
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            concat!(
+                                "ProjectedFSLib.dll does not export ",
+                                $name,
+                                " (unsupported ProjFS version)"
+                            ),
+                        ));
+                    }
+                }
+            };
+        }
+        Ok(Self {
+            start_virtualizing: resolve!("PrjStartVirtualizing", StartVirtualizingFn),
+            mark_directory_as_placeholder: resolve!(
+                "PrjMarkDirectoryAsPlaceholder",
+                MarkDirectoryAsPlaceholderFn
+            ),
+            write_placeholder_info: resolve!("PrjWritePlaceholderInfo", WritePlaceholderInfoFn),
+            write_file_data: resolve!("PrjWriteFileData", WriteFileDataFn),
+            allocate_aligned_buffer: resolve!("PrjAllocateAlignedBuffer", AllocateAlignedBufferFn),
+            free_aligned_buffer: resolve!("PrjFreeAlignedBuffer", FreeAlignedBufferFn),
+            fill_dir_entry_buffer: resolve!("PrjFillDirEntryBuffer", FillDirEntryBufferFn),
+        })
+    }
 }
 
 /// Per-instance provider state handed to ProjFS as `InstanceContext`
 /// and kept alive for the lifetime of the mount.
 struct Provider {
+    api: ProjFsApi,
     projection: Projection,
     enumerations: Mutex<HashMap<Guid, EnumerationSession>>,
 }
@@ -267,9 +385,13 @@ pub fn mount(mount: MountFs, mountpoint: &Path) -> std::io::Result<()> {
             ),
         ));
     }
+    // Load `ProjectedFSLib.dll` now rather than at process start; see
+    // the module docs.
+    let api = ProjFsApi::load()?;
     // The provider lives for the rest of the process: ProjFS hands the
     // `InstanceContext` pointer back on its pool threads until exit.
     let provider: &'static Provider = Box::leak(Box::new(Provider {
+        api,
         projection: Projection::new(mount),
         enumerations: Mutex::new(HashMap::new()),
     }));
@@ -283,11 +405,10 @@ pub fn mount(mount: MountFs, mountpoint: &Path) -> std::io::Result<()> {
 
     // SAFETY: `root_wide` is NUL-terminated, `version_info` and
     // `instance_id` are live for the call; targetPathName is optional
-    // and passed as null. This fails cleanly when ProjectedFSLib.dll
-    // is absent (`PrjMarkDirectoryAsPlaceholder` is the first import
-    // touched, so the loader error surfaces here).
+    // and passed as null. `mark_directory_as_placeholder` was resolved
+    // from ProjectedFSLib.dll at the top of this function.
     let hr = unsafe {
-        PrjMarkDirectoryAsPlaceholder(
+        (provider.api.mark_directory_as_placeholder)(
             root_wide.as_ptr(),
             std::ptr::null(),
             &version_info,
@@ -333,7 +454,7 @@ pub fn mount(mount: MountFs, mountpoint: &Path) -> std::io::Result<()> {
     // rest of the process. ProjFS stores the context pointer and hands
     // it back in every callback.
     let hr = unsafe {
-        PrjStartVirtualizing(
+        (provider.api.start_virtualizing)(
             root_wide.as_ptr(),
             &callbacks,
             provider_ptr.cast::<c_void>(),
@@ -544,8 +665,9 @@ unsafe extern "system" fn cb_get_directory_enumeration(
         let mut basic = basic_info_ffi(&entry.info);
         // SAFETY: `name` is NUL-terminated, `basic` is a valid
         // PRJ_FILE_BASIC_INFO, and the buffer handle comes from ProjFS.
-        let hr =
-            unsafe { PrjFillDirEntryBuffer(name.as_ptr(), &mut basic, dir_entry_buffer_handle) };
+        let hr = unsafe {
+            (provider.api.fill_dir_entry_buffer)(name.as_ptr(), &mut basic, dir_entry_buffer_handle)
+        };
         if hr < 0 {
             if hr == HR_INSUFFICIENT_BUFFER {
                 // Buffer full; the uncommitted entry is offered again on
@@ -584,7 +706,7 @@ unsafe extern "system" fn cb_get_placeholder_info(callback_data: *const PrjCallb
     // SAFETY: the context, destination path and placeholder struct are
     // all valid for the call; `size` matches the struct we built.
     unsafe {
-        PrjWritePlaceholderInfo(
+        (provider.api.write_placeholder_info)(
             callback.namespace_virtualization_context,
             callback.file_path_name,
             &ffi,
@@ -624,7 +746,7 @@ unsafe extern "system" fn cb_get_file_data(
     let total = usize::try_from(length).unwrap_or(usize::MAX);
     // SAFETY: PrjAllocateAlignedBuffer returns an allocation aligned to
     // the instance's write alignment, or null on failure.
-    let buffer = unsafe { PrjAllocateAlignedBuffer(context, total) };
+    let buffer = unsafe { (provider.api.allocate_aligned_buffer)(context, total) };
     if buffer.is_null() {
         return HR_IO_DEVICE;
     }
@@ -641,7 +763,7 @@ unsafe extern "system" fn cb_get_file_data(
     // buffer are valid for the call; `length` is the byte count the
     // provider was asked for.
     let hr = unsafe {
-        PrjWriteFileData(
+        (provider.api.write_file_data)(
             context,
             std::ptr::addr_of!(callback.data_stream_id),
             buffer,
@@ -650,7 +772,7 @@ unsafe extern "system" fn cb_get_file_data(
         )
     };
     // SAFETY: `buffer` came from PrjAllocateAlignedBuffer above.
-    unsafe { PrjFreeAlignedBuffer(buffer) };
+    unsafe { (provider.api.free_aligned_buffer)(buffer) };
     hr
 }
 

@@ -210,11 +210,13 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       # Ship the CLI's opt-in capabilities in the project's own
-      # binaries: tar streaming (limn --from-tar / limni tar) and
-      # the sparse-index layer fast path. Library installs stay
-      # sovereign — the features remain opt-in there.
+      # binaries: tar streaming (limn --from-tar / limni tar), the
+      # sparse-index layer fast path, and the Windows ProjFS mount
+      # backend (#662; `mount-windows` is an inert empty feature off
+      # Windows, so one command covers every target). Library installs
+      # stay sovereign — the features remain opt-in there.
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin limni --features tar,sparse-index,xattr
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin limni --features tar,sparse-index,xattr,mount-windows
       # Rosetta smoke: the x86_64-apple-darwin artifact must run on
       # Apple Silicon (the runner is arm64 — this executes emulated).
       # Every shipped binary EXECUTES on its native runner before
@@ -356,7 +358,7 @@ jobs:
             --source-date-epoch "$(git log -1 --format=%ct)" \
             --source-uri "git+https://github.com/${GITHUB_REPOSITORY}" \
             --source-digest "gitCommit:${GITHUB_SHA}" \
-            --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr"
+            --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr,mount-windows"
           rm -f "$key"
           ls -la release/provenance/
       - name: Create or update release

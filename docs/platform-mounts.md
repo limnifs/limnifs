@@ -50,16 +50,26 @@ cargo build --release -p limni --features mount-windows
 limni mount image.lim C:\mnt\limnifs
 ```
 
+Windows release binaries from the GitHub Release are built with
+`mount-windows` enabled, so the shipped `limni.exe` provides
+`limni mount` once the OS feature is enabled and the mount point is an
+existing empty directory.
+
 The Windows backend uses the built-in **Projected File System**
 (`ProjectedFSLib.dll`), not a kernel driver and not a third-party
 dependency:
 
 - `limni/src/projfs.rs` (`cfg(all(windows, feature = "mount-windows"))`)
-  declares the handful of `ProjectedFSLib` entry points and
-  `#[repr(C)]` structures from the Windows 10 RS5 SDK header
-  `projectedfslib.h`, and installs seven callback trampolines. Every
-  `unsafe` block has a SAFETY comment; the crate's `unsafe_code` deny
-  is overridden only on those audited items.
+  loads the handful of `ProjectedFSLib` entry points at mount time with
+  `LoadLibraryExW` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) + `GetProcAddress`
+  — no link-time import and no Windows SDK import library — declares
+  the `#[repr(C)]` structures from the Windows 10 RS5 SDK header
+  `projectedfslib.h`, and installs seven callback trampolines. Loading
+  at runtime keeps `limni` starting normally on a stock Windows install
+  where `ProjectedFSLib.dll` is absent (it is only present when
+  `Client-ProjFS` is enabled); `limni mount` then fails with the enable
+  command instead. Every `unsafe` block has a SAFETY comment; the
+  crate's `unsafe_code` deny is overridden only on those audited items.
 - `limni/src/projfs_core.rs` (pure Rust, compiled and tested on every
   host including the Windows CI runner) implements the projection
   semantics: Windows path parsing (`\dir\file`, rejecting `.`/`..`,
@@ -214,9 +224,15 @@ reach the port.
   `ProjectedFSLib.dll` is absent); any failure once the feature is
   enabled fails the job. xattrs are not part of the Windows projection
   (see above), so there is no xattr assertion on this runner.
-- **Release binary link gate:** the Windows job builds
+- **Release binary build gate:** the Windows job builds
   `cargo build --release --locked --bin limni --features tar,sparse-index,xattr,mount-windows`
-  on both Windows architectures. `cargo check` never links, so this
-  step proves the Windows SDK import library `ProjectedFSLib.lib`
-  (`Lib\<sdk>\um\<arch>\ProjectedFSLib.lib`; SDK 10.0.17763+, ARM64
-  from SDK 10.0.26100) resolves before a tag drives the release.
+  on both Windows architectures, so the release binary's link step runs
+  on windows-latest and windows-11-arm before a tag drives the release.
+  `mount-windows` adds no link-time dependency (`projfs.rs` resolves
+  `ProjectedFSLib.dll` at mount time; only `kernel32` is linked), so no
+  Windows SDK import library is required to build and `limni` starts on
+  hosts where the optional feature is off. The live smoke test above is
+  the runtime proof on windows-latest. `release.yml` builds every target
+  with the same feature set (`mount-windows` is an inert empty feature
+  off Windows), so the Windows release binary ships `limni mount` and
+  the release attestation's `--command` records that exact command.
