@@ -326,6 +326,19 @@ impl SeekFooter {
         self.comp_lens.iter().map(|&l| u64::from(l)).sum()
     }
 
+    /// Approximate heap footprint of this footer in bytes (its three
+    /// vectors plus the cumulative-offset table). Used by the reader's
+    /// footer cache to keep its byte budget honest: a hostile
+    /// container's footer can be ~2x the size of the window that
+    /// carries it, so a count-only cap is not a memory bound.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.uncomp_lens.len() * std::mem::size_of::<u32>()
+            + self.comp_lens.len() * std::mem::size_of::<u32>()
+            + self.frame_hashes.len() * std::mem::size_of::<[u8; 32]>()
+            + self.starts.len() * std::mem::size_of::<u64>()
+    }
+
     /// Index of the first frame whose plaintext range crosses `off`
     /// (the frame containing `off`). O(log n) over the precomputed
     /// cumulative starts — no allocation.

@@ -66,10 +66,20 @@ fn decompress_fast(
     }
     let stored_len =
         u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]) as usize;
-    let decoded = super::lz4_fast::decompress_block(&compressed[4..], stored_len)
-        .map_err(|reason| fail(format!("lz4 block decode failed: {reason}")))?;
     let expected_us = usize::try_from(expected_len)
         .map_err(|_| fail(format!("expected_len {expected_len} exceeds usize")))?;
+    // Reject a size-prefix / drop-record disagreement before the block
+    // decoder reserves output capacity from the prefix (a hostile
+    // 4-byte prefix must not size the allocation).
+    if stored_len != expected_us {
+        return Err(omnizip_codecs::OmnizipError::LengthMismatch {
+            codec: omnizip_codecs::CodecId::LZ4,
+            expected: expected_len,
+            actual: stored_len,
+        });
+    }
+    let decoded = super::lz4_fast::decompress_block(&compressed[4..], expected_us)
+        .map_err(|reason| fail(format!("lz4 block decode failed: {reason}")))?;
     if decoded.len() != expected_us {
         return Err(omnizip_codecs::OmnizipError::LengthMismatch {
             codec: omnizip_codecs::CodecId::LZ4,
@@ -128,6 +138,38 @@ fn lz4_hc_err(e: omnizip_codecs::OmnizipError) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_mismatched_size_prefix_before_allocating() {
+        let data = b"hello";
+        let compressed = Lz4Codec.compress(data).expect("compress");
+        let mut bad = compressed.clone();
+        bad[..4].copy_from_slice(&u32::MAX.to_le_bytes()); // lie: 4 GiB
+        let err = Lz4Codec
+            .decompress(&bad, u32::try_from(data.len()).expect("fits"))
+            .expect_err("size-prefix mismatch must be rejected");
+        assert!(
+            err.to_string().contains("length") || err.to_string().contains("expected"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_match_that_would_expand_past_declared_length() {
+        // 1 literal byte then an offset-1 match whose length runs past
+        // the declared 16-byte plaintext: rejected the moment the match
+        // length is read, before any match bytes are produced.
+        let mut block = vec![0x1Fu8, b'a', 0x01, 0x00, 0xFF, 0x00];
+        let mut compressed = 16u32.to_le_bytes().to_vec();
+        compressed.extend_from_slice(&block);
+        let err = Lz4Codec
+            .decompress(&compressed, 16)
+            .expect_err("over-long match must be rejected");
+        assert!(
+            err.to_string().contains("exceeds declared length"),
+            "got: {err}"
+        );
+    }
 
     #[test]
     fn hc_beats_fast_on_non_rle_friendly_input() {

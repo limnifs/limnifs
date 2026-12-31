@@ -76,6 +76,23 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Past this bound the oldest idle connection is dropped (closed).
 const MAX_IDLE_CONNECTIONS: usize = 8;
 
+/// Largest response body a locator buffers by default (64 MiB, the
+/// format's slab ceiling and the default remote fetch budget). A
+/// hostile or buggy server streaming an unbounded body is failed
+/// closed instead of exhausting memory; a range response is further
+/// bounded by the requested length, and callers with a larger budget
+/// can raise the cap via [`HttpLocator::with_max_response_bytes`].
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest single status/header line accepted from a server.
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+
+/// Largest total status-line + header block accepted from a server.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Largest error-response body kept for an error message.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// TLS sessions remembered per locator for session resumption
 /// (server names whose TLS 1.3 tickets / TLS 1.2 session ids stay in
 /// the in-memory client session store).
@@ -98,6 +115,9 @@ pub struct HttpLocator {
     agent: String,
     /// Connect / read / write timeout for every request (default 30 s).
     timeout: Duration,
+    /// Ceiling on one buffered response body (default 64 MiB,
+    /// [`MAX_RESPONSE_BODY_BYTES`]).
+    max_response_bytes: usize,
     /// Trust anchors for `https://` — webpki-roots by default, replaced
     /// or extended through the `http-tls` constructors below.
     #[cfg(feature = "http-tls")]
@@ -136,6 +156,7 @@ impl HttpLocator {
         Self {
             agent: agent.into(),
             timeout: HTTP_TIMEOUT,
+            max_response_bytes: MAX_RESPONSE_BODY_BYTES,
             #[cfg(feature = "http-tls")]
             roots: default_root_store(),
             #[cfg(feature = "http-tls")]
@@ -151,6 +172,19 @@ impl HttpLocator {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Override the largest response body buffered for one request
+    /// (default 64 MiB, [`MAX_RESPONSE_BODY_BYTES`]). Every response —
+    /// full `fetch`, `206` range, or `200` fallback to a range request
+    /// — is failed closed if its body exceeds this cap (a `206` body is
+    /// additionally capped at the requested range length). Raise it
+    /// alongside `RemoteFetchBudget::max_fetch_bytes` when a caller
+    /// deliberately fetches larger ranges.
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, bytes: usize) -> Self {
+        self.max_response_bytes = bytes;
         self
     }
 
@@ -358,7 +392,8 @@ impl HttpLocator {
         sign: &dyn Fn(&RequestContext<'_>) -> Result<RequestAuth, LocatorError>,
     ) -> Result<Vec<u8>, LocatorError> {
         let range = range_header(offset, length)?;
-        let mut req = HttpRequest::new(uri, self.agent.clone(), self.timeout)?.with_range(range);
+        let mut req =
+            HttpRequest::new(uri, self.agent.clone(), self.timeout)?.with_range(range, length);
         let auth = {
             let host_header = req.host_header();
             let ctx = RequestContext {
@@ -400,7 +435,7 @@ impl Locator for HttpLocator {
     fn fetch_range(&self, uri: &str, offset: u64, length: u64) -> Result<Vec<u8>, LocatorError> {
         let range = range_header(offset, length)?;
         let response = HttpRequest::new(uri, self.agent.clone(), self.timeout)?
-            .with_range(range)
+            .with_range(range, length)
             .send(self)?;
         self.range_response(response, uri, offset, length)
     }
@@ -502,6 +537,9 @@ struct HttpRequest {
     path: String,
     scheme: Scheme,
     range: Option<String>,
+    /// Requested range length in bytes, when this is a range request
+    /// (bounds the accepted `206` response body).
+    range_len: Option<usize>,
     /// Extra headers written verbatim after the built-in headers (used by
     /// signed S3 requests: `x-amz-*` and `Authorization`).
     extra_headers: Vec<(String, String)>,
@@ -526,14 +564,16 @@ impl HttpRequest {
             path,
             scheme,
             range: None,
+            range_len: None,
             extra_headers: Vec::new(),
             agent,
             timeout,
         })
     }
 
-    fn with_range(mut self, range: String) -> Self {
+    fn with_range(mut self, range: String, length: u64) -> Self {
         self.range = Some(range);
+        self.range_len = Some(usize::try_from(length).unwrap_or(usize::MAX));
         self
     }
 
@@ -559,8 +599,10 @@ impl HttpRequest {
     /// (a `GET` range request is idempotent).
     fn send(self, locator: &HttpLocator) -> Result<RawResponse, LocatorError> {
         let key = self.connection_key();
+        let max_response_bytes = locator.max_response_bytes;
+        let range_len = self.range_len;
         if let Some(mut conn) = locator.take_idle(&key) {
-            match self.exchange(&mut conn) {
+            match self.exchange(&mut conn, max_response_bytes, range_len) {
                 Ok((response, reusable)) => {
                     if reusable {
                         locator.put_idle(conn);
@@ -573,7 +615,7 @@ impl HttpRequest {
             }
         }
         let mut conn = self.connect(locator)?;
-        let (response, reusable) = self.exchange(&mut conn)?;
+        let (response, reusable) = self.exchange(&mut conn, max_response_bytes, range_len)?;
         if reusable {
             locator.put_idle(conn);
         }
@@ -583,9 +625,14 @@ impl HttpRequest {
     /// Serialise + send the request on `conn` and read its response.
     /// The boolean is whether `conn` may be reused afterwards
     /// (persistent HTTP/1.1, not `Connection: close`, body length known).
-    fn exchange(&self, conn: &mut PooledConnection) -> Result<(RawResponse, bool), LocatorError> {
+    fn exchange(
+        &self,
+        conn: &mut PooledConnection,
+        max_response_bytes: usize,
+        range_len: Option<usize>,
+    ) -> Result<(RawResponse, bool), LocatorError> {
         self.write_request(conn.reader.get_mut())?;
-        read_response(&mut conn.reader)
+        read_response(&mut conn.reader, max_response_bytes, range_len)
     }
 
     /// Open the TCP connection (timeouts included) and wrap it in TLS
@@ -695,6 +742,16 @@ fn parse_http_url(uri: &str) -> Result<(Scheme, String, u16, String), LocatorErr
     if authority.is_empty() {
         return Err(LocatorError::InvalidUri {
             reason: "http URI has empty authority".into(),
+        });
+    }
+    // The URI comes from an attacker-controlled manifest locator and
+    // is written verbatim into the HTTP request line / Host header:
+    // reject control characters (CR/LF header injection) and spaces
+    // (request-line smuggling) before they can reach `write_request`.
+    let forbidden = |s: &str| s.bytes().any(|b| b <= 0x20 || b == 0x7F);
+    if forbidden(authority) || forbidden(path) {
+        return Err(LocatorError::InvalidUri {
+            reason: "http URI contains a control character or space".into(),
         });
     }
     let default_port = match scheme {
@@ -895,6 +952,13 @@ fn scheme_of(uri: &str) -> &str {
 /// Body is read until EOF unless `Content-Length` or chunked transfer
 /// encoding says where it ends.
 ///
+/// Every byte limit is enforced while reading: status/header lines are
+/// capped per line and in total, and the body is capped at
+/// `max_response_bytes` (a `206` body is further capped at the
+/// requested `range_len`, and a non-200/206 error body at
+/// [`MAX_ERROR_BODY_BYTES`]). A hostile server therefore cannot force
+/// an unbounded allocation or an unbounded buffer.
+///
 /// Returns the response plus whether the connection is reusable for a
 /// follow-up request: HTTP/1.1 (or HTTP/1.0 with `Connection:
 /// keep-alive`), no `Connection: close` token, and a length-delimited
@@ -904,9 +968,14 @@ fn scheme_of(uri: &str) -> &str {
 /// Over TLS a server that closes without a `close_notify` alert makes
 /// the EOF-terminated case an `UnexpectedEof` error — servers that
 /// answer with `Content-Length` (or chunked) are unaffected.
-fn read_response(reader: &mut impl BufRead) -> Result<(RawResponse, bool), LocatorError> {
-    let mut status_line = String::new();
-    if reader.read_line(&mut status_line)? == 0 {
+fn read_response(
+    reader: &mut impl BufRead,
+    max_response_bytes: usize,
+    range_len: Option<usize>,
+) -> Result<(RawResponse, bool), LocatorError> {
+    let mut header_bytes = 0usize;
+    let status_line = read_header_line(reader, &mut header_bytes)?;
+    if status_line.is_empty() {
         return Err(LocatorError::Io(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "connection closed before a response status line",
@@ -919,9 +988,8 @@ fn read_response(reader: &mut impl BufRead) -> Result<(RawResponse, bool), Locat
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     loop {
-        let mut header = String::new();
-        let bytes_read = reader.read_line(&mut header)?;
-        if bytes_read == 0 {
+        let header = read_header_line(reader, &mut header_bytes)?;
+        if header.is_empty() {
             return Err(LocatorError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "response truncated mid-headers",
@@ -937,7 +1005,13 @@ fn read_response(reader: &mut impl BufRead) -> Result<(RawResponse, bool), Locat
         let name_lower = name.to_ascii_lowercase();
         let value = value.trim();
         if name_lower == "content-length" {
-            content_length = value.parse::<usize>().ok();
+            let n = value.parse::<usize>().map_err(|_| {
+                LocatorError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid Content-Length {value:?}"),
+                ))
+            })?;
+            content_length = Some(n);
         } else if name_lower == "transfer-encoding" && value.eq_ignore_ascii_case("chunked") {
             chunked = true;
         } else if name_lower == "connection" {
@@ -952,15 +1026,35 @@ fn read_response(reader: &mut impl BufRead) -> Result<(RawResponse, bool), Locat
         }
     }
 
+    let body_limit = match status.code {
+        // A range answer can never legitimately exceed what was asked
+        // for, and never exceeds the locator's response cap.
+        206 => range_len.map_or(max_response_bytes, |l| l.min(max_response_bytes)),
+        200 => max_response_bytes,
+        // Error bodies are only shown in error messages.
+        _ => max_response_bytes.min(MAX_ERROR_BODY_BYTES),
+    };
     let body = if chunked {
-        read_chunked(reader)?
+        read_chunked(reader, body_limit)?
     } else if let Some(n) = content_length {
+        if n > body_limit {
+            return Err(LocatorError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("response Content-Length {n} exceeds limit {body_limit} bytes"),
+            )));
+        }
         let mut buf = vec![0u8; n];
         reader.read_exact(&mut buf)?;
         buf
     } else {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
+        Read::take(&mut *reader, body_limit as u64 + 1).read_to_end(&mut buf)?;
+        if buf.len() > body_limit {
+            return Err(LocatorError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("response body exceeds limit {body_limit} bytes"),
+            )));
+        }
         buf
     };
 
@@ -976,12 +1070,49 @@ fn read_response(reader: &mut impl BufRead) -> Result<(RawResponse, bool), Locat
     ))
 }
 
-fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, LocatorError> {
-    let mut buf = Vec::new();
+/// Read one header line (up to and including `\n`), refusing a line
+/// longer than [`MAX_HEADER_LINE_BYTES`], and charge it against the
+/// caller's total [`MAX_HEADER_BYTES`] budget. Returns the empty
+/// string at EOF before any byte of a line.
+fn read_header_line(reader: &mut impl BufRead, total: &mut usize) -> Result<String, LocatorError> {
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let bytes_read = reader.read_line(&mut size_line)?;
-        if bytes_read == 0 {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let take = available
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(available.len(), |i| i + 1);
+        if buf.len() + take > MAX_HEADER_LINE_BYTES {
+            return Err(LocatorError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HTTP header line exceeds {MAX_HEADER_LINE_BYTES} bytes"),
+            )));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if buf.last() == Some(&b'\n') {
+            break;
+        }
+    }
+    *total = total.saturating_add(buf.len());
+    if *total > MAX_HEADER_BYTES {
+        return Err(LocatorError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("HTTP headers exceed {MAX_HEADER_BYTES} bytes"),
+        )));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_chunked(reader: &mut impl BufRead, body_limit: usize) -> Result<Vec<u8>, LocatorError> {
+    let mut buf = Vec::new();
+    let mut header_bytes = 0usize;
+    loop {
+        let size_line = read_header_line(reader, &mut header_bytes)?;
+        if size_line.is_empty() {
             return Err(LocatorError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "chunked response truncated mid-size",
@@ -996,14 +1127,20 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, LocatorError> {
         })?;
         if chunk_size == 0 {
             // Trailing headers (we read until empty line) then done.
+            let mut tail_bytes = 0usize;
             loop {
-                let mut tail = String::new();
-                let n = reader.read_line(&mut tail)?;
-                if n == 0 || tail.trim().is_empty() {
+                let tail = read_header_line(reader, &mut tail_bytes)?;
+                if tail.is_empty() || tail.trim().is_empty() {
                     break;
                 }
             }
             return Ok(buf);
+        }
+        if chunk_size > body_limit.saturating_sub(buf.len()) {
+            return Err(LocatorError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("chunked response body exceeds limit {body_limit} bytes"),
+            )));
         }
         let mut chunk = vec![0u8; chunk_size];
         reader.read_exact(&mut chunk)?;
@@ -1660,6 +1797,92 @@ mod tests {
         }
     }
 
+    /// Serve one canned raw HTTP response on an ephemeral listener:
+    /// reads the request headers, writes `response`, then closes.
+    fn serve_raw(response: Vec<u8>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = sock.write_all(&response);
+            let _ = sock.flush();
+        });
+        addr
+    }
+
+    fn assert_invalid_data(err: LocatorError) {
+        match err {
+            LocatorError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+            other => panic!("expected Io InvalidData, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn content_length_above_response_cap_is_rejected_without_allocating() {
+        let addr =
+            serve_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n".to_vec());
+        let locator = HttpLocator::new();
+        let err = locator
+            .fetch(&format!("http://{addr}/slab.bin"))
+            .expect_err("huge Content-Length must be rejected");
+        assert_invalid_data(err);
+    }
+
+    #[test]
+    fn range_response_larger_than_requested_range_is_rejected() {
+        let addr =
+            serve_raw(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 32\r\n\r\n".to_vec());
+        let locator = HttpLocator::new();
+        let err = locator
+            .fetch_range(&format!("http://{addr}/slab.bin"), 0, 8)
+            .expect_err("206 body over the requested range must be rejected");
+        assert_invalid_data(err);
+    }
+
+    #[test]
+    fn chunked_response_above_cap_is_rejected_before_allocating() {
+        let addr =
+            serve_raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n".to_vec());
+        let locator = HttpLocator::new().with_max_response_bytes(64);
+        let err = locator
+            .fetch(&format!("http://{addr}/slab.bin"))
+            .expect_err("oversized chunk must be rejected");
+        assert_invalid_data(err);
+    }
+
+    #[test]
+    fn eof_terminated_response_above_cap_is_rejected() {
+        let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend(std::iter::repeat_n(b'x', 4096));
+        let addr = serve_raw(response);
+        let locator = HttpLocator::new().with_max_response_bytes(1024);
+        let err = locator
+            .fetch(&format!("http://{addr}/slab.bin"))
+            .expect_err("EOF-terminated body over the cap must be rejected");
+        assert_invalid_data(err);
+    }
+
+    #[test]
+    fn oversized_header_line_is_rejected() {
+        let mut response = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        response.extend(std::iter::repeat_n(b'a', 20 * 1024));
+        response.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let addr = serve_raw(response);
+        let err = HttpLocator::new()
+            .fetch(&format!("http://{addr}/slab.bin"))
+            .expect_err("oversized header line must be rejected");
+        assert_invalid_data(err);
+    }
+
     #[test]
     fn parse_http_url_default_port() {
         let (scheme, h, p, path) = parse_http_url("http://example.com/foo").unwrap();
@@ -1697,6 +1920,21 @@ mod tests {
         let (scheme, _h, p, _path) = parse_http_url("https://127.0.0.1:8443/x").unwrap();
         assert_eq!(scheme, Scheme::Https);
         assert_eq!(p, 8443);
+    }
+
+    #[test]
+    fn parse_http_url_rejects_control_characters() {
+        for uri in [
+            "http://example.com/a\r\nX-Injected: 1",
+            "http://example.com/a\nb",
+            "http://exa\r\nmple.com/a",
+            "http://example.com/a b",
+        ] {
+            match parse_http_url(uri) {
+                Err(LocatorError::InvalidUri { .. }) => {}
+                other => panic!("expected InvalidUri for {uri:?}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -231,7 +231,8 @@ pub fn decompress_with_capacity(
     capacity_hint: usize,
 ) -> Result<Vec<u8>, ZstdError> {
     if prefix.is_empty() {
-        let mut output: Vec<u8> = Vec::with_capacity(capacity_hint);
+        let mut output: Vec<u8> =
+            Vec::with_capacity(capacity_hint.min(super::MAX_DECOMPRESS_PREALLOC_BYTES));
         let mut remaining = compressed;
         loop {
             match next_frame(remaining)? {
@@ -243,7 +244,11 @@ pub fn decompress_with_capacity(
             }
         }
     }
-    let mut output: Vec<u8> = Vec::with_capacity(capacity_hint.saturating_add(prefix.len()));
+    let mut output: Vec<u8> = Vec::with_capacity(
+        capacity_hint
+            .min(super::MAX_DECOMPRESS_PREALLOC_BYTES)
+            .saturating_add(prefix.len()),
+    );
     let mut remaining = compressed;
     loop {
         match next_frame(remaining)? {
@@ -312,7 +317,10 @@ fn decode_frame_into<'a>(input: &'a [u8], output: &mut Vec<u8>) -> Result<&'a [u
     if let Some(size) = header.content_size.and_then(|n| usize::try_from(n).ok()) {
         // Size the buffer for this frame up front when the frame
         // declares its content size; allocation still grows lazily if
-        // the declaration is short.
+        // the declaration is short. The wire-declared size is capped
+        // before reserving so a tiny hostile frame cannot request a
+        // multi-GiB allocation.
+        let size = size.min(super::MAX_DECOMPRESS_PREALLOC_BYTES);
         let free = output.capacity().saturating_sub(output.len());
         if size > free {
             output.reserve(size - free);
@@ -384,7 +392,8 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
             header
                 .content_size
                 .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0),
+                .unwrap_or(0)
+                .min(super::MAX_DECOMPRESS_PREALLOC_BYTES),
         ),
     );
     output.extend_from_slice(prefix);

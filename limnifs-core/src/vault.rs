@@ -585,6 +585,7 @@ impl VaultIndex {
             let slab_id = read_slab_id(bytes, &mut pos)?;
             let class = read_u8(bytes, &mut pos)?;
             let locator_count = read_u32_adv(bytes, &mut pos)? as usize;
+            ensure_count_fits(bytes, pos, locator_count, 4, "locator")?;
             let mut locators = Vec::with_capacity(locator_count);
             for _ in 0..locator_count {
                 let len = read_u32_adv(bytes, &mut pos)? as usize;
@@ -604,6 +605,7 @@ impl VaultIndex {
             usize::try_from(read_u64_adv(bytes, &mut pos)?).map_err(|_| CoreError::Corrupt {
                 reason: "vault index: drop count exceeds usize".into(),
             })?;
+        ensure_count_fits(bytes, pos, drop_count, 72, "drop")?;
         let mut drops = HashMap::with_capacity(drop_count);
         for _ in 0..drop_count {
             let drop_id = read_32(bytes, &mut pos)?;
@@ -705,6 +707,33 @@ fn read_slab_id(buf: &[u8], pos: &mut usize) -> Result<SlabId, CoreError> {
     let mut raw = [0u8; 40];
     raw.copy_from_slice(read_slice(buf, pos, 40)?);
     Ok(SlabId::from_bytes(&raw))
+}
+
+/// DoS guard for counted allocations in vault checkpoint/WAL decoding:
+/// `count` entries each need at least `min_width` bytes, so reject a
+/// count whose minimum footprint exceeds the remaining buffer before
+/// any `Vec::with_capacity`.
+fn ensure_count_fits(
+    buf: &[u8],
+    pos: usize,
+    count: usize,
+    min_width: usize,
+    what: &str,
+) -> Result<(), CoreError> {
+    let need = count
+        .checked_mul(min_width)
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: format!("vault decode: {what} count {count} overflows usize"),
+        })?;
+    let remaining = buf.len().saturating_sub(pos);
+    if remaining < need {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "vault decode: {what} count {count} needs at least {need} bytes, {remaining} remain"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn random_id() -> [u8; 32] {
@@ -1229,6 +1258,7 @@ fn apply_frame(index: &mut VaultIndex, payload: &[u8]) -> Result<(), CoreError> 
             let slab_id = read_slab_id(payload, &mut pos)?;
             let class = read_u8(payload, &mut pos)?;
             let locator_count = read_u32_adv(payload, &mut pos)? as usize;
+            ensure_count_fits(payload, pos, locator_count, 4, "locator")?;
             let mut locators = Vec::with_capacity(locator_count);
             for _ in 0..locator_count {
                 let len = read_u32_adv(payload, &mut pos)? as usize;
@@ -1236,6 +1266,7 @@ fn apply_frame(index: &mut VaultIndex, payload: &[u8]) -> Result<(), CoreError> 
                 locators.push(String::from_utf8_lossy(uri).into_owned());
             }
             let drop_count = read_u32_adv(payload, &mut pos)? as usize;
+            ensure_count_fits(payload, pos, drop_count, 32, "drop")?;
             let mut drop_ids = Vec::with_capacity(drop_count);
             for _ in 0..drop_count {
                 drop_ids.push(read_32(payload, &mut pos)?);
@@ -1250,11 +1281,13 @@ fn apply_frame(index: &mut VaultIndex, payload: &[u8]) -> Result<(), CoreError> 
         }
         WAL_PRUNE => {
             let dead_drop_count = read_u32_adv(payload, &mut pos)? as usize;
+            ensure_count_fits(payload, pos, dead_drop_count, 32, "dead drop")?;
             let mut dead_drops = Vec::with_capacity(dead_drop_count);
             for _ in 0..dead_drop_count {
                 dead_drops.push(read_32(payload, &mut pos)?);
             }
             let dead_slab_count = read_u32_adv(payload, &mut pos)? as usize;
+            ensure_count_fits(payload, pos, dead_slab_count, 40, "dead slab")?;
             let mut dead_slabs = Vec::with_capacity(dead_slab_count);
             for _ in 0..dead_slab_count {
                 dead_slabs.push(read_slab_id(payload, &mut pos)?);
@@ -1267,10 +1300,12 @@ fn apply_frame(index: &mut VaultIndex, payload: &[u8]) -> Result<(), CoreError> 
             let generation = read_u64_adv(payload, &mut pos)?;
             let _snapshot_root = read_32(payload, &mut pos)?;
             let slab_count = read_u32_adv(payload, &mut pos)? as usize;
+            ensure_count_fits(payload, pos, slab_count, 49, "slab")?;
             for _ in 0..slab_count {
                 let slab_id = read_slab_id(payload, &mut pos)?;
                 let class = read_u8(payload, &mut pos)?;
                 let locator_count = read_u32_adv(payload, &mut pos)? as usize;
+                ensure_count_fits(payload, pos, locator_count, 4, "locator")?;
                 let mut locators = Vec::with_capacity(locator_count);
                 for _ in 0..locator_count {
                     let len = read_u32_adv(payload, &mut pos)? as usize;
@@ -1278,6 +1313,7 @@ fn apply_frame(index: &mut VaultIndex, payload: &[u8]) -> Result<(), CoreError> 
                     locators.push(String::from_utf8_lossy(uri).into_owned());
                 }
                 let drop_count = read_u32_adv(payload, &mut pos)? as usize;
+                ensure_count_fits(payload, pos, drop_count, 32, "drop")?;
                 let mut drop_ids = Vec::with_capacity(drop_count);
                 for _ in 0..drop_count {
                     drop_ids.push(read_32(payload, &mut pos)?);
@@ -2416,6 +2452,46 @@ mod tests {
         // v2 round-trips the generation.
         let v2_loaded = VaultIndex::deserialize(&v2).expect("v2 loads");
         assert_eq!(v2_loaded.generation(), 7);
+    }
+
+    #[test]
+    fn checkpoint_rejects_locator_count_without_room_before_allocating() {
+        // v1 checkpoint header with one slab whose locator_count is
+        // u32::MAX and no locator bytes: must fail Corrupt, never
+        // allocate the locator vector.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"LVLT");
+        bytes.push(1); // version 1
+        bytes.extend_from_slice(&[0u8; 32]); // vault_id
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // slab_count
+        bytes.extend_from_slice(&sid(0).to_bytes()); // slab_id
+        bytes.push(0); // class
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // locator_count
+        match VaultIndex::deserialize(&bytes) {
+            Err(CoreError::Corrupt { .. }) => {}
+            Err(other) => panic!("expected Corrupt, got {other:?}"),
+            Ok(_) => panic!("expected Corrupt, got Ok"),
+        }
+    }
+
+    #[test]
+    fn wal_frames_reject_huge_counts_without_room_before_allocating() {
+        let mut payload = vec![WAL_REGISTER_SLAB];
+        payload.extend_from_slice(&sid(0).to_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // locator_count
+        let mut idx = VaultIndex::new();
+        match apply_frame(&mut idx, &payload) {
+            Err(CoreError::Corrupt { .. }) => {}
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+
+        let mut payload = vec![WAL_PRUNE];
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // dead_drop_count
+        match apply_frame(&mut idx, &payload) {
+            Err(CoreError::Corrupt { .. }) => {}
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
     }
 
     #[test]

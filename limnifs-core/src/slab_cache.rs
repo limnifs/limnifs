@@ -461,10 +461,10 @@ pub struct CachedSlabStore {
     cache: Mutex<SieveCache>,
     /// Parsed container footers, memoized per drop: windowed traffic
     /// re-parses the footer per read otherwise (O(frames) per 8 KiB
-    /// window). Bounded by distinct seekable drops touched; cleared
-    /// wholesale past a generous cap (footers are ~12 B/frame).
-    footers:
-        Mutex<std::collections::HashMap<[u8; 32], std::sync::Arc<crate::seekable::SeekFooter>>>,
+    /// window). Bounded by entry count AND total heap bytes (footers
+    /// are ~12-48 B/frame, so a hostile container's footer can dwarf
+    /// its window; a count-only cap is not a memory bound).
+    footers: Mutex<FooterCache>,
     /// Frame-level cache for SEEKABLE drops. Windowed traffic would
     /// thrash a full-drop cache (one 19.5 MiB drop evicts
     /// everything), but 256 KiB frames fit a working set: repeat
@@ -475,6 +475,49 @@ pub struct CachedSlabStore {
     /// a file read. `0` (the default) disables prefetch; set from
     /// [`crate::read::RemoteFetchBudget::remote_prefetch_frames`].
     remote_prefetch_frames: usize,
+}
+
+/// Bounded cache of parsed seekable-container footers. Cleared
+/// wholesale when adding an entry would exceed the entry-count cap or
+/// the byte budget; a single footer larger than the byte budget is
+/// returned to the caller but never cached.
+struct FooterCache {
+    entries: std::collections::HashMap<[u8; 32], std::sync::Arc<crate::seekable::SeekFooter>>,
+    bytes: usize,
+    byte_budget: usize,
+}
+
+impl FooterCache {
+    const MAX_ENTRIES: usize = 4096;
+
+    fn new(byte_budget: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            bytes: 0,
+            byte_budget,
+        }
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<std::sync::Arc<crate::seekable::SeekFooter>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: [u8; 32], footer: std::sync::Arc<crate::seekable::SeekFooter>) {
+        let size = footer.heap_bytes();
+        if self.entries.len() >= Self::MAX_ENTRIES
+            || self.bytes.saturating_add(size) > self.byte_budget
+        {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        if size > self.byte_budget {
+            return;
+        }
+        if let Some(old) = self.entries.insert(key, footer) {
+            self.bytes = self.bytes.saturating_sub(old.heap_bytes());
+        }
+        self.bytes += size;
+    }
 }
 
 /// SIEVE cache (USENIX ATC '24): FIFO order + per-entry visited bit.
@@ -700,7 +743,7 @@ impl CachedSlabStore {
             inner,
             cache: Mutex::new(SieveCache::new(entry_capacity, byte_budget)),
             frames: Mutex::new(SieveCache::new(frame_entries, frame_byte_budget)),
-            footers: Mutex::new(std::collections::HashMap::new()),
+            footers: Mutex::new(FooterCache::new(frame_byte_budget)),
             remote_prefetch_frames: 0,
         }
     }
@@ -932,9 +975,9 @@ impl CachedSlabStore {
         window: &WindowReader<'_>,
     ) -> Result<std::sync::Arc<crate::seekable::SeekFooter>, CoreError> {
         {
-            let mut footers = self.footers.lock().expect("footer cache poisoned");
+            let footers = self.footers.lock().expect("footer cache poisoned");
             if let Some(hit) = footers.get(drop_id) {
-                return Ok(std::sync::Arc::clone(hit));
+                return Ok(hit);
             }
         }
         let parsed = std::sync::Arc::new(match window {
@@ -942,9 +985,6 @@ impl CachedSlabStore {
             WindowReader::Remote { .. } => parse_remote_window_footer(window)?,
         });
         let mut footers = self.footers.lock().expect("footer cache poisoned");
-        if footers.len() >= 4096 {
-            footers.clear();
-        }
         footers.insert(*drop_id, std::sync::Arc::clone(&parsed));
         Ok(parsed)
     }
@@ -1382,7 +1422,7 @@ impl CachedSlabStore {
         {
             let footers = self.footers.lock().expect("footer cache poisoned");
             if let Some(hit) = footers.get(drop_id) {
-                return Ok(Some(std::sync::Arc::clone(hit)));
+                return Ok(Some(hit));
             }
         }
         let parsed = match window {
@@ -1393,9 +1433,6 @@ impl CachedSlabStore {
             },
         };
         let mut footers = self.footers.lock().expect("footer cache poisoned");
-        if footers.len() >= 4096 {
-            footers.clear();
-        }
         footers.insert(*drop_id, std::sync::Arc::clone(&parsed));
         Ok(Some(parsed))
     }
@@ -1896,5 +1933,44 @@ mod tests {
             !frames.contains(&key(3)),
             "frame 3 (outside the file's slice) must not be prefetched"
         );
+    }
+
+    #[test]
+    fn footer_cache_is_bounded_by_bytes_not_just_entries() {
+        // 4096 one-byte store frames: the footer carries an entry per
+        // frame, so its heap footprint dwarfs the tiny window.
+        let plaintext = vec![0xABu8; 4096];
+        let container = crate::seekable::encode_seekable_with_frame_size(
+            crate::codec::CODEC_STORE,
+            &plaintext,
+            &crate::codec::CodecTunables::default(),
+            1,
+        )
+        .expect("encode");
+        let footer =
+            std::sync::Arc::new(crate::seekable::parse_seek_footer(&container).expect("footer"));
+        let one = footer.heap_bytes();
+        assert!(
+            one > 4096,
+            "footer footprint {one} should exceed the window"
+        );
+
+        let mut cache = FooterCache::new(one * 3);
+        for i in 0..10u8 {
+            cache.insert([i; 32], std::sync::Arc::clone(&footer));
+            assert!(
+                cache.bytes <= one * 3,
+                "cache bytes {} exceed budget {}",
+                cache.bytes,
+                one * 3
+            );
+            assert!(cache.entries.len() <= 3);
+        }
+
+        // A single footer larger than the budget is used but not cached.
+        let mut tiny = FooterCache::new(1);
+        tiny.insert([9; 32], std::sync::Arc::clone(&footer));
+        assert!(tiny.entries.is_empty());
+        assert_eq!(tiny.bytes, 0);
     }
 }

@@ -279,25 +279,49 @@ impl ImageReader {
         let blob = parse_metadata_blob(&mut ManifestCursor::new(&blob_wire))?;
         let slab_index = parse_slab_index(&mut cursor)?;
 
-        let mut slab_count: u64 = 0;
-        for entry in &slab_index.entries {
-            slab_count = slab_count.max(entry.slab_id.ordinal + 1);
+        // The slab index contract is dense ordinals 0..n (the same rule
+        // the manifest-only path enforces). Checking it before sizing
+        // the sources table bounds allocation by the number of actual
+        // entries — a hostile ordinal can neither force a huge
+        // allocation nor overflow `ordinal + 1`.
+        let mut ordered: Vec<&crate::slab_index::SlabIndexEntry> =
+            slab_index.entries.iter().collect();
+        ordered.sort_by_key(|entry| entry.slab_id.ordinal);
+        for (ordinal, entry) in ordered.iter().enumerate() {
+            let expected = u64::try_from(ordinal).unwrap_or(u64::MAX);
+            if entry.slab_id.ordinal != expected {
+                return Err(CoreError::Corrupt {
+                    reason: format!(
+                        "slab_index ordinals must be dense from 0: expected ordinal {expected}, found {}",
+                        entry.slab_id.ordinal
+                    ),
+                });
+            }
         }
         // mmap the slab sidecars: pages enter RSS on demand via the
         // kernel page cache, so opening a multi-GiB image costs
         // nothing until its drops are read.
         let mut sources: Vec<Option<crate::slab_store::SlabSource>> =
-            (0..usize::try_from(slab_count).unwrap_or(0))
-                .map(|_| None)
-                .collect();
+            (0..slab_index.entries.len()).map(|_| None).collect();
         for entry in &slab_index.entries {
             for locator in &entry.locators {
                 let name = crate::locator::local_sidecar_name(&locator.uri)?;
                 let path = image_dir.join(name);
                 if path.exists() {
                     let idx =
-                        usize::try_from(entry.slab_id.ordinal).expect("slab ordinal fits usize");
-                    sources[idx] = Some(open_local_slab(&path)?);
+                        usize::try_from(entry.slab_id.ordinal).map_err(|_| CoreError::Corrupt {
+                            reason: format!("slab ordinal {} exceeds usize", entry.slab_id.ordinal),
+                        })?;
+                    let Some(slot) = sources.get_mut(idx) else {
+                        return Err(CoreError::Corrupt {
+                            reason: format!(
+                                "slab ordinal {} is out of range for {} slab index entries",
+                                entry.slab_id.ordinal,
+                                slab_index.entries.len()
+                            ),
+                        });
+                    };
+                    *slot = Some(open_local_slab(&path)?);
                     break;
                 }
             }
@@ -1344,6 +1368,49 @@ mod tests {
     struct Fixture {
         dir: std::path::PathBuf,
         drops: usize,
+    }
+
+    /// Minimal manifest with one slab-index entry carrying `ordinal`:
+    /// header, empty feature flags, v1 inline metadata (empty blob),
+    /// slab index with one entry.
+    fn manifest_with_slab_ordinal(ordinal: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&crate::ManifestHeader::current().to_bytes());
+        b.push(1); // feature flags version
+        b.extend_from_slice(&0u32.to_le_bytes()); // zero flags
+        b.push(1); // metadata reference version 1
+        b.extend_from_slice(&[0u8; 32]); // metadata hash
+        b.extend_from_slice(&0u32.to_le_bytes()); // zero locators
+        b.extend_from_slice(&8u32.to_le_bytes()); // inline metadata len (two u32 zeros)
+        b.extend_from_slice(&0u32.to_le_bytes()); // inode_count
+        b.extend_from_slice(&0u32.to_le_bytes()); // dir_node_count
+        b.push(1); // slab index version
+        b.extend_from_slice(&1u32.to_le_bytes()); // one entry
+        b.extend_from_slice(&ordinal.to_le_bytes());
+        b.extend_from_slice(&[0xAB; 32]); // slab hash
+        b.extend_from_slice(&1u32.to_le_bytes()); // one locator
+        let uri = b"file:slab-x.bin";
+        b.extend_from_slice(
+            &u32::try_from(uri.len())
+                .expect("len fits u32")
+                .to_le_bytes(),
+        );
+        b.extend_from_slice(uri);
+        b
+    }
+
+    #[test]
+    fn from_parts_rejects_sparse_or_overflowing_slab_ordinals() {
+        for ordinal in [1u64 << 32, u64::MAX] {
+            let manifest = manifest_with_slab_ordinal(ordinal);
+            match ImageReader::from_parts(&manifest, Path::new("."), ReadConfig::default()) {
+                Err(CoreError::Corrupt { reason }) => {
+                    assert!(reason.contains("dense"), "ordinal {ordinal}: {reason}");
+                }
+                Err(other) => panic!("ordinal {ordinal}: expected Corrupt, got {other:?}"),
+                Ok(_) => panic!("ordinal {ordinal}: sparse ordinal must be rejected"),
+            }
+        }
     }
 
     impl Fixture {

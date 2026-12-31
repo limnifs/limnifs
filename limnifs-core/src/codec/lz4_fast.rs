@@ -17,9 +17,10 @@
 const MIN_MATCH: usize = 4;
 
 /// Decode one LZ4 block (no size prefix). `expected_len` is the
-/// block's declared uncompressed length; when non-zero the decoded
-/// length must match it exactly (same contract as the reference
-/// `decompress_block`).
+/// block's declared uncompressed length; the decoder never produces
+/// more than `expected_len` bytes (an over-long token is rejected the
+/// moment it is seen, so a tiny stream cannot expand past the declared
+/// length) and the final length must match it exactly.
 ///
 /// # Errors
 ///
@@ -29,7 +30,7 @@ pub(crate) fn decompress_block(
     compressed: &[u8],
     expected_len: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(super::MAX_DECOMPRESS_PREALLOC_BYTES));
     let mut i = 0usize;
 
     while i < compressed.len() {
@@ -50,6 +51,9 @@ pub(crate) fn decompress_block(
                     break;
                 }
             }
+        }
+        if lit_len > expected_len.saturating_sub(out.len()) {
+            return Err("decoded length exceeds declared length");
         }
 
         // Copy literals.
@@ -93,12 +97,15 @@ pub(crate) fn decompress_block(
             }
         }
         match_len += MIN_MATCH;
+        if match_len > expected_len.saturating_sub(out.len()) {
+            return Err("decoded length exceeds declared length");
+        }
 
         let start = out.len() - offset;
         copy_match(&mut out, start, offset, match_len);
     }
 
-    if expected_len > 0 && out.len() != expected_len {
+    if out.len() != expected_len {
         return Err("decoded length mismatch");
     }
     Ok(out)
