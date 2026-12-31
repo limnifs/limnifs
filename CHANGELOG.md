@@ -5,10 +5,11 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.15] — 2026-12-31
+
+**Internal security pre-audit fixes and the 2027 landscape memo.** The internal security pre-audit for #491 lands with the auditor package (`docs/security-audit-scope.md`) and regression-tested hardening: bounded allocations for wire-count metadata/xattr/slice/directory parsers, dense-ordinal slab sources, HTTP locator response/header caps and control-character URI rejection (path spaces percent-encoded for S3 keys), earlier LZ4/ZSTD decode checks and prealloc caps, byte-bounded seekable footer cache, vault checkpoint/WAL allocation guards, redacted `KeyPair` `Debug`, and the OCB3 input-size guard (256 MiB). Also adds the `docs/landscape-2027.md` research memo with the 2027 landscape assessment and priorities. No wire-format change; default output, built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
-
 - **Security audit scope and internal pre-audit package (#491)** — `docs/security-audit-scope.md`: system/asset overview, trust boundaries, parser/wire-format inventory with spec references and ceilings, codec/decompression attack surface, crypto inventory, unsafe-code (`#[allow(unsafe_code)]`) inventory with invariants, conformance/fuzz/CI evidence, automated check results, findings register and external-audit engagement checklist. Internal pre-audit fixes below.
 
 ### Fixed
