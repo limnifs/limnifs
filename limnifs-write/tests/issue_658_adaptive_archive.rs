@@ -65,7 +65,7 @@ fn weight_payload(len: usize) -> Vec<u8> {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let hi = 0x3E + (i % 4) as u8; // '>', '?', '@', 'A'
+        let hi = 0x3E + u8::try_from(i % 4).expect("mod 4 fits u8"); // '>', '?', '@', 'A'
         out.push(hi);
         out.push((state & 0xFF) as u8);
         i += 1;
@@ -79,7 +79,6 @@ fn weight_payload(len: usize) -> Vec<u8> {
 fn scaled_archive() -> WriteConfig {
     let mut cfg = profile::archive();
     cfg.defaults.seekable_frame_bytes = Some(512 * KIB_U32);
-    cfg.defaults.seekable_binary_frame_bytes = Some(256 * KIB_U32);
     cfg.codec_tunables.brotli.quality = 2;
     cfg.dictionaries.enabled = false;
     // Fixed metadata timestamps: the determinism assertion rewrites the
@@ -228,7 +227,7 @@ fn weight_group_uses_shuffle_zstd_v2_frames() {
     assert_eq!(
         footer.uncomp_lens,
         vec![256 * KIB_U32; 10],
-        "Binary-class frames are seekable_binary_frame_bytes (256 KiB scaled)"
+        "Binary-class frames are half the frame size (256 KiB scaled)"
     );
 
     let reader = ImageReader::open(&w.dir.join("image.lim"), ReadConfig::default()).expect("open");
@@ -253,7 +252,6 @@ fn max_ratio_seekable_frames_transform_codecs() {
     let mut cfg = profile::max_ratio();
     cfg.defaults.seekable_solid_groups = true;
     cfg.defaults.seekable_frame_bytes = Some(MIB_U32);
-    cfg.defaults.seekable_adaptive_groups = false;
     cfg.dictionaries.enabled = false;
     // Fast xz knobs: the transform winner and the frame layout are what
     // this test pins, not the ratio.
@@ -272,7 +270,10 @@ fn max_ratio_seekable_frames_transform_codecs() {
     let (codec, footer) = seekable_drop(&w);
     assert_eq!(codec, limnifs_core::codec::CODEC_XML_XFORM);
     assert_eq!(footer.version, limnifs_core::seekable::SEEKABLE_VERSION);
-    assert_eq!(footer.uncomp_lens, vec![MIB_U32, MIB_U32, (MIB / 2) as u32]);
+    assert_eq!(
+        footer.uncomp_lens,
+        vec![MIB_U32, MIB_U32, u32::try_from(MIB / 2).expect("fits u32")]
+    );
 
     let reader = ImageReader::open(&w.dir.join("image.lim"), ReadConfig::default()).expect("open");
     let mut file = reader.file("/text.txt").expect("file");
@@ -294,23 +295,14 @@ fn archive_seekable_policy_and_validation() {
             v2: true,
             frame_bytes: 4 * MIB,
             solid_groups: true,
-            adaptive_groups: true,
-            binary_frame_bytes: 2 * MIB,
         }
     );
+    let policy = archive.defaults.seekable_policy();
+    assert!(policy.adaptive_groups());
+    assert_eq!(policy.binary_frame_bytes(), 2 * MIB);
 
-    // Binary frame size 0 is rejected.
-    let mut bad = scaled_archive();
-    bad.defaults.seekable_binary_frame_bytes = Some(0);
-    match bad.validate() {
-        Err(limnifs_write::config::error::ConfigError::InvalidValue { field, .. }) => {
-            assert_eq!(field, "defaults.seekable_binary_frame_bytes");
-        }
-        other => panic!("expected InvalidValue for seekable_binary_frame_bytes = 0, got {other:?}"),
-    }
-
-    // TOML round-trip carries the new knobs; a config without them
-    // deserializes with the defaults off / unset (backward-compatible).
+    // TOML round-trip carries the seekable knobs; a config without
+    // them deserializes with the defaults off (backward-compatible).
     let work = scratch("toml");
     let path = work.join("archive.toml");
     archive.write_to_toml(&path).expect("toml write");

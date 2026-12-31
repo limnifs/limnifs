@@ -5512,12 +5512,12 @@ frame at ~2 MiB on python / ~1 MiB on gpt2, where per-frame resets cost
     reduced to 4 MiB (21–35 ms, +0.08 pp);
   - weight-class (`Binary` majority) groups → `shuffle+zstd` (0x0E, the
     profile's zstd-19 reaching the inner stream) in **2 MiB** frames
-    (`seekable_binary_frame_bytes`); zstd decodes at >500 MB/s, and
+    (`frame_bytes / 2`, derived); zstd decodes at >500 MB/s, and
     byte-shuffled zstd is *smaller* than `max-ratio`'s `shuffle+xz` on
     weight data.
   - The choice is deterministic from the group's majority class
-    (`defaults.seekable_adaptive_groups`,
-    `defaults.seekable_binary_frame_bytes`; both default off/unset).
+    (`seekable_solid_groups && seekable_v2`, as set by `archive`; no
+    new public config field).
   - LMSK v2 per-frame BLAKE3 commitments make every ranged frame decode
     independently verifiable (PoR-lite `limni por` works on archive
     images); 32 B/frame is < 0.01 pp at these frame sizes. The global

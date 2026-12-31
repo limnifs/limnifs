@@ -5322,11 +5322,11 @@ impl WriteContext {
                 // ratio cost to a fraction of xz's and its decoder is
                 // ~4x faster than LZMA. Deterministic from the group's
                 // majority class.
-                let adaptive_plan = if seekable.adaptive_groups {
+                let adaptive_plan = if seekable.adaptive_groups() {
                     Some(match class {
                         classifier::Class::Binary => (
                             limnifs_core::codec::CODEC_SHUFFLE_ZSTD,
-                            seekable.binary_frame_bytes,
+                            seekable.binary_frame_bytes(),
                         ),
                         _ => (
                             limnifs_core::codec::CODEC_BROTLI_LW,

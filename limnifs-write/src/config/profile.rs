@@ -149,8 +149,6 @@ pub fn max_ratio() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -384,7 +382,7 @@ pub fn max_ratio_seekable() -> WriteConfig {
 ///   frames measured 46-53 ms — over the 50 ms budget on some content).
 /// - **weight-class** (`Binary` majority) groups: `shuffle+zstd`
 ///   (0x0E, the profile's zstd-19 reaching the inner stream) frames of
-///   `seekable_binary_frame_bytes` (2 MiB). Byte-shuffled zstd is
+///   `binary_frame_bytes()` (half the frame size, 2 MiB). Byte-shuffled zstd is
 ///   smaller than `shuffle+xz` on weight data (measured over the 17
 ///   gpt2 group dumps: 77.16% vs 77.45% aggregate) and decodes at
 ///   >500 MB/s (a 2 MiB frame is ~4 ms CPU).
@@ -400,9 +398,7 @@ pub fn max_ratio_seekable() -> WriteConfig {
 pub fn archive() -> WriteConfig {
     let mut cfg = max_ratio();
     cfg.defaults.seekable_solid_groups = true;
-    cfg.defaults.seekable_adaptive_groups = true;
     cfg.defaults.seekable_frame_bytes = Some(4 * 1024 * 1024);
-    cfg.defaults.seekable_binary_frame_bytes = Some(2 * 1024 * 1024);
     cfg.defaults.seekable_v2 = true;
     cfg
 }
@@ -495,8 +491,6 @@ pub fn max_speed() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: vec![],
@@ -593,8 +587,6 @@ pub fn balanced() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -769,8 +761,6 @@ pub fn max_ratio_fast() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -839,8 +829,6 @@ pub fn competitive() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -916,8 +904,6 @@ pub fn max_read() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -1001,8 +987,6 @@ pub fn max_write() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: vec![],
@@ -1074,8 +1058,6 @@ pub fn max_write_rw() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: vec![],
@@ -1143,8 +1125,6 @@ pub fn max_read_rw() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -1217,8 +1197,6 @@ pub fn balanced_rw() -> WriteConfig {
             seekable_v2: false,
             seekable_frame_bytes: None,
             seekable_solid_groups: false,
-            seekable_adaptive_groups: false,
-            seekable_binary_frame_bytes: None,
             inline_threshold: 4096,
         },
         categorizers: crate::config::defaults::all_v0_1(),
@@ -1746,12 +1724,10 @@ mod tests {
         let archive = select(ARCHIVE).expect("archive exists");
         assert_eq!(blocks, archive);
         assert_eq!(blocks.defaults.seekable_frame_bytes, Some(4 * 1024 * 1024));
-        assert_eq!(
-            blocks.defaults.seekable_binary_frame_bytes,
-            Some(2 * 1024 * 1024)
-        );
         assert!(blocks.defaults.seekable_solid_groups);
-        assert!(blocks.defaults.seekable_adaptive_groups);
+        let blocks_policy = blocks.defaults.seekable_policy();
+        assert!(blocks_policy.adaptive_groups());
+        assert_eq!(blocks_policy.binary_frame_bytes(), 2 * 1024 * 1024);
         assert!(blocks.defaults.seekable_v2);
         assert_eq!(blocks.codec_tunables.xz.clone(), mr.codec_tunables.xz);
         assert_eq!(blocks.solid_group_bytes, mr.solid_group_bytes);
@@ -1760,8 +1736,7 @@ mod tests {
         // max-ratio keeps unseekable groups at the 256 KiB frame default.
         assert!(!mr.defaults.seekable_solid_groups);
         assert_eq!(mr.defaults.seekable_frame_bytes, None);
-        assert!(!mr.defaults.seekable_adaptive_groups);
-        assert_eq!(mr.defaults.seekable_binary_frame_bytes, None);
+        assert!(!mr.defaults.seekable_policy().adaptive_groups());
     }
 
     #[test]
@@ -1819,8 +1794,6 @@ mod tests {
                 v2: false,
                 frame_bytes: 4 * 1024 * 1024,
                 solid_groups: true,
-                adaptive_groups: false,
-                binary_frame_bytes: 4 * 1024 * 1024,
             }
         );
         let mut stripped = framed.clone();
@@ -1845,8 +1818,6 @@ mod tests {
                 v2: false,
                 frame_bytes: 64 * 1024,
                 solid_groups: false,
-                adaptive_groups: false,
-                binary_frame_bytes: 64 * 1024,
             }
         );
         assert_eq!(web.chunking.avg_chunk_size, 32 * 1024);
@@ -1890,15 +1861,11 @@ mod tests {
                 v2: true,
                 frame_bytes: 4 * 1024 * 1024,
                 solid_groups: true,
-                adaptive_groups: true,
-                binary_frame_bytes: 2 * 1024 * 1024,
             }
         );
         let mut stripped = archive.clone();
         stripped.defaults.seekable_frame_bytes = base.defaults.seekable_frame_bytes;
         stripped.defaults.seekable_solid_groups = base.defaults.seekable_solid_groups;
-        stripped.defaults.seekable_adaptive_groups = base.defaults.seekable_adaptive_groups;
-        stripped.defaults.seekable_binary_frame_bytes = base.defaults.seekable_binary_frame_bytes;
         stripped.defaults.seekable_v2 = base.defaults.seekable_v2;
         assert_eq!(stripped, base, "only the seekable knobs differ");
     }

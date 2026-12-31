@@ -118,25 +118,25 @@ are stored as seekable containers of independent ~256 KiB frames — an
   turns a 64 MiB xz group into sixteen independently decodable 4 MiB
   frames. `archive` / `max-ratio-blocks` also set it; the other
   profiles keep unseekable groups.
-- `defaults.seekable_adaptive_groups` (default `false`) — per-class
-  adaptive frames for seekable solid groups (#658, `archive` /
-  `max-ratio-blocks` set it). With `seekable_solid_groups`, each
-  group's majority class picks the frame codec and size instead of a
-  frame-sized tournament probe:
+- Per-class adaptive solid-group frames (`archive` / `max-ratio-blocks`,
+  #658) — when a seekable solid group is also **LMSK v2**
+  (`defaults.seekable_solid_groups = true` and `defaults.seekable_v2 =
+  true`, as set by `archive`), each group's majority class picks the
+  frame codec and size instead of a frame-sized tournament probe:
   - `Binary` (model-weight) groups → `shuffle+zstd` (0x0E) at the
-    profile's zstd quality, `seekable_binary_frame_bytes` frames;
-    byte-shuffled zstd beats `shuffle+xz` on weight data (gpt2 group
-    dumps: 77.16% vs 77.45% aggregate) and decodes at >500 MB/s.
+    profile's zstd quality in `frame_bytes / 2` frames (2 MiB for the
+    archive profile's 4 MiB frames); byte-shuffled zstd beats
+    `shuffle+xz` on weight data (gpt2 group dumps: 77.16% vs 77.45%
+    aggregate) and decodes at >500 MB/s.
   - text-class (`Text`/`Code`/`Sparse`) groups → `brotli-lw` (0x38,
     q11, WBITS 26) at `seekable_frame_bytes` frames; Brotli's
     metablock-local entropy coding makes the frame-size ratio cost a
     fraction of xz's, and its decoder is ~6× faster than LZMA.
 
-  The rule is deterministic from the group bytes. `archive` enables
-  it with 4 MiB text frames, 2 MiB binary frames, and LMSK v2.
-- `defaults.seekable_binary_frame_bytes` (default unset =
-  `seekable_frame_bytes`) — frame size for `Binary`-class solid groups
-  under `seekable_adaptive_groups`. `0` is rejected at validation.
+  The rule is deterministic from the group bytes and derived from the
+  existing `seekable_solid_groups` / `seekable_v2` / `seekable_frame_bytes`
+  knobs (no separate toggle). `archive` sets 4 MiB text frames, 2 MiB
+  binary frames, and LMSK v2.
 - `defaults.seekable_v2` with `archive` — the archive profile emits
   **LMSK v2** containers (per-frame BLAKE3 commitments) so every ranged
   frame decode is independently verifiable and `limni por` works on

@@ -120,8 +120,6 @@ fn unset_knob_keeps_256_kib_frames() {
             v2: false,
             frame_bytes: SEEKABLE_FRAME_SIZE,
             solid_groups: false,
-            adaptive_groups: false,
-            binary_frame_bytes: SEEKABLE_FRAME_SIZE,
         }
     );
     let _ = write_image(&work, &cfg, 3 * MIB);
