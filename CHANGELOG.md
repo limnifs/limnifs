@@ -7,7 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-<<<<<<< HEAD
 ### Added
 
 - **Benchmark dashboard — `benchmarks/build_dashboard.py` and `docs/prominence/benchmark-dashboard.{md,html}` (#666)** — reads the committed raw JSON only (`benchmarks/scorecard/*.json` raw `limnifs-bench` runs; `benchmarks/matrix/competitor-matrix-2026-12-28-*.json` raw `competitor_matrix.py` outputs; `benchmarks/scorecard/run-notes.json` engine/host notes) and deterministically emits `docs/prominence/benchmark-summary.json` (`limnifs-benchmark-summary/v1`), a static Markdown dashboard, a standalone HTML dashboard with SVG figures (`docs/prominence/figures/`), and the canonical competitor matrix (`docs/prominence/competitor-matrix.json`, `competitor-matrix.md`). Every table carries dates, hosts, exact flags and tool versions; losses are published alongside wins (ratio losses from the raw 2026-12-14 baseline and the strong-competitor matrix, create/extract throughput gaps vs tar+xz-6, and documented losses: text ratio vs brotli large-window, archive random read, ML extract, extract wall vs unsquashfs, ratio-tier create cost). `--check` detects drift; unit tests in `benchmarks/tests/test_build_dashboard.py`; `benchmarks/run_it_yourself.sh` prints and runs the reproduction commands. `.github/workflows/benchmark-dashboard.yml` runs an informational, non-blocking PR drift check and scheduled artifact refresh; `benchmark-scorecard.yml` builds a dashboard artifact from fresh raw runs. No hand-typed numbers: documented rows are transcribed from dated `docs/benchmark-scorecard.md` sections in `benchmarks/matrix/limnifs-rows.json` with their section citations.
@@ -63,15 +62,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   round trip, object store layout, whiteout/ACL/escaping), and unit
   tests (XXH3-64 reference vectors, FSST, hand-built SquashFS image,
   xxh32 + fs-verity digest vectors).
-=======
-**Security hardening for the 0.4 surface (#667, W13).** Adds fuzz coverage
-and valid seed vectors for the 0.4 codecs/transforms, fixes a reachable
-ZSTD FSE zero-run infinite loop in the in-tree decoder found by the 2027
-zstd-1.6 CVE review, and documents the threat model and dependency
-advisory verdicts. No wire-format change; default writer output,
-built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.
-
-### Added
 
 - **Fuzz coverage for the 0.4 codecs/transforms (#667)** — new
   `codec_decode` cargo-fuzz target: a decode-only direct-call harness
@@ -148,7 +138,7 @@ built-in profiles, `v1_freeze_pin` and MSRV 1.85 untouched.
   `fuzz/seeds/codec_decode/regression-xz-block-header-ff.bin` with
   regression test `xz_block_header_size_byte_0xff_does_not_panic`.
   Decoder-only: encoder output, `v1_freeze_pin` and MSRV are unchanged.
->>>>>>> origin/feat/667-security-hardening
+
 
 ## [0.4.15] — 2026-12-31
 
