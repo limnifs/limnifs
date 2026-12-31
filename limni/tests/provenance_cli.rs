@@ -777,7 +777,11 @@ fn cli_export_oci_attaches_bundle_referrer() {
 fn committed_provenance_bundle_vector_round_trips() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../limnifs-conformance/vectors/provenance-bundle.json");
-    let text = std::fs::read_to_string(&path).expect("read vector");
+    // Normalize CRLF so a Windows checkout (autocrlf) compares the
+    // same bytes the serializer emits.
+    let text = std::fs::read_to_string(&path)
+        .expect("read vector")
+        .replace("\r\n", "\n");
 
     // The committed bytes are exactly what our serializer emits.
     let bundle = SigstoreJsonBundle::from_json(&text).expect("parse vector");

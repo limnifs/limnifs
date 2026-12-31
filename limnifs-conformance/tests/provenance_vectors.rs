@@ -23,8 +23,8 @@ const MANIFEST: &[u8] = b"limnifs provenance vector manifest\n";
 #[allow(clippy::too_many_lines)]
 #[test]
 fn provenance_bundle_vector_round_trips() {
-    let text = include_str!("../vectors/provenance-bundle.json");
-    let bundle = SigstoreJsonBundle::from_json(text).expect("parse bundle");
+    let text = include_str!("../vectors/provenance-bundle.json").replace("\r\n", "\n");
+    let bundle = SigstoreJsonBundle::from_json(&text).expect("parse bundle");
     assert_eq!(bundle.media_type, SIGSTORE_BUNDLE_MEDIA_TYPE_V03);
     assert_eq!(
         bundle.to_json().expect("re-serialize"),
@@ -37,7 +37,7 @@ fn provenance_bundle_vector_round_trips() {
     let keypair = SigningKeyPair::from_bytes([0x22; 32]);
     let public_pem = encode_public_key_pem(SignScheme::Ed25519, keypair.public().as_bytes())
         .expect("public pem");
-    let verified = verify_dsse_bundle_json(text, &public_pem, &VerifyOptions::default())
+    let verified = verify_dsse_bundle_json(&text, &public_pem, &VerifyOptions::default())
         .expect("vector verifies");
     assert_eq!(verified.scheme, SignScheme::Ed25519);
     assert_eq!(verified.predicate_type, PREDICATE_TYPE_IMAGE_PROVENANCE_V1);
