@@ -22,6 +22,12 @@ rayon.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2.workspace = true
+# In-process HTTP/2 test server for the remote cold-start comparison
+# (#660); only compiled with the opt-in `remote` feature.
+bytes = { workspace = true, optional = true }
+h2 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -29,9 +35,18 @@ default = []
 # ML-KEM-768 recipient key wraps (#570): `-- keywrap`.
 key-wrap-pq = ["limnifs-core/key-wrap", "limnifs-core/key-wrap-pq"]
 # Cold-start remote-read benchmark (#660): `limnifs-bench remote` needs
-# the manifest-only HTTP read path (`limnifs-core/http`). Opt-in so the
-# default build stays air-gapped.
-remote = ["limnifs-core/http"]
+# the manifest-only HTTP read path (`limnifs-core/http`) and compares
+# HTTP/1.1 against multiplexed HTTP/2 (`limnifs-core/http2`, with an
+# in-process loopback HTTP/2 server). Opt-in so the default build stays
+# air-gapped.
+remote = [
+    "limnifs-core/http",
+    "limnifs-core/http2",
+    "dep:h2",
+    "dep:tokio",
+    "dep:http",
+    "dep:bytes",
+]
 
 [lints]
 workspace = true

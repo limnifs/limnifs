@@ -5911,7 +5911,10 @@ in-flight are exact server counters. Machine: macOS arm64. Raw JSON:
   `remote_cache`, `cli_remote`, plus the `slab_cache` concurrency-bound
   test). An HTTP/2 follow-up would need a dedicated opt-in feature (or
   an async locator backend) with the dependency/MSRV review that
-  implies.
+  implies. **Superseded the same day:** the opt-in `http2` / `http2-tls`
+  features now implement HTTP/2 multiplexing behind a dedicated
+  feature — see the next section, "Remote cold-start — HTTP/2
+  multiplexing vs HTTP/1.1 — 2027-01-01 (#660)".
 
 ```sh
 cargo run --release -p limnifs-bench --features remote -- remote \
@@ -5919,6 +5922,119 @@ cargo run --release -p limnifs-bench --features remote -- remote \
 cargo run --release -p limnifs-bench --features remote -- remote \
   --size-kib 3072 --iterations 11 --latency-ms 100 --json
 ```
+
+## Remote cold-start — HTTP/2 multiplexing vs HTTP/1.1 — 2027-01-01 (#660)
+
+The opt-in HTTP/2 transport (`limnifs-core/src/http2.rs`; `http2`
+feature for cleartext h2c, `http2-tls` for ALPN `h2` over TLS;
+`HttpLocator::with_http2(true)` / CLI `--http2`) is measured against
+the HTTP/1.1 keep-alive transport on the same fixture and read path.
+Same process as the previous section: `limnifs-bench remote` (`remote`
+feature), a fresh `ImageReader::open_manifest_only` per iteration
+(cold caches, fresh locator — one fresh connection per iteration), the
+same synthetic 3 MiB file packed by `write_directory_with_config` into
+1 slab of 1,593,495 B, 4 seekable drops, 14 `LMSK` frames (~7 ×
+256 KiB range requests). Every read is decoded and verified against
+its `DropId` (`verified = true` on every row; the assembled bytes
+match the source fixture). `http1-*` rows talk to the loopback
+HTTP/1.1 keep-alive range server, `http2-*` rows to the loopback
+HTTP/2 range server (`h2` server side, h2c prior knowledge) through an
+`HttpLocator::with_http2(true)` — same fixture bytes, same
+manifest-only read path, same `--prefetch-frames` /
+`--prefetch-concurrency` knobs; only the transport differs. 11
+fresh-reader iterations per scenario, min / median ms; shared host, so
+`min` is the stable signal; bytes, requests, peak in-flight streams
+and connections are exact server counters. Machine: macOS arm64. Raw
+JSON: `benchmarks/scorecard/2027-01-01-remote-660-http2-latency0.json`,
+`benchmarks/scorecard/2027-01-01-remote-660-http2-latency100.json`.
+
+### Simulated RTT 100 ms per response — `--latency-ms 100`
+
+| scenario | conc | open ms (min / median) | first-window ms (min / median) | bytes-on-first-read / req | to-first-file ms (min / median) | file bytes / req | peak in-flight | connections |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `http1-sequential` | 1 | 102.36 / 110.92 | 207.01 / 217.39 | 524,288 / 2 | 730.68 / 755.10 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-serial` | 1 | 107.30 / 110.19 | 739.95 / 760.29 | 1,593,495 / 7 | 740.97 / 761.39 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-parallel-2` | 2 | 102.74 / 108.53 | 525.68 / 534.79 | 1,593,495 / 7 | 547.75 / 557.65 | 1,593,495 / 7 | 2 | 2 |
+| `http1-prefetch-parallel-4` | 4 | 100.84 / 109.62 | 420.64 / 430.76 | 1,593,495 / 7 | 456.94 / 494.12 | 1,593,495 / 7 | 3 | 3 |
+| `http1-prefetch-parallel-8` | 8 | 104.78 / 108.90 | 422.95 / 439.88 | 1,593,495 / 7 | 455.16 / 470.97 | 1,593,495 / 7 | 3 | 3 |
+| `http2-sequential` | 1 | 101.72 / 103.20 | 202.96 / 207.35 | 524,288 / 2 | 718.07 / 729.56 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-serial` | 1 | 102.08 / 102.45 | 716.95 / 722.32 | 1,593,495 / 7 | 718.04 / 723.45 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-2` | 2 | 102.31 / 103.13 | 512.47 / 519.94 | 1,593,495 / 7 | 536.67 / 544.09 | 1,593,495 / 7 | 2 | 1 |
+| `http2-prefetch-parallel-4` | 4 | 101.16 / 102.36 | 408.87 / 411.89 | 1,593,495 / 7 | 431.87 / 446.32 | 1,593,495 / 7 | 3 | 1 |
+| `http2-prefetch-parallel-8` | 8 | 101.66 / 103.18 | 409.96 / 426.75 | 1,593,495 / 7 | 438.05 / 461.03 | 1,593,495 / 7 | 3 | 1 |
+
+### Raw loopback, 0 ms — `--latency-ms 0`
+
+| scenario | conc | open ms (min / median) | first-window ms (min / median) | bytes-on-first-read / req | to-first-file ms (min / median) | file bytes / req | peak in-flight | connections |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `http1-sequential` | 1 | 0.84 / 1.45 | 1.30 / 1.93 | 524,288 / 2 | 6.30 / 6.95 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-serial` | 1 | 0.69 / 1.23 | 4.55 / 5.88 | 1,593,495 / 7 | 5.75 / 7.22 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-parallel-2` | 2 | 1.29 / 1.84 | 4.13 / 5.45 | 1,593,495 / 7 | 26.52 / 37.27 | 1,593,495 / 7 | 2 | 2 |
+| `http1-prefetch-parallel-4` | 4 | 0.37 / 1.59 | 3.01 / 3.88 | 1,593,495 / 7 | 12.42 / 17.06 | 1,593,495 / 7 | 2 | 3 |
+| `http1-prefetch-parallel-8` | 8 | 0.52 / 0.84 | 2.83 / 3.59 | 1,593,495 / 7 | 13.65 / 20.21 | 1,593,495 / 7 | 2 | 3 |
+| `http2-sequential` | 1 | 0.37 / 0.52 | 0.69 / 0.87 | 524,288 / 2 | 3.16 / 3.54 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-serial` | 1 | 0.60 / 1.06 | 3.30 / 5.57 | 1,593,495 / 7 | 4.35 / 6.68 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-2` | 2 | 0.44 / 0.88 | 2.14 / 4.24 | 1,593,495 / 7 | 9.62 / 27.67 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-4` | 4 | 0.53 / 1.26 | 1.99 / 3.38 | 1,593,495 / 7 | 12.51 / 19.19 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-8` | 8 | 0.58 / 1.23 | 2.27 / 4.35 | 1,593,495 / 7 | 13.10 / 40.47 | 1,593,495 / 7 | 1 | 1 |
+
+- **One connection, same bytes and requests.** Every `http2-*` row
+  uses a single connection (`connections = 1`) for all 7 range
+  requests; the parallel `http1-*` rows open 2–3 keep-alive connections
+  per iteration. Bytes and requests are identical across transports
+  (sequential: 524,288 B / 2 requests on the first read; prefetch:
+  1,593,495 B / 7 requests, the whole slab once). At 100 ms RTT the
+  parallel rows reach `peak in-flight` 2–3 on the one HTTP/2
+  connection, proving the ranged fetches are multiplexed as concurrent
+  streams (at 0 ms responses complete before the next stream arrives,
+  so `peak in-flight` stays 1 — there is no RTT to hide).
+- **At RTT, HTTP/2 parallel prefetch is the fastest row.** At 100 ms
+  RTT, `http2-prefetch-parallel-4` reaches the whole file in 431.87 ms
+  (median 446.32 ms) vs `http1-prefetch-parallel-4` 456.94 ms (median
+  494.12 ms) — −25.1 ms min (−5.5%) / −47.8 ms median at one
+  connection instead of three; `http2-prefetch-parallel-8` is 438.05
+  ms vs 455.16 ms for HTTP/1.1 parallel-8. Both transports cut the
+  sequential 718–731 ms by 37–40% at RTT (the concurrency is what hides
+  the round trips — open → first-window footer/frame pages → parallel
+  footer probes → parallel page warming ≈ 4–5 round trips); HTTP/2
+  does it on one connection, so it also avoids the extra TCP
+  connection setup (3 loopback connections → 1) and their per-connection
+  threads, which is most of the remaining min/median gap. Sequential
+  HTTP/2 (718.07 ms min) and serial prefetch (718.04 ms) match HTTP/1.1
+  within noise (730.68 / 740.97 ms) — seven serialized round trips
+  either way.
+- **At 0 ms the transports are at parity.** Raw loopback min/median
+  numbers are dominated by per-run thread scheduling on the shared host
+  (e.g. `http1-prefetch-parallel-2` min 26.52 ms vs
+  `http2-prefetch-parallel-4` 12.51 ms; `http2-sequential` 3.16 ms vs
+  `http1-sequential` 6.30 ms), not by transport work; there is no round
+  trip to hide and the default stays prefetch-off and HTTP/1.1.
+- **Limits.** HTTP/1.1 keep-alive remains the default transport; HTTP/2
+  is opt-in per build (`http2`, `http2-tls`) and per locator
+  (`with_http2(true)` / `--http2`). One connection per authority (no
+  cross-process pool); servers must speak h2c prior knowledge for
+  cleartext `http://` (a cleartext non-h2 server fails closed), while
+  `https://` negotiates ALPN `h2`/`http/1.1` and falls back to the
+  HTTP/1.1 transport when the server does not select `h2`. Request
+  bodies are not streamed, so OCI registry PUTs stay on HTTP/1.1.
+  Flow-control windows are 1 MiB per stream / 8 MiB per connection —
+  the 256 KiB page/frame reads here fit in one window; a deliberately
+  huge range read pays a WINDOW_UPDATE RTT per window. The fixture is
+  loopback (no packet loss, no real WAN shaping, no TCP slow start),
+  so this measures the transport's connection/multiplexing behaviour,
+  not a wide-area network. In-process local HTTP/2 tests are
+  `limnifs-core/tests/network_first_http2.rs` (multiplexed ranged
+  GETs on one connection, response/header caps, truncated/reset
+  bodies, reconnect, ALPN `h2`, HTTP/1.1 fallback, manifest-only
+  prefetch on one connection).
+
+```sh
+cargo run --release -p limnifs-bench --features remote -- remote \
+  --size-kib 3072 --iterations 11 --latency-ms 100
+cargo run --release -p limnifs-bench --features remote -- remote \
+  --size-kib 3072 --iterations 11 --latency-ms 0 --json
+```
+
 ## OCI lazy-pull — TOC referrer and `.lim` artifacts (2027-01-01, #659)
 
 `limnifs_core::oci` + `limni toc --oci-artifact [--layout DIR]` /
