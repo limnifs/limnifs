@@ -245,7 +245,7 @@ limni attest-release --dist dist --sign-key release.pem \
   [--out dist/provenance.sigstore.json] \
   [--builder-id <URI>] [--invocation-id "$GITHUB_RUN_ID"] \
   [--source-date-epoch "$(git log -1 --format=%ct)"] \
-  [--command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr"] \
+  [--command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr,mount-windows"] \
   [--source-uri git+https://github.com/limnifs/limnifs \
    --source-digest "gitCommit:$GITHUB_SHA"] \
   [--build-reproduced true|false] [--reproducibility-diff "…"]
@@ -360,7 +360,7 @@ artifacts and publishes it next to the archives:
      --source-date-epoch "$(git log -1 --format=%ct)" \
      --source-uri "git+https://github.com/${GITHUB_REPOSITORY}" \
      --source-digest "gitCommit:${GITHUB_SHA}" \
-     --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr"
+     --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr,mount-windows"
    ```
 
    (`tag` = the normalized `limni-vX.Y.Z` used for the asset names;

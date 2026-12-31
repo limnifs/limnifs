@@ -25,7 +25,7 @@ cargo build --release
 # Extract
 ./target/release/limni extract my-project.lim output/
 
-# Mount (Unix: requires FUSE; Windows: requires --features mount-windows)
+# Mount (Unix: requires FUSE; Windows release binaries include ProjFS via mount-windows)
 ./target/release/limni --features fuse mount my-project.lim /mnt/limnifs
 
 # macFUSE-free / all-platform read-only browse: serve over WebDAV on localhost
@@ -89,8 +89,9 @@ cargo build --release
   [docs/lazy-pull-toc.md](docs/lazy-pull-toc.md).
 - **Platform mounts and WebDAV serving.** Read-only mount on Linux and
   macOS via `limni mount` (`fuse` feature, libfuse/macFUSE), on Windows
-  via the built-in Projected File System (`mount-windows` feature:
-  `ProjectedFSLib`, no driver install, Windows 10 1809+), and a
+  via the built-in Projected File System (`mount-windows` feature,
+  included in the Windows release binaries: `ProjectedFSLib`, no driver
+  install, Windows 10 1809+), and a
   macFUSE-free path on every OS via `limni serve <image>`, a built-in
   read-only WebDAV server on localhost (no dependency, no kernel
   extension; mount the URL with the OS WebDAV client). See
@@ -344,10 +345,11 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | `signing` | Ed25519 manifest signing | yes |
 | `signing-mldsa` | ML-DSA-65 / ML-DSA-87 post-quantum manifest signing (FIPS 204) | yes |
 
-Official release binaries are built with `tar`, `sparse-index`, and
-`xattr` enabled; the default `cargo build` stays minimal. `limni serve`
-(WebDAV) is always compiled and needs no dependency or feature; the
-mount backends (`fuse`, `mount-windows`) are opt-in. See
+Official release binaries are built with `tar`, `sparse-index`, `xattr`,
+and `mount-windows` enabled (`mount-windows` is inert off Windows); the
+default `cargo build` stays minimal. `limni serve` (WebDAV) is always
+compiled and needs no dependency or feature; the mount backends
+(`fuse`, `mount-windows`) are opt-in when building from source. See
 [docs/platform-mounts.md](docs/platform-mounts.md).
 
 ## Manifest signing

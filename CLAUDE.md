@@ -22,11 +22,12 @@ releases are automated (see Releases).
 
 ```sh
 cargo build --release                                # default feature set
-cargo build --release -p limni --features tar,sparse-index,xattr   # matches shipped binaries
+cargo build --release -p limni --features tar,sparse-index,xattr,mount-windows   # matches shipped binaries
 ```
 
-Release binaries ship with `tar`, `sparse-index`, and `xattr` enabled; default builds stay
-minimal.
+Release binaries ship with `tar`, `sparse-index`, `xattr`, and `mount-windows` enabled
+(`mount-windows` is the Windows ProjFS mount backend and an inert empty feature on Unix,
+so the same command covers every target); default builds stay minimal.
 
 ### Test
 
