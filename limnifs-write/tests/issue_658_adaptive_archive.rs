@@ -9,6 +9,7 @@
 //! bounded cold-window decode (one frame per 8 KiB window).
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use limnifs_core::read::{ImageReader, ReadConfig};
 use limnifs_core::seekable::{
@@ -16,6 +17,8 @@ use limnifs_core::seekable::{
 };
 use limnifs_write::config::{SeekablePolicy, XzTunables};
 use limnifs_write::{profile, write_directory_with_config, WriteConfig};
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
@@ -176,6 +179,7 @@ fn assert_cold_window_decodes_one_frame(
 
 #[test]
 fn text_group_uses_brotli_lw_v2_frames() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = scratch("text");
     let payload = text_payload(5 * MIB / 2); // 2.5 MiB = 5 × 512 KiB frames
     let cfg = scaled_archive();
@@ -207,7 +211,7 @@ fn text_group_uses_brotli_lw_v2_frames() {
     assert_cold_window_decodes_one_frame(&w, "/text.txt", &payload, 700 * KIB, 8192);
 
     // Determinism: the same tree + config produces byte-identical output.
-    let w2 = write_image(&work, &cfg, "text.txt", &payload);
+    let w2 = write_image(&scratch("text2"), &cfg, "text.txt", &payload);
     assert_eq!(w.manifest, w2.manifest, "manifest bytes identical");
     assert_eq!(w.slabs, w2.slabs, "slab bytes identical");
     let _ = std::fs::remove_dir_all(&work);
@@ -215,6 +219,7 @@ fn text_group_uses_brotli_lw_v2_frames() {
 
 #[test]
 fn weight_group_uses_shuffle_zstd_v2_frames() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = scratch("weights");
     let payload = weight_payload(5 * MIB / 2); // 2.5 MiB = 10 × 256 KiB frames
     let cfg = scaled_archive();
@@ -242,6 +247,7 @@ fn weight_group_uses_shuffle_zstd_v2_frames() {
 
 #[test]
 fn max_ratio_seekable_frames_transform_codecs() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // #658: the pre-existing seekable-group path probes the group with
     // the profile tournament; a transform-codec winner (xml-xform,
     // 0x34) is now framable instead of falling back to a monolithic
@@ -285,6 +291,7 @@ fn max_ratio_seekable_frames_transform_codecs() {
 
 #[test]
 fn archive_seekable_policy_and_validation() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let archive = profile::select("archive").expect("archive exists");
     let blocks = profile::select("max-ratio-blocks").expect("max-ratio-blocks exists");
     assert_eq!(archive, blocks, "max-ratio-blocks is archive's layout");
