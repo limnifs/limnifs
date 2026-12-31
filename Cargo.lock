@@ -814,6 +814,7 @@ dependencies = [
  "omnizip",
  "rayon",
  "serde",
+ "sha2",
  "thiserror",
  "toml",
  "xattr",

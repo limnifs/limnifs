@@ -411,7 +411,7 @@ mod convert_tests {
     }
 
     #[test]
-    fn convert_rejects_squashfs_dwarfs_and_unknown_inputs() {
+    fn convert_rejects_malformed_squashfs_dwarfs_and_unknown_inputs() {
         let dir = scratch("convert-reject");
         let squashfs = dir.join("root.squashfs");
         let mut sq = b"hsqs".to_vec();
@@ -425,8 +425,8 @@ mod convert_tests {
         std::fs::write(&unknown, b"just text, not an archive at all").expect("text");
 
         for (input, needle) in [
-            (&squashfs, "squashfs"),
-            (&dwarfs, "dwarfs"),
+            (&squashfs, "squashfs:"),
+            (&dwarfs, "dwarfs:"),
             (&unknown, "unrecognized archive format"),
         ] {
             let image = dir.join("never.lim");
@@ -443,9 +443,54 @@ mod convert_tests {
             assert_eq!(out.status.code(), Some(1));
             let err = stderr(&out);
             assert!(err.contains(needle), "{needle:?} missing from: {err}");
-            assert!(err.contains("tar.gz"), "supported inputs named: {err}");
             assert!(!image.exists(), "no output for rejected input");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_packs_a_squashfs_image() {
+        let dir = scratch("convert-squashfs");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("interop")
+            .join("squashfs-gzip.squashfs");
+        let image = dir.join("out.lim");
+        let out = run(&[
+            "convert",
+            fixture.to_str().expect("utf8"),
+            image.to_str().expect("utf8"),
+        ]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert!(image.exists(), "manifest written");
+        deep_verify(&image);
+        let cat = run(&["cat", image.to_str().expect("utf8"), "README.txt"]);
+        assert!(cat.status.success(), "stderr: {}", stderr(&cat));
+        assert!(cat.stdout.starts_with(b"LimniFS interop fixture"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_packs_a_dwarfs_image() {
+        let dir = scratch("convert-dwarfs");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("interop")
+            .join("dwarfs-zstd.dwarfs");
+        let image = dir.join("out.lim");
+        let out = run(&[
+            "convert",
+            fixture.to_str().expect("utf8"),
+            image.to_str().expect("utf8"),
+        ]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert!(image.exists(), "manifest written");
+        deep_verify(&image);
+        let cat = run(&["cat", image.to_str().expect("utf8"), "tiny.txt"]);
+        assert!(cat.status.success(), "stderr: {}", stderr(&cat));
+        assert_eq!(cat.stdout, b"tiny\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -505,7 +550,7 @@ mod convert_without_tar_tests {
     }
 
     #[test]
-    fn convert_still_names_squashfs_and_dwarfs_inputs() {
+    fn convert_reports_the_missing_tar_feature_for_all_archive_formats() {
         let dir = scratch("convert-no-tar-formats");
         let squashfs = dir.join("root.squashfs");
         std::fs::write(&squashfs, [b"hsqs".as_slice(), &[0u8; 64]].concat()).expect("squashfs");
@@ -520,7 +565,7 @@ mod convert_without_tar_tests {
             assert!(!out.status.success());
             let err = stderr(&out);
             assert!(err.contains(needle), "{needle:?} missing from: {err}");
-            assert!(!err.contains("`tar` feature"), "format message wins: {err}");
+            assert!(err.contains("`tar` feature"), "names the feature: {err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

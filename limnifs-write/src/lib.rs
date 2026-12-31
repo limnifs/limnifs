@@ -25,6 +25,7 @@ mod attrlist;
 pub mod chunker;
 pub mod classifier;
 pub mod compaction;
+pub mod composefs;
 pub mod config;
 pub mod deepen;
 pub mod delta_builder;
