@@ -117,14 +117,22 @@ cargo build --release
   ownership, and mtimes survive both directions.
 - **Archive conversion.** `limni convert tree.tar.gz tree.lim` packs
   tar / tar.gz / tgz through the same streaming path (tar.gz decoded
-  by a pure-Rust RFC 1952 reader); SquashFS and DwarFS inputs are
-  detected and rejected until readers ship.
-- **EROFS export and verification.** `limni export-erofs <image> <out.erofs>`
+  by a pure-Rust RFC 1952 reader), and `limni convert foo.squashfs|lz4|xz|zstd`
+  / `foo.dwarfs` import SquashFS 4.0 and DwarFS (Frozen2) images through
+  pure-Rust readers — paths, contents, modes, owners, timestamps,
+  symlinks, hard links and (SquashFS) xattrs carried over; unsupported
+  features are refused by name. See [docs/interop.md](docs/interop.md).
+- **EROFS and composefs export.** `limni export-erofs <image> <out.erofs>`
   writes a bootable, deterministic plain-profile EROFS image (clean-room
   pure-Rust writer); `limnifs_write::erofs::read_erofs` validates the
   superblock (magic + CRC32-C), inode tree, sorted directory entries and
   data layout without mounting, and `verify_erofs` checks every entry and
-  BLAKE3 content hash against the source tree. See [docs/erofs.md](docs/erofs.md).
+  BLAKE3 content hash against the source tree. `limni export-composefs
+  <image> <out-dir>` is the pure-Rust composefs writer: it emits the
+  EROFS metadata image (`image.cfs`, overlayfs metacopy/redirect xattrs
+  carrying per-file fs-verity SHA-256 digests) plus the content-addressed
+  `objects/` store with no `mkcomposefs` on PATH. See
+  [docs/erofs.md](docs/erofs.md) and [docs/interop.md](docs/interop.md).
 - **Dry-run planning + shell completions.** `limni limn SRC --dry-run`
   walks, chunks, classifies, and whole-file categorizes the tree and
   reports predicted drops (exact BLAKE3 ids + dedup), input bytes, and
@@ -219,7 +227,11 @@ Full rows and bit-level containers: [limnifs/spec registries/11-codec.md](https:
 are measured and published (method: [docs/read-performance.md](docs/read-performance.md),
 16-dataset catalog tables (Silesia and enwik9 measured):
 [docs/benchmark-scorecard.md](docs/benchmark-scorecard.md),
-layered workloads: [docs/real-workloads.md](docs/real-workloads.md)):
+layered workloads: [docs/real-workloads.md](docs/real-workloads.md); generated dashboard and
+the canonical competitor matrix, including where LimniFS loses:
+[docs/prominence/benchmark-dashboard.md](docs/prominence/benchmark-dashboard.md) and
+[docs/prominence/competitor-matrix.md](docs/prominence/competitor-matrix.md); case studies,
+talk and paper drafts: [docs/prominence/README.md](docs/prominence/README.md)):
 
 - **Disk.** At `max-ratio` (64 MiB solid groups since v0.4.3), every
   classic corpus beats its best competitor — php 8.48% vs tar+xz-6 8.80,
@@ -332,7 +344,7 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | `s3-auth` | AWS SigV4 request signing for `s3://` remote slab locators (implies `http`; CLI `--s3-auth` / `--s3-region`, credentials from the AWS environment) | network required |
 | `fuse` | FUSE mount (Unix; `limni mount`) | system FUSE required |
 | `mount-windows` | ProjFS read-only mount on Windows (`limni mount`; built-in `ProjectedFSLib.dll`, no dependency) | Windows 10 1809+ / Server 2019+ |
-| `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (CLI) | yes |
+| `tar` | `limn --from-tar` / `limni tar` / `limni convert` streaming (tar, tar.gz, SquashFS, DwarFS) (CLI) | yes |
 | `sparse-index` | layer-build Bloom fast path (CLI accelerator) | yes |
 | `xattr` | capture/restore extended attributes | unix filesystems |
 | `key-wrap` | HPKE X25519 key wrap | yes |
@@ -445,7 +457,12 @@ Apache-2.0 OR MIT.
 ## Links
 
 - [Format specification](https://github.com/limnifs/spec) and the [versioned v1 spec entry point](docs/format-spec.md)
+- [Benchmark dashboard](docs/prominence/benchmark-dashboard.md) and [competitor matrix](docs/prominence/competitor-matrix.md) — generated from raw JSON; losses included
+- [Case studies, talk and paper drafts](docs/prominence/README.md)
 - [Python reference reader](https://github.com/limnifs/limnifs-py)
 - [Bindings and packaging guide](docs/bindings.md)
 - [Website](https://limnifs.org)
 - [omnizip-rs](https://github.com/omnizip/omnizip-rs) — pure-Rust codec ports
+- [Security policy](SECURITY.md), [threat model](docs/threat-model.md),
+  [security audit scope](docs/security-audit-scope.md) and the
+  [2027 codec-advisory CVE review](docs/cve-review-2027.md)

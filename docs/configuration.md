@@ -158,26 +158,40 @@ linux 6.65 → 9.8 GB, enwik9 5.76 → 9.0 GB.
 LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB=4096 limni limn SRC out.lim --profile max-ratio
 ```
 
-`LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (MiB) caps how
-many group encoders run at once: `budget / per-encoder estimate`, where
-the estimate is `10 B × dictionary + 2 B × group + 8 MiB` fitted from
+`LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` (MiB) caps how many group
+encoders run at once. Since
+[#663](https://github.com/limnifs/limnifs/issues/663) it is a **byte
+budget**: each encoder reserves its own per-group estimate —
+`10 B × dictionary + 2 B × group plaintext + 8 MiB` — where the
+dictionary is the one its class actually uses: a weight-class group
+keeps the LZMA default **16 MiB** dictionary (weight groups zero
+`xz_dict_mb`), a text-class group uses the profile's dictionary
+(`max-ratio`: 64 MiB) floored at the LZMA default, and the group term
+is that group's own plaintext length. The formula was fitted from
 measurement (0.81 GB against the 0.58 GB per-encoder marginal cost
-measured on the linux corpus) and deliberately over-predicting so it
-never under-predicts. A counting gate inside the pass's existing
-`par_iter` holds the extra encoders back, so rayon's work stealing and
+measured on the linux corpus at a 64 MiB dictionary) and deliberately
+over-predicts so it never under-predicts. A byte-budget gate inside
+the pass's existing `par_iter` holds the extra encoders back while the
+reserved total is at or above the budget (the encoder that crosses it
+still enters, as the old count limit did), so rayon's work stealing and
 the result re-sequencing by group order are untouched — **the output
 bytes do not change**, only the concurrency.
 
 **Default: half of the installed RAM, clamped to 2–8 GiB** (8192 MiB
 when the RAM cannot be read, e.g. on Windows). An 8 GiB host gets 4096,
-a 16 GiB host 8192, anything smaller than 4 GiB the 2048 floor. On a
-64 MiB dictionary (776 MiB per encoder) an 8192 budget admits 11
-encoders, i.e. no cap on a 10-core host; 4096 caps it at 6 and 2048
-at 3 — so on a small-RAM machine the pass bounds itself without a knob.
+a 16 GiB host 8192, anything smaller than 4 GiB the 2048 floor. Per
+64 MiB group: a **text-class** encoder estimates 776 MiB
+(`10 × 64 + 2 × 64 + 8`), so 8192 admits 11 encoders (no cap on a
+10-core host), 4096 admits 6 and 2048 admits 3; a **weight-class**
+encoder estimates 296 MiB (`10 × 16 + 2 × 64 + 8`), so 8192 and 4096
+both admit every core and 2048 admits 7 — the per-class estimate is
+what makes the budget track the real footprint of each group instead
+of charging weight groups for a 64 MiB dictionary they never allocate.
+A partial last group is charged its own plaintext length.
 
 - The knob bounds **this pass only**. `RAYON_NUM_THREADS` remains the
   manual override when the whole process must fit a memory envelope; the
-  two compose (the effective limit is `min(budget limit, threads)`).
+  two compose (the effective limit is `min(budget admission, threads)`).
 - Unset, empty, non-numeric, or `0` selects the default. A budget too
   small for even one encoder still admits one — the pass always makes
   progress.
@@ -190,7 +204,8 @@ at 3 — so on a small-RAM machine the pass bounds itself without a knob.
   solid groups off. The per-encoder estimate scales with the group:
   a 128 MiB group with a 128 MiB dictionary estimates 1544 MiB
   (`10 B × 128 MiB + 2 B × 128 MiB + 8 MiB`), so an 8192 MiB budget
-  admits 5 encoders instead of 11.
+  admits 5 encoders instead of 11; a 128 MiB weight-class group on the
+  16 MiB dictionary estimates 424 MiB.
 - **Compatibility of drops above 64 MiB.** Because a solid group is
   one drop on the wire, an image with drops above 64 MiB needs a
   reader with the raised ceiling (the release carrying this change).
@@ -198,6 +213,42 @@ at 3 — so on a small-RAM machine the pass bounds itself without a knob.
   plaintext_len … exceeds ceiling 67108864`). Readers with the raised
   ceiling decode every older image unchanged; the default writer
   output and built-in profiles emit no drop above 64 MiB.
+
+## Create-cost tournament probe (#663)
+
+`max-ratio` solid groups run the codec tournament over each group
+(`xml-xform`, `shuffle+xz`, the `precomp-*` container scans, `zstd`).
+After the 0.4 transform wave a model-weight group paid a full raw xz
+pass (`xml-xform`), a full shuffled xz pass (`shuffle+xz`) and the
+`zstd-19` pass even though the shuffled stream wins by 5–8 % relative —
+gpt2 create CPU rose from 217 s to 537 s.
+
+Since #663 the solid-group tournament first ranks the candidates on a
+bounded deterministic sample of the group — 8 evenly spaced 128 KiB
+windows, 1 MiB total (`limnifs_core::codec::probe::sample`) — and
+drops a candidate from the full tournament only when its sample stream
+is more than 4 % larger than the sample leader's. Codecs whose sample
+fails to compress (the `precomp-*` signature scans on a group without
+containers) stay in, and a transform codec (`xml-xform` / `text-xform`)
+whose word/tag dictionary produces a payload shorter than the plaintext
+is vetoed back in (`codec::transform_has_candidate`), because the
+full-group dictionary gain cannot be predicted from a sample. The kept
+codecs run the unchanged full encode loop — same inputs, same
+tunables, same comparison and short-circuit order — so when the probe
+ranks the same winner as the full comparison the output bytes are
+identical to the unprobed tournament (bounded measurements: identical
+on 32 MiB gpt2 and php corpus subtrees and on the 8/16 MiB weight
+fixtures; see the #663 scorecard section). The probe only applies to solid groups of at least 4 MiB.
+
+```bash
+LIMNIFS_TOURNAMENT_PROBE=0 limni limn SRC out.lim --profile max-ratio
+```
+
+`LIMNIFS_TOURNAMENT_PROBE=0` (also `off`, `false`, `no`, `never`,
+case-insensitive, surrounding whitespace ignored) disables the probe and
+restores the full unprobed tournament for measurement and bisection;
+unset or any other value keeps the probe on. It changes no format,
+profile, or output byte for the same winner.
 
 ## Cross-group warm-start (`max-ratio`)
 
@@ -221,9 +272,15 @@ state), and the manifest's `dictionary_section` is emitted as **version
   per pass beyond the normal decode.
 - The warm candidate only wins when its stream is smaller than the
   cold candidate (ties keep the cold stream), so a group never loses
-  compression; the cost is one extra xz pass per xz-family candidate
-  per group (see the `#557` scorecard section for the measured
-  create-CPU increase).
+  compression. Since [#663](https://github.com/limnifs/limnifs/issues/663)
+  the transform codecs (`xml-xform`, `text-xform`) derive the warm
+  candidate from the cold stream (`codec::warm_from_cold`): the cold
+  winner's payload is recovered by decoding the cold stream and
+  re-compressed once with the preset dictionary, instead of re-running
+  the decoder's candidate tournament again. The stream is byte-identical
+  to the old full warm encode; the warm pass now costs one decode plus
+  one xz encode rather than another complete candidate comparison (see
+  the `#663` scorecard section).
 - `LIMNIFS_WARM_FAST=1` (also `true`, case-insensitive; default off —
   unset or any other value) routes the warm encode to omnizip
   0.21.155's opt-in `xz_compress_with_options_and_prefix_fast` API: the
@@ -530,9 +587,42 @@ RFC 1952 reader (`limni/src/gzip.rs`: header flags, raw inflate via
 members). The decompressed tar is held in memory for the pack, so
 prefer plain tar for multi-GB archives.
 
-**SquashFS and DwarFS are detected and rejected** with a clear message:
-no reader for either ships yet. Extract them first and pack the
-directory with `limni limn`.
+```bash
+limni convert rootfs.squashfs rootfs.lim   # SquashFS 4.0
+limni convert rootfs.dwarfs   rootfs.lim   # DwarFS 2.3–2.6 (Frozen2)
+```
+
+SquashFS and DwarFS inputs are read by pure-Rust readers
+(`limni/src/squashfs.rs`, `limni/src/dwarfs.rs`) and streamed through
+the same `StreamWriter`. SquashFS block compressors gzip (zlib), xz,
+lz4 and zstd are supported; DwarFS section compressors none, zstd,
+lzma (xz), lz4/lz4hc and brotli are supported. Paths, contents, modes,
+owners, timestamps (SquashFS seconds; DwarFS at the image's time
+resolution), symlinks, hard links and SquashFS xattrs are carried;
+unsupported compressors, versions, malformed images, non-UTF-8 names
+and device/FIFO/socket nodes are refused by name rather than dropped.
+See [docs/interop.md](interop.md) for the full fidelity table and
+limits.
+
+## Composefs export
+
+```bash
+limni export-composefs image.lim out-dir
+mount.composefs -o basedir=out-dir/objects out-dir/image.cfs /mnt
+```
+
+`export-composefs` is a pure-Rust composefs writer (no `mkcomposefs` on
+PATH): `out-dir/image.cfs` is an EROFS metadata image in composefs
+format version 1 — non-empty regular files > 64 bytes are overlayfs
+metacopy entries carrying their fs-verity SHA-256 digest
+(`trusted.overlay.metacopy`) and content-addressed redirect
+(`trusted.overlay.redirect`, `/xx/<62 hex>`), small files are inlined —
+and `out-dir/objects/xx/<62 hex>` holds the file contents, one file per
+distinct digest. The output is deterministic. Objects are written mode
+0644 without fs-verity enabled: the default mount does not verify them;
+`-o verity` needs `fsverity enable` on the objects. See
+[docs/interop.md](interop.md) for the on-disk layout and escaping
+rules.
 
 ## Verifying images
 

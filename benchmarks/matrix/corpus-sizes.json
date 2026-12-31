@@ -1,0 +1,30 @@
+{
+  "schema": "limnifs-matrix-corpora/v1",
+  "note": "Plaintext bytes (sum of regular files) for every competitor-matrix corpus. The raw competitor_matrix.py JSON records plain for most rows; php and python recorded 0 in the first run, so the measured corpus sizes published in docs/benchmark-scorecard.md are used. linux is the corrected regular-file denominator (symlink targets excluded).",
+  "corpora": {
+    "silesia": {
+      "plaintext_bytes": 211938580,
+      "source": "benchmarks/matrix/competitor-matrix-2026-12-28-silesia-php-python.json (raw plain) and docs/benchmark-scorecard.md \u00a7Silesia corpus \u2014 2026-12-24 (#490)"
+    },
+    "php": {
+      "plaintext_bytes": 146847088,
+      "source": "docs/benchmark-scorecard.md \u00a7Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556) (raw run recorded plain 0)"
+    },
+    "python": {
+      "plaintext_bytes": 99829285,
+      "source": "docs/benchmark-scorecard.md \u00a7Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556) (raw run recorded plain 0)"
+    },
+    "enwik9": {
+      "plaintext_bytes": 1000000000,
+      "source": "benchmarks/matrix/competitor-matrix-2026-12-28-enwik9-linux-gpt2.json (raw plain) and docs/benchmark-scorecard.md \u00a7enwik9 \u2014 2026-12-25 (#513)"
+    },
+    "linux": {
+      "plaintext_bytes": 1353499897,
+      "source": "benchmarks/matrix/competitor-matrix-2026-12-28-enwik9-linux-gpt2.json (raw plain; regular-file denominator, symlink targets excluded \u2014 docs/benchmark-scorecard.md \u00a7Competitor matrix \u2014 enwik9, linux, gpt2 rows \u2014 2026-12-28 (#556))"
+    },
+    "gpt2": {
+      "plaintext_bytes": 548105171,
+      "source": "benchmarks/matrix/competitor-matrix-2026-12-28-enwik9-linux-gpt2.json (raw plain) and docs/benchmark-scorecard.md \u00a7shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)"
+    }
+  }
+}

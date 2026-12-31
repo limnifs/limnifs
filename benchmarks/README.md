@@ -95,6 +95,36 @@ runs the benchmark suite on every release tag, attaching the JSON +
 Markdown reports to the GitHub Release. Compare across releases to
 spot regressions.
 
+[`.github/workflows/benchmark-scorecard.yml`](../.github/workflows/benchmark-scorecard.yml)
+is the measured-claims scorecard: nightly synthetic datasets + ratio gate,
+weekly real corpora, raw JSON archived as artifacts.
+
+[`.github/workflows/benchmark-dashboard.yml`](../.github/workflows/benchmark-dashboard.yml)
+is informational and non-blocking: on PRs it runs the dashboard unit tests and the
+drift check (`benchmarks/build_dashboard.py --check`); on schedule it renders and
+uploads the dashboard artifact. Heavy benchmarks never run on the PR path.
+
+## Public dashboard and competitor matrix (#666)
+
+The public proof artifacts are generated — never hand-edited — from committed raw JSON:
+
+| Input | Output |
+|---|---|
+| `benchmarks/scorecard/*.json` (raw `limnifs-bench` runs), `benchmarks/scorecard/run-notes.json` | `docs/prominence/benchmark-summary.json`, `benchmark-dashboard.md`, `benchmark-dashboard.html`, `figures/*.svg` |
+| `benchmarks/matrix/*.json` (raw `competitor_matrix.py` outputs + sourced `limnifs-rows.json`, `corpus-sizes.json`, `documented-losses.json`) | `docs/prominence/competitor-matrix.json`, `competitor-matrix.md` |
+
+```sh
+python3 benchmarks/build_dashboard.py            # regenerate docs/prominence/
+python3 benchmarks/build_dashboard.py --check    # drift check (CI)
+python3 -m unittest discover -s benchmarks/tests -p "test_*.py"
+bash benchmarks/run_it_yourself.sh --dry-run     # print the full reproduction commands
+bash benchmarks/run_it_yourself.sh               # build, run, rebuild the dashboard
+```
+
+See [docs/prominence/README.md](../docs/prominence/README.md),
+[docs/prominence/competitor-matrix.md](../docs/prominence/competitor-matrix.md) and
+[docs/prominence/reproduction.md](../docs/prominence/reproduction.md).
+
 ## Adding a comparison
 
 If you want to compare LimniFS against a tool not yet covered:

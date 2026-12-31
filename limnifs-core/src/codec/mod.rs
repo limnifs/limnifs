@@ -51,9 +51,10 @@ mod precomp_deflate_v2;
 pub mod precomp_jpeg;
 mod precomp_jpeg_arith;
 mod precomp_jpeg_prog;
+pub mod probe;
 mod ricepp;
 mod shuffle_lz4;
-mod shuffle_xz;
+pub mod shuffle_xz;
 mod shuffle_zstd;
 mod snappy;
 mod store;
@@ -831,6 +832,22 @@ pub fn supports_prefix(codec_id: u8) -> bool {
     )
 }
 
+/// Whether `codec_id`'s transform produces a candidate payload shorter
+/// than `plaintext` (#663). True only for `text-xform` / `xml-xform`
+/// inputs whose word/tag dictionaries shrink the payload; always false
+/// for other codecs. The writer's tournament probe uses it to keep a
+/// transform codec with a real candidate in the full tournament (a
+/// bounded sample cannot predict the full-group dictionary's gain,
+/// while a codec without a candidate is plain xz and safe to probe).
+#[must_use]
+pub fn transform_has_candidate(codec_id: u8, plaintext: &[u8]) -> bool {
+    match codec_id {
+        CODEC_TEXT_XFORM => transform_text::has_transform_candidate(plaintext),
+        CODEC_XML_XFORM => transform_xml::has_transform_candidate(plaintext),
+        _ => false,
+    }
+}
+
 /// The canonical warm-start prefix view of a source drop's plaintext
 /// (#557) for `codec_id`: the bytes the codec's inner xz stream
 /// reads — the plaintext itself for `xz`, the word-payload view for
@@ -878,6 +895,49 @@ pub fn compress_with_prefix(
         CODEC_TEXT_XFORM => transform_text::compress_with_prefix_view(plaintext, tunables, &view),
         CODEC_SHUFFLE_XZ => shuffle_xz::compress_with_prefix_view(plaintext, tunables, &view),
         CODEC_XML_XFORM => transform_xml::compress_with_prefix_view(plaintext, tunables, &view),
+        _ => Err(unsupported_prefix(codec_id)),
+    }
+}
+
+/// The warm-started counterpart of a cold stream for a prefix-capable
+/// codec (#663).
+///
+/// `cold` is the stream `compress_with_tunables(codec_id, plaintext,
+/// tunables)` produced for the same `plaintext` and `tunables`. Returns
+/// `Some(container)` when the warm stream — the inner xz compressed
+/// with `source_plaintext`'s canonical prefix view — is strictly smaller
+/// than the cold stream, and `None` when the cold stream stays the
+/// winner. The result is byte-for-byte what
+/// [`compress_with_prefix`] returns for the same inputs, but the
+/// transform codecs (`xml-xform`, `text-xform`) recover the cold
+/// winner's payload by decoding the cold stream instead of re-running
+/// their full candidate tournaments, so the warm pass costs one xz
+/// encode (plus the decode), not another complete candidate comparison.
+///
+/// # Errors
+///
+/// [`CoreError::UnsupportedFeature`] when `codec_id` has no xz layer,
+/// [`CoreError::Corrupt`] when the cold stream cannot be decoded.
+pub fn warm_from_cold(
+    codec_id: u8,
+    cold: &[u8],
+    plaintext: &[u8],
+    tunables: &CodecTunables,
+    source_plaintext: &[u8],
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let view =
+        derive_prefix(codec_id, source_plaintext).ok_or_else(|| unsupported_prefix(codec_id))?;
+    match codec_id {
+        CODEC_XZ => {
+            let warm = xz::compress_with_prefix(plaintext, tunables, &view)?;
+            Ok((warm.len() < cold.len()).then_some(warm))
+        }
+        CODEC_SHUFFLE_XZ => {
+            let warm = shuffle_xz::compress_with_prefix_view(plaintext, tunables, &view)?;
+            Ok((warm.len() < cold.len()).then_some(warm))
+        }
+        CODEC_TEXT_XFORM => transform_text::warm_from_cold(cold, tunables, &view),
+        CODEC_XML_XFORM => transform_xml::warm_from_cold(cold, tunables, &view),
         _ => Err(unsupported_prefix(codec_id)),
     }
 }
@@ -1607,6 +1667,90 @@ mod tests {
         assert!(registry.find(CODEC_DEFLATE).is_some());
         assert!(registry.find(CODEC_SNAPPY).is_some());
         assert!(registry.find(0xFF).is_none());
+    }
+    #[test]
+    fn warm_from_cold_matches_compress_with_prefix_for_every_prefix_codec() {
+        // #663: the writer derives the warm candidate from the cold
+        // stream instead of re-running the transform candidate
+        // tournaments; the result must be byte-identical to the
+        // long-standing `compress_with_prefix` for every prefix codec.
+        let mut text = String::new();
+        for i in 0..300 {
+            text.push_str(&format!(
+                "<ATOM><NAME>Element_{n}</NAME><INFO>the quick brown fox {i}</INFO></ATOM>\n",
+                n = i % 23,
+            ));
+        }
+        let plain: Vec<u8> = {
+            let mut out = text.clone().into_bytes();
+            let mut k = 0usize;
+            while out.len() < 32 * 1024 {
+                out.extend_from_slice(
+                    &format!("item{k} value {k} word_{n}\n", n = k % 17).into_bytes(),
+                );
+                k += 1;
+            }
+            out
+        };
+        let source = {
+            let mut out = plain.clone();
+            out.extend_from_slice(&plain);
+            out
+        };
+        // Weight-like bytes for shuffle+xz to win on.
+        let weights: Vec<u8> = {
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let mut out = Vec::new();
+            while out.len() < 32 * 1024 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.extend_from_slice(&[
+                    (state & 0xFF) as u8,
+                    ((state >> 8) & 0xFF) as u8,
+                    (((state >> 16) & 0x07) | 0x20) as u8,
+                    (125 + ((state >> 24) % 3)) as u8,
+                ]);
+            }
+            out
+        };
+        let tunables = CodecTunables::default();
+        for (codec_id, data) in [
+            (CODEC_XZ, text.as_bytes().to_vec()),
+            (CODEC_SHUFFLE_XZ, weights.clone()),
+            (CODEC_TEXT_XFORM, text.as_bytes().to_vec()),
+            (CODEC_XML_XFORM, text.as_bytes().to_vec()),
+        ] {
+            assert!(supports_prefix(codec_id));
+            let cold = compress_with_tunables(codec_id, &data, &tunables).expect("cold");
+            let warm = compress_with_prefix(codec_id, &data, &tunables, &source).expect("warm");
+            let derived =
+                warm_from_cold(codec_id, &cold, &data, &tunables, &source).expect("derive");
+            if warm.len() < cold.len() {
+                assert_eq!(
+                    derived.as_deref(),
+                    Some(warm.as_slice()),
+                    "codec 0x{codec_id:02x}: derived warm stream must equal compress_with_prefix"
+                );
+                let back = decompress_with_prefix(
+                    codec_id,
+                    derived.as_deref().expect("warm present"),
+                    u32::try_from(data.len()).expect("fits u32"),
+                    &source,
+                )
+                .expect("decode warm");
+                assert_eq!(back, data);
+            } else {
+                assert!(
+                    derived.is_none(),
+                    "codec 0x{codec_id:02x}: cold wins, no warm stream"
+                );
+            }
+        }
+        assert!(
+            warm_from_cold(CODEC_ZSTD, b"x", b"y", &tunables, b"z").is_err(),
+            "a codec without an xz layer has no warm_from_cold"
+        );
     }
 }
 

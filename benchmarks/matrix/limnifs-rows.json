@@ -1,0 +1,312 @@
+{
+  "schema": "limnifs-matrix-rows/v1",
+  "note": "LimniFS ratios recorded in dated sections of docs/benchmark-scorecard.md, transcribed with section and date provenance. No new measurements are recorded here; the committed raw scorecard JSON runs (2026-12-14 and later) predate the transform wave that produced these numbers.",
+  "strong_matrix_at_date": [
+    {
+      "corpus": "silesia",
+      "profile": "max-ratio",
+      "bytes": 49279409,
+      "ratio_percent": 23.2517,
+      "date": "2026-12-28",
+      "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)",
+      "bytes_source": "text-xform \u2014 the word transform in the ratio tier \u2014 2026-12-28 (#568) main column"
+    },
+    {
+      "corpus": "php",
+      "profile": "max-ratio",
+      "bytes": 12451331,
+      "ratio_percent": 8.4791,
+      "date": "2026-12-28",
+      "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)",
+      "bytes_source": "text-xform \u2014 the word transform in the ratio tier \u2014 2026-12-28 (#568) main column"
+    },
+    {
+      "corpus": "php",
+      "profile": "max-ratio-ultra",
+      "ratio_percent": 8.4243,
+      "date": "2026-12-28",
+      "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+    },
+    {
+      "corpus": "python",
+      "profile": "max-ratio",
+      "bytes": 20296967,
+      "ratio_percent": 20.3317,
+      "date": "2026-12-28",
+      "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)",
+      "bytes_source": "text-xform \u2014 the word transform in the ratio tier \u2014 2026-12-28 (#568) main column"
+    },
+    {
+      "corpus": "python",
+      "profile": "max-ratio-ultra",
+      "ratio_percent": 20.281,
+      "date": "2026-12-28",
+      "section": "Competitor matrix at the strongest same-class settings \u2014 2026-12-28 (#556)"
+    },
+    {
+      "corpus": "enwik9",
+      "profile": "max-ratio",
+      "bytes": 211822268,
+      "ratio_percent": 21.1822,
+      "date": "2026-12-28",
+      "section": "Competitor matrix \u2014 enwik9, linux, gpt2 rows \u2014 2026-12-28 (#556)"
+    },
+    {
+      "corpus": "linux",
+      "profile": "max-ratio",
+      "bytes": 134228213,
+      "ratio_percent": 9.9171,
+      "date": "2026-12-28",
+      "section": "Competitor matrix \u2014 enwik9, linux, gpt2 rows \u2014 2026-12-28 (#556)"
+    },
+    {
+      "corpus": "gpt2",
+      "profile": "max-ratio",
+      "bytes": 424497913,
+      "ratio_percent": 77.4483,
+      "date": "2026-12-28",
+      "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)"
+    }
+  ],
+  "latest_0_4_9": [
+    {
+      "corpus": "php",
+      "profile": "max-ratio",
+      "bytes": 12294933,
+      "ratio_percent": 8.3726,
+      "date": "2026-12-29",
+      "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 116
+    },
+    {
+      "corpus": "python",
+      "profile": "max-ratio",
+      "bytes": 20109609,
+      "ratio_percent": 20.144,
+      "date": "2026-12-29",
+      "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 144
+    },
+    {
+      "corpus": "enwik9",
+      "profile": "max-ratio",
+      "bytes": 209588658,
+      "ratio_percent": 20.9589,
+      "date": "2026-12-29",
+      "section": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 4223
+    },
+    {
+      "corpus": "silesia",
+      "profile": "max-ratio",
+      "bytes": 47987419,
+      "ratio_percent": 22.6421,
+      "date": "2026-12-30",
+      "section": "precomp-deflate v2 \u2014 parse-predictor metadata \u2014 2026-12-30 (#614)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 548,
+      "create_cpu_source": "Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557)"
+    },
+    {
+      "corpus": "gpt2",
+      "profile": "max-ratio",
+      "bytes": 424497913,
+      "ratio_percent": 77.4483,
+      "date": "2026-12-28",
+      "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 537
+    },
+    {
+      "corpus": "whisper-tiny",
+      "profile": "max-ratio",
+      "bytes": 64967661,
+      "ratio_percent": 43.0074,
+      "date": "2026-12-28",
+      "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 323
+    },
+    {
+      "corpus": "resnet50",
+      "profile": "max-ratio",
+      "bytes": 86942695,
+      "ratio_percent": 85.1062,
+      "date": "2026-12-28",
+      "section": "shuffle+xz \u2014 the weight-class transform \u2014 2026-12-28 (#568)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 95
+    },
+    {
+      "corpus": "linux",
+      "profile": "max-ratio",
+      "bytes": 134222553,
+      "ratio_percent": 9.9167,
+      "date": "2026-12-28",
+      "section": "xml-xform \u2014 the markup-token transform in the ratio tier \u2014 2026-12-28 (#568 item 2)",
+      "table": "Engine 0.4.9 measurements \u2014 latest per corpus (2026-12-30)",
+      "create_cpu_seconds": 1080
+    }
+  ],
+  "snapshot_v0_3_88": [
+    {
+      "dataset": "php",
+      "limnifs_ratio_percent": 8.537,
+      "best_competitor_ratio_percent": 8.8,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "python",
+      "limnifs_ratio_percent": 20.5932,
+      "best_competitor_ratio_percent": 20.67,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "linux",
+      "limnifs_ratio_percent": 9.9708,
+      "best_competitor_ratio_percent": 10.35,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "gpt2",
+      "limnifs_ratio_percent": 83.3523,
+      "best_competitor_ratio_percent": 83.69,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "whisper-tiny",
+      "limnifs_ratio_percent": 45.1627,
+      "best_competitor_ratio_percent": 45.27,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "resnet50",
+      "limnifs_ratio_percent": 92.3061,
+      "best_competitor_ratio_percent": 92.51,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "taxi-csv",
+      "limnifs_ratio_percent": 11.723,
+      "best_competitor_ratio_percent": 11.98,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "csv-synthetic",
+      "limnifs_ratio_percent": 0.0213,
+      "best_competitor_ratio_percent": 2.43,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "fits-synthetic",
+      "limnifs_ratio_percent": 25.3429,
+      "best_competitor_ratio_percent": 29.47,
+      "best_competitor_tool": "tar+xz-6",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "wav-synthetic",
+      "limnifs_ratio_percent": 0.0221,
+      "best_competitor_ratio_percent": 0.03,
+      "best_competitor_tool": "tar+zstd-1",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "tiny-files",
+      "limnifs_ratio_percent": 13.7341,
+      "best_competitor_ratio_percent": 34.59,
+      "best_competitor_tool": "squashfs-zstd15",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "zeros",
+      "limnifs_ratio_percent": 0.0006,
+      "best_competitor_ratio_percent": 0.0,
+      "best_competitor_tool": "every tool",
+      "verdict": "tie",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "random",
+      "limnifs_ratio_percent": 100.0026,
+      "best_competitor_ratio_percent": 100.0,
+      "best_competitor_tool": "squashfs",
+      "verdict": "within 0.003 pp",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    },
+    {
+      "dataset": "repetitive",
+      "limnifs_ratio_percent": 0.0023,
+      "best_competitor_ratio_percent": 0.01,
+      "best_competitor_tool": "tar+zstd-1",
+      "verdict": "WIN",
+      "date": "2026-12-22",
+      "section": "Current snapshot \u2014 v0.3.88 final merged state (2026-12-22)"
+    }
+  ],
+  "documented_corpus_rows": [
+    {
+      "corpus": "silesia",
+      "profile": "max-ratio",
+      "bytes": 49502383,
+      "ratio_percent": 23.357,
+      "date": "2026-12-24",
+      "section": "Silesia corpus \u2014 2026-12-24 (#490)",
+      "best_competitor": {
+        "tool": "tar+xz-6",
+        "bytes": 49498264,
+        "ratio_percent": 23.355
+      },
+      "note": "tie: +0.0019 pp (+4,119 B)"
+    },
+    {
+      "corpus": "enwik9",
+      "profile": "max-ratio",
+      "bytes": 226898983,
+      "ratio_percent": 22.6899,
+      "date": "2026-12-25",
+      "section": "enwik9 \u2014 2026-12-25 (#513)",
+      "best_competitor": {
+        "tool": "tar+xz-6",
+        "bytes": 233402428,
+        "ratio_percent": 23.3402
+      },
+      "note": "tar+zstd-19 baseline 23.5333%"
+    }
+  ]
+}

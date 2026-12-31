@@ -319,8 +319,13 @@ fn decode_frame_into<'a>(input: &'a [u8], output: &mut Vec<u8>) -> Result<&'a [u
         // declares its content size; allocation still grows lazily if
         // the declaration is short. The wire-declared size is capped
         // before reserving so a tiny hostile frame cannot request a
-        // multi-GiB allocation.
-        let size = size.min(super::MAX_DECOMPRESS_PREALLOC_BYTES);
+        // multi-GiB allocation: no more than the blocks that fit in the
+        // remaining input can produce (same bound as the reference
+        // decoder, omnizip-rs PR #1013).
+        let reachable = (remaining.len() / 4 + 1).saturating_mul(block_max_size);
+        let size = size
+            .min(reachable)
+            .min(super::MAX_DECOMPRESS_PREALLOC_BYTES);
         let free = output.capacity().saturating_sub(output.len());
         if size > free {
             output.reserve(size - free);
@@ -347,6 +352,18 @@ fn decode_frame_into<'a>(input: &'a [u8], output: &mut Vec<u8>) -> Result<&'a [u
         )?;
         if block.last_block {
             break;
+        }
+    }
+
+    // RFC 8878 §3.1.1.1.5: when Frame_Content_Size is present it is
+    // the exact regenerated size. Hardening parity with zstd 1.6 /
+    // omnizip-rs PR #1013.
+    if let Some(declared_len) = header.content_size {
+        let decoded_len = output.len() - frame_start;
+        if decoded_len as u64 != declared_len {
+            return Err(corrupt(format!(
+                "zstd: frame content size mismatch: header declares {declared_len} bytes, decoded {decoded_len}"
+            )));
         }
     }
 
@@ -387,12 +404,14 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
         )));
     }
     let prefix_len = prefix.len();
+    let reachable = (remaining.len() / 4 + 1).saturating_mul(block_max_size);
     let mut output: Vec<u8> = Vec::with_capacity(
         prefix_len.saturating_add(
             header
                 .content_size
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(0)
+                .min(reachable)
                 .min(super::MAX_DECOMPRESS_PREALLOC_BYTES),
         ),
     );
@@ -417,6 +436,17 @@ fn decode_frame<'a>(input: &'a [u8], prefix: &[u8]) -> Result<(Vec<u8>, &'a [u8]
         )?;
         if block.last_block {
             break;
+        }
+    }
+
+    // RFC 8878 §3.1.1.1.5: an advertised Frame_Content_Size must equal
+    // the regenerated frame size (excluding the dictionary prefix).
+    if let Some(declared_len) = header.content_size {
+        let decoded_len = output.len() - prefix_len;
+        if decoded_len as u64 != declared_len {
+            return Err(corrupt(format!(
+                "zstd: frame content size mismatch: header declares {declared_len} bytes, decoded {decoded_len}"
+            )));
         }
     }
 
@@ -474,6 +504,11 @@ fn decode_block<'a>(
 ) -> Result<&'a [u8], ZstdError> {
     if block.is_raw() {
         let size = block.block_size as usize;
+        if size > block_max_size {
+            return Err(corrupt(format!(
+                "zstd: raw block size {size} exceeds Block_Maximum_Size {block_max_size}"
+            )));
+        }
         if input.len() < size {
             return Err(corrupt(format!(
                 "zstd: truncated raw block: need {size} bytes, got {}",
@@ -483,13 +518,19 @@ fn decode_block<'a>(
         output.extend_from_slice(&input[..size]);
         Ok(&input[size..])
     } else if block.is_rle() {
+        let size = block.block_size as usize;
+        if size > block_max_size {
+            return Err(corrupt(format!(
+                "zstd: RLE block size {size} exceeds Block_Maximum_Size {block_max_size}"
+            )));
+        }
         if input.is_empty() {
             return Err(corrupt(
                 "zstd: truncated RLE block: missing repeated byte".into(),
             ));
         }
         let byte = input[0];
-        output.resize(output.len() + block.block_size as usize, byte);
+        output.resize(output.len() + size, byte);
         Ok(&input[1..])
     } else if block.is_compressed() {
         decode_compressed_block(block, input, output, state, block_max_size, min_valid)
@@ -700,5 +741,44 @@ mod tests {
             0x02, 0x23, 0x34, 0x81, 0x1b, 0xbf, 0xff, 0xf7, 0xd7, 0xdd, 0x00, 0xe4, 0x23, 0x34,
         ];
         assert!(decompress(data).is_err());
+    }
+    /// Raw/RLE single-block frame with a 1 KiB window (Block_Maximum_Size
+    /// = 1024) and no declared content size.
+    fn raw_block_frame(block_type: u32, block_size: u32, content: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+        let header = (block_size << 3) | (block_type << 1) | 1;
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.extend_from_slice(content);
+        frame
+    }
+
+    #[test]
+    fn raw_and_rle_blocks_over_block_max_size_are_rejected() {
+        // Block_Maximum_Size = min(Window_Size, 128 KiB) = 1024 here
+        // (RFC 8878 §3.1.1.2; omnizip-rs PR #1013 parity).
+        let err = decompress(&raw_block_frame(0, 2000, &[0u8; 2000])).expect_err("raw over cap");
+        assert!(format!("{err}").contains("Block_Maximum_Size"), "{err}");
+        let err = decompress(&raw_block_frame(1, 2000, &[0x61])).expect_err("rle over cap");
+        assert!(format!("{err}").contains("Block_Maximum_Size"), "{err}");
+        // At the cap is accepted.
+        let frame = raw_block_frame(0, 1024, &[0x61u8; 1024]);
+        assert_eq!(decompress(&frame).expect("raw at cap"), vec![0x61u8; 1024]);
+    }
+
+    #[test]
+    fn frame_content_size_mismatch_is_rejected() {
+        // Single-segment frame (FHD 0x20, single_segment=1, FCS_flag=0
+        // -> 1-byte FCS) declaring 5 bytes around a 3-byte raw block.
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 5];
+        let header = (3u32 << 3) | 1;
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.extend_from_slice(b"abc");
+        let err = decompress(&frame).expect_err("FCS mismatch");
+        assert!(format!("{err}").contains("content size mismatch"), "{err}");
+        // Matching declaration decodes.
+        let mut ok = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 3];
+        ok.extend_from_slice(&header.to_le_bytes()[..3]);
+        ok.extend_from_slice(b"abc");
+        assert_eq!(decompress(&ok).expect("matching FCS"), b"abc");
     }
 }

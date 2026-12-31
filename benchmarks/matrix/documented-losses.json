@@ -1,0 +1,41 @@
+{
+  "schema": "limnifs-documented-losses/v1",
+  "note": "Documented losses \u2014 where LimniFS loses on the dated record \u2014 transcribed from dated sections of docs/ so the generated matrix page can render them next to the losses computed from the raw JSON. Each entry cites its source.",
+  "losses": [
+    {
+      "area": "ratio \u2014 fast tier",
+      "summary": "The default fast tier (`balanced`) loses on ratio to the archive baselines on source and mixed corpora; it trades ratio for create speed.",
+      "details": "silesia balanced 43.9569% vs squashfs (zstd-1) 35.6281% (+8.33 pp) and tar+zstd-1 34.5904% (+9.37 pp); the 2026-12-14 raw scorecard shows php balanced 19.48% vs squashfs 14.41%.",
+      "date": "2026-12-24",
+      "source": "docs/benchmark-scorecard.md \u00a7Silesia corpus \u2014 2026-12-24 (#490)"
+    },
+    {
+      "area": "random read \u2014 archive tier",
+      "summary": "`max-ratio` decodes a whole 64 MiB solid group for a cold 8 KiB read; the bounded-read tiers cost ratio.",
+      "details": "python corpus cold 8 KiB random read, CPU: max-ratio 1.14 s; max-ratio-blocks (32 MiB frames) 0.41 s at +0.25 pp; max-ratio-seekable (4 MiB frames) 0.06 s at +1.01 pp.",
+      "date": "2026-12-28",
+      "source": "docs/benchmark-scorecard.md \u00a7max-ratio-blocks \u2014 the LMSK frame-size trade \u2014 2026-12-28"
+    },
+    {
+      "area": "extract \u2014 ML model serializations",
+      "summary": "For large mostly-incompressible files the tar+zstd baseline extracts faster than a LimniFS vault.",
+      "details": "Whisper-tiny vault restore 0.52\u20130.85 s vs 0.27\u20130.51 s for tar+zstd (engine 0.3.89, balanced profile, shared host). The measured win is stored bytes and transfer, not extract time.",
+      "date": "2026-12-22",
+      "source": "docs/real-workloads.md \u00a73. ML model distribution"
+    },
+    {
+      "area": "extract \u2014 wall time vs unsquashfs",
+      "summary": "Extract wall time is slightly behind unsquashfs on several corpora on a shared host, even where instruction counts are at or below unsquashfs.",
+      "details": "5-rep interleaved wall A/B (v0.3.85, host load ~30), limni/unsquashfs min ratios: python 1.05\u00d7, php 1.04\u00d7, taxi-csv 1.06\u00d7, fits-synthetic 1.08\u00d7, random 1.04\u00d7, csv-synthetic 1.23\u00d7 (3 ms gap); wins on whisper-tiny (0.70\u00d7), gpt2 (0.73\u00d7), resnet50 (0.77\u00d7), repetitive (0.68\u00d7), zeros (0.95\u00d7), wav-synthetic 1.00\u00d7 parity. Instruction counts are at or below unsquashfs on all 12 catalog datasets.",
+      "date": "2026-12-21",
+      "source": "docs/benchmark-scorecard.md \u00a7Re-measurement \u2014 2026-12-21 (extract parity, ninth pass \u2014 #383) \u203a Interleaved wall A/B"
+    },
+    {
+      "area": "create cost \u2014 ratio tier",
+      "summary": "`max-ratio` create is the slow tier: CPU seconds are high and grew with the transform and warm-start passes.",
+      "details": "Latest create CPU recorded per corpus: enwik9 4,223 s (#557 warm-start), linux 1,080 s (xml-xform), silesia 548 s (#557), gpt2 537 s (shuffle+xz), whisper-tiny 323 s, python 144 s, php 116 s, resnet50 95 s. The strongest competitor, 7z -mx9, took 411.5 s wall on enwik9, 93.7 s on silesia and 50.1 s on php on the same host (raw 2026-12-28 matrix JSON).",
+      "date": "2026-12-29",
+      "source": "docs/benchmark-scorecard.md \u00a7Cross-group warm-start \u2014 LZMA preset-dictionary seeding in max-ratio \u2014 2026-12-29 (#557); \u00a7Competitor matrix ... 2026-12-28 (#556)"
+    }
+  ]
+}
