@@ -528,6 +528,102 @@ pub fn sign_manifest_with_key_pem(
     }
 }
 
+/// Sign an arbitrary message with the private key encoded in `pem`,
+/// returning `(scheme, public_key_bytes, signature_bytes)`.
+///
+/// This is the message-agnostic sibling of
+/// [`sign_manifest_with_key_pem`], used by provenance bundles (DSSE
+/// PAE payloads, #661). Ed25519 signs the raw message; ML-DSA uses the
+/// FIPS 204 deterministic variant (`rnd = 0^32`, empty context), so
+/// signing the same message with the same key is byte-deterministic for
+/// both schemes.
+///
+/// # Errors
+///
+/// Returns [`SignError::Crypto`] on a malformed key, a mismatched or
+/// unsupported scheme, or a signing failure.
+pub fn sign_message_with_key_pem(
+    pem: &str,
+    message: &[u8],
+) -> Result<(SignScheme, Vec<u8>, Vec<u8>), SignError> {
+    match decode_private_key_pem(pem)? {
+        PrivateKeyMaterial::Ed25519(seed) => {
+            let keypair = SigningKeyPair::from_bytes(seed);
+            let sig: Signature = keypair.sign(message);
+            Ok((
+                SignScheme::Ed25519,
+                keypair.public().to_bytes().to_vec(),
+                sig.to_bytes().to_vec(),
+            ))
+        }
+        PrivateKeyMaterial::MlDsa { scheme, bytes } => {
+            #[cfg(feature = "signing-mldsa")]
+            {
+                let keypair = MlDsaKeyPair::from_bytes(scheme, &bytes)?;
+                let signature = keypair.sign_bytes(message)?;
+                Ok((scheme, keypair.public_bytes(), signature))
+            }
+            #[cfg(not(feature = "signing-mldsa"))]
+            {
+                let _ = (scheme, bytes);
+                Err(mldsa_feature_required(scheme))
+            }
+        }
+    }
+}
+
+/// Verify a raw scheme-tagged signature over an arbitrary message.
+///
+/// The message-agnostic sibling of [`verify_manifest_signature`], used
+/// by provenance bundles (#661). `public_key` and `signature` are raw
+/// scheme-specific bytes (Ed25519: 32/64, ML-DSA-65: 1952/3309,
+/// ML-DSA-87: 2592/4627).
+///
+/// # Errors
+///
+/// Returns [`SignError::Crypto`] when the key or signature length does
+/// not match `scheme`, the `signing-mldsa` feature is missing for an
+/// ML-DSA scheme, or verification fails.
+pub fn verify_message_signature(
+    scheme: SignScheme,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), SignError> {
+    match scheme {
+        SignScheme::Ed25519 => {
+            let public_key: [u8; 32] = public_key.try_into().map_err(|_| {
+                SignError::Crypto(format!(
+                    "verify: Ed25519 public key must be 32 bytes, got {}",
+                    public_key.len()
+                ))
+            })?;
+            let signature: [u8; 64] = signature.try_into().map_err(|_| {
+                SignError::Crypto(format!(
+                    "verify: Ed25519 signature must be 64 bytes, got {}",
+                    signature.len()
+                ))
+            })?;
+            let verifying = VerifyingKey::from_bytes(&public_key)
+                .map_err(|e| SignError::Crypto(format!("public key parse: {e}")))?;
+            let sig = Signature::from_bytes(&signature);
+            verifying
+                .verify(message, &sig)
+                .map_err(|e| SignError::Crypto(format!("verify: {e}")))
+        }
+        SignScheme::MlDsa65 | SignScheme::MlDsa87 => {
+            #[cfg(feature = "signing-mldsa")]
+            {
+                mldsa::verify_ml_dsa(scheme, public_key, message, signature)
+            }
+            #[cfg(not(feature = "signing-mldsa"))]
+            {
+                Err(mldsa_feature_required(scheme))
+            }
+        }
+    }
+}
+
 /// Magic for the `.limsig` sidecar file.
 pub const LIMSIG_MAGIC: [u8; 4] = *b"LMSG";
 /// Length of a canonical `.limsig` sidecar: magic + version + mode +
@@ -1284,11 +1380,11 @@ mod mldsa {
         })
     }
 
-    /// Verify an ML-DSA signature over `manifest_root`.
+    /// Verify an ML-DSA signature over an arbitrary message.
     pub(super) fn verify_ml_dsa(
         scheme: SignScheme,
         public_key: &[u8],
-        manifest_root: &[u8; 32],
+        message: &[u8],
         signature: &[u8],
     ) -> Result<(), SignError> {
         match scheme {
@@ -1309,7 +1405,7 @@ mod mldsa {
                 })?;
                 let pk = ml_dsa_65::PublicKey::try_from_bytes(pk)
                     .map_err(|e| SignError::Crypto(format!("ML-DSA-65 public key parse: {e}")))?;
-                if pk.verify(manifest_root, &sig, &[]) {
+                if pk.verify(message, &sig, &[]) {
                     Ok(())
                 } else {
                     Err(SignError::Crypto(
@@ -1334,7 +1430,7 @@ mod mldsa {
                 })?;
                 let pk = ml_dsa_87::PublicKey::try_from_bytes(pk)
                     .map_err(|e| SignError::Crypto(format!("ML-DSA-87 public key parse: {e}")))?;
-                if pk.verify(manifest_root, &sig, &[]) {
+                if pk.verify(message, &sig, &[]) {
                     Ok(())
                 } else {
                     Err(SignError::Crypto(

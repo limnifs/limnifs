@@ -337,6 +337,20 @@ Signing and verification auto-detect the scheme from the key file's
 PEM label and the sidecar's version/scheme bytes; a scheme or key
 mismatch fails closed.
 
+### Provenance bundles (#661)
+
+`limni limn --sign-bundle <KEY.pem>` writes a Sigstore-format
+`.sigstore.json` bundle (DSSE envelope + in-toto Statement v1) next to
+the image, signed offline with the same Ed25519 or ML-DSA key
+(`--bundle-predicate image|slsa`). `limni provenance <IMAGE>` emits a
+bundle for an existing image, `limni verify-sig <IMAGE> --bundle
+<FILE.sigstore.json> --pubkey <PEM>` and `limni verify-provenance`
+verify it offline (signature, subject digest, recomputed `ManifestRoot`),
+and `limni attest-release` attests release artifacts as SLSA Provenance
+v1. `limni export-oci --bundle` attaches the bundle as an OCI 1.1
+referrer. Key-based only: keyless/Fulcio and Rekor verification are
+explicitly unsupported; see [docs/provenance.md](docs/provenance.md).
+
 ## Installation
 
 ### Release binaries

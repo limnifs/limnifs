@@ -31,6 +31,10 @@ external-key = [
     "limnifs-core/signing",
     "limnifs-core/signing-mldsa",
 ]
+# Provenance bundle round-trip vector (#661): Sigstore-format DSSE
+# bundle over an in-toto image-provenance statement. Enabled by
+# `--all-features` (the CI default) and `--features provenance`.
+provenance = ["limnifs-core/signing"]
 
 [lints]
 workspace = true

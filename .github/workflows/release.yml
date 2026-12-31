@@ -308,6 +308,57 @@ jobs:
           mkdir -p release/sbom-flat
           find release/sbom -name '*.cdx.json' -exec cp {} release/sbom-flat/ \;
           ls -la release/sbom-flat/
+      - name: Stage release artifacts for provenance attestation
+        run: |
+          set -euo pipefail
+          mkdir -p release/flat
+          find release/limni-* release/sbom-flat -maxdepth 1 -type f \
+            \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.sha256' -o -name '*.cdx.json' \) \
+            -exec cp {} release/flat/ \;
+          ls -la release/flat/
+      - name: Generate release provenance attestation (SLSA v1, #661)
+        env:
+          RELEASE_TAG: ${{ needs.context.outputs.tag || github.ref_name }}
+          RELEASE_SIGNING_KEY: ${{ secrets.LIMNIFS_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          version="$(grep -m1 '^version' Cargo.toml | tr -d ' "' | cut -d= -f2)"
+          # Use the shipped linux x86_64 limni binary from the release
+          # artifacts (no extra Rust build in the release job).
+          mkdir -p release/bin
+          tarball="$(find release/limni-x86_64-unknown-linux-gnu -name '*.tar.gz' | head -n1)"
+          tar -xzf "$tarball" -C release/bin
+          limni="$(find release/bin -type f -name limni | head -n1)"
+          chmod +x "$limni"
+          mkdir -p release/provenance
+          key="release/provenance/release-signing.pem"
+          if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+            # Repository signing secret configured: the public key is
+            # distributed out of band.
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          else
+            # No signing secret: sign with an ephemeral Ed25519 key and
+            # publish its public key alongside the attestation.
+            "$limni" sign-keygen --out-dir release/provenance >/dev/null
+            cp release/provenance/signing.pem "$key"
+            cp release/provenance/signing-pub.pem \
+              "release/provenance/limni-${tag}-provenance-pub.pem"
+            rm -f release/provenance/signing.pem release/provenance/signing-pub.pem
+          fi
+          "$limni" attest-release \
+            --dist release/flat \
+            --sign-key "$key" \
+            --out "release/provenance/limni-${tag}.provenance.sigstore.json" \
+            --tag "$tag" --version "$version" --commit "$GITHUB_SHA" \
+            --builder-id "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+            --invocation-id "$GITHUB_RUN_ID" \
+            --source-date-epoch "$(git log -1 --format=%ct)" \
+            --source-uri "git+https://github.com/${GITHUB_REPOSITORY}" \
+            --source-digest "gitCommit:${GITHUB_SHA}" \
+            --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr"
+          rm -f "$key"
+          ls -la release/provenance/
       - name: Create or update release
         uses: softprops/action-gh-release@v2
         # A transient GitHub 5xx on one asset must not fail the
@@ -323,6 +374,8 @@ jobs:
             release/limni-*/*.zip
             release/limni-*/*.sha256
             release/sbom-flat/*.cdx.json
+            release/provenance/*.sigstore.json
+            release/provenance/*-provenance-pub.pem
           generate_release_notes: true
           fail_on_unmatched_files: false
       - name: Ensure release assets complete (idempotent retry)
@@ -336,8 +389,9 @@ jobs:
           gh release view "$tag" -R "$repo" >/dev/null 2>&1 || \
             gh release create "$tag" -R "$repo" --generate-notes --verify-tag
           # Expected asset set (no spaces in names by construction).
-          mapfile -t files < <(find release/limni-* release/sbom-flat -type f \
-            \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.sha256' -o -name '*.cdx.json' \) | sort)
+          mapfile -t files < <(find release/limni-* release/sbom-flat release/provenance -type f \
+            \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.sha256' -o -name '*.cdx.json' \
+               -o -name '*.sigstore.json' -o -name '*-provenance-pub.pem' \) | sort)
           echo "expected ${#files[@]} assets for $tag"
           for attempt in 1 2 3; do
             if gh release upload "$tag" -R "$repo" --clobber "${files[@]}"; then

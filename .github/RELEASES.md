@@ -33,6 +33,30 @@ offline-verifiable keyless Sigstore bundles (`limnifs_core::sigstore`,
 `limni verify-sig --bundle` with Fulcio-style CA certificates and
 RFC 6962 Rekor Merkle inclusion proofs; air-gapped safe).
 
+## Provenance attestation
+
+The release job of the workflow emits a signed SLSA Provenance v1
+attestation (Sigstore-format DSSE bundle, #661) over the release
+artifacts: `limni-<tag>.provenance.sigstore.json`, built by
+`limni attest-release` from the shipped `limni` binary. It is signed
+with the repository secret `LIMNIFS_RELEASE_SIGNING_KEY` (an Ed25519 or
+ML-DSA PEM) when configured; otherwise the workflow generates an
+ephemeral Ed25519 key and publishes its public key as
+`limni-<tag>-provenance-pub.pem` next to the attestation. Verify
+offline:
+
+```sh
+limni verify-provenance limni-vX.Y.Z.provenance.sigstore.json \
+  limni-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --pubkey limni-vX.Y.Z-provenance-pub.pem
+```
+
+`scripts/check-reproducible-release.sh` rebuilds the `limni` binary
+twice from clean target directories with the same `SOURCE_DATE_EPOCH`
+and compares SHA-256 digests; record the result with `--build-reproduced`
+and `--reproducibility-diff` when it differs. Details and honest scope
+limits: [docs/provenance.md](../docs/provenance.md).
+
 ## Cut a release
 
 ```sh
