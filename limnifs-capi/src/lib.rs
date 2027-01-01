@@ -88,6 +88,11 @@
 //! let _ = std::fs::remove_dir_all(&out);
 //! ```
 
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate
+)]
 #![allow(unsafe_code)] // The audited FFI boundary of this crate; see the module docs above.
 #![allow(clippy::doc_markdown)] // "LimniFS" is a product name, not a Rust item.
 

@@ -4117,6 +4117,16 @@ fn limn_with_profile(
     if let Some(key) = sign_key {
         sign_image(output, key)?;
     }
+    if let Some(bundle_opts) = bundle {
+        sign_bundle_for_artifact(
+            output,
+            &artifact,
+            &bundle_opts.key,
+            bundle_opts.predicate,
+            recorded_profile(&profile),
+            config.normalize_metadata,
+        )?;
+    }
     Ok(())
 }
 
@@ -5231,16 +5241,6 @@ fn finish_convert(
     );
     if let Some(key) = sign_key {
         sign_image(output, key)?;
-    }
-    if let Some(bundle_opts) = bundle {
-        sign_bundle_for_artifact(
-            output,
-            &artifact,
-            &bundle_opts.key,
-            bundle_opts.predicate,
-            recorded_profile(&profile),
-            config.normalize_metadata,
-        )?;
     }
     Ok(())
 }
