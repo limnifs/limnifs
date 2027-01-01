@@ -372,14 +372,17 @@ pub fn max_ratio_seekable() -> WriteConfig {
 /// of per-class adaptive frames (#658):
 ///
 /// - **text-class** groups (`Text`/`Code`/`Sparse` majority):
-///   `brotli-lw` (0x38, q11, WBITS 26) frames of
-///   `seekable_frame_bytes` (4 MiB). Brotli's metablock-local entropy
-///   coding keeps the frame-size ratio cost to a fraction of xz's
-///   (measured on the python group dump: 8 MiB frames +0.00 pp over
-///   mono, 4 MiB +0.08 pp, vs +0.34 pp for 4 MiB xz frames) and its
-///   decoder is ~4× faster than LZMA, so one cold 8 KiB window costs
-///   ~30 ms CPU instead of the 1.1 s of a 64 MiB xz group (8 MiB
-///   frames measured 46-53 ms — over the 50 ms budget on some content).
+///   `precomp-deflate-lw` (0x3A) frames of `seekable_frame_bytes`
+///   (4 MiB). A frame carrying verified deflate streams (ZIP/GZIP/PNG)
+///   gets the `precomp-deflate` transform over a `brotli-lw` inner
+///   stream, matching `max-ratio`'s `precomp-deflate` group winner at
+///   Brotli decode speed (#658); every other frame is a raw
+///   `brotli-lw` (0x38, q11, WBITS 26) stream. Brotli's
+///   metablock-local entropy coding keeps the frame-size ratio cost to
+///   a fraction of xz's and its decoder is ~4× faster than LZMA, so a
+///   cold 8 KiB window in a text frame costs ~20-35 ms CPU instead of
+///   the 1.1 s of a 64 MiB xz group (8 MiB frames measured 46-53 ms —
+///   over the 50 ms budget on some content).
 /// - **weight-class** (`Binary` majority) groups: `shuffle+zstd`
 ///   (0x0E, the profile's zstd-19 reaching the inner stream) frames of
 ///   `binary_frame_bytes()` (half the frame size, 2 MiB). Byte-shuffled zstd is

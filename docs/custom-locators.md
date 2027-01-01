@@ -170,13 +170,16 @@ ranged reads in flight at once, each routed through the same
 failover/budget/`Locator` chain. A custom `Locator` therefore sees
 concurrent `fetch_range` calls when prefetch is enabled (`Locator` is
 already `Send + Sync` and must be safe for concurrent calls); HTTP
-locators take one keep-alive connection per in-flight request from
-their pool. The shared fetch budget is charged atomically per request,
-so concurrency can never push it past `max_total_bytes`; a budget
-refusal stops new prefetch units and never fails the foreground read.
-HTTP/2 multiplexing is not part of this release — parallel HTTP/1.1
-connections are the concurrency mechanism; see `docs/read-api.md`
-("Parallel ranged fetch and HTTP/2").
+locators take one HTTP/1.1 keep-alive connection per in-flight request
+from their pool, or — with the opt-in `http2` feature and an
+`HttpLocator::with_http2(true)` (CLI `--http2`) — multiplex those
+concurrent requests as streams over one HTTP/2 connection (`http2-tls`
+adds ALPN `h2` for `https://`, falling back to HTTP/1.1 when the
+server does not negotiate it). The shared fetch budget is charged
+atomically per request, so concurrency can never push it past
+`max_total_bytes`; a budget refusal stops new prefetch units and never
+fails the foreground read. See `docs/read-api.md` ("Parallel ranged
+fetch and HTTP/2") for the HTTP/2 transport and its limits.
 
 ## Error classification
 

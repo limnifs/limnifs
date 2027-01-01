@@ -104,10 +104,11 @@ pub const DROP_FLAG_SEEKABLE: u8 = 0x01;
 /// General stream codecs (LZ4, ZSTD, XZ, Brotli, Deflate, Snappy,
 /// PPMd, bzip2, ...) encode any sub-range standalone, so a container
 /// of them is seekable. Stateless transforms and composites (byte
-/// shuffle, bitshuffle, word/tag transforms, `brotli-lw`) are seekable
-/// too: each frame is a fresh `compress_with_tunables(codec, frame)`
-/// call whose output decodes standalone (the transform metadata —
-/// word/tag dictionaries, shuffle item size — lives inside that
+/// shuffle, bitshuffle, word/tag transforms, `brotli-lw`,
+/// `precomp-deflate-lw`) are seekable too: each frame is a fresh
+/// `compress_with_tunables(codec, frame)` call whose output decodes
+/// standalone (the transform metadata — word/tag dictionaries, shuffle
+/// item size, deflate-stream transform payload — lives inside that
 /// frame's stream), so the ratio-tier codecs `max-ratio` picks per
 /// solid group frame at the configured frame size instead of falling
 /// back to a monolithic group (#658).
@@ -146,6 +147,7 @@ pub fn is_seekable_codec(codec_id: u8) -> bool {
             | codec::CODEC_SHUFFLE_XZ
             | codec::CODEC_XML_XFORM
             | codec::CODEC_BROTLI_LW
+            | codec::CODEC_PRECOMP_DEFLATE_LW
     )
 }
 
@@ -1315,6 +1317,7 @@ mod tests {
             codec::CODEC_SHUFFLE_XZ,
             codec::CODEC_XML_XFORM,
             codec::CODEC_BROTLI_LW,
+            codec::CODEC_PRECOMP_DEFLATE_LW,
         ] {
             assert!(is_seekable_codec(id), "codec 0x{id:02X} is seekable");
         }

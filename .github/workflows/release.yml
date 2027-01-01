@@ -210,11 +210,13 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       # Ship the CLI's opt-in capabilities in the project's own
-      # binaries: tar streaming (limn --from-tar / limni tar) and
-      # the sparse-index layer fast path. Library installs stay
-      # sovereign — the features remain opt-in there.
+      # binaries: tar streaming (limn --from-tar / limni tar), the
+      # sparse-index layer fast path, and the Windows ProjFS mount
+      # backend (#662; `mount-windows` is an inert empty feature off
+      # Windows, so one command covers every target). Library installs
+      # stay sovereign — the features remain opt-in there.
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin limni --features tar,sparse-index,xattr
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin limni --features tar,sparse-index,xattr,mount-windows
       # Rosetta smoke: the x86_64-apple-darwin artifact must run on
       # Apple Silicon (the runner is arm64 — this executes emulated).
       # Every shipped binary EXECUTES on its native runner before
@@ -322,7 +324,13 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.LIMNIFS_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          release_tag="$RELEASE_TAG"
           tag="$RELEASE_TAG"
+          # release-plz tags already carry the limni- prefix (limni-vX.Y.Z);
+          # plain v* tags get it added — same normalization as the Package
+          # step, so the provenance asset names match the archives. The
+          # attestation's --tag records the actual release tag.
+          case "$tag" in limni-*) ;; *) tag="limni-$tag" ;; esac
           version="$(grep -m1 '^version' Cargo.toml | tr -d ' "' | cut -d= -f2)"
           # Use the shipped linux x86_64 limni binary from the release
           # artifacts (no extra Rust build in the release job).
@@ -343,20 +351,20 @@ jobs:
             "$limni" sign-keygen --out-dir release/provenance >/dev/null
             cp release/provenance/signing.pem "$key"
             cp release/provenance/signing-pub.pem \
-              "release/provenance/limni-${tag}-provenance-pub.pem"
+              "release/provenance/${tag}-provenance-pub.pem"
             rm -f release/provenance/signing.pem release/provenance/signing-pub.pem
           fi
           "$limni" attest-release \
             --dist release/flat \
             --sign-key "$key" \
-            --out "release/provenance/limni-${tag}.provenance.sigstore.json" \
-            --tag "$tag" --version "$version" --commit "$GITHUB_SHA" \
+            --out "release/provenance/${tag}.provenance.sigstore.json" \
+            --tag "$release_tag" --version "$version" --commit "$GITHUB_SHA" \
             --builder-id "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
             --invocation-id "$GITHUB_RUN_ID" \
             --source-date-epoch "$(git log -1 --format=%ct)" \
             --source-uri "git+https://github.com/${GITHUB_REPOSITORY}" \
             --source-digest "gitCommit:${GITHUB_SHA}" \
-            --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr"
+            --command "cargo build --release --locked --target <TARGET> --bin limni --features tar,sparse-index,xattr,mount-windows"
           rm -f "$key"
           ls -la release/provenance/
       - name: Create or update release

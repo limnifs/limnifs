@@ -1,13 +1,16 @@
 //! #658: per-class adaptive seekable archive frames.
 //!
 //! `archive` / `max-ratio-blocks` encode each solid group as an LMSK v2
-//! container of adaptive frames: `brotli-lw` (0x38) frames for
-//! text-class groups and `shuffle+zstd` (0x0E) frames for weight-class
-//! (`Binary`) groups. The tests scale the frame sizes and brotli
-//! quality down so they stay fast; they pin the codec choice, the
-//! frame layout, LMSK v2 commitments, determinism, round-trip and the
-//! bounded cold-window decode (one frame per 8 KiB window).
+//! container of adaptive frames: `precomp-deflate-lw` (0x3A) frames for
+//! text-class groups (a `brotli-lw` stream, or the precomp
+//! deflate-stream transform over `brotli-lw` when the frame carries
+//! verified deflate streams) and `shuffle+zstd` (0x0E) frames for
+//! weight-class (`Binary`) groups. The tests scale the frame sizes and
+//! brotli quality down so they stay fast; they pin the codec choice,
+//! the frame layout, LMSK v2 commitments, determinism, round-trip and
+//! the bounded cold-window decode (one frame per 8 KiB window).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -178,7 +181,7 @@ fn assert_cold_window_decodes_one_frame(
 }
 
 #[test]
-fn text_group_uses_brotli_lw_v2_frames() {
+fn text_group_uses_precomp_deflate_lw_v2_frames() {
     let _guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -188,7 +191,11 @@ fn text_group_uses_brotli_lw_v2_frames() {
     let w = write_image(&work, &cfg, "text.txt", &payload);
 
     let (codec, footer) = seekable_drop(&w);
-    assert_eq!(codec, limnifs_core::codec::CODEC_BROTLI_LW);
+    assert_eq!(
+        codec,
+        limnifs_core::codec::CODEC_PRECOMP_DEFLATE_LW,
+        "text-class frames use the archive frame codec (raw brotli-lw for text with no deflate stream)"
+    );
     assert_eq!(footer.version, SEEKABLE_VERSION_V2, "archive is LMSK v2");
     assert_eq!(footer.frame_count(), 5);
     assert_eq!(
@@ -214,6 +221,128 @@ fn text_group_uses_brotli_lw_v2_frames() {
 
     // Determinism: the same tree + config produces byte-identical output.
     let w2 = write_image(&scratch("text2"), &cfg, "text.txt", &payload);
+    assert_eq!(w.manifest, w2.manifest, "manifest bytes identical");
+    assert_eq!(w.slabs, w2.slabs, "slab bytes identical");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// 40 KiB of source-like text repeated to `len` bytes: DEFLATE's
+/// 32 KiB window cannot match the copies (so its stream carries every
+/// copy's Huffman-coded bytes), while `brotli-lw`'s 64 MiB window
+/// matches them, so the deflate-stream transform clearly beats plain
+/// `brotli-lw` on the frame carrying the stream.
+fn long_repeat_text(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut block = String::new();
+    while block.len() < 40 * KIB {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let _ = writeln!(
+            block,
+            "    let value_{} = compute_{}(arg_{}, seed_{});",
+            state % 4099,
+            state % 37,
+            (state >> 8) % 251,
+            (state >> 16) % 10_007
+        );
+    }
+    block.truncate(40 * KIB);
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        out.extend_from_slice(block.as_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// CRC-32 (IEEE 802.3 / zlib polynomial) for the gzip fixture trailer.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A gzip member of `data`: RFC 1952 header + the `deflate` codec's
+/// raw RFC 1951 stream (zlib wrapper stripped) + CRC-32/ISIZE.
+fn gzip_member(data: &[u8]) -> Vec<u8> {
+    let zlib = limnifs_core::codec::compress(limnifs_core::codec::CODEC_DEFLATE, data)
+        .expect("deflate fixture");
+    let raw = &zlib[2..zlib.len() - 4];
+    let mut out = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+    out.extend_from_slice(raw);
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(data.len())
+            .expect("fixture len fits u32")
+            .to_le_bytes(),
+    );
+    out
+}
+
+#[test]
+fn deflate_frame_transforms_embedded_stream() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = scratch("deflate");
+    // 512 KiB text frame, then a frame carrying a gzip member
+    // (160 KiB decoded) plus text, then a final text frame.
+    let mut payload = text_payload(512 * KIB);
+    payload.extend_from_slice(&gzip_member(&long_repeat_text(160 * KIB)));
+    payload.extend_from_slice(&text_payload(512 * KIB));
+    let cfg = scaled_archive();
+    let w = write_image(&work, &cfg, "mixed.dat", &payload);
+
+    let (codec, footer) = seekable_drop(&w);
+    assert_eq!(
+        codec,
+        limnifs_core::codec::CODEC_PRECOMP_DEFLATE_LW,
+        "text-class frames use the archive frame codec"
+    );
+    assert_eq!(footer.version, SEEKABLE_VERSION_V2);
+    assert_eq!(footer.frame_count(), 3);
+    // The middle frame's compressed length is far below what plain
+    // brotli-lw of its 160 KiB incompressible deflate stream plus the
+    // 512 KiB of highly compressible text allows only if the transform
+    // fired; compare against the raw brotli-lw frame size.
+    let raw_frame = {
+        let tunables = cfg.to_core_tunables();
+        limnifs_core::codec::compress_with_tunables(
+            limnifs_core::codec::CODEC_BROTLI_LW,
+            &payload[512 * KIB..1024 * KIB],
+            &tunables,
+        )
+        .expect("brotli-lw")
+    };
+    let transformed_len = footer.comp_lens[1] as usize;
+    assert!(
+        transformed_len + 4096 < raw_frame.len(),
+        "deflate-transform frame ({transformed_len} B) beats raw brotli-lw ({} B)",
+        raw_frame.len()
+    );
+
+    // Full read is byte-exact through the stock reader.
+    let reader = ImageReader::open(&w.dir.join("image.lim"), ReadConfig::default()).expect("open");
+    let mut file = reader.file("/mixed.dat").expect("file");
+    let mut out = Vec::with_capacity(payload.len());
+    std::io::Read::read_to_end(&mut file, &mut out).expect("read");
+    assert_eq!(out, payload);
+
+    // Cold window in the deflate-bearing middle frame decodes one frame.
+    assert_cold_window_decodes_one_frame(&w, "/mixed.dat", &payload, 600 * KIB, 8192);
+
+    // Determinism: the same tree + config produces byte-identical output.
+    let w2 = write_image(&scratch("deflate2"), &cfg, "mixed.dat", &payload);
     assert_eq!(w.manifest, w2.manifest, "manifest bytes identical");
     assert_eq!(w.slabs, w2.slabs, "slab bytes identical");
     let _ = std::fs::remove_dir_all(&work);

@@ -39,6 +39,44 @@ jobs:
       # enforces it on every PR.
       msrv: "1.85"
 
+  # HTTP/2 multiplexed remote read transport (#660): exercises
+  # `limnifs-core/tests/network_first_http2.rs` against an in-process
+  # loopback HTTP/2 server (no external network) — multiplexed ranged
+  # GETs on one connection, response caps, fail-closed behavior,
+  # Range/206/200 semantics, ALPN h2 over TLS and the HTTP/1.1
+  # fallback. The same tests also run inside the `--all-features`
+  # matrix above; this job pins the feature-gated test plus an MSRV
+  # 1.85 check of the new `h2`/`tokio`/`tokio-rustls` feature set.
+  http2:
+    name: HTTP/2 transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: http2-transport
+      - name: cargo test -p limnifs-core (HTTP/2 integration tests)
+        run: >-
+          cargo test -p limnifs-core --locked
+          --features http,http2,http-tls,http2-tls,s3-auth
+          --test network_first_http2
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      # Library target only: dev-dependencies (rcgen -> time) are not
+      # part of the MSRV contract and drift past 1.85; the new optional
+      # dependencies (h2, tokio, tokio-rustls, rustls, aws-lc-rs) are
+      # what this leg proves at the floor.
+      - name: cargo check (HTTP/2 features, MSRV 1.85)
+        env:
+          RUSTUP_TOOLCHAIN: "1.85.0"
+        run: >-
+          cargo check -p limnifs-core --lib --locked
+          --features http,http2,http-tls,http2-tls,s3-auth
+
   # API stability gate (#488, docs/api-stability.md). Compares the
   # published library crates (limnifs-format, limnifs-ocb3,
   # limnifs-core, limnifs-write) against their latest crates.io release
@@ -77,7 +115,7 @@ jobs:
         # natively on Windows ARM64 too (aarch64-pc-windows-msvc).
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,6 +124,46 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-check
+      - name: Enable ProjFS optional feature (windows-latest)
+        # ProjFS is an optional Windows component (Windows 10 1809+ /
+        # Server 2019+), not part of the default windows-latest image
+        # configuration. Feature naming varies by SKU (`Client-ProjFS`
+        # on Windows 10/11; Server SKUs have used other spellings), so
+        # find it by name and enable it without a reboot. The live
+        # ProjFS smoke test below runs only on this runner; the ARM64
+        # runner still compiles and links the mount-windows feature.
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $feature = Get-WindowsOptionalFeature -Online |
+            Where-Object { $_.FeatureName -match 'ProjFS|Projected' } |
+            Sort-Object { $_.State -ne 'Enabled' } |
+            Select-Object -First 1
+          if (-not $feature) {
+            Write-Warning 'No ProjFS optional feature is listed on this runner; the live ProjFS mount test will skip'
+            exit 0
+          }
+          Write-Host "ProjFS optional feature: $($feature.FeatureName) [$($feature.State)]"
+          if ($feature.State -ne 'Enabled') {
+            $result = Enable-WindowsOptionalFeature -Online -FeatureName $feature.FeatureName -All -NoRestart
+            Write-Host "Enable-WindowsOptionalFeature: RestartNeeded=$($result.RestartNeeded)"
+          }
+          $dll = Join-Path $env:SystemRoot 'System32\ProjectedFSLib.dll'
+          $ready = $false
+          for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $driver = (& sc.exe query prjflt 2>$null | Out-String)
+            if ((Test-Path -LiteralPath $dll) -and ($driver -match 'RUNNING')) {
+              $ready = $true
+              break
+            }
+            Start-Sleep -Seconds 2
+          }
+          if ($ready) {
+            Write-Host "ProjFS ready: $dll present, prjflt filter running"
+          } else {
+            Write-Warning "ProjFS not ready after 60s (ProjectedFSLib.dll: $(Test-Path -LiteralPath $dll)); the live ProjFS mount test will skip or report the failure"
+          }
       # Default features = what the release matrix ships on Windows.
       # --all-features would pull the `fuse` feature, whose fuser
       # dependency cannot build there (WinFSP), and that combination
@@ -103,7 +181,17 @@ jobs:
         # ARM64.
         run: >-
           cargo check --workspace --all-targets
-          --features            limnifs-core/http,limni/http,limni/http-tls,limni/key-wrap-pq,limni/mount-windows,limni/s3-auth,limni/signing-mldsa,limni/tar,limni/xattr,limnifs-bench/key-wrap-pq,limnifs-bench/remote,limnifs-conformance/key-wrap-pq,limnifs-core/http-tls,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/s3-auth,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr
+          --features limni/http,limni/http-tls,limni/http2,limni/http2-tls,limni/key-wrap-pq,limni/mount-windows,limni/s3-auth,limni/signing-mldsa,limni/tar,limni/xattr,limnifs-bench/key-wrap-pq,limnifs-bench/remote,limnifs-conformance/key-wrap-pq,limnifs-core/http,limnifs-core/http-tls,limnifs-core/http2,limnifs-core/http2-tls,limnifs-core/key-wrap,limnifs-core/key-wrap-pq,limnifs-core/s3-auth,limnifs-core/signing,limnifs-core/signing-mldsa,limnifs-write/key-wrap-pq,limnifs-write/sparse-index,limnifs-write/xattr
+      - name: cargo build (release, Windows shipped feature set)
+        # Link check for the Windows release binary (#662): the same
+        # feature set release.yml ships (tar, sparse-index, xattr and
+        # mount-windows) must build and link natively on both Windows
+        # architectures before a tag drives the real release matrix.
+        # The mount-windows FFI imports ProjectedFSLib.lib from the
+        # Windows SDK; `cargo check` alone never exercises that link.
+        run: >-
+          cargo build --release --locked --bin limni
+          --features tar,sparse-index,xattr,mount-windows
       - name: cargo test (default features)
         # Check proves compilation; tests prove behavior — path
         # separators, mmap semantics, and hard-link fallbacks can all
@@ -118,6 +206,25 @@ jobs:
         # suite. Recalibrate from measured runs, not guesses.
         timeout-minutes: 25
         run: cargo test --workspace --quiet
+      - name: WebDAV serve smoke test (Windows)
+        # `limni serve` is the macFUSE-free path on every OS. The
+        # workspace test step above already includes it; this explicit
+        # named step pins the Windows coverage of the serve path (#662)
+        # on both Windows architectures.
+        run: cargo test -p limni --test webdav_smoke --quiet
+      - name: ProjFS live mount smoke test (windows-latest)
+        # Spawns the release `limni.exe` built above (`limni mount`),
+        # reads the projection through std::fs (list/cat/stat,
+        # case-insensitive lookup, symlink target, read-only
+        # enforcement), then unmounts by terminating the provider. Skips
+        # with a clear message only when the optional-feature API says
+        # the runner has no enabled ProjFS feature. `--nocapture` keeps
+        # that skip message visible in the job log.
+        if: matrix.os == 'windows-latest'
+        timeout-minutes: 10
+        env:
+          LIMNI_PROJFS_BIN: ${{ github.workspace }}\target\release\limni.exe
+        run: cargo test -p limni --features mount-windows --test projfs_smoke -- --nocapture
 
   # wasm32 build + JS smoke. Without this, the wasm crate is only built
   # by the tag-time release workflow, so a wasm32-only break (e.g. a
@@ -160,3 +267,30 @@ jobs:
         run: cargo run -p limnifs-wasm --example make_smoke_fixture -- target/wasm-smoke-fixture
       - name: JS smoke test
         run: node limnifs-wasm/js/smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
+
+  # Independent Sigstore verifier check (#661): a provenance bundle
+  # produced by `limni limn --sign-bundle` must verify with cosign
+  # (key-based, offline: --insecure-ignore-tlog) for both the image
+  # provenance and SLSA Provenance v1 predicates, and a tampered image
+  # must fail the same verification. The negative control proves the
+  # check is not vacuous. cosign is pinned to the version validated
+  # against the emitted bundle format.
+  provenance-cosign:
+    name: Provenance bundle verifies with cosign
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: provenance-cosign
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: 'v3.1.3'
+      - name: Build limni
+        run: cargo build --locked -p limni
+      - name: Verify provenance bundle with the independent cosign verifier
+        run: scripts/verify-provenance-cosign.sh target/debug/limni

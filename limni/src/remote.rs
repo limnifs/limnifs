@@ -26,7 +26,10 @@
 //! / `--prefetch-concurrency` enable bounded parallel readahead fetch
 //! (`remote_prefetch_frames` / `prefetch_concurrency`, #660) and
 //! `--retry-base-delay-ms` / `--retry-max-delay-ms` set the
-//! deterministic exponential retry backoff (#660).
+//! deterministic exponential retry backoff (#660). `--http2` (feature
+//! `http2`, plus `http2-tls` for `https://`) multiplexes those
+//! concurrent ranged fetches as streams over one HTTP/2 connection
+//! (`HttpLocator::with_http2(true)`, #660).
 //!
 //! The flags are compiled into every build; without the `http` feature
 //! `--remote` fails with an explicit "built without the `http` feature"
@@ -133,6 +136,16 @@ pub struct RemoteReadArgs {
     /// backoff delay (default 2000). `0` disables the backoff.
     #[arg(long, value_name = "MS", requires = "remote")]
     pub retry_max_delay_ms: Option<u64>,
+    /// Remote reads only: multiplex concurrent ranged fetches over
+    /// HTTP/2 — requests for one authority share a single HTTP/2
+    /// connection as concurrent streams (`--prefetch-concurrency`
+    /// bounds how many are in flight). Needs a build with the `http2`
+    /// feature for `http://` slab locators (h2c prior knowledge);
+    /// `https://` slab locators additionally need `http2-tls` (ALPN
+    /// `h2`; a server that does not negotiate it falls back to
+    /// HTTP/1.1).
+    #[arg(long, requires = "remote")]
+    pub http2: bool,
 }
 
 /// Validated runtime settings for one `--remote` invocation: the
@@ -168,6 +181,8 @@ impl RemoteReadArgs {
                 "--s3-auth / --s3-region need S3 request signing, but this limni was built without the `s3-auth` feature (rebuild with `--features s3-auth`, which implies `http`)".to_owned()
             } else if self.ca_cert.is_some() {
                 "--ca-cert needs TLS support, but this limni was built without the `http-tls` feature (rebuild with `--features http-tls`, which implies `http`)".to_owned()
+            } else if self.http2 {
+                "--http2 needs HTTP/2 multiplexing, but this limni was built without the `http2` feature (rebuild with `--features http2`; add `http2-tls` for https:// slab locators)".to_owned()
             } else {
                 "--remote needs network-first reads, but this limni was built without the `http` feature (rebuild with `--features http`; add `http-tls` for https:// slab locators, `s3-auth` for signed s3:// locators)".to_owned()
             };
@@ -187,6 +202,14 @@ impl RemoteReadArgs {
                         reason: format!(
                             "{flag} needs S3 request signing, but this limni was built without the `s3-auth` feature (rebuild with `--features s3-auth`)"
                         ),
+                    });
+                }
+            }
+            #[cfg(not(feature = "http2"))]
+            {
+                if self.http2 {
+                    return Err(CliError::Unsupported {
+                        reason: "--http2 needs HTTP/2 multiplexing, but this limni was built without the `http2` feature (rebuild with `--features http2`; add `http2-tls` for https:// slab locators)".to_owned(),
                     });
                 }
             }
@@ -241,35 +264,46 @@ impl RemoteReadArgs {
     }
 
     /// Build the `http(s)://` locator: the default webpki-roots one, or
-    /// one that also trusts the `--ca-cert` PEM bundle. With `s3-auth`
-    /// the same locator is the transport under a signing `S3Locator`.
+    /// one that also trusts the `--ca-cert` PEM bundle; with `--http2`
+    /// the locator multiplexes ranged fetches over HTTP/2 (#660). With
+    /// `s3-auth` the same locator is the transport under a signing
+    /// `S3Locator`.
     #[cfg(feature = "http")]
     fn build_http_locator(&self) -> Result<limnifs_core::http_locator::HttpLocator, CliError> {
         use limnifs_core::http_locator::HttpLocator;
-        let Some(path) = &self.ca_cert else {
-            return Ok(HttpLocator::new());
+        let locator = match &self.ca_cert {
+            None => HttpLocator::new(),
+            Some(path) => {
+                #[cfg(feature = "http-tls")]
+                {
+                    let pem =
+                        std::fs::read_to_string(path).map_err(|source| CliError::ReadFailed {
+                            path: path.clone(),
+                            source,
+                        })?;
+                    HttpLocator::new()
+                        .with_extra_trust_anchors_pem(&pem)
+                        .map_err(|e| CliError::Unsupported {
+                            reason: format!("--ca-cert {}: {e}", path.display()),
+                        })?
+                }
+                #[cfg(not(feature = "http-tls"))]
+                {
+                    let _ = path;
+                    return Err(CliError::Unsupported {
+                        reason: format!(
+                            "--ca-cert {} needs TLS support for https:// slab locators, but this limni was built without the `http-tls` feature (rebuild with `--features http-tls`)",
+                            path.display()
+                        ),
+                    });
+                }
+            }
         };
-        #[cfg(feature = "http-tls")]
-        {
-            let pem = std::fs::read_to_string(path).map_err(|source| CliError::ReadFailed {
-                path: path.clone(),
-                source,
-            })?;
-            HttpLocator::new()
-                .with_extra_trust_anchors_pem(&pem)
-                .map_err(|e| CliError::Unsupported {
-                    reason: format!("--ca-cert {}: {e}", path.display()),
-                })
-        }
-        #[cfg(not(feature = "http-tls"))]
-        {
-            Err(CliError::Unsupported {
-                reason: format!(
-                    "--ca-cert {} needs TLS support for https:// slab locators, but this limni was built without the `http-tls` feature (rebuild with `--features http-tls`)",
-                    path.display()
-                ),
-            })
-        }
+        #[cfg(feature = "http2")]
+        let locator = locator.with_http2(self.http2);
+        #[cfg(not(feature = "http2"))]
+        let _ = &locator;
+        Ok(locator)
     }
 
     /// Build the remote locator chain: the HTTP(S) locator, plus — with

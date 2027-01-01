@@ -57,13 +57,14 @@ use super::{
     Descriptor, LimArtifact, LimManifestExpectations, OciError, OciIndex, OciManifest, TocArtifact,
     TocAttachment, TocSource, ANNOTATION_METADATA_NAME, ANNOTATION_ROOT, ANNOTATION_SLAB_NAME,
     ANNOTATION_TITLE, ANNOTATION_TOC_DIGEST, ANNOTATION_TOC_NAME, ANNOTATION_TOC_SIZE,
-    EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, MEDIA_TYPE_LIM_MANIFEST, MEDIA_TYPE_LIM_METADATA,
-    MEDIA_TYPE_LIM_SLAB, MEDIA_TYPE_LIM_TOC, MEDIA_TYPE_OCI_EMPTY_CONFIG, MEDIA_TYPE_OCI_INDEX,
-    MEDIA_TYPE_OCI_MANIFEST,
+    EMPTY_CONFIG_BYTES, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, MEDIA_TYPE_LIM_MANIFEST,
+    MEDIA_TYPE_LIM_METADATA, MEDIA_TYPE_LIM_SLAB, MEDIA_TYPE_LIM_TOC, MEDIA_TYPE_OCI_EMPTY_CONFIG,
+    MEDIA_TYPE_OCI_INDEX, MEDIA_TYPE_OCI_MANIFEST,
 };
 use crate::fetch::LocatorError;
 use crate::http_locator::{FullResponse, HttpLocator};
 use crate::oci::{lim_manifest_expectations, parse_toc_for_manifest};
+use crate::oci_referrer::{OciDescriptor as ReferrerDescriptor, OciReferrerManifest};
 
 /// Default per-blob size ceiling (128 MiB: covers the 64 MiB slab
 /// ceiling and a manifest/metadata blob with headroom).
@@ -508,6 +509,32 @@ pub struct PushReport {
     pub blobs_existing: usize,
     /// True when the registry's referrers API listed the TOC referrer
     /// after the push.
+    pub referrers_api: bool,
+    /// The `sha256-<hex>` fallback tag index written when the registry
+    /// has no referrers API (or did not list the referrer).
+    pub referrer_tag: Option<String>,
+}
+
+/// Result of [`RegistryClient::push_attestation`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttestationReport {
+    /// Digest of the pushed attestation referrer manifest.
+    pub referrer_manifest_digest: String,
+    /// Digest of the attestation bundle blob (the referrer's single
+    /// layer).
+    pub bundle_digest: String,
+    /// Digest of the subject manifest the attestation refers to (the
+    /// pushed `.lim` OCI image manifest).
+    pub subject_digest: String,
+    /// Blobs uploaded over the two-step upload flow (the bundle blob
+    /// and, when missing, the empty OCI 1.1 config blob).
+    pub blobs_uploaded: usize,
+    /// Blobs cross-repository mounted (`--mount-from`).
+    pub blobs_mounted: usize,
+    /// Blobs already present in the repository (skipped).
+    pub blobs_existing: usize,
+    /// True when the registry's referrers API listed the attestation
+    /// referrer after the push.
     pub referrers_api: bool,
     /// The `sha256-<hex>` fallback tag index written when the registry
     /// has no referrers API (or did not list the referrer).
@@ -1642,47 +1669,229 @@ impl RegistryClient {
         }
 
         // Referrer registration check / fallback tag schema.
-        let mut referrers_api = false;
-        let mut referrer_tag = None;
-        let listed = self
-            .referrers_with(reference, &auth, &lim.manifest_digest)?
-            .is_some_and(|index| {
-                index
-                    .manifests
-                    .iter()
-                    .any(|d| d.digest == toc.manifest_digest)
-            });
-        if listed {
-            referrers_api = true;
-        } else {
-            let tag = referrer_tag_name(&lim.manifest_digest);
-            let mut index = match self.get_manifest_fetch(
-                reference,
-                &auth,
-                &tag,
-                MEDIA_TYPE_OCI_INDEX,
-                true,
-            )? {
-                Some(fetch) => OciIndex::from_json(&fetch.bytes)
-                    .map_err(|e| invalid(format!("referrer tag {tag}: {e}")))?,
-                None => OciIndex::empty(),
-            };
-            let descriptor = toc.referrer_descriptor();
-            if !index
-                .manifests
-                .iter()
-                .any(|d| d.digest == descriptor.digest)
-            {
-                index.manifests.push(descriptor);
-            }
-            let body = index.to_json()?;
-            self.put_manifest_bytes(reference, &auth, &tag, MEDIA_TYPE_OCI_INDEX, &body)?;
-            referrer_tag = Some(tag);
-        }
+        let (referrers_api, referrer_tag) = self.register_referrer(
+            reference,
+            &auth,
+            &lim.manifest_digest,
+            toc.referrer_descriptor(),
+        )?;
 
         Ok(PushReport {
             manifest_digest: lim.manifest_digest.clone(),
             toc_manifest_digest: toc.manifest_digest.clone(),
+            blobs_uploaded,
+            blobs_mounted,
+            blobs_existing,
+            referrers_api,
+            referrer_tag,
+        })
+    }
+
+    /// Record a referrer manifest descriptor against `subject_digest`:
+    /// verify through the registry's referrers API, or write it into the
+    /// OCI 1.1 `sha256-<hex>` fallback tag index when the registry has
+    /// no referrers API (or did not list it). Returns
+    /// `(referrers_api, referrer_tag)`.
+    fn register_referrer(
+        &self,
+        reference: &RegistryReference,
+        auth: &RegistryAuth,
+        subject_digest: &str,
+        descriptor: Descriptor,
+    ) -> Result<(bool, Option<String>), OciError> {
+        let listed = self
+            .referrers_with(reference, auth, subject_digest)?
+            .is_some_and(|index| {
+                index
+                    .manifests
+                    .iter()
+                    .any(|d| d.digest == descriptor.digest)
+            });
+        if listed {
+            return Ok((true, None));
+        }
+        let tag = referrer_tag_name(subject_digest);
+        let mut index =
+            match self.get_manifest_fetch(reference, auth, &tag, MEDIA_TYPE_OCI_INDEX, true)? {
+                Some(fetch) => OciIndex::from_json(&fetch.bytes)
+                    .map_err(|e| invalid(format!("referrer tag {tag}: {e}")))?,
+                None => OciIndex::empty(),
+            };
+        if !index
+            .manifests
+            .iter()
+            .any(|d| d.digest == descriptor.digest)
+        {
+            index.manifests.push(descriptor);
+        }
+        let body = index.to_json()?;
+        self.put_manifest_bytes(reference, auth, &tag, MEDIA_TYPE_OCI_INDEX, &body)?;
+        Ok((false, Some(tag)))
+    }
+
+    /// Attach an attestation bundle (e.g. a Sigstore-format provenance
+    /// bundle) to an already-pushed `.lim` image manifest as an OCI 1.1
+    /// **referrer**.
+    ///
+    /// `subject` is the descriptor of the pushed `.lim` OCI image
+    /// manifest (see [`LimArtifact::descriptor`]); it must already exist
+    /// in the repository with the declared digest and size. The referrer
+    /// manifest is built with [`OciReferrerManifest::for_artifact`]:
+    /// `artifactType` and the single layer's `mediaType` are
+    /// `artifact_type` / `layer_media_type` (the Sigstore bundle media
+    /// type, e.g. `application/vnd.dev.sigstore.bundle.v0.3+json`),
+    /// `subject` is the image manifest, and the config is the OCI 1.1
+    /// empty config. `bundle_bytes` is uploaded as the layer blob.
+    ///
+    /// The referrer manifest is pushed by digest, then registration is
+    /// verified through the `referrers` API or recorded in the
+    /// `sha256-<hex>` fallback tag index (appended to any referrer
+    /// descriptors already there, e.g. the TOC referrer).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed before any upload when the subject descriptor is
+    /// malformed or not present in the repository at the declared size,
+    /// or when the bundle exceeds the configured size ceilings.
+    #[allow(clippy::too_many_lines)]
+    pub fn push_attestation(
+        &self,
+        reference: &RegistryReference,
+        subject: &Descriptor,
+        artifact_type: &str,
+        layer_media_type: &str,
+        bundle_bytes: &[u8],
+    ) -> Result<AttestationReport, OciError> {
+        let auth = self.auth_for(reference);
+        if subject.media_type != MEDIA_TYPE_OCI_MANIFEST {
+            return Err(invalid(format!(
+                "attestation subject mediaType {:?} is not an OCI image manifest ({MEDIA_TYPE_OCI_MANIFEST})",
+                subject.media_type
+            )));
+        }
+        parse_sha256_digest(&subject.digest)?;
+        if artifact_type.is_empty() {
+            return Err(invalid("attestation artifactType must not be empty"));
+        }
+        if layer_media_type.is_empty() {
+            return Err(invalid("attestation layer mediaType must not be empty"));
+        }
+        if bundle_bytes.len() as u64 > self.config.max_blob_bytes {
+            return Err(too_large(format!(
+                "attestation bundle ({} bytes) exceeds the {} byte blob limit",
+                bundle_bytes.len(),
+                self.config.max_blob_bytes
+            )));
+        }
+
+        // The referrer attaches to a manifest that must already be in
+        // the repository, at the declared size (the pushed image).
+        let subject_fetch = self
+            .get_manifest_fetch(
+                reference,
+                &auth,
+                &subject.digest,
+                MEDIA_TYPE_OCI_MANIFEST,
+                true,
+            )?
+            .ok_or_else(|| {
+                registry_error(format!(
+                    "attestation subject manifest {} not found in repository {} (push the image first)",
+                    subject.digest, reference.repository
+                ))
+            })?;
+        if subject_fetch.bytes.len() as u64 != subject.size {
+            return Err(digest_mismatch(format!(
+                "attestation subject size {} does not match the stored manifest {} ({} bytes)",
+                subject.size,
+                subject.digest,
+                subject_fetch.bytes.len()
+            )));
+        }
+
+        // Build the OCI 1.1 referrer manifest through the shared
+        // oci_referrer helpers (artifactType + subject + bundle layer).
+        let referrer_subject = ReferrerDescriptor {
+            media_type: subject.media_type.clone(),
+            digest: subject.digest.clone(),
+            size: subject.size,
+            artifact_type: None,
+            annotations: BTreeMap::new(),
+        };
+        let referrer = OciReferrerManifest::for_artifact(
+            referrer_subject,
+            artifact_type,
+            layer_media_type,
+            bundle_bytes,
+        );
+        let manifest_json = referrer.to_json_bytes();
+        let manifest_desc = referrer.descriptor();
+        if manifest_json.len() as u64 > self.config.max_manifest_bytes {
+            return Err(too_large(format!(
+                "attestation referrer manifest ({} bytes) exceeds the {} byte manifest limit",
+                manifest_json.len(),
+                self.config.max_manifest_bytes
+            )));
+        }
+        // Upload the bundle blob and the OCI 1.1 empty config blob
+        // (dedup via HEAD, optional cross-repository mount).
+        let layer = referrer
+            .layers
+            .first()
+            .ok_or_else(|| invalid("attestation referrer manifest has no layer"))?;
+        let blobs = [
+            ArtifactBlob {
+                descriptor: Descriptor::bare(
+                    MEDIA_TYPE_OCI_EMPTY_CONFIG,
+                    EMPTY_CONFIG_DIGEST,
+                    EMPTY_CONFIG_SIZE,
+                ),
+                bytes: EMPTY_CONFIG_BYTES.to_vec(),
+            },
+            ArtifactBlob {
+                descriptor: Descriptor::bare(layer_media_type, layer.digest.clone(), layer.size),
+                bytes: bundle_bytes.to_vec(),
+            },
+        ];
+        let mut blobs_uploaded = 0usize;
+        let mut blobs_mounted = 0usize;
+        let mut blobs_existing = 0usize;
+        for blob in &blobs {
+            match self.ensure_blob(reference, &auth, blob)? {
+                BlobOutcome::Exists => blobs_existing += 1,
+                BlobOutcome::Mounted => blobs_mounted += 1,
+                BlobOutcome::Uploaded => blobs_uploaded += 1,
+            }
+        }
+
+        // The referrer manifest is pushed by digest (OCI 1.1).
+        let pushed_digest = self.put_manifest_bytes(
+            reference,
+            &auth,
+            &manifest_desc.digest,
+            MEDIA_TYPE_OCI_MANIFEST,
+            &manifest_json,
+        )?;
+        if pushed_digest != manifest_desc.digest {
+            return Err(digest_mismatch(format!(
+                "pushed attestation referrer manifest digest {pushed_digest} != expected {}",
+                manifest_desc.digest
+            )));
+        }
+
+        let mut index_descriptor = Descriptor::bare(
+            MEDIA_TYPE_OCI_MANIFEST,
+            manifest_desc.digest.clone(),
+            manifest_desc.size,
+        );
+        index_descriptor.artifact_type = Some(artifact_type.to_owned());
+        let (referrers_api, referrer_tag) =
+            self.register_referrer(reference, &auth, &subject.digest, index_descriptor)?;
+
+        Ok(AttestationReport {
+            referrer_manifest_digest: manifest_desc.digest,
+            bundle_digest: layer.digest.clone(),
+            subject_digest: subject.digest.clone(),
             blobs_uploaded,
             blobs_mounted,
             blobs_existing,
