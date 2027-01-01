@@ -439,16 +439,32 @@ limnifs-core = "0.3"
 ### Bindings, packages and containers
 
 - **Python** — `pip install limnifs`: open/list/stat/read/extract/verify/create
-  over the C ABI, with a pure-Python manifest fallback (stdlib only).
+  over the C ABI, with a pure-Python manifest fallback (stdlib only); wheel
+  build matrix in CI (`ubuntu-latest` / `macos-latest` / `windows-latest` ×
+  Python 3.11/3.12).
 - **C ABI** — `limnifs-capi` builds `liblimnifs` plus the versioned header
   `limnifs-capi/include/limnifs.h` (ABI version 1).
-- **Homebrew** — `packaging/homebrew/limnifs.rb` (prebuilt release binaries).
+- **Homebrew** — `packaging/homebrew/limnifs.rb` (prebuilt release binaries);
+  each release also attaches the rendered formula as the `limnifs.rb` asset.
 - **Debian/apt and RPM** — `packaging/nfpm.yaml` (nfpm).
 - **Nix** — root `flake.nix` / `packaging/nix/limnifs.nix`.
-- **Container** — `packaging/Dockerfile` (multi-stage, non-root; image name `ghcr.io/limnifs/limni`).
+- **Container** — `packaging/Dockerfile` (multi-stage, non-root; published by
+  the release workflow as `ghcr.io/limnifs/limni:<version>` and `:latest`).
 
-See [docs/bindings.md](docs/bindings.md) for the API, ownership rules, ABI
-policy, packaging recipes and the offline/air-gapped story.
+```python
+# Python
+import limnifs
+with limnifs.open("my-project.lim") as image:
+    print(image.merkle_root)            # "b3:..."
+    for entry in image.list():
+        print(entry.kind, entry.size, entry.path)
+    print(image.read("some/file.txt"))
+```
+
+See [docs/python.md](docs/python.md) for the Python guide,
+[docs/c-api.md](docs/c-api.md) for the C ABI (ownership rules, ABI policy),
+and [docs/bindings.md](docs/bindings.md) for packaging recipes and release
+publication.
 
 ## License
 
@@ -460,6 +476,7 @@ Apache-2.0 OR MIT.
 - [Benchmark dashboard](docs/prominence/benchmark-dashboard.md) and [competitor matrix](docs/prominence/competitor-matrix.md) — generated from raw JSON; losses included
 - [Case studies, talk and paper drafts](docs/prominence/README.md)
 - [Python reference reader](https://github.com/limnifs/limnifs-py)
+- [Python bindings guide](docs/python.md) and [C ABI guide](docs/c-api.md)
 - [Bindings and packaging guide](docs/bindings.md)
 - [Website](https://limnifs.org)
 - [omnizip-rs](https://github.com/omnizip/omnizip-rs) — pure-Rust codec ports

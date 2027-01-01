@@ -1,0 +1,121 @@
+# Python wheel build matrix for the `limnifs` package (#665).
+#
+# Builds liblimnifs (the limnifs-capi C ABI cdylib) from source, stages it
+# into bindings/python/limnifs/_native/, builds a platform-tagged wheel,
+# installs the wheel, and runs the Python test suite against the installed
+# package — including the manifest-only `limnifs.open("x.lim")` check.
+# Runs on every push to main and every pull request; bounded to
+# 3 OSes x 2 Python versions with a 15-minute per-job timeout.
+
+name: Python wheels
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    name: Wheel ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-wheels
+
+      - name: Build liblimnifs (C ABI cdylib)
+        run: cargo build --release --locked -p limnifs-capi
+
+      - name: Stage native library into bindings/python/limnifs/_native
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) lib=liblimnifs.so ;;
+            macOS) lib=liblimnifs.dylib ;;
+            Windows) lib=limnifs.dll ;;
+            *) echo "unexpected runner OS: $RUNNER_OS" >&2; exit 1 ;;
+          esac
+          src="target/release/$lib"
+          test -f "$src"
+          cp "$src" "bindings/python/limnifs/_native/$lib"
+          ls -l bindings/python/limnifs/_native/
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install wheel build tooling
+        run: python -m pip install --upgrade "setuptools>=64" wheel
+
+      - name: Build wheel
+        run: python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist bindings/python
+
+      - name: Inspect wheel (platform tag + bundled native library)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import pathlib
+          import zipfile
+
+          wheels = sorted(pathlib.Path("dist").glob("limnifs-*.whl"))
+          assert len(wheels) == 1, wheels
+          wheel = wheels[0]
+          assert not wheel.name.endswith("-none-any.whl"), wheel.name
+          expected = {
+              "Linux": "limnifs/_native/liblimnifs.so",
+              "macOS": "limnifs/_native/liblimnifs.dylib",
+              "Windows": "limnifs/_native/limnifs.dll",
+          }[os.environ["RUNNER_OS"]]
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+          assert expected in names, (expected, sorted(names))
+          print(f"{wheel.name}: {expected}")
+          PY
+
+      - name: Install wheel
+        shell: bash
+        run: python -m pip install --no-deps --force-reinstall dist/limnifs-*.whl
+
+      - name: Verify installed package loads the bundled library
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Run outside the checkout so `import limnifs` resolves to the wheel.
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import limnifs
+
+          assert limnifs.native_available(), "liblimnifs did not load from the installed wheel"
+          print("limnifs", limnifs.__version__, "from", limnifs.__file__)
+          PY
+
+      - name: Run Python tests against the installed wheel
+        shell: bash
+        run: python -m unittest discover -s bindings/python/tests -v
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limnifs-wheel-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/limnifs-*.whl
+          if-no-files-found: error

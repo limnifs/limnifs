@@ -10,8 +10,10 @@ name: Release
 #   per-crate tags `<crate>-vX.Y.Z`. Version bumps land on main as
 #   commits; release-plz never publishes from a laptop.
 # - tag push (`v*` or release-plz's `limni-v*`) → binary pipeline:
-#   cargo-deny license scan, CycloneDX SBOM, 4-target build,
-#   checksums, GitHub Release upload.
+#   cargo-deny license scan, CycloneDX SBOM, multi-target build,
+#   checksums, GitHub Release upload (including the rendered Homebrew
+#   formula `limnifs.rb`), and the GHCR container image
+#   `ghcr.io/limnifs/limni:<version>` / `:latest`.
 #
 # Sigstore keyless signing is deferred — v1 ships Ed25519 keypair
 # signatures via `limni limn --sign-key` (see limnifs-core/src/signing.rs).
@@ -285,6 +287,65 @@ jobs:
             limni-*.sha256
           if-no-files-found: error
 
+  # Container image published from the release workflow (#665): builds
+  # packaging/Dockerfile from the release commit, smoke-tests the image on
+  # the runner, then pushes ghcr.io/limnifs/limni:<version> and :latest.
+  container:
+    name: Publish container image (GHCR)
+    needs: [context, build, perf-gate]
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || needs.context.outputs.tag != '') && needs.perf-gate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve release version
+        id: release
+        env:
+          RELEASE_TAG: ${{ needs.context.outputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          case "$tag" in
+            limni-v*) version="${tag#limni-v}" ;;
+            v*) version="${tag#v}" ;;
+            *) echo "unexpected release tag: $tag" >&2; exit 1 ;;
+          esac
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build container image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          set -euo pipefail
+          docker build -f packaging/Dockerfile \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.version=${{ steps.release.outputs.version }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            -t "ghcr.io/limnifs/limni:${{ steps.release.outputs.version }}" \
+            -t "ghcr.io/limnifs/limni:latest" .
+      - name: Smoke test container image
+        run: |
+          set -euo pipefail
+          out="$(docker run --rm "ghcr.io/limnifs/limni:${{ steps.release.outputs.version }}" --version)"
+          echo "image reports: $out"
+          case "$out" in
+            *"${{ steps.release.outputs.version }}"*) ;;
+            *) echo "image version mismatch: $out" >&2; exit 1 ;;
+          esac
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Push container image
+        run: |
+          set -euo pipefail
+          docker push "ghcr.io/limnifs/limni:${{ steps.release.outputs.version }}"
+          docker push "ghcr.io/limnifs/limni:latest"
+
   release:
     name: Publish GitHub Release
     needs: [license-scan, sbom, build, context, perf-gate]
@@ -409,3 +470,32 @@ jobs:
             exit 1
           fi
           echo "release $tag complete: $have assets"
+      # Homebrew publication (#665). The repository has no tap yet, so the
+      # release publishes the rendered formula as the `limnifs.rb` release
+      # asset, pinned to this release's binaries and their SHA-256 digests.
+      # The checked-in packaging/homebrew/limnifs.rb is the copy for the
+      # most recent release.
+      - name: Render Homebrew formula from release checksums
+        run: |
+          set -euo pipefail
+          tag="${{ needs.context.outputs.tag || github.ref_name }}"
+          case "$tag" in
+            limni-v*) version="${tag#limni-v}" ;;
+            v*) version="${tag#v}" ;;
+            *) echo "unexpected release tag: $tag" >&2; exit 1 ;;
+          esac
+          mkdir -p release/homebrew
+          python3 scripts/render_homebrew_formula.py \
+            --version "$version" \
+            --checksums-dir release/flat \
+            --output release/homebrew/limnifs.rb
+          cat release/homebrew/limnifs.rb
+      - name: Upload Homebrew formula asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.context.outputs.tag || github.ref_name }}"
+          gh release upload "$tag" release/homebrew/limnifs.rb --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'limnifs.rb'
+          echo "release $tag carries limnifs.rb ($(grep -m1 'version ' release/homebrew/limnifs.rb))"

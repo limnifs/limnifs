@@ -3,290 +3,25 @@
 LimniFS ships three ways to consume images: the Rust crates and `limni`
 CLI, a stable **C ABI** (`liblimnifs`, crate `limnifs-capi`) with a
 versioned header, and a **Python package** (`pip install limnifs`) built
-on that C ABI. This page covers the C ABI, the Python package, the
-packaging recipes (Homebrew, deb/rpm, Nix, container), the versioning
-policy, and what works offline.
+on that C ABI. This page is the index for the binding guides, the
+packaging recipes (Homebrew, deb/rpm, Nix, container), what the release
+workflow publishes, and what works offline.
 
 Everything here is pure Rust at the core: default builds make no network
 calls, spawn no subprocesses, and carry no C dependencies. The C ABI and
 Python package add no runtime dependencies either — the Python package
 is stdlib-only (`ctypes`).
 
-## C ABI (`limnifs-capi`)
+## Binding guides
 
-`limnifs-capi` builds `liblimnifs` as a shared library (`liblimnifs.so` on
-Linux, `liblimnifs.dylib` on macOS, `limnifs.dll` on Windows), a static
-library (`liblimnifs.a`), and an `rlib`, plus the versioned header
-[`limnifs-capi/include/limnifs.h`](../limnifs-capi/include/limnifs.h).
-The crate is workspace-internal (`publish = false`) and distributed as
-the library artifacts and Python wheels.
-
-```bash
-cargo build --release -p limnifs-capi
-# target/release/liblimnifs.{so,dylib}  target/release/liblimnifs.a
-```
-
-### Header and linking
-
-```c
-#include "limnifs.h"
-
-limnifs_image *img = NULL;
-limnifs_status st = limnifs_open("image.lim", &img);
-if (st != LIMNIFS_OK) {
-    fprintf(stderr, "open: %s\n", limnifs_last_error());
-    return 1;
-}
-char *list = NULL;
-if (limnifs_list_json(img, &list) == LIMNIFS_OK) {
-    puts(list);
-    limnifs_string_free(list);
-}
-limnifs_image_free(img);
-```
-
-Compile and link:
-
-```bash
-cc -std=c11 -I limnifs-capi/include example.c \
-   -L target/release -llimnifs -Wl,-rpath,"$PWD/target/release"
-```
-
-The shipped smoke test exercises the full round-trip through the header
-(create → verify manifest → open → list/stat → read/read_range → extract
-→ extract_file → deep verify → error path → free):
-
-```bash
-limnifs-capi/tests/c/run.sh          # debug library
-limnifs-capi/tests/c/run.sh release  # release library
-```
-
-### Surface
-
-| Function | Purpose |
+| Page | Covers |
 |---|---|
-| `limnifs_version()` | Library version string (borrowed, static) |
-| `limnifs_abi_version()` | ABI version compiled into the library |
-| `limnifs_last_error()` | Last error on the calling thread (borrowed) |
-| `limnifs_open(path, &out_image)` | Open an image (full or manifest-only) |
-| `limnifs_image_free(image)` | Release a handle (NULL is a no-op) |
-| `limnifs_image_merkle_root(image)` | Recomputed `ManifestRoot` (`b3:...`), borrowed |
-| `limnifs_image_is_manifest_only(image)` | `1` manifest-only, `0` full, `-1` NULL |
-| `limnifs_list_json(image, &out_json)` | JSON array of all live paths, sorted |
-| `limnifs_stat_json(image, path, &out_json)` | JSON object for one path |
-| `limnifs_read_file(image, path, &out_data, &out_len)` | Full plaintext bytes |
-| `limnifs_read_range(image, path, offset, length, &out_data, &out_len)` | Bounded byte range |
-| `limnifs_extract(image, dest_dir)` | Extract the whole live tree |
-| `limnifs_extract_file(image, path, dest_path)` | Extract one regular file |
-| `limnifs_verify_manifest(path, &out_root)` | Recompute a manifest file's root |
-| `limnifs_verify_manifest_bytes(buf, len, &out_root)` | Same, over memory |
-| `limnifs_verify_deep(image, &out_report_json)` | Decode + hash every stored drop; JSON report |
-| `limnifs_create_from_directory(src_dir, out_path, profile, &out_root)` | Pack a directory into a new image |
-| `limnifs_string_free(s)` | Free an out-string |
-| `limnifs_buffer_free(data, len)` | Free an out-buffer (pass the returned `len`) |
+| [`docs/c-api.md`](c-api.md) | The C ABI: building and linking `liblimnifs`, functions and status codes, JSON shapes, manifest-only mode, memory ownership, panic safety, thread safety, ABI versioning, embedding |
+| [`docs/python.md`](python.md) | The Python package: `pip install limnifs`, API usage, manifest-only reads, pure-Python fallback, `python -m limnifs`, wheel building and the CI wheel matrix |
 
-Status codes (`limnifs_status`): `LIMNIFS_OK` (0),
-`LIMNIFS_ERR_INVALID_ARGUMENT` (1), `LIMNIFS_ERR_IO` (2),
-`LIMNIFS_ERR_CORRUPT` (3), `LIMNIFS_ERR_NOT_FOUND` (4),
-`LIMNIFS_ERR_UNSUPPORTED` (5), `LIMNIFS_ERR_CONFIG` (6),
-`LIMNIFS_ERR_PANIC` (7), `LIMNIFS_ERR_ALLOC` (8). New codes may be added
-without an ABI bump.
-
-`limnifs_list_json` / `limnifs_stat_json` entries have the shape:
-
-```json
-{"path":"sub/big.bin","inode":3,"mode":33188,"size":48000,"mtime_ns":0,"kind":"file"}
-```
-
-`kind` is one of `"file"`, `"dir"`, `"symlink"`, `"other"`; paths use
-forward slashes and the root directory is omitted from `list_json`.
-`limnifs_verify_deep` returns:
-
-```json
-{"ok":true,"merkle_root":"b3:...","slabs":2,"drops_verified":42,
- "drops_failed":[],"missing_drops":[],"plaintext_bytes":12345}
-```
-
-`drops_failed` entries are `"b3:<id>: <reason>"`; both lists are sorted.
-
-### Manifest-only images
-
-`limnifs_open` parses the manifest and its metadata (inline or external
-sidecar), recomputes the Merkle root, and checks whether every slab
-sidecar declared by the manifest is present next to it. If at least one
-declared local slab is missing, the handle opens in **manifest-only
-mode** (`limnifs_image_is_manifest_only` returns 1): `list`, `stat` and
-manifest verification work; `read_file`, `read_range`, `extract`,
-`extract_file` and `verify_deep` return `LIMNIFS_ERR_UNSUPPORTED`. This
-is the mode used to inspect a manifest without its slabs (including the
-network-first / lazy-pull workflow).
-
-### Memory ownership
-
-- `limnifs_image *` handles come from `limnifs_open` and are released
-  with `limnifs_image_free` (NULL is a no-op).
-- `limnifs_image_merkle_root` returns a pointer borrowed from the handle,
-  valid until `limnifs_image_free`.
-- Strings returned through `char **out` are heap-allocated UTF-8 and are
-  freed with `limnifs_string_free`.
-- Byte buffers returned through `uint8_t **out_data, size_t *out_len`
-  are freed with `limnifs_buffer_free(data, len)` using the returned
-  `len`. A zero-length result may carry a NULL data pointer.
-- `limnifs_version()` and `limnifs_last_error()` return library-owned
-  pointers and must not be freed. The last-error slot is per-thread and
-  valid until the next `limnifs_*` call on that thread.
-- Input strings are NUL-terminated UTF-8 (paths are UTF-8); input buffers
-  are borrowed for the duration of the call only.
-- Every fallible function resets its out parameters to NULL / 0 before
-  doing work, so they are safe to inspect after a failure.
-
-### Errors and panic safety
-
-No Rust panic crosses the FFI boundary: every entry point runs inside
-`catch_unwind`, and a caught panic is reported as `LIMNIFS_ERR_PANIC`
-with the message in `limnifs_last_error()`. Errors are returned as a
-`limnifs_status`; the human-readable message is available from
-`limnifs_last_error()` on the calling thread.
-
-### Thread safety
-
-An open `limnifs_image` handle may be used concurrently from multiple
-threads for read-only calls (`list`, `stat`, `read`, `extract`). Do not
-race `limnifs_image_free()` or any call on the same handle with other
-calls on that handle (freeing while another call is in flight is a
-use-after-free, as in any C API). The last-error slot is per-thread.
-
-### Versioning and ABI policy
-
-- `LIMNIFS_ABI_VERSION` (header + `limnifs_abi_version()` at runtime)
-  starts at `1`. Incompatible changes bump it; backwards-compatible
-  additions (new functions, new status codes) leave it unchanged.
-- `LIMNIFS_HEADER_VERSION` is the version of the header file itself; a
-  caller should check `limnifs_abi_version() == LIMNIFS_ABI_VERSION`
-  before calling anything else and refuse mismatches.
-- The library's `limnifs_version()` reports the workspace release version
-  (e.g. `0.4.17`), and `limnifs-capi` is versioned in lockstep with the
-  workspace (shared `version.workspace = true`).
-- The C ABI is additive-only within an ABI major version: function
-  signatures, enum values and ownership rules never change without an
-  ABI bump. Existing function semantics are frozen; new capabilities
-  arrive as new functions or new status codes.
-
-## Python package (`limnifs`)
-
-The production Python package lives at `bindings/python/` and is separate
-from the spec sufficiency oracle (`limnifs-py`). It is stdlib-only — a
-thin `ctypes` wrapper over the C ABI, with a pure-Python manifest-level
-fallback when `liblimnifs` is unavailable.
-
-### Install
-
-```bash
-pip install limnifs
-```
-
-Platform wheels bundle `liblimnifs` under `limnifs/_native/`. Build a
-wheel from a checkout (after building the C ABI library):
-
-```bash
-cargo build --release -p limnifs-capi
-cp target/release/liblimnifs.dylib bindings/python/limnifs/_native/   # .so on Linux, limnifs.dll on Windows
-python3 -m pip wheel --no-deps -w dist/ bindings/python
-```
-
-The wheel is tagged `py3-none-<platform>` (see `bindings/python/setup.py`)
-so pip only installs a wheel whose bundled library matches the host.
-
-Library discovery order at runtime (`limnifs._ffi`):
-
-1. `LIMNIFS_LIBRARY` — explicit path to the shared library.
-2. `limnifs/_native/` — the library bundled in a platform wheel.
-3. `<repo>/target/{release,debug}/` — a local `cargo build -p limnifs-capi`
-   from a source checkout.
-4. the system loader via `ctypes.util.find_library("limnifs")`.
-
-`LIMNIFS_PURE_PYTHON=1` skips native loading entirely and forces the
-pure-Python manifest fallback.
-
-### Quick start
-
-```python
-import limnifs
-
-with limnifs.open("image.lim") as image:
-    print(image.merkle_root)            # "b3:..."
-    for entry in image.list():
-        print(entry.kind, entry.size, entry.path)
-    print(image.stat("src/hello.txt").size)
-    data = image.read("src/hello.txt")
-    window = image.read_range("src/big.bin", offset=1024, length=4096)
-    report = image.verify(deep=True)
-    image.extract("out/")
-
-root = limnifs.create("src/", "out.lim", profile="balanced")
-assert limnifs.verify_manifest("out.lim") == root
-```
-
-Module API:
-
-- `limnifs.open(path)` → `Image` (context manager; `merkle_root`,
-  `manifest_only`, `path`, `list()`, `stat()`, `read()`, `read_range()`,
-  `extract()`, `extract_file()`, `verify(deep=False)`, `close()`).
-- `limnifs.verify_manifest(path)` / `limnifs.verify_manifest_bytes(data)`
-  → recomputed `ManifestRoot` (`b3:...`).
-- `limnifs.create(src_dir, out_manifest_path, profile=None)` → root.
-- `limnifs.native_available()` → whether `liblimnifs` is loadable.
-
-`Entry` exposes `path`, `inode`, `mode`, `size`, `mtime_ns`, `kind`
-(`file`/`dir`/`symlink`/`other`), and `is_file`/`is_dir`/`is_symlink`.
-
-Errors derive from `limnifs.LimnifsError` and mirror the C ABI status
-codes: `InvalidArgumentError`, `LimnifsIOError`, `CorruptError`,
-`NotFoundError`, `UnsupportedError`, `ConfigError`, `PanicError`,
-`AllocationError`, `NativeLibraryUnavailable`. `NotFoundError` is raised
-by `stat()` and `extract_file()` for a path not in the image; `read()`
-on a missing path surfaces the reader's `CorruptError` (matching the C
-ABI).
-
-### Manifest-only and pure-Python fallback
-
-A manifest-only image (no local slab sidecars) opens normally: `list()`,
-`stat()` and shallow `verify()` work, while content and extraction calls
-raise `UnsupportedError`. Check `image.manifest_only`.
-
-When `liblimnifs` cannot be loaded (or `LIMNIFS_PURE_PYTHON=1` is set),
-`limnifs.open` returns a `limnifs._pure.PureImage` and
-`limnifs.verify_manifest` / `verify_manifest_bytes` recompute the root
-with a bundled pure-Python BLAKE3 + manifest parser (`limnifs._pure`,
-stdlib only): `merkle_root`, `manifest_only` and `verify(deep=False)`
-work; every other operation raises `NativeLibraryUnavailable`. The
-fallback fails closed on unknown required feature flags and refuses
-EC/DMS-sectioned manifests rather than guessing a root.
-
-### Command line
-
-```bash
-python -m limnifs verify image.lim
-python -m limnifs ls image.lim
-python -m limnifs cat image.lim src/hello.txt > out.bin
-python -m limnifs extract image.lim out/
-python -m limnifs create src/ out.lim --profile max-speed
-```
-
-`python -m limnifs` (also installed as `limnifs-py`) is a convenience
-front-end over the same bindings; the full-featured CLI remains `limni`.
-
-### Tests
-
-```bash
-PYTHONPATH=bindings/python python3 -m pytest bindings/python/tests
-```
-
-The suite covers the native round-trip (create/open/list/stat/read/
-read_range/extract/verify/CLI), the manifest-only path, error mapping,
-JSON shapes, BLAKE3 reference vectors, pure/native root parity across
-profiles and delta-linkage trailers, and a subprocess run with
-`LIMNIFS_PURE_PYTHON=1`.
+Source locations: [`limnifs-capi/`](../limnifs-capi) (C ABI crate +
+[`include/limnifs.h`](../limnifs-capi/include/limnifs.h)) and
+[`bindings/python/`](../bindings/python) (Python package).
 
 ## Packaging
 
@@ -303,11 +38,6 @@ Targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 Release binaries are built with `--features tar,sparse-index,xattr`
 (`mount-windows` is a no-op off Windows).
 
-The recipes below are checked into the repository and run on the build
-host today; automatic Homebrew formula updates and container publishing
-from the release workflow, plus a CI matrix for the Python wheels, are
-not wired yet.
-
 ### Homebrew
 
 `packaging/homebrew/limnifs.rb` is a binary formula pinned to the
@@ -318,8 +48,26 @@ arm64/Intel, Linux arm64/Intel):
 brew install --formula ./packaging/homebrew/limnifs.rb
 ```
 
-Each release bumps `version` and the four `sha256` values in the formula
-(the release workflow does not currently do this automatically).
+Each release renders the formula from the release's own `.sha256`
+assets with `scripts/render_homebrew_formula.py` and attaches it to the
+GitHub Release as the `limnifs.rb` asset (the release workflow does
+this; see below). Install the published formula for a release with:
+
+```bash
+curl -LO https://github.com/limnifs/limnifs/releases/download/limni-v0.4.17/limnifs.rb
+brew install --formula ./limnifs.rb
+```
+
+The repository has no Homebrew tap (`limnifs/homebrew-tap`) yet, so the
+release asset is the published formula; if a tap is created later the
+same rendered `limnifs.rb` is the file to copy into it. The checked-in
+`packaging/homebrew/limnifs.rb` is the copy for the most recent release
+and can be verified against its checksums:
+
+```bash
+scripts/render_homebrew_formula.py --version 0.4.17 \
+  --checksums-dir <dir-with-sha256-files> --check packaging/homebrew/limnifs.rb
+```
 
 ### Debian / apt and RPM
 
@@ -373,8 +121,9 @@ test suite (`doCheck = false`; CI runs it). The flake has a
 tar,sparse-index,xattr,mount-windows`) on `rust:<version>-bookworm`, then
 copies it into `debian:bookworm-slim` and runs as non-root UID/GID 10001
 with `/data` as the working directory. BuildKit reads
-`packaging/Dockerfile.dockerignore` automatically. The intended GHCR
-image name is `ghcr.io/limnifs/limni:<version>` (and `:latest`):
+`packaging/Dockerfile.dockerignore` automatically. The release workflow
+publishes the image to GHCR as `ghcr.io/limnifs/limni:<version>` and
+`:latest` (see below); build it locally with:
 
 ```bash
 docker build -f packaging/Dockerfile -t ghcr.io/limnifs/limni:0.4.17 .
@@ -389,6 +138,43 @@ The release tarballs remain directly downloadable (with `.sha256`
 checksums), and `cargo install limni` builds the CLI from source. Rust
 API docs are built by the `rustdoc` workflow; `limnifs-capi` is built
 from the workspace and has no crates.io release (`publish = false`).
+
+## Release workflow publication
+
+The release binary pipeline in `.github/workflows/release.yml` (tag push
+`v*` / `limni-v*`, or chained after a release-plz tag on `main`) runs
+these publication jobs alongside the GitHub Release upload:
+
+- **Container image (`container` job).** Builds `packaging/Dockerfile`
+  from the release commit on `ubuntu-latest`, smoke-tests
+  `limni --version` in the built image (the reported version must match
+  the release tag), logs in to `ghcr.io` with `GITHUB_TOKEN`
+  (`packages: write`) and pushes `ghcr.io/limnifs/limni:<version>` and
+  `ghcr.io/limnifs/limni:latest`. The job requires the perf gate and the
+  binary builds to succeed.
+- **Homebrew formula (`release` job).** After the release assets are
+  uploaded, `scripts/render_homebrew_formula.py` renders `limnifs.rb`
+  from the release's four macOS/Linux `.sha256` checksums and the job
+  uploads it to the release as the `limnifs.rb` asset (verified present
+  on the release afterwards).
+
+The Python wheel matrix runs on PR/push CI
+(`.github/workflows/python-wheels.yml`, see
+[`docs/python.md`](python.md#wheel-build-matrix-in-ci)) and uploads
+wheels as workflow artifacts; there is no PyPI publish job in the
+release workflow yet (publishing needs a PyPI trusted publisher owned by
+the project).
+
+## Versioning and ABI policy
+
+- `limnifs-capi` and the Python package share the workspace version
+  (derived from the root `Cargo.toml`); `limnifs_version()` reports it
+  at runtime.
+- `LIMNIFS_ABI_VERSION` starts at `1`; incompatible changes bump it,
+  additive changes (new functions, new status codes) keep it.
+- The C ABI is additive-only within an ABI major version. See
+  [`docs/c-api.md`](c-api.md#versioning-and-abi-policy) for the full
+  policy.
 
 ## Offline and air-gapped operation
 
@@ -414,6 +200,8 @@ from the workspace and has no crates.io release (`publish = false`).
 ## Related
 
 - [`README.md`](../README.md) — project overview and CLI quick start
+- [`docs/c-api.md`](c-api.md) — C ABI guide
+- [`docs/python.md`](python.md) — Python package guide
 - [`limnifs-capi/include/limnifs.h`](../limnifs-capi/include/limnifs.h) — the C header
 - [`bindings/python/README.md`](../bindings/python/README.md) — Python package README
 - [`docs/read-api.md`](read-api.md) — Rust reader configuration and cache tuning

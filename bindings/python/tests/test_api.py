@@ -156,6 +156,29 @@ class ApiTest(unittest.TestCase):
                 image.verify(deep=True)
         self.assertEqual(limnifs.verify_manifest(manifest), self.root)
 
+    def test_manifest_only_relative_x_lim(self):
+        # Acceptance (#665): `limnifs.open("x.lim")` reads a manifest-only
+        # image by its relative name from the working directory.
+        only = self.tmp / "only-rel"
+        only.mkdir()
+        shutil.copyfile(self.image, only / "x.lim")
+        cwd = os.getcwd()
+        os.chdir(only)
+        try:
+            with limnifs.open("x.lim") as image:
+                self.assertTrue(image.manifest_only)
+                self.assertEqual(image.merkle_root, self.root)
+                paths = [e.path for e in image.list()]
+                self.assertIn("hello.txt", paths)
+                self.assertIn("sub/big.bin", paths)
+                self.assertEqual(image.stat("hello.txt").size, len(HELLO))
+                self.assertEqual(image.verify(), {"ok": True, "merkle_root": self.root})
+                with self.assertRaises(UnsupportedError):
+                    image.read("hello.txt")
+            self.assertEqual(limnifs.verify_manifest("x.lim"), self.root)
+        finally:
+            os.chdir(cwd)
+
     def test_errors(self):
         with self.assertRaises(LimnifsIOError):
             limnifs.open(self.tmp / "missing.lim")

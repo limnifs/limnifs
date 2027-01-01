@@ -4,7 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "limnifs"
-version = "0.4.17"
+# Derived from the workspace version in ../../Cargo.toml (limnifs._version)
+# so the wheel, liblimnifs and the release tag cannot drift apart.
+dynamic = ["version"]
 description = "Python bindings for LimniFS (.lim) images — open, list, stat, read, extract, verify, create"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -43,6 +45,9 @@ limnifs-py = "limnifs.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["limnifs*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "limnifs._version.__version__" }
 
 [tool.setuptools.package-data]
 limnifs = ["_native/*"]
