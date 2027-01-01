@@ -5,6 +5,19 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.21] — 2027-01-02
+
+**Security pre-audit follow-up: OCB3 RFC 7253 known-answer vector and codec output bounds.** `limnifs-ocb3` now pins the RFC 7253 Appendix A AES-256/TAGLEN=128 known-answer vector (unit KAT + `limnifs-conformance/tests/ocb3_vectors.rs` through the AEAD registry); the vector caught and fixed an `initial_offset` bit-window bug that corrupted nonces with non-zero `bottom` bits (round-trips had masked it). Codec decode hardening (F-18): XZ decodes through `xz_decompress_with_limit(expected_len)`, Snappy validates its declared-length preamble before the upstream decoder allocates, and every codec wrapper now verifies decoded length equals `expected_len` (`codec::check_expected_len` across FLAC, FSST+Brotli, GLZA, ZPAQ, Rice++, Deflate64, composite/shuffle wrappers). Residual whole-`Vec` decoders are documented in `docs/security-audit-scope.md` and requested upstream in omnizip/omnizip-rs#1116. No wire-format change; default writer output, `v1_freeze_pin` and MSRV 1.85 untouched.
+
+### Fixed
+
+- **limnifs-ocb3: RFC 7253 known-answer vector and nonce-offset fix (F-13, #491)** — pinned the RFC 7253 Appendix A AES-256/TAGLEN=128 wide-variety output (`D90EB8E9C977C88B79DD793D7FFA161C`) in `limnifs-ocb3` and `limnifs-conformance`; fixed `initial_offset` `Stretch[1+bottom..128+bottom]` tail extraction; cross-checked against PyCryptodome `AES.MODE_OCB`.
+- **Codec decode bounds and expected-length verification (F-18, #491)** — XZ limited decode; Snappy preamble validation; `codec::check_expected_len` wired into FLAC, FSST+Brotli, GLZA, ZPAQ, Rice++, Deflate64, composite and shuffle wrappers; regression tests in `limnifs-core/tests/codec_expected_len.rs`; upstream bounded-decode request omnizip/omnizip-rs#1116.
+
+### Docs
+
+- **Security audit scope follow-up (§1, §5, §10)** — F-13 marked fixed, F-18 marked partially fixed with residual decoders listed, F-12 remains an owner/spec decision.
+
 ## [0.4.20] — 2027-01-01
 
 **Follow-up fixes: archive cold-window bound and balanced metadata floor, plus PyPI/Homebrew publication.** `archive` LMSK v2 `precomp-deflate-lw` frames now split deflate streams into stream-aligned ≤256 KiB frames with intact container envelopes, extend high-expansion stream frames to satisfy the payload bound (PNG transform preserved), and merge adjacent stream-free text frames up to 13/8× the nominal frame size — bounded-tree ratios +0.2459/+0.2840 pp over `max-ratio` and measured cold 8 KiB files 7.5 / 34.4 / 42.3 / 4.7 ms (#679). `balanced` restores its metadata floor after the unified omnizip ZSTD `Fast` tier regression by using flat `xz` preset 1 metadata (codec 0x03, previous-release-readable): tiny-files 54.5220% → 42.0761% (baseline 46.0802%; 5% gate 48.434%), with `embedded` keeping ZSTD q3 metadata (#680). Release workflow adds PyPI Trusted Publishing wheel/sdist jobs (`PYPI_TRUSTED_PUBLISHING=true`, environment `pypi`) and optional Homebrew tap push (`HOMEBREW_TAP_ENABLED=true` + `HOMEBREW_TAP_TOKEN`). Default writer output, `v1_freeze_pin` and MSRV 1.85 untouched.
