@@ -4,7 +4,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.18"
+version = "0.4.19"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0 OR MIT"
@@ -38,10 +38,10 @@ serde_json = "1.0.157"
 # Internal crates (omnizip-style: members reference these as
 # `limnifs-core.workspace = true`; release-plz bumps the shared
 # workspace version once and publishes in DAG order).
-limnifs-format = { path = "limnifs-format", version = "0.4.18" }
-limnifs-ocb3 = { path = "limnifs-ocb3", version = "0.4.18" }
-limnifs-core = { path = "limnifs-core", version = "0.4.18" }
-limnifs-write = { path = "limnifs-write", version = "0.4.18" }
+limnifs-format = { path = "limnifs-format", version = "0.4.19" }
+limnifs-ocb3 = { path = "limnifs-ocb3", version = "0.4.19" }
+limnifs-core = { path = "limnifs-core", version = "0.4.19" }
+limnifs-write = { path = "limnifs-write", version = "0.4.19" }
 # RustCrypto 0.11 line (#542). `sha2` is on 0.11 — the line omnizip
 # 0.21.158 uses — and `hkdf` is gone: `limnifs-core::hkdf` implements
 # RFC 5869 HKDF-SHA256 locally over `sha2` and its shared HMAC-SHA256
