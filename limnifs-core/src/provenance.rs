@@ -1426,7 +1426,10 @@ pub struct VerifiedAttestation {
     pub statement: Statement,
 }
 
-fn is_known_bundle_media_type(media_type: &str) -> bool {
+/// True when `media_type` is one of the Sigstore bundle media types
+/// this module emits or accepts (v0.1, v0.2, or v0.3).
+#[must_use]
+pub fn is_known_bundle_media_type(media_type: &str) -> bool {
     matches!(
         media_type,
         SIGSTORE_BUNDLE_MEDIA_TYPE_V01

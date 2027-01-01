@@ -72,7 +72,7 @@ exhaustively constructible).
 | `retry_base_delay_ms` | 100 | Base delay of the deterministic exponential retry backoff (#660): attempt 1 waits `retry_base_delay_ms`, attempt 2 twice that, and so on, capped at `retry_max_delay_ms`. Delay is jitter-free — the same attempt number always waits the same time. `0` retries immediately. |
 | `retry_max_delay_ms` | 2000 | Cap on the exponential retry backoff delay (#660). `0` disables the delay. |
 | `remote_prefetch_frames` | 0 | Readahead for remote (manifest-only) reads: after each file read, prefetch up to this many upcoming frames (seekable drops) or drops (non-seekable drops) of the same file. `0` disables prefetch. See [Readahead prefetch](#readahead-prefetch-remote-reads). |
-| `prefetch_concurrency` | 4 | Bound on concurrent ranged fetches issued by readahead prefetch (#660): at most this many prefetch requests are in flight at once, each over its own HTTP/1.1 keep-alive connection. `1` (or `0`) makes prefetch sequential. Only takes effect with `remote_prefetch_frames > 0`. |
+| `prefetch_concurrency` | 4 | Bound on concurrent ranged fetches issued by readahead prefetch (#660): at most this many prefetch requests are in flight at once — each over its own HTTP/1.1 keep-alive connection by default, or that many multiplexed streams on the one HTTP/2 connection when the locator has `with_http2(true)` / `--http2`. `1` (or `0`) makes prefetch sequential. Only takes effect with `remote_prefetch_frames > 0`. |
 | `cache_dir` | `None` | Directory of the persistent on-disk cache for remote slab ranges (#617); `None` keeps remote reads in-memory only. Cache hits are served from disk and are **not** charged to this budget. See [Persistent remote slab cache](#persistent-remote-slab-cache-cache_dir). |
 | `cache_max_bytes` | 256 MiB | Byte cap for the `cache_dir` cache — total size of cached entry files (header + payload). Least-recently-used entries are evicted above the cap; an entry larger than the cap is not stored. |
 
@@ -200,10 +200,14 @@ How it works:
    (`HttpLocator`; `https://` too with the `http-tls` feature),
    `s3://bucket/key` (`S3Locator`), `ipfs://cid/path` (`IpfsLocator`),
    or any custom scheme the caller-supplied locator serves — each a
-   `LocatorPositionedReader` over HTTP/1.1 byte ranges over persistent
-   connections (each locator keeps a bounded idle pool of keep-alive
-   connections, one request per coalesced page run, reconnecting
-   transparently when the server closes a connection). The slab is
+   `LocatorPositionedReader` over HTTP byte ranges over persistent
+   connections (by default each locator keeps a bounded idle pool of
+   HTTP/1.1 keep-alive connections, one request per coalesced page run,
+   reconnecting transparently when the server closes a connection; with
+   `HttpLocator::with_http2(true)` / `--http2` the concurrent requests
+   are multiplexed as streams over one HTTP/2 connection instead — see
+   [Parallel ranged fetch and HTTP/2](#parallel-ranged-fetch-and-http2-660)).
+   The slab is
    opened as a `PagedSlab` (`PagedSlabSet` when any slab is remote).
    Each slab's record table is parsed eagerly — header + drop records
    fit in the first 256 KiB page for normal slabs, so that is one
@@ -285,8 +289,9 @@ into the frame/drop caches, so the next windows are cache hits.
   2. **Unique page runs once** — every 256 KiB slab page covered by a
      planned frame is warmed once, deduplicated across frames that
      share a page (concurrent frame prefetch would otherwise fetch the
-     same page once per frame), and fetched in parallel over the
-     locator's HTTP/1.1 keep-alive connections.
+     same page once per frame), and fetched in parallel — over the
+     locator's HTTP/1.1 keep-alive connections, or as multiplexed
+     streams on the single HTTP/2 connection when HTTP/2 is enabled.
   3. **Frame decode + whole drops** — planned frames decode from the
      warmed page cache (no further network) and whole non-seekable
      drops fetch, again bounded by the concurrency.
@@ -395,6 +400,11 @@ limni cat image.lim /big.bin --remote --cache-dir ~/.cache/limni --cache-max-byt
 
 ### Persistent HTTP connections
 
+This is the default transport; a locator configured for HTTP/2
+(`HttpLocator::with_http2(true)`, CLI `--http2`) replaces it with one
+multiplexed HTTP/2 connection per authority — see
+[Parallel ranged fetch and HTTP/2](#parallel-ranged-fetch-and-http2-660).
+
 Each `HttpLocator` (and the `S3Locator` / `IpfsLocator` wrapping one)
 keeps a bounded idle pool of established HTTP/1.1 connections, keyed
 by `(scheme, host, port)`, and reuses them across `fetch` /
@@ -420,20 +430,78 @@ prefetch — `RemoteFetchBudget::remote_prefetch_frames` +
 `--prefetch-concurrency`) — and through callers issuing reads from
 several threads.
 
-HTTP/2 multiplexing is **not implemented in this release**. The
-existing transport is a synchronous, dependency-free HTTP/1.1 client
-over `std::net::TcpStream` (+ rustls); HTTP/2 requires an async
-framing engine (`h2`), an executor/I/O integration (tokio and friends)
-and async TLS/ALPN (`tokio-rustls`), i.e. an async runtime inside the
-sync read path and a large new dependency tree. The workstream instead
-delivers parallel ranged fetch over multiple keep-alive HTTP/1.1
-connections (the concurrency knob above) and documents the trade:
-HTTP/1.1 parallel connections need one round trip per request (no
-header compression or stream multiplexing) but add no dependency and
-keep default builds air-gapped. Cold-start numbers for sequential vs
-parallel prefetch are in
+**HTTP/2 multiplexing (`http2` / `http2-tls` features).** An opt-in
+HTTP/2 transport (`limnifs-core/src/http2.rs`) multiplexes every
+concurrent request for one authority as streams over a single
+connection. It is compiled in behind two features, so default builds
+stay air-gapped and dependency-free (no new dependency without a
+feature):
+
+- `http2` — cleartext HTTP/2 (h2c prior knowledge) for `http://`
+  locators. Pulls pure-Rust `h2` (MIT), `tokio`
+  (`rt-multi-thread`, `net`, `time`, `io-util`, `sync`), `http` and
+  `bytes` (plus h2's own `tokio-util`, `futures-core`/`-sink`,
+  `indexmap`, `slab`, `tracing`). All in the `deny.toml` allowlist;
+  the resolved versions compile at MSRV 1.85.
+- `http2-tls` — HTTP/2 over TLS for `https://` locators: ALPN `h2` /
+  `http/1.1` negotiated via `tokio-rustls` over the same rustls
+  configuration and trust roots as `http-tls` (implies `http2` +
+  `http-tls`).
+- Enable at runtime with `HttpLocator::with_http2(true)` (CLI
+  `--http2` on the `--remote` commands); the HTTP/1.1 keep-alive
+  transport stays the default. `http://` uses h2c prior knowledge; a
+  TLS server that does not select `h2` (ALPN chooses `http/1.1` or
+  nothing) is retried once over the synchronous HTTP/1.1 path; a
+  cleartext server that does not speak h2c fails closed (no silent
+  downgrade). Without the `http2-tls` feature `https://` requests stay
+  on HTTP/1.1.
+
+Architecture: a process-wide tokio runtime (one worker thread plus the
+IO/timer drivers, started lazily on the first HTTP/2 request) drives
+every HTTP/2 connection task and stream. The `Locator` trait is
+synchronous, so each request is spawned as a task on that runtime and
+the caller blocks on a channel for its response — callers never enter
+a tokio context. `Http2Pool` (one per `HttpLocator`, shared by its
+clones) lazily establishes one connection per `(scheme, host, port)`;
+concurrent first requests share the same connection attempt
+(`tokio::sync::OnceCell`), so a burst of parallel ranged fetches opens
+exactly one connection. A dead connection is detected through its
+connection-task flag and replaced; a failed request on a *reused*
+connection (GOAWAY, I/O error) is retried once on a fresh connection
+(locator requests are idempotent `GET`s or the idempotent IMDSv2 token
+`PUT`), mirroring the HTTP/1.1 pooled-connection retry. Concurrent
+in-flight streams are bounded by the caller's concurrency —
+`prefetch_concurrency` (default 4) for readahead prefetch — and by the
+server's `SETTINGS_MAX_CONCURRENT_STREAMS` (h2 queues excess streams).
+Flow-control windows are raised to 1 MiB per stream and 8 MiB per
+connection so a 256 KiB slab page or `LMSK` frame fits without a
+`WINDOW_UPDATE` round trip; server push is disabled. The HTTP/2 path
+covers the `Locator` fetch/range surface, including signed `s3://`
+requests. It does not stream request bodies, so the OCI registry
+client's `HttpLocator::request` (PUT uploads) stays on HTTP/1.1, and
+the IMDSv2 credential probes (link-local, HTTP/1.1-only) are kept on
+HTTP/1.1 too (the STS web-identity `fetch` follows the locator's
+scheme rules, with the TLS ALPN fallback).
+
+The security-audit bounds apply unchanged on the HTTP/2 path: 16 KiB
+per header line, 64 KiB total header block (also advertised as
+`SETTINGS_MAX_HEADER_LIST_SIZE`), the 64 MiB body cap
+(`HttpLocator::with_max_response_bytes`), `206` bodies capped at the
+requested range length, error bodies at 64 KiB, `Content-Length`
+validation (a declared length over the cap fails before reading; a
+truncated or over-long body fails closed — h2 enforces a declared
+`Content-Length` at the stream layer and the transport re-checks the
+byte count), trailer headers held to the same header caps, buffering
+bounded by the applicable cap, and the locator's connect/wait
+timeouts (`HttpLocator::with_timeout`).
+
+Cold-start numbers for the same manifest-only image over HTTP/1.1
+keep-alive connections vs one multiplexed HTTP/2 connection (0 ms and
+100 ms simulated RTT) are in
 [`docs/benchmark-scorecard.md`](benchmark-scorecard.md) ("Remote
-cold-start — parallel ranged fetch, HTTP/1.1 vs HTTP/2 deferral").
+cold-start — HTTP/2 multiplexing vs HTTP/1.1 — 2027-01-01 (#660)");
+the in-process local HTTP/2 server tests (no external network) are
+`limnifs-core/tests/network_first_http2.rs`.
 
 **Retry backoff (#660).** Transient (`Unavailable`) failures are
 retried on the same locator up to `max_attempts_per_locator` times,
@@ -647,7 +715,12 @@ bundle, compiled in). The same hand-rolled HTTP/1.1 client runs over
 the TLS stream: `TcpStream::connect_timeout` → `rustls::ClientConnection`
 → `rustls::StreamOwned`, with the URI host used for SNI and certificate
 name validation (DNS name or IP literal), port defaulting to 443, and
-the socket timeouts covering the handshake. Failures — including an
+the socket timeouts covering the handshake. Under `http2-tls` (plus
+`HttpLocator::with_http2(true)`) `https://` connections instead
+negotiate ALPN `h2` over the same rustls configuration via
+`tokio-rustls` (see
+[Parallel ranged fetch and HTTP/2](#parallel-ranged-fetch-and-http2-660)).
+Failures — including an
 untrusted or mismatched certificate — surface as `LocatorError::Io`
 (`"TLS: invalid peer certificate: UnknownIssuer"`, …) and the open
 fails closed before any slab byte is decoded. `S3Locator` /
@@ -788,11 +861,16 @@ limni verify image.lim --deep --remote
   budget (`exceeds per-fetch budget N` / `exceeds lifetime budget N`).
 - **Readahead and retry tuning (#660).** `--prefetch-frames <FRAMES>`
   enables bounded readahead prefetch (default `0`, off);
-  `--prefetch-concurrency <N>` bounds concurrent prefetch fetches over
-  HTTP/1.1 keep-alive connections (default 4, `1` = sequential);
+  `--prefetch-concurrency <N>` bounds concurrent prefetch fetches — over
+  HTTP/1.1 keep-alive connections, or multiplexed streams on one
+  HTTP/2 connection with `--http2` (default 4, `1` = sequential);
   `--retry-base-delay-ms <MS>` (default 100) and
   `--retry-max-delay-ms <MS>` (default 2000) set the deterministic
-  exponential retry backoff. See [Readahead prefetch](#readahead-prefetch-remote-reads)
+  exponential retry backoff. `--http2` multiplexes concurrent ranged
+  fetches over HTTP/2 (needs a build with the `http2` feature for
+  `http://`; `http2-tls` adds ALPN `h2` for `https://`, falling back to
+  HTTP/1.1 when the server does not negotiate it) — refused at startup
+  without the feature. See [Readahead prefetch](#readahead-prefetch-remote-reads)
   and [Parallel ranged fetch and HTTP/2](#parallel-ranged-fetch-and-http2-660).
 - **Endpoint overrides** map onto `RemoteLocatorEndpoints`:
   `--s3-endpoint <URL>` for `s3://` locators (defaulting to
@@ -915,14 +993,16 @@ with any `PositionedReader`.
   requirement cleanly instead of failing inside slab loading, unless
   `--remote` is given (then it hashes every drop through the remote
   slab path under the fetch budget).
-- **Server response caps (since 0.4.15, #491).** The HTTP/1.1 client
-  bounds every response while reading: header line 16 KiB, total
-  headers 64 KiB, body 64 MiB (`HttpLocator::with_max_response_bytes`
-  to raise, default the format's slab ceiling), a `206` body at the
-  requested range length, and error bodies at 64 KiB. A hostile server
-  streaming an unbounded body fails closed instead of exhausting
-  memory. Manifest locator URIs reject control characters (and spaces
-  in the authority) to block request-line/header injection.
+- **Server response caps (since 0.4.15, #491).** Both HTTP transports
+  bound every response while reading: header line 16 KiB, total
+  headers 64 KiB (HTTP/2 also advertises the total as
+  `SETTINGS_MAX_HEADER_LIST_SIZE` and holds trailer headers to the same
+  caps), body 64 MiB (`HttpLocator::with_max_response_bytes` to raise,
+  default the format's slab ceiling), a `206` body at the requested
+  range length, and error bodies at 64 KiB. A hostile server streaming
+  an unbounded body fails closed instead of exhausting memory. Manifest
+  locator URIs reject control characters (and spaces in the authority)
+  to block request-line/header injection.
 
 ## Vault snapshots and dictionaries
 

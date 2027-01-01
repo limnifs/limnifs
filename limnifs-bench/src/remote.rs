@@ -1,5 +1,6 @@
-//! Cold-start remote-read benchmark (#660): a local loopback HTTP/1.1
-//! range server in front of a manifest-only synthetic image.
+//! Cold-start remote-read benchmark (#660): local loopback range
+//! servers (HTTP/1.1 and HTTP/2) in front of a manifest-only synthetic
+//! image.
 //!
 //! Measures, per configuration, over `--iterations` fresh readers
 //! (cold caches each time):
@@ -15,12 +16,23 @@
 //!   read of the image's file (`time_to_first_file_ms`), with the
 //!   server-side request/byte counts for the whole read.
 //!
+//! Two transports are measured against the same fixture bytes and
+//! the same read path:
+//!
+//! - `http1-*` rows talk to a loopback HTTP/1.1 keep-alive range
+//!   server (the existing `std::net` server); parallel prefetch takes
+//!   one connection per in-flight request.
+//! - `http2-*` rows talk to a loopback HTTP/2 (h2c prior knowledge)
+//!   range server (`h2` server side on a tokio runtime) with
+//!   `HttpLocator::with_http2(true)`: parallel prefetch multiplexes
+//!   its ranged fetches as concurrent streams over ONE connection.
+//!
 //! Configurations differ only in the readahead prefetch knobs
 //! (`RemoteFetchBudget::remote_prefetch_frames` /
 //! `prefetch_concurrency`): sequential (prefetch off), serial
-//! prefetch, and parallel prefetch over 2 / 4 / 8 HTTP/1.1 keep-alive
-//! connections. `--latency-ms` delays each server response to model a
-//! WAN round trip (default 0: raw loopback).
+//! prefetch, and parallel prefetch over 2 / 4 / 8 concurrent fetches.
+//! `--latency-ms` delays each server response to model a WAN round
+//! trip (default 0: raw loopback).
 //!
 //! Everything runs in-process on 127.0.0.1 — no external network, no
 //! external server, bounded data (a few MiB synthetic file that the
@@ -37,10 +49,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::Serialize;
 
+use limnifs_core::fetch::Locator;
+use limnifs_core::http_locator::HttpLocator;
 use limnifs_core::locator::local_sidecar_name;
-use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget};
+use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocatorEndpoints};
 use limnifs_write::{write_directory_with_config, WriteConfig};
 
 /// Bench options (`limnifs-bench remote`).
@@ -52,10 +67,18 @@ pub struct Options {
     pub json: bool,
 }
 
+/// Which local range server (and locator transport) a scenario uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transport {
+    Http1,
+    Http2,
+}
+
 /// One measured configuration.
 #[derive(Serialize)]
 struct Measurement {
     scenario: String,
+    transport: &'static str,
     prefetch_frames: usize,
     concurrency: usize,
     open_ms: f64,
@@ -69,6 +92,7 @@ struct Measurement {
     file_bytes: u64,
     file_requests: u64,
     peak_in_flight: u64,
+    connections: u64,
     verified: bool,
 }
 
@@ -92,14 +116,70 @@ struct FixtureReport {
     iterations: usize,
 }
 
+/// The HTTP/1.1 server-side counters measured per scenario.
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    served_bytes: AtomicU64,
+    in_flight: AtomicU64,
+    peak_in_flight: AtomicU64,
+    connections: AtomicU64,
+}
+
+impl Counters {
+    fn reset(&self) {
+        self.requests.store(0, Ordering::Release);
+        self.served_bytes.store(0, Ordering::Release);
+        self.in_flight.store(0, Ordering::Release);
+        self.peak_in_flight.store(0, Ordering::Release);
+        self.connections.store(0, Ordering::Release);
+    }
+
+    fn begin_request(&self) {
+        self.requests.fetch_add(1, Ordering::AcqRel);
+        let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_in_flight.fetch_max(now, Ordering::AcqRel);
+    }
+
+    fn end_request(&self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Acquire)
+    }
+
+    fn served_bytes(&self) -> u64 {
+        self.served_bytes.load(Ordering::Acquire)
+    }
+
+    fn peak_in_flight(&self) -> u64 {
+        self.peak_in_flight.load(Ordering::Acquire)
+    }
+
+    fn connections(&self) -> u64 {
+        self.connections.load(Ordering::Acquire)
+    }
+}
+
 /// The configurations measured. `prefetch_frames = 64` covers every
-/// frame of the default fixture's file.
-const SCENARIOS: &[(&str, usize, usize)] = &[
+/// frame of the default fixture's file. HTTP/1.1 and HTTP/2 share the
+/// same fixture bytes, read path, and knobs; they differ only in the
+/// transport (and HTTP/2's `transport` field in the report).
+const HTTP1_SCENARIOS: &[(&str, usize, usize)] = &[
     ("http1-sequential", 0, 1),
     ("http1-prefetch-serial", 64, 1),
     ("http1-prefetch-parallel-2", 64, 2),
     ("http1-prefetch-parallel-4", 64, 4),
     ("http1-prefetch-parallel-8", 64, 8),
+];
+
+const HTTP2_SCENARIOS: &[(&str, usize, usize)] = &[
+    ("http2-sequential", 0, 1),
+    ("http2-prefetch-serial", 64, 1),
+    ("http2-prefetch-parallel-2", 64, 2),
+    ("http2-prefetch-parallel-4", 64, 4),
+    ("http2-prefetch-parallel-8", 64, 8),
 ];
 
 /// Deterministic, compressible payload: each 32-byte random block is
@@ -140,45 +220,30 @@ fn benchmark_write_config() -> WriteConfig {
 
 // -------------------- loopback HTTP/1.1 range server --------------------
 
-struct Server {
-    addr: SocketAddr,
-    requests: Arc<AtomicU64>,
-    served_bytes: Arc<AtomicU64>,
-    in_flight: Arc<AtomicU64>,
-    peak_in_flight: Arc<AtomicU64>,
+struct Http1Server {
+    counters: Arc<Counters>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Server {
-    fn start(listener: TcpListener, files: HashMap<String, Vec<u8>>, latency: Duration) -> Self {
+impl Http1Server {
+    fn start_on(listener: TcpListener, files: HashMap<String, Vec<u8>>, latency: Duration) -> Self {
         listener.set_nonblocking(true).expect("nonblocking");
-        let addr = listener.local_addr().expect("addr");
-        let requests = Arc::new(AtomicU64::new(0));
-        let served_bytes = Arc::new(AtomicU64::new(0));
-        let in_flight = Arc::new(AtomicU64::new(0));
-        let peak_in_flight = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(Counters::default());
         let stop = Arc::new(AtomicBool::new(false));
         let files = Arc::new(files);
 
         let thread_stop = Arc::clone(&stop);
-        let thread_requests = Arc::clone(&requests);
-        let thread_served = Arc::clone(&served_bytes);
-        let thread_in_flight = Arc::clone(&in_flight);
-        let thread_peak = Arc::clone(&peak_in_flight);
+        let thread_counters = Arc::clone(&counters);
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        thread_counters.connections.fetch_add(1, Ordering::AcqRel);
                         let files = Arc::clone(&files);
-                        let requests = Arc::clone(&thread_requests);
-                        let served = Arc::clone(&thread_served);
-                        let in_flight = Arc::clone(&thread_in_flight);
-                        let peak = Arc::clone(&thread_peak);
+                        let counters = Arc::clone(&thread_counters);
                         std::thread::spawn(move || {
-                            serve_client(
-                                stream, &files, &requests, &served, &in_flight, &peak, latency,
-                            );
+                            serve_client(stream, &files, &counters, latency);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -189,36 +254,14 @@ impl Server {
             }
         });
         Self {
-            addr,
-            requests,
-            served_bytes,
-            in_flight,
-            peak_in_flight,
+            counters,
             stop,
             handle: Some(handle),
         }
     }
-
-    fn reset_counters(&self) {
-        self.requests.store(0, Ordering::Release);
-        self.served_bytes.store(0, Ordering::Release);
-        self.peak_in_flight.store(0, Ordering::Release);
-    }
-
-    fn requests(&self) -> u64 {
-        self.requests.load(Ordering::Acquire)
-    }
-
-    fn served_bytes(&self) -> u64 {
-        self.served_bytes.load(Ordering::Acquire)
-    }
-
-    fn peak_in_flight(&self) -> u64 {
-        self.peak_in_flight.load(Ordering::Acquire)
-    }
 }
 
-impl Drop for Server {
+impl Drop for Http1Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
@@ -231,10 +274,7 @@ impl Drop for Server {
 fn serve_client(
     mut stream: TcpStream,
     files: &HashMap<String, Vec<u8>>,
-    requests: &AtomicU64,
-    served_bytes: &AtomicU64,
-    in_flight: &AtomicU64,
-    peak_in_flight: &AtomicU64,
+    counters: &Counters,
     latency: Duration,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -282,9 +322,7 @@ fn serve_client(
             .unwrap_or("/")
             .trim_start_matches('/')
             .to_owned();
-        requests.fetch_add(1, Ordering::AcqRel);
-        let now = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        peak_in_flight.fetch_max(now, Ordering::AcqRel);
+        counters.begin_request();
         if !latency.is_zero() {
             std::thread::sleep(latency);
         }
@@ -294,7 +332,7 @@ fn serve_client(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
             let _ = stream.flush();
-            in_flight.fetch_sub(1, Ordering::AcqRel);
+            counters.end_request();
             return;
         };
         if let Some((start, end_inclusive)) = range {
@@ -302,7 +340,7 @@ fn serve_client(
                 let _ = stream
                     .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
                 let _ = stream.flush();
-                in_flight.fetch_sub(1, Ordering::AcqRel);
+                counters.end_request();
                 if client_close {
                     return;
                 }
@@ -325,7 +363,9 @@ fn serve_client(
                 total = body.len(),
                 len = chunk.len(),
             );
-            served_bytes.fetch_add(chunk.len() as u64, Ordering::AcqRel);
+            counters
+                .served_bytes
+                .fetch_add(chunk.len() as u64, Ordering::AcqRel);
             let _ = stream.write_all(header.as_bytes());
             let _ = stream.write_all(chunk);
         } else {
@@ -333,24 +373,212 @@ fn serve_client(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             );
-            served_bytes.fetch_add(body.len() as u64, Ordering::AcqRel);
+            counters
+                .served_bytes
+                .fetch_add(body.len() as u64, Ordering::AcqRel);
             let _ = stream.write_all(header.as_bytes());
             let _ = stream.write_all(body);
         }
         let _ = stream.flush();
-        in_flight.fetch_sub(1, Ordering::AcqRel);
+        counters.end_request();
         if client_close {
             return;
         }
     }
 }
 
+// -------------------- loopback HTTP/2 range server --------------------
+
+struct Http2Server {
+    counters: Arc<Counters>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Http2Server {
+    /// Start an HTTP/2 (h2c prior knowledge) range server on an
+    /// already-bound listener.
+    fn start_on(listener: TcpListener, files: HashMap<String, Vec<u8>>, latency: Duration) -> Self {
+        let _ = listener.set_nonblocking(true);
+        let counters = Arc::new(Counters::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let files = Arc::new(files);
+        let thread_stop = Arc::clone(&stop);
+        let thread_counters = Arc::clone(&counters);
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                loop {
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Poll the listener for a short interval so `stop`
+                    // is observed without needing tokio's `select!`
+                    // (which needs the `macros` feature). `accept` is
+                    // cancel-safe.
+                    match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                        Ok(Ok((socket, _))) => {
+                            thread_counters.connections.fetch_add(1, Ordering::AcqRel);
+                            let files = Arc::clone(&files);
+                            let counters = Arc::clone(&thread_counters);
+                            tokio::spawn(async move {
+                                let Ok(mut h2) = h2::server::handshake(socket).await else {
+                                    return;
+                                };
+                                while let Some(accepted) = h2.accept().await {
+                                    let Ok((request, respond)) = accepted else {
+                                        break;
+                                    };
+                                    let files = Arc::clone(&files);
+                                    let counters = Arc::clone(&counters);
+                                    tokio::spawn(async move {
+                                        serve_h2_stream(
+                                            request, respond, &files, &counters, latency,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {}
+                    }
+                }
+            });
+        });
+        Self {
+            counters,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for Http2Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Serve one HTTP/2 stream: the same range semantics and latency model
+/// as the HTTP/1.1 loopback server, with per-stream in-flight counting
+/// so multiplexing is visible as `peak_in_flight > 1`.
+async fn serve_h2_stream(
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    files: &HashMap<String, Vec<u8>>,
+    counters: &Counters,
+    latency: Duration,
+) {
+    let (parts, _body) = request.into_parts();
+    let path = parts.uri.path().trim_start_matches('/').to_owned();
+    let range = parts
+        .headers
+        .get(http::header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_range);
+    counters.begin_request();
+    if !latency.is_zero() {
+        tokio::time::sleep(latency).await;
+    }
+    let Some(body) = files.get(&path) else {
+        send_h2_response(&mut respond, 404, None, Vec::new());
+        counters.end_request();
+        return;
+    };
+    let (status, content_range, chunk): (u16, Option<String>, Vec<u8>) = match range {
+        Some((start, end_inclusive)) => {
+            if start >= body.len() as u64 {
+                (416, None, Vec::new())
+            } else {
+                let s = usize::try_from(start).unwrap_or(body.len()).min(body.len());
+                let e_excl = usize::try_from(
+                    end_inclusive
+                        .saturating_add(1)
+                        .min(body.len() as u64)
+                        .max(start),
+                )
+                .unwrap_or(body.len())
+                .max(s);
+                (
+                    206,
+                    Some(format!(
+                        "bytes {s}-{}/{total}",
+                        e_excl.saturating_sub(1),
+                        total = body.len()
+                    )),
+                    body[s..e_excl].to_vec(),
+                )
+            }
+        }
+        None => (200, None, body.clone()),
+    };
+    counters
+        .served_bytes
+        .fetch_add(chunk.len() as u64, Ordering::AcqRel);
+    send_h2_response(&mut respond, status, content_range.as_deref(), chunk);
+    counters.end_request();
+}
+
+fn parse_range(value: &str) -> Option<(u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes=")?;
+    let (start, end) = rest.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok().unwrap_or(u64::MAX).max(start);
+    Some((start, end))
+}
+
+fn send_h2_response(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    status: u16,
+    content_range: Option<&str>,
+    body: Vec<u8>,
+) {
+    let Ok(status_code) = http::StatusCode::from_u16(status) else {
+        return;
+    };
+    let mut builder = http::Response::builder()
+        .status(status_code)
+        .header(http::header::CONTENT_LENGTH, body.len());
+    if let Some(range) = content_range {
+        builder = builder.header(http::header::CONTENT_RANGE, range);
+    }
+    let Ok(response) = builder.body(()) else {
+        return;
+    };
+    match respond.send_response(response, body.is_empty()) {
+        Ok(mut send) => {
+            if !body.is_empty() {
+                let _ = send.send_data(Bytes::from(body), true);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
 // -------------------- fixture --------------------
 
-struct Fixture {
+/// One served copy of the manifest-only image: its manifest path and
+/// the counters of the loopback server behind it.
+struct Served {
     manifest_path: PathBuf,
+    counters: Arc<Counters>,
+}
+
+struct Fixture {
+    http1: Served,
+    http2: Served,
     source_bytes: Vec<u8>,
-    server: Server,
+    /// Kept alive for the duration of the benchmark.
+    _http1_server: Http1Server,
+    _http2_server: Http2Server,
     report: FixtureReport,
 }
 
@@ -373,21 +601,18 @@ fn build_fixture(
         return Err("fixture produced no slabs".to_owned());
     }
 
-    // Bind before rewriting the manifest so the exported locators
-    // embed the real loopback port.
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
-    let addr = listener
+    // Bind both loopback listeners before rewriting the manifests so
+    // each exported locator embeds its server's real port. The two
+    // manifests are byte-identical except for that loopback port, and
+    // both servers serve the same slab bytes.
+    let http1_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+    let http2_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+    let http1_addr = http1_listener
         .local_addr()
         .map_err(|e| format!("local addr: {e}"))?;
-    let prefix = format!("http://{addr}/slabs");
-    let (exported, _root) = limnifs_write::rewrite_with_slab_uri_prefix(&artifact.bytes, &prefix)
-        .map_err(|e| format!("rewrite slab locators: {e}"))?;
-
-    let remote_dir = work_dir.join("remote-export");
-    std::fs::create_dir_all(&remote_dir)
-        .map_err(|e| format!("create {}: {e}", remote_dir.display()))?;
-    let manifest_path = remote_dir.join("image.lim");
-    std::fs::write(&manifest_path, &exported).map_err(|e| format!("write manifest: {e}"))?;
+    let http2_addr = http2_listener
+        .local_addr()
+        .map_err(|e| format!("local addr: {e}"))?;
 
     let mut served_files: HashMap<String, Vec<u8>> = HashMap::new();
     let mut slab_bytes = 0u64;
@@ -409,6 +634,22 @@ fn build_fixture(
         }
         served_files.insert(format!("slabs/{name}"), slab.bytes.clone());
     }
+
+    let remote_dir = work_dir.join("remote-export");
+    std::fs::create_dir_all(&remote_dir)
+        .map_err(|e| format!("create {}: {e}", remote_dir.display()))?;
+    let http1_manifest = remote_dir.join("image-http1.lim");
+    let http2_manifest = remote_dir.join("image-http2.lim");
+    let http1_prefix = format!("http://{http1_addr}/slabs");
+    let http2_prefix = format!("http://{http2_addr}/slabs");
+    let (h1_bytes, _root) =
+        limnifs_write::rewrite_with_slab_uri_prefix(&artifact.bytes, &http1_prefix)
+            .map_err(|e| format!("rewrite slab locators (http1): {e}"))?;
+    let (h2_bytes, _root) =
+        limnifs_write::rewrite_with_slab_uri_prefix(&artifact.bytes, &http2_prefix)
+            .map_err(|e| format!("rewrite slab locators (http2): {e}"))?;
+    std::fs::write(&http1_manifest, &h1_bytes).map_err(|e| format!("write manifest: {e}"))?;
+    std::fs::write(&http2_manifest, &h2_bytes).map_err(|e| format!("write manifest: {e}"))?;
     if let Some(sidecar) = &artifact.metadata_sidecar {
         let name =
             local_sidecar_name(&sidecar.locator).map_err(|e| format!("metadata name: {e}"))?;
@@ -416,7 +657,11 @@ fn build_fixture(
             .map_err(|e| format!("write metadata sidecar: {e}"))?;
     }
 
-    let server = Server::start(listener, served_files, Duration::from_millis(latency_ms));
+    let latency = Duration::from_millis(latency_ms);
+    let http1_server = Http1Server::start_on(http1_listener, served_files.clone(), latency);
+    let http2_server = Http2Server::start_on(http2_listener, served_files, latency);
+    let http1_counters = Arc::clone(&http1_server.counters);
+    let http2_counters = Arc::clone(&http2_server.counters);
     let report = FixtureReport {
         file_bytes: source_bytes.len(),
         slab_bytes,
@@ -428,9 +673,17 @@ fn build_fixture(
         iterations,
     };
     Ok(Fixture {
-        manifest_path,
+        http1: Served {
+            manifest_path: http1_manifest,
+            counters: http1_counters,
+        },
+        http2: Served {
+            manifest_path: http2_manifest,
+            counters: http2_counters,
+        },
         source_bytes,
-        server,
+        _http1_server: http1_server,
+        _http2_server: http2_server,
         report,
     })
 }
@@ -447,8 +700,17 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
-fn measure(fixture: &Fixture, scenario: (usize, usize), iterations: usize) -> Measurement {
+fn measure(
+    fixture: &Fixture,
+    transport: Transport,
+    scenario: (usize, usize),
+    iterations: usize,
+) -> Measurement {
     let (prefetch_frames, concurrency) = scenario;
+    let served = match transport {
+        Transport::Http1 => &fixture.http1,
+        Transport::Http2 => &fixture.http2,
+    };
     let mut open_ms = Vec::with_capacity(iterations);
     let mut first_window_ms = Vec::with_capacity(iterations);
     let mut first_file_ms = Vec::with_capacity(iterations);
@@ -457,10 +719,11 @@ fn measure(fixture: &Fixture, scenario: (usize, usize), iterations: usize) -> Me
     let mut file_bytes = 0u64;
     let mut file_requests = 0u64;
     let mut peak_in_flight = 0u64;
+    let mut connections = 0u64;
     let mut verified = true;
 
     for _ in 0..iterations {
-        fixture.server.reset_counters();
+        served.counters.reset();
         let mut budget = RemoteFetchBudget::default();
         budget.remote_prefetch_frames = if prefetch_frames == 0 {
             0
@@ -468,11 +731,23 @@ fn measure(fixture: &Fixture, scenario: (usize, usize), iterations: usize) -> Me
             prefetch_frames
         };
         budget.prefetch_concurrency = concurrency.max(1);
+        // A fresh locator per iteration keeps the cold-start comparison
+        // honest: no connection is reused across readers (for HTTP/2
+        // this means one fresh multiplexed connection per iteration).
+        let locator: Arc<dyn Locator> = match transport {
+            Transport::Http1 => Arc::new(HttpLocator::new()),
+            Transport::Http2 => Arc::new(HttpLocator::new().with_http2(true)),
+        };
 
         let start = Instant::now();
-        let reader =
-            ImageReader::open_manifest_only(&fixture.manifest_path, ReadConfig::default(), budget)
-                .expect("open manifest-only fixture");
+        let reader = ImageReader::open_manifest_only_with_locator(
+            &served.manifest_path,
+            ReadConfig::default(),
+            budget,
+            &RemoteLocatorEndpoints::default(),
+            locator,
+        )
+        .expect("open manifest-only fixture");
         let opened = start.elapsed().as_secs_f64() * 1000.0;
 
         let file = reader.file("/remote.bin").expect("file resolves");
@@ -488,17 +763,18 @@ fn measure(fixture: &Fixture, scenario: (usize, usize), iterations: usize) -> Me
             }
             if first {
                 first_window = start.elapsed().as_secs_f64() * 1000.0;
-                first_window_bytes = fixture.server.served_bytes();
-                first_window_requests = fixture.server.requests();
+                first_window_bytes = served.counters.served_bytes();
+                first_window_requests = served.counters.requests();
                 first = false;
             }
             out.extend_from_slice(&buf[..n]);
             pos += n as u64;
         }
         let first_file = start.elapsed().as_secs_f64() * 1000.0;
-        file_bytes = fixture.server.served_bytes();
-        file_requests = fixture.server.requests();
-        peak_in_flight = peak_in_flight.max(fixture.server.peak_in_flight());
+        file_bytes = served.counters.served_bytes();
+        file_requests = served.counters.requests();
+        peak_in_flight = peak_in_flight.max(served.counters.peak_in_flight());
+        connections = connections.max(served.counters.connections());
         if out != fixture.source_bytes {
             verified = false;
         }
@@ -513,6 +789,10 @@ fn measure(fixture: &Fixture, scenario: (usize, usize), iterations: usize) -> Me
     let first_file_min = min_of(&first_file_ms);
     Measurement {
         scenario: String::new(),
+        transport: match transport {
+            Transport::Http1 => "http1",
+            Transport::Http2 => "http2",
+        },
         prefetch_frames,
         concurrency,
         open_ms: median(&mut open_ms),
@@ -526,6 +806,7 @@ fn measure(fixture: &Fixture, scenario: (usize, usize), iterations: usize) -> Me
         file_bytes,
         file_requests,
         peak_in_flight,
+        connections,
         verified,
     }
 }
@@ -539,16 +820,26 @@ pub fn run(options: &Options) -> Result<(), String> {
         options.latency_ms,
         iterations,
     )?;
-    let mut results = Vec::with_capacity(SCENARIOS.len());
-    for &(label, prefetch_frames, concurrency) in SCENARIOS {
-        let mut measurement = measure(&fixture, (prefetch_frames, concurrency), iterations);
-        measurement.scenario = label.to_owned();
-        if !measurement.verified {
-            return Err(format!(
-                "scenario {label}: read bytes differ from the source fixture"
-            ));
+    let mut results = Vec::with_capacity(HTTP1_SCENARIOS.len() + HTTP2_SCENARIOS.len());
+    for (transport, scenarios) in [
+        (Transport::Http1, HTTP1_SCENARIOS),
+        (Transport::Http2, HTTP2_SCENARIOS),
+    ] {
+        for &(label, prefetch_frames, concurrency) in scenarios {
+            let mut measurement = measure(
+                &fixture,
+                transport,
+                (prefetch_frames, concurrency),
+                iterations,
+            );
+            measurement.scenario = label.to_owned();
+            if !measurement.verified {
+                return Err(format!(
+                    "scenario {label}: read bytes differ from the source fixture"
+                ));
+            }
+            results.push(measurement);
         }
-        results.push(measurement);
     }
 
     if options.json {
@@ -584,7 +875,7 @@ pub fn run(options: &Options) -> Result<(), String> {
         iterations
     );
     println!(
-        "{:<26} {:>8} {:>20} {:>15} {:>13} {:>23} {:>13} {:>10} {:>8}",
+        "{:<26} {:>8} {:>20} {:>15} {:>13} {:>23} {:>13} {:>10} {:>6} {:>8}",
         "scenario",
         "conc",
         "open ms (min/med)",
@@ -593,11 +884,12 @@ pub fn run(options: &Options) -> Result<(), String> {
         "to-first-file ms (min/med)",
         "file B/req",
         "peak-inflight",
+        "conns",
         "verified"
     );
     for m in &results {
         println!(
-            "{:<26} {:>8} {:>9.2}/{:<10.2} {:>9}/{:>4} {:>8.2}/{:<6.2} {:>12.2}/{:<10.2} {:>8}/{:>4} {:>10} {:>8}",
+            "{:<26} {:>8} {:>9.2}/{:<10.2} {:>9}/{:>4} {:>8.2}/{:<6.2} {:>12.2}/{:<10.2} {:>8}/{:>4} {:>10} {:>6} {:>8}",
             m.scenario,
             m.concurrency,
             m.open_ms_min,
@@ -611,6 +903,7 @@ pub fn run(options: &Options) -> Result<(), String> {
             m.file_bytes,
             m.file_requests,
             m.peak_in_flight,
+            m.connections,
             m.verified
         );
     }

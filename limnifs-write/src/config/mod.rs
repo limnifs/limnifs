@@ -365,10 +365,13 @@ impl SeekablePolicy {
     ///   profile's zstd quality, `binary_frame_bytes()` (= half
     ///   `frame_bytes`) frames — byte-shuffled zstd beats `shuffle+xz`
     ///   on weight data and decodes at >500 MB/s;
-    /// - text-class (`Text`/`Code`/`Sparse`) groups: `brotli-lw` (0x38,
-    ///   q11, WBITS 26) frames of `frame_bytes` — Brotli's
-    ///   metablock-local entropy coding keeps the frame-size ratio cost
-    ///   small and its decoder is ~4× faster than LZMA.
+    /// - text-class (`Text`/`Code`/`Sparse`) groups:
+    ///   `precomp-deflate-lw` (0x3A) frames of `frame_bytes` — a frame
+    ///   carrying verified deflate streams (ZIP/GZIP/PNG) gets the
+    ///   precomp deflate-stream transform with its payload regions
+    ///   compressed by `brotli-lw`, otherwise a raw `brotli-lw` (0x38)
+    ///   stream; this matches `max-ratio`'s `precomp-deflate` group
+    ///   winner at Brotli decode speed (#658).
     ///
     /// The rule is deterministic from the group bytes alone.
     #[must_use]

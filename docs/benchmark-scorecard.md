@@ -5919,7 +5919,10 @@ in-flight are exact server counters. Machine: macOS arm64. Raw JSON:
   `remote_cache`, `cli_remote`, plus the `slab_cache` concurrency-bound
   test). An HTTP/2 follow-up would need a dedicated opt-in feature (or
   an async locator backend) with the dependency/MSRV review that
-  implies.
+  implies. **Superseded the same day:** the opt-in `http2` / `http2-tls`
+  features now implement HTTP/2 multiplexing behind a dedicated
+  feature — see the next section, "Remote cold-start — HTTP/2
+  multiplexing vs HTTP/1.1 — 2027-01-01 (#660)".
 
 ```sh
 cargo run --release -p limnifs-bench --features remote -- remote \
@@ -5927,6 +5930,119 @@ cargo run --release -p limnifs-bench --features remote -- remote \
 cargo run --release -p limnifs-bench --features remote -- remote \
   --size-kib 3072 --iterations 11 --latency-ms 100 --json
 ```
+
+## Remote cold-start — HTTP/2 multiplexing vs HTTP/1.1 — 2027-01-01 (#660)
+
+The opt-in HTTP/2 transport (`limnifs-core/src/http2.rs`; `http2`
+feature for cleartext h2c, `http2-tls` for ALPN `h2` over TLS;
+`HttpLocator::with_http2(true)` / CLI `--http2`) is measured against
+the HTTP/1.1 keep-alive transport on the same fixture and read path.
+Same process as the previous section: `limnifs-bench remote` (`remote`
+feature), a fresh `ImageReader::open_manifest_only` per iteration
+(cold caches, fresh locator — one fresh connection per iteration), the
+same synthetic 3 MiB file packed by `write_directory_with_config` into
+1 slab of 1,593,495 B, 4 seekable drops, 14 `LMSK` frames (~7 ×
+256 KiB range requests). Every read is decoded and verified against
+its `DropId` (`verified = true` on every row; the assembled bytes
+match the source fixture). `http1-*` rows talk to the loopback
+HTTP/1.1 keep-alive range server, `http2-*` rows to the loopback
+HTTP/2 range server (`h2` server side, h2c prior knowledge) through an
+`HttpLocator::with_http2(true)` — same fixture bytes, same
+manifest-only read path, same `--prefetch-frames` /
+`--prefetch-concurrency` knobs; only the transport differs. 11
+fresh-reader iterations per scenario, min / median ms; shared host, so
+`min` is the stable signal; bytes, requests, peak in-flight streams
+and connections are exact server counters. Machine: macOS arm64. Raw
+JSON: `benchmarks/scorecard/2027-01-01-remote-660-http2-latency0.json`,
+`benchmarks/scorecard/2027-01-01-remote-660-http2-latency100.json`.
+
+### Simulated RTT 100 ms per response — `--latency-ms 100`
+
+| scenario | conc | open ms (min / median) | first-window ms (min / median) | bytes-on-first-read / req | to-first-file ms (min / median) | file bytes / req | peak in-flight | connections |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `http1-sequential` | 1 | 102.36 / 110.92 | 207.01 / 217.39 | 524,288 / 2 | 730.68 / 755.10 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-serial` | 1 | 107.30 / 110.19 | 739.95 / 760.29 | 1,593,495 / 7 | 740.97 / 761.39 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-parallel-2` | 2 | 102.74 / 108.53 | 525.68 / 534.79 | 1,593,495 / 7 | 547.75 / 557.65 | 1,593,495 / 7 | 2 | 2 |
+| `http1-prefetch-parallel-4` | 4 | 100.84 / 109.62 | 420.64 / 430.76 | 1,593,495 / 7 | 456.94 / 494.12 | 1,593,495 / 7 | 3 | 3 |
+| `http1-prefetch-parallel-8` | 8 | 104.78 / 108.90 | 422.95 / 439.88 | 1,593,495 / 7 | 455.16 / 470.97 | 1,593,495 / 7 | 3 | 3 |
+| `http2-sequential` | 1 | 101.72 / 103.20 | 202.96 / 207.35 | 524,288 / 2 | 718.07 / 729.56 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-serial` | 1 | 102.08 / 102.45 | 716.95 / 722.32 | 1,593,495 / 7 | 718.04 / 723.45 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-2` | 2 | 102.31 / 103.13 | 512.47 / 519.94 | 1,593,495 / 7 | 536.67 / 544.09 | 1,593,495 / 7 | 2 | 1 |
+| `http2-prefetch-parallel-4` | 4 | 101.16 / 102.36 | 408.87 / 411.89 | 1,593,495 / 7 | 431.87 / 446.32 | 1,593,495 / 7 | 3 | 1 |
+| `http2-prefetch-parallel-8` | 8 | 101.66 / 103.18 | 409.96 / 426.75 | 1,593,495 / 7 | 438.05 / 461.03 | 1,593,495 / 7 | 3 | 1 |
+
+### Raw loopback, 0 ms — `--latency-ms 0`
+
+| scenario | conc | open ms (min / median) | first-window ms (min / median) | bytes-on-first-read / req | to-first-file ms (min / median) | file bytes / req | peak in-flight | connections |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `http1-sequential` | 1 | 0.84 / 1.45 | 1.30 / 1.93 | 524,288 / 2 | 6.30 / 6.95 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-serial` | 1 | 0.69 / 1.23 | 4.55 / 5.88 | 1,593,495 / 7 | 5.75 / 7.22 | 1,593,495 / 7 | 1 | 1 |
+| `http1-prefetch-parallel-2` | 2 | 1.29 / 1.84 | 4.13 / 5.45 | 1,593,495 / 7 | 26.52 / 37.27 | 1,593,495 / 7 | 2 | 2 |
+| `http1-prefetch-parallel-4` | 4 | 0.37 / 1.59 | 3.01 / 3.88 | 1,593,495 / 7 | 12.42 / 17.06 | 1,593,495 / 7 | 2 | 3 |
+| `http1-prefetch-parallel-8` | 8 | 0.52 / 0.84 | 2.83 / 3.59 | 1,593,495 / 7 | 13.65 / 20.21 | 1,593,495 / 7 | 2 | 3 |
+| `http2-sequential` | 1 | 0.37 / 0.52 | 0.69 / 0.87 | 524,288 / 2 | 3.16 / 3.54 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-serial` | 1 | 0.60 / 1.06 | 3.30 / 5.57 | 1,593,495 / 7 | 4.35 / 6.68 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-2` | 2 | 0.44 / 0.88 | 2.14 / 4.24 | 1,593,495 / 7 | 9.62 / 27.67 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-4` | 4 | 0.53 / 1.26 | 1.99 / 3.38 | 1,593,495 / 7 | 12.51 / 19.19 | 1,593,495 / 7 | 1 | 1 |
+| `http2-prefetch-parallel-8` | 8 | 0.58 / 1.23 | 2.27 / 4.35 | 1,593,495 / 7 | 13.10 / 40.47 | 1,593,495 / 7 | 1 | 1 |
+
+- **One connection, same bytes and requests.** Every `http2-*` row
+  uses a single connection (`connections = 1`) for all 7 range
+  requests; the parallel `http1-*` rows open 2–3 keep-alive connections
+  per iteration. Bytes and requests are identical across transports
+  (sequential: 524,288 B / 2 requests on the first read; prefetch:
+  1,593,495 B / 7 requests, the whole slab once). At 100 ms RTT the
+  parallel rows reach `peak in-flight` 2–3 on the one HTTP/2
+  connection, proving the ranged fetches are multiplexed as concurrent
+  streams (at 0 ms responses complete before the next stream arrives,
+  so `peak in-flight` stays 1 — there is no RTT to hide).
+- **At RTT, HTTP/2 parallel prefetch is the fastest row.** At 100 ms
+  RTT, `http2-prefetch-parallel-4` reaches the whole file in 431.87 ms
+  (median 446.32 ms) vs `http1-prefetch-parallel-4` 456.94 ms (median
+  494.12 ms) — −25.1 ms min (−5.5%) / −47.8 ms median at one
+  connection instead of three; `http2-prefetch-parallel-8` is 438.05
+  ms vs 455.16 ms for HTTP/1.1 parallel-8. Both transports cut the
+  sequential 718–731 ms by 37–40% at RTT (the concurrency is what hides
+  the round trips — open → first-window footer/frame pages → parallel
+  footer probes → parallel page warming ≈ 4–5 round trips); HTTP/2
+  does it on one connection, so it also avoids the extra TCP
+  connection setup (3 loopback connections → 1) and their per-connection
+  threads, which is most of the remaining min/median gap. Sequential
+  HTTP/2 (718.07 ms min) and serial prefetch (718.04 ms) match HTTP/1.1
+  within noise (730.68 / 740.97 ms) — seven serialized round trips
+  either way.
+- **At 0 ms the transports are at parity.** Raw loopback min/median
+  numbers are dominated by per-run thread scheduling on the shared host
+  (e.g. `http1-prefetch-parallel-2` min 26.52 ms vs
+  `http2-prefetch-parallel-4` 12.51 ms; `http2-sequential` 3.16 ms vs
+  `http1-sequential` 6.30 ms), not by transport work; there is no round
+  trip to hide and the default stays prefetch-off and HTTP/1.1.
+- **Limits.** HTTP/1.1 keep-alive remains the default transport; HTTP/2
+  is opt-in per build (`http2`, `http2-tls`) and per locator
+  (`with_http2(true)` / `--http2`). One connection per authority (no
+  cross-process pool); servers must speak h2c prior knowledge for
+  cleartext `http://` (a cleartext non-h2 server fails closed), while
+  `https://` negotiates ALPN `h2`/`http/1.1` and falls back to the
+  HTTP/1.1 transport when the server does not select `h2`. Request
+  bodies are not streamed, so OCI registry PUTs stay on HTTP/1.1.
+  Flow-control windows are 1 MiB per stream / 8 MiB per connection —
+  the 256 KiB page/frame reads here fit in one window; a deliberately
+  huge range read pays a WINDOW_UPDATE RTT per window. The fixture is
+  loopback (no packet loss, no real WAN shaping, no TCP slow start),
+  so this measures the transport's connection/multiplexing behaviour,
+  not a wide-area network. In-process local HTTP/2 tests are
+  `limnifs-core/tests/network_first_http2.rs` (multiplexed ranged
+  GETs on one connection, response/header caps, truncated/reset
+  bodies, reconnect, ALPN `h2`, HTTP/1.1 fallback, manifest-only
+  prefetch on one connection).
+
+```sh
+cargo run --release -p limnifs-bench --features remote -- remote \
+  --size-kib 3072 --iterations 11 --latency-ms 100
+cargo run --release -p limnifs-bench --features remote -- remote \
+  --size-kib 3072 --iterations 11 --latency-ms 0 --json
+```
+
 ## OCI lazy-pull — TOC referrer and `.lim` artifacts (2027-01-01, #659)
 
 `limnifs_core::oci` + `limni toc --oci-artifact [--layout DIR]` /
@@ -6235,3 +6351,188 @@ byte-gate tests), `cargo test -p limnifs-write --test v1_freeze_pin`,
 `cargo fmt --all -- --check`, clippy on the touched crates, workspace
 check. `WriteConfig::default_v0_1()` and built-in profiles unchanged;
 `v1_freeze_pin` untouched.
+
+## Deflate-aware archive frames — python ratio gap closed — 2027-01-01 (#658)
+
+Issue #658 asks for bounded random access at archive ratio: on python
+and gpt2, `archive` / `max-ratio-blocks` within **≤ 0.3 pp** of
+`max-ratio` and a cold 8 KiB read at **≤ 50 ms CPU** (single thread),
+`limni verify --deep` clean, and the default writer output unchanged.
+The wave-1 change (previous section, 2026-12-31) framed text-class
+groups with plain `brotli-lw` and met the gpt2 target (ratio −0.18 pp,
+7.3 ms) but missed the bounded python trees by **+1.54 / +1.95 pp**:
+`max-ratio`'s group winner on both bounded python trees is
+`precomp-deflate` (0x36), which cannot be framed per frame because it
+rejects frames without a transformable deflate stream, and on those
+trees the gap is entirely the deflate-stream transform — the word/tag
+transforms are a no-op there (`xml-xform` mono == `text-xform` mono ==
+`xz` mono to within 0.001 pp on the py-rep group).
+
+### Why the gap is deflate streams
+
+The python tree embeds PNGs, zip/whl archives and gzip members. On the
+bounded trees, `precomp-deflate`'s win is the decoded payload the
+ratio codecs cannot see otherwise:
+
+| group (plaintext B) | `precomp-deflate` mono (0x36) | `brotli-lw` mono | `xml-xform` mono | `xz` mono |
+|---|---:|---:|---:|---:|
+| py-rep (10,498,022; 1 PNG, 331,737 B IDAT -> 20.97 MB raster) | **1,774,113** | 1,904,488 | 1,907,089 | 1,907,076 |
+| py-sub (11,470,731; 308 wheel streams, 1.03 MB deflate) | **3,249,085** | 3,553,426 | 3,537,221 | 3,537,208 |
+
+The transform's win is also why a raw 4 MiB frame's `brotli-lw` size
+does not match it: the 332 KB PNG's deflate bytes are opaque to
+`brotli-lw` (the py-rep frame carrying it is 1,022,432 B) while the
+decoded raster compresses to 114,012 B under `brotli-lw` (q11, WBITS
+26; decode 16 ms for 21 MB). On the 32 MiB python group dumps
+(probe, release build, max-ratio tunables) `precomp-deflate` mono is
+the group winner too — python-00 6,332,313 B (18.8336%; prior recorded
+`xml-xform` mono 6,840,793 B = 20.3459%), python-01 6,282,629 B
+(18.6738%), python-02 4,169,737 B (15.3198%) — so the bounded-tree
+gap is not a sampling artifact.
+
+### What changed — codec `precomp-deflate-lw` (`0x3A`, `PDL1`)
+
+A new archive frame codec: per frame, the `precomp-deflate` transform
+(same ZIP/GZIP/PNG scanner and `PCD2` payload as 0x36) over a
+`brotli-lw` inner stream, with a raw `brotli-lw` fallback.
+
+- **Wire format `PDL1`:** magic `PDL1` (4 B) + mode u8 + `plaintext_len`
+  u32 LE. Mode 0 = `brotli-lw` stream of the plaintext. Mode 1 = six
+  u32 LE lengths (`head_len`, `raw_len`, `meta_len`, then their three
+  compressed lengths) + three `brotli-lw` streams: `head` is the `PCD2`
+  stream table + skeleton, `raw` the decoded deflate payload pool,
+  `meta` the per-stream metadata pool. The decoder decompresses the
+  regions and runs 0x36's payload decoder, so the transform is
+  byte-exact and `DropId(plaintext)` is unchanged.
+- **Region-split compression matters:** compressing the three regions
+  as separate `brotli-lw` streams beats one stream over the whole
+  payload — py-rep frame 0 880,398 B vs 887,589 B (−7,191 B), py-sub
+  frame 0 1,067,591 B vs 1,078,205 B (−10,614 B).
+- **Best-of guard:** when the transform fires the encoder also encodes
+  plain `brotli-lw` and keeps the smaller (ties -> raw), so a stream
+  that recompresses poorly (e.g. a photo PNG whose decoded raster is
+  larger) can never make a frame bigger than the wave-1 `brotli-lw`
+  frame. Deterministic.
+- **Decode bound:** declared payload regions must sum to at most
+  `8 × plaintext + 1 MiB`, capped at 256 MiB (a 4 MiB frame carrying
+  the 63×-expanding PNG needs a 24.8 MiB payload = 5.9× the frame;
+  the encoder's scanner keeps 0x36's anti-bomb 8× + 1 MiB raw budget).
+- **Writer rule:** the adaptive text-class plan (`SeekablePolicy::
+  adaptive_groups`, `solid_groups && v2`) now selects
+  `CODEC_PRECOMP_DEFLATE_LW` with `seekable.frame_bytes` (4 MiB);
+  weight-class groups stay `shuffle+zstd` (0x0E) in
+  `binary_frame_bytes()` (2 MiB). No new public config field.
+- `is_seekable_codec` includes `0x3A`; the `lmsk_frames` fuzz codec list
+  adds it. `precomp-deflate` (0x36) is unchanged: its payload builder
+  and decoder were refactored to share code but the 0x36 output is
+  byte-identical (bounded py-rep max-ratio group 1,774,113 B, same as
+  the pre-change probe).
+- **Rejected alternatives (measured):**
+  - *Unframed `precomp-deflate` group fallback (option a/d):* ratio
+    = `max-ratio` exactly, but a cold 8 KiB read is the whole group —
+    241.3 ms (py-rep) / 416.4 ms (py-sub) CPU, over the 50 ms budget.
+  - *`precomp-deflate` xz-inner frames:* 4 MiB frame decode 165 ms
+    (py-rep, xz 124 ms + rebuild 41 ms) / 218 ms (py-sub); py-rep total
+    group 1,818,129 B = +0.40 pp (over budget), py-sub 3,282,903 B =
+    +0.27 pp.
+  - *`precomp-deflate-lw` without region split:* py-rep +0.335 pp
+    (over the 0.3 pp budget by 3.8 KB); the region split brings it to
+    +0.272 pp.
+  - *`transform+brotli` composite for text only (option b):* the
+    word/tag transform is a no-op on these groups (see table) and does
+    not touch the deflate-stream gap (2.5–2.7 pp of the group).
+  - *Larger text frames (option c):* 6 MiB brotli-lw frames save
+    14,076 B on py-rep text (worst frame 35.2 ms) but py-sub's 4 MiB
+    text frame already decodes in 47 ms CPU; a larger frame breaches
+    the 50 ms budget. 8 MiB frames were already rejected in wave 1
+    (46–53 ms). 2 MiB `xml-xform` frames (~43 ms) cost +0.6–0.7 pp on
+    transform-friendly text and still cannot see deflate streams.
+  - *`zstd` as the inner stream:* payload 1,020,855 B vs 887,589 B
+    `brotli-lw` on py-rep frame 0 (decode 15 ms vs 36 ms); the +133 KB
+    fails the ratio budget.
+  - *`brotli-lw` over the PNG raster alone as its own frame:* the
+    scanner's anti-bomb budget rejects a 332 KB block expanding 63×
+    (needs ~2.5 MiB of frame plaintext), and the frame decode is
+    still dominated by the transform rebuild.
+
+### Bounded subset images end-to-end (2027-01-01)
+
+`limnifs-bench framewrite <tree> --out img.lim --profile P` on the
+wave-1 bounded trees (`/Users/mulgogi/src/limnifs/.scratch/658-random-access/bounded`),
+then `limni verify --deep` and `limnifs-bench readbench --file <file>
+--windows 8 --warm-windows 8` (release build, shared host, CPU column).
+
+| tree (input B) | profile | image B | ratio | Δ vs max-ratio | create CPU | cold 8 KiB CPU | frames/window |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| python 615-file stride sample (10,983,539) | `max-ratio` | 1,969,556 | 17.9319% | — | 17.56 s | 241.3 ms (`datetimetester.py`) | 0 |
+| python 615-file stride sample | `archive` | 1,999,393 | 18.2035% | **+0.2717 pp** | 32.44 s | **26.0 ms** | 1.00 |
+| python largest files (12,523,674) | `max-ratio` | 4,028,533 | 32.1673% | — | 26.84 s | 416.4 ms (`svnmap.txt`) | 0 |
+| python largest files | `archive` | 4,046,241 | 32.3087% | **+0.1414 pp** | 34.38 s | **42.9 ms** | 1.00 |
+| gpt2 8 MiB slice (8,388,608) | `max-ratio` | 7,182,693 | 85.6244% | — | 5.63 s | 674.3 ms | 0 |
+| gpt2 8 MiB slice | `archive` | 7,167,301 | 85.4409% | **−0.1835 pp** | 0.34 s | **7.9 ms** | 1.25 |
+
+Group drops: py-rep `max-ratio` 1,774,113 B (precomp-deflate) vs
+`archive` 1,803,950 B (LMSK v2, 3 frames: frame 0 = 4,194,304 B of
+text + the PNG, `precomp-deflate-lw` mode 1; frames 1–2 raw
+`brotli-lw`); py-sub 3,249,085 B vs 3,266,793 B (frame 0 mode 1 with
+308 transform streams); gpt2 7,181,408 B (`shuffle+xz`) vs 7,166,016 B
+(`shuffle+zstd`, 2 MiB frames — unchanged from wave 1).
+
+- **Ratio acceptance met on both bounded python trees** (+0.2717 pp
+  and +0.1414 pp, ≤ 0.3 pp) and on gpt2 (−0.1835 pp).
+- **Cold 8 KiB on the bounded-tree readbench files is ≤ 50 ms CPU**:
+  26.0 ms (py-rep `Lib/test/datetimetester.py`, frame 1 text),
+  42.9 ms (py-sub `Misc/svnmap.txt`, frames 1–2 text), 7.9 ms (gpt2) —
+  vs 241–674 ms for the whole-group `max-ratio` path.
+- **Latency limit — frames carrying a transformed deflate stream:**
+  readbench on a file in the py-rep PNG frame (`Doc/library/base64.rst`,
+  slice offset 507,886) measures **76.6 ms CPU** per cold 8 KiB window;
+  a file in the py-sub wheel frame (`Doc/data/python3.12.abi` at
+  offset 0) measures **158.6 ms CPU** (308 streams, 1.03 MB deflate,
+  rebuild ~139 ms). These frames are the ones that buy the ratio
+  parity; their cost is the `PCD2` byte-exact stream rebuild
+  (`precomp_deflate_enc` zlib re-encoder, ~24 MB/s on source-like
+  streams; the PNG raster rebuilds at ~512 MB/s but its frame also
+  brotli-decodes the 21 MB raster). 256 KiB wheel sub-frames were
+  measured for the follow-up: 29–44 ms decode and 726,732 B compressed
+  (vs 1,067,591 B for the 4 MiB wheel frame's sections), i.e. a
+  variable-frame writer that splits deflate-stream spans into
+  ≤ 256 KiB frames is the route to a strict ≤ 50 ms bound everywhere;
+  it needs its own encoder path and is not part of this change.
+- `limni verify --deep`: **all content hashes match** on all six
+  images (4 / 4 / 7 / 7 / 1 / 1 drops).
+- Determinism: two `archive` framewrite runs of the py-rep tree
+  produced byte-identical manifests (sha256 `a89ec53c…`) and slabs
+  (`dc027191…`).
+- Tests: `cargo test --release -p limnifs-core --lib precomp_deflate_lw`
+  **3 passed** (raw-mode round-trip, transformed-mode round-trip with
+  embedded gzip, corrupt headers); `-p limnifs-core --lib seekable`
+  (includes `seekable_codec_classification` with 0x3A);
+  `cargo test --release -p limnifs-write --test
+  issue_658_adaptive_archive` **5 passed** (text-class frames are
+  `precomp-deflate-lw` raw-mode brotli-lw; embedded-deflate frame
+  transforms and beats raw `brotli-lw` by > 4 KB; weight-class frames
+  `shuffle+zstd`; max-ratio-seekable frames xml-xform; policy/TOML;
+  determinism; byte-exact round-trip; one-frame cold-window decode);
+  `cargo test --release -p limnifs-write --test v1_freeze_pin`
+  **1 passed**; `cargo fmt --all -- --check` clean; `cargo clippy` on
+  `limnifs-core` and `limnifs-write` clean; `cargo check --workspace`
+  clean. Old readers reject `0x3A` as an unsupported codec; only the
+  opt-in `archive` profile emits it. Spec registry row for `0x3A`
+  follows in the sibling spec repo (`registries/11-codec.md`).
+
+### Limits
+
+- The host remained heavily loaded (load average ~90 on 10 cores
+  during the session); CPU times are the stable column, wall times
+  are inflated. Whole-corpus python/gpt2 `framewrite` runs were not
+  attempted; the bounded trees (10.98 MB / 12.52 MB / 8 MiB) and the
+  32 MiB python dumps are the data reported, matching the wave-1
+  methodology.
+- The cold-window ≤ 50 ms bound holds for text-class frames and the
+  measured bounded-tree files (26.0 / 42.9 ms) but not for frames
+  carrying a large transformed deflate stream (76.6 / 158.6 ms); this
+  is the documented trade for the python ratio parity and is bounded
+  by the transform rebuild, not by cache state. The follow-up is
+  variable frame sizing that splits deflate-stream spans into
+  ≤ 256 KiB frames (measured 29–44 ms per 256 KiB wheel frame).

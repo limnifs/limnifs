@@ -885,6 +885,24 @@ fn prefetch_and_retry_flags_read_byte_exact() {
     );
 }
 
+/// Without the `http2` feature, `--http2` fails with a clear feature
+/// message instead of being silently ignored (the plain `http` build
+/// only carries the HTTP/1.1 transport).
+#[cfg(not(feature = "http2"))]
+#[test]
+fn http2_flag_requires_the_http2_feature() {
+    let fx = build_fixture("http2-no-feature", LocatorStyle::Http, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let out = run(&["cat", img, "/big.bin", "--remote", "--http2"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("built without the `http2` feature"),
+        "expected the http2 feature refusal: {stderr}"
+    );
+    assert_eq!(fx.server.requests(), 0, "refusal precedes network");
+}
+
 #[test]
 fn extract_writes_the_tree_from_remote_slabs() {
     let fx = build_fixture("extract", LocatorStyle::Http, false);

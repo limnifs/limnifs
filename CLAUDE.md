@@ -22,11 +22,12 @@ releases are automated (see Releases).
 
 ```sh
 cargo build --release                                # default feature set
-cargo build --release -p limni --features tar,sparse-index,xattr   # matches shipped binaries
+cargo build --release -p limni --features tar,sparse-index,xattr,mount-windows   # matches shipped binaries
 ```
 
-Release binaries ship with `tar`, `sparse-index`, and `xattr` enabled; default builds stay
-minimal.
+Release binaries ship with `tar`, `sparse-index`, `xattr`, and `mount-windows` enabled
+(`mount-windows` is the Windows ProjFS mount backend and an inert empty feature on Unix,
+so the same command covers every target); default builds stay minimal.
 
 ### Test
 
@@ -184,7 +185,7 @@ not the whole drop. Decoded drops and frames live in bounded SIEVE caches
 ### Feature flags
 
 `http` (HTTP/S3/IPFS locators), `http-tls` (`https://` locators via rustls +
-aws-lc-rs + webpki-roots; opt-in because aws-lc-rs builds C/asm), `fuse` (Unix read-only mount, `limni mount`), `mount-windows` (Windows read-only mount via the built-in ProjFS `ProjectedFSLib.dll`; no dependency; `limni mount`), `serve` (always compiled, std-only read-only WebDAV on localhost; macFUSE-free path), `tar` (tar streaming),
+aws-lc-rs + webpki-roots; opt-in because aws-lc-rs builds C/asm), `http2` (multiplexed HTTP/2 over h2c for `http://` locators via `h2` + `tokio`, `HttpLocator::with_http2(true)` / CLI `--http2`), `http2-tls` (ALPN `h2` over TLS via `tokio-rustls`; implies `http2` + `http-tls`), `fuse` (Unix read-only mount, `limni mount`), `mount-windows` (Windows read-only mount via the built-in ProjFS `ProjectedFSLib.dll`; no dependency; `limni mount`), `serve` (always compiled, std-only read-only WebDAV on localhost; macFUSE-free path), `tar` (tar streaming),
 `sparse-index` (layer-build Bloom fast path), `xattr` (extended attributes), `key-wrap`
 (HPKE X25519), `key-wrap-pq` (hybrid X25519 + ML-KEM-768 envelopes, version 2;
 opt-in, pulls pure-Rust `fips203` + `sha3`), `signing` (Ed25519 manifests), `signing-mldsa` (ML-DSA-65/87 manifest

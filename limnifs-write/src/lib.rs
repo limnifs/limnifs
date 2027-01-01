@@ -5397,12 +5397,16 @@ impl WriteContext {
                 // quality, in `seekable.binary_frame_bytes` frames —
                 // byte-shuffled zstd is smaller than `shuffle+xz` on
                 // weight data and decodes at >500 MB/s (~4 ms per
-                // 2 MiB frame). Text-class groups: `brotli-lw` in
-                // `seekable.frame_bytes` frames — Brotli's
-                // metablock-local entropy coding keeps the frame-size
-                // ratio cost to a fraction of xz's and its decoder is
-                // ~4x faster than LZMA. Deterministic from the group's
-                // majority class.
+                // 2 MiB frame). Text-class groups:
+                // `precomp-deflate-lw` (0x3A) in `seekable.frame_bytes`
+                // frames — a frame carrying verified deflate streams
+                // (ZIP/whl/PNG) gets the precomp transform over
+                // `brotli-lw` (matching `max-ratio`'s `precomp-deflate`
+                // group winner at Brotli decode speed), otherwise plain
+                // `brotli-lw`; Brotli's metablock-local entropy coding
+                // keeps the frame-size ratio cost small and its decoder
+                // is ~4x faster than LZMA. Deterministic from the
+                // group's majority class.
                 let adaptive_plan = if seekable.adaptive_groups() {
                     Some(match class {
                         classifier::Class::Binary => (
@@ -5410,7 +5414,7 @@ impl WriteContext {
                             seekable.binary_frame_bytes(),
                         ),
                         _ => (
-                            limnifs_core::codec::CODEC_BROTLI_LW,
+                            limnifs_core::codec::CODEC_PRECOMP_DEFLATE_LW,
                             seekable.frame_bytes,
                         ),
                     })

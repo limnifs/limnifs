@@ -25,7 +25,7 @@ cargo build --release
 # Extract
 ./target/release/limni extract my-project.lim output/
 
-# Mount (Unix: requires FUSE; Windows: requires --features mount-windows)
+# Mount (Unix: requires FUSE; Windows release binaries include ProjFS via mount-windows)
 ./target/release/limni --features fuse mount my-project.lim /mnt/limnifs
 
 # macFUSE-free / all-platform read-only browse: serve over WebDAV on localhost
@@ -67,7 +67,9 @@ cargo build --release
   `--max-total-bytes`, `--s3-endpoint`, `--s3-auth`, `--s3-region`,
   `--ipfs-gateway`, `--cache-dir`
   with `--cache-max-bytes` for a persistent on-disk cache of fetched
-  remote slab ranges, and `--ca-cert <PEM>` with `http-tls`). S3 SigV4
+  remote slab ranges, `--ca-cert <PEM>` with `http-tls`, and `--http2`
+  with the opt-in `http2` / `http2-tls` features to multiplex ranged
+  reads over HTTP/2). S3 SigV4
   signing for `s3://` locators is the opt-in `s3-auth` feature
   (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, optional
   `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`). Emit the
@@ -89,8 +91,9 @@ cargo build --release
   [docs/lazy-pull-toc.md](docs/lazy-pull-toc.md).
 - **Platform mounts and WebDAV serving.** Read-only mount on Linux and
   macOS via `limni mount` (`fuse` feature, libfuse/macFUSE), on Windows
-  via the built-in Projected File System (`mount-windows` feature:
-  `ProjectedFSLib`, no driver install, Windows 10 1809+), and a
+  via the built-in Projected File System (`mount-windows` feature,
+  included in the Windows release binaries: `ProjectedFSLib`, no driver
+  install, Windows 10 1809+), and a
   macFUSE-free path on every OS via `limni serve <image>`, a built-in
   read-only WebDAV server on localhost (no dependency, no kernel
   extension; mount the URL with the OS WebDAV client). See
@@ -108,7 +111,11 @@ cargo build --release
   [--layout DIR]` emits the referrer manifest or a complete OCI layout
   offline. Registry auth covers bearer-token challenges, Basic, Docker
   config / `LIMNI_REGISTRY_*` environment credentials, and optional
-  SigV4 (`s3-auth`); the network client is feature-gated behind `http`
+  SigV4 (`s3-auth`); `limni push --with-attestation <bundle.json>`
+  (alias `--bundle`) attaches a Sigstore provenance bundle as an OCI
+  1.1 referrer of the pushed image manifest (validated against the `.lim`
+  manifest before upload; referrers API with `sha256-<hex>` fallback
+  tag); the network client is feature-gated behind `http`
   (`http-tls` for `https://`), so default builds stay air-gapped. See
   [docs/oci-lazy-pull.md](docs/oci-lazy-pull.md).
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
@@ -341,6 +348,8 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | (default) | BLAKE3, LZ4, ZSTD, Brotli, DEFLATE, Snappy, Ed25519 | yes |
 | `http` | HTTP range streaming for remote slab locators (`https://` too with `http-tls`); enables the CLI's `--remote` read commands and the OCI distribution client (`limni push` / registry `limni pull`, `limnifs_core::oci::registry`) | network required |
 | `http-tls` | `https://` slab locators via rustls + webpki-roots (private CAs via `HttpLocator::with_root_store` or the CLI's `--ca-cert <PEM>`); pulls `aws-lc-rs`, which builds C/assembly | network required, C toolchain |
+| `http2` | Multiplexed HTTP/2 for `http://` remote slab locators (h2c prior knowledge; `HttpLocator::with_http2(true)`, CLI `--http2`); pure-Rust `h2` + `tokio` + `http` + `bytes` | network required |
+| `http2-tls` | HTTP/2 over TLS for `https://` slab locators: ALPN `h2` via `tokio-rustls` over the `http-tls` rustls config, falling back to HTTP/1.1 when the server does not select `h2` (implies `http2` + `http-tls`) | network required, C toolchain |
 | `s3-auth` | AWS SigV4 request signing for `s3://` remote slab locators (implies `http`; CLI `--s3-auth` / `--s3-region`, credentials from the AWS environment) | network required |
 | `fuse` | FUSE mount (Unix; `limni mount`) | system FUSE required |
 | `mount-windows` | ProjFS read-only mount on Windows (`limni mount`; built-in `ProjectedFSLib.dll`, no dependency) | Windows 10 1809+ / Server 2019+ |
@@ -352,10 +361,11 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 | `signing` | Ed25519 manifest signing | yes |
 | `signing-mldsa` | ML-DSA-65 / ML-DSA-87 post-quantum manifest signing (FIPS 204) | yes |
 
-Official release binaries are built with `tar`, `sparse-index`, and
-`xattr` enabled; the default `cargo build` stays minimal. `limni serve`
-(WebDAV) is always compiled and needs no dependency or feature; the
-mount backends (`fuse`, `mount-windows`) are opt-in. See
+Official release binaries are built with `tar`, `sparse-index`, `xattr`,
+and `mount-windows` enabled (`mount-windows` is inert off Windows); the
+default `cargo build` stays minimal. `limni serve` (WebDAV) is always
+compiled and needs no dependency or feature; the mount backends
+(`fuse`, `mount-windows`) are opt-in when building from source. See
 [docs/platform-mounts.md](docs/platform-mounts.md).
 
 ## Manifest signing
@@ -395,8 +405,13 @@ bundle for an existing image, `limni verify-sig <IMAGE> --bundle
 verify it offline (signature, subject digest, recomputed `ManifestRoot`),
 and `limni attest-release` attests release artifacts as SLSA Provenance
 v1. `limni export-oci --bundle` attaches the bundle as an OCI 1.1
-referrer. Key-based only: keyless/Fulcio and Rekor verification are
-explicitly unsupported; see [docs/provenance.md](docs/provenance.md).
+referrer; `limni push --with-attestation <bundle.json>` (alias
+`--bundle`) attaches it as an OCI 1.1 referrer of the pushed `.lim`
+image manifest in a registry (bundle validated against the image
+first). CI verifies an emitted bundle with the independent `cosign`
+(`cosign verify-blob-attestation`, pinned v3.1.3) and rejects a
+tampered image. Key-based only: keyless/Fulcio and Rekor verification
+are explicitly unsupported; see [docs/provenance.md](docs/provenance.md).
 
 ## Installation
 

@@ -61,6 +61,14 @@ http = ["limnifs-core/http"]
 # TLS for network-first `https://` slab locators (rustls + aws-lc-rs;
 # see limnifs-core `http-tls`); implies the CLI `http` gate.
 http-tls = ["http", "limnifs-core/http-tls"]
+# Multiplexed HTTP/2 for remote reads (`--http2`; see limnifs-core
+# `http2`): cleartext h2c for `http://` slab locators. Opt-in; default
+# builds stay air-gapped and dependency-free.
+http2 = ["http", "limnifs-core/http2"]
+# HTTP/2 over TLS (`--http2` with `https://` slab locators): ALPN `h2`
+# via tokio-rustls over the `http-tls` rustls configuration. Falls back
+# to HTTP/1.1 when the server does not select `h2`.
+http2-tls = ["http2", "http-tls", "limnifs-core/http2-tls"]
 # Windows read-only mount via the built-in Projected File System
 # (`ProjectedFSLib.dll`, Windows 10 1809+; see `projfs.rs` and
 # `projfs_core.rs`, #662). No new dependency: the FFI is a handful of

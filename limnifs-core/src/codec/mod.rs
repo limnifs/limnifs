@@ -45,6 +45,9 @@ pub mod precomp_deflate;
 mod precomp_deflate_enc;
 #[cfg(test)]
 mod precomp_deflate_fixtures;
+/// Frame codec `0x3A`: precomp deflate transform over `brotli-lw`
+/// (#658).
+pub mod precomp_deflate_lw;
 #[cfg(test)]
 mod precomp_deflate_reencode_fixtures;
 mod precomp_deflate_v2;
@@ -269,6 +272,18 @@ pub const CODEC_BROTLI_LW: u8 = 0x38;
 /// emitted by the tensor-dedup writer path; old readers report `0x39`
 /// as an unsupported codec.
 pub const CODEC_ML_TENSOR_DELTA: u8 = 0x39;
+
+/// Codec id `0x3A`: precomp deflate-stream transform over a Brotli
+/// large-window stream (`precomp-deflate-lw`, `PDL1` container, #658) —
+/// the `archive` profile's text-class frame codec. Each frame is run
+/// through the `0x36` deflate-stream transform (ZIP/GZIP/PNG scanner,
+/// `PCD2` payload layout) with the payload's three regions compressed
+/// as separate `brotli-lw` (0x38) streams; a frame without a
+/// transformable stream — or whose transform does not beat plain
+/// `brotli-lw` — is stored as a raw `brotli-lw` stream. Decode is
+/// byte-exact and bounded (`8× plaintext + 1 MiB`, capped at 256 MiB
+/// payload). Old readers report `0x3A` as an unsupported codec.
+pub const CODEC_PRECOMP_DEFLATE_LW: u8 = 0x3A;
 
 /// Codec id 0xFE: REFERENCED. Sentinel codec id for drops that are
 /// not stored in this image's slabs — the bytes live in a base image
@@ -678,6 +693,8 @@ impl Default for CodecRegistry {
         registry.register(Box::new(precomp_jpeg::PrecompJpegCodec));
         // Brotli large-window (`0x38`, #640).
         registry.register(Box::new(brotli_lw::BrotliLwCodec));
+        // Precomp deflate transform over brotli-lw (`0x3A`, #658).
+        registry.register(Box::new(precomp_deflate_lw::PrecompDeflateLwCodec));
         registry
     }
 }

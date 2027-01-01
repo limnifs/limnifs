@@ -1187,6 +1187,37 @@ mod registry_tests {
         panic!("no TOC referrer manifest for subject {subject_digest} in {repo}");
     }
 
+    /// Generate an Ed25519 keypair in `dir/keys` and sign an image
+    /// provenance bundle for `image` at `<image>.sigstore.json`.
+    /// Returns the bundle bytes and the public key path.
+    fn sign_provenance_bundle(
+        image: &std::path::Path,
+        dir: &std::path::Path,
+    ) -> (Vec<u8>, PathBuf) {
+        let keys = dir.join("keys");
+        std::fs::create_dir_all(&keys).expect("keys dir");
+        let out = run(&["sign-keygen", "--out-dir", keys.to_str().unwrap()]);
+        assert_success(&out, "sign-keygen");
+        let bundle = dir.join(format!(
+            "{}.sigstore.json",
+            image.file_name().expect("file name").to_string_lossy()
+        ));
+        let out = run_with_env(
+            &[
+                "provenance",
+                image.to_str().unwrap(),
+                "--sign-key",
+                keys.join("signing.pem").to_str().unwrap(),
+                "--out",
+                bundle.to_str().unwrap(),
+            ],
+            &[("SOURCE_DATE_EPOCH", Some("1700000000"))],
+        );
+        assert_success(&out, "provenance");
+        let bytes = std::fs::read(&bundle).expect("bundle bytes");
+        (bytes, keys.join("signing-pub.pem"))
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn push_pull_round_trip_with_referrer_and_toc() {
@@ -1314,6 +1345,454 @@ mod registry_tests {
         assert_success(&out, "pull --no-toc");
         assert!(!dest_notoc.join("toc.json").exists());
         assert!(dest_notoc.join("image.lim").is_file());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn push_with_attestation_attaches_sigstore_referrer() {
+        use limnifs_core::oci_referrer::{
+            OciReferrerManifest, OCI_EMPTY_CONFIG_BYTES, OCI_EMPTY_CONFIG_DIGEST,
+            OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        };
+        use limnifs_core::provenance::SIGSTORE_BUNDLE_MEDIA_TYPE_V03;
+        use limnifs_core::provenance::{sha256_hex, SigstoreJsonBundle};
+
+        let fx = CliFixture::new("attest", false);
+        let (bundle_bytes, pubkey) = sign_provenance_bundle(&fx.image, &fx.dir);
+        let bundle_path = fx.dir.join("image.lim.sigstore.json");
+        assert_eq!(
+            std::fs::read(&bundle_path).expect("bundle is <image>.sigstore.json"),
+            bundle_bytes
+        );
+
+        let reg = MockRegistry::start(|_| {});
+        let reference = reg.reference("attest/repo", "v1");
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--with-attestation",
+            bundle_path.to_str().unwrap(),
+        ]);
+        assert_success(&out, "push --with-attestation");
+        let stdout = stdout_string(&out);
+        assert!(
+            stdout.contains("attestation referrers: registry referrers API"),
+            "got: {stdout}"
+        );
+
+        // The pushed OCI image manifest and its .lim manifest layer.
+        let manifest_bytes = reg.with_state(|s| s.manifests["attest/repo"]["v1"].clone());
+        let image_digest = sha256_digest(&manifest_bytes);
+        let image_manifest = OciManifest::from_json(&manifest_bytes).expect("image manifest");
+        let lim_layer = image_manifest
+            .layers
+            .iter()
+            .find(|l| l.media_type == MEDIA_TYPE_LIM_MANIFEST)
+            .expect(".lim manifest layer")
+            .clone();
+        let lim_file_bytes = std::fs::read(&fx.image).expect(".lim manifest file");
+        let lim_file_digest = sha256_digest(&lim_file_bytes);
+        assert_eq!(
+            lim_layer.digest, lim_file_digest,
+            "the .lim layer blob is the .lim manifest file"
+        );
+
+        // The Sigstore referrer manifest: artifactType = bundle media
+        // type, subject = the OCI image manifest (digest + size), one
+        // layer = the bundle blob.
+        let (referrer_digest, referrer_bytes) = reg.with_state(|s| {
+            for (digest, bytes) in &s.manifests["attest/repo"] {
+                let Ok(manifest) = OciReferrerManifest::from_json_bytes(bytes) else {
+                    continue;
+                };
+                if manifest.artifact_type == SIGSTORE_BUNDLE_MEDIA_TYPE_V03 {
+                    return (digest.clone(), bytes.clone());
+                }
+            }
+            panic!("no Sigstore referrer manifest in attest/repo");
+        });
+        assert_eq!(referrer_digest, sha256_digest(&referrer_bytes));
+        let referrer =
+            OciReferrerManifest::from_json_bytes(&referrer_bytes).expect("referrer manifest");
+        assert_eq!(referrer.artifact_type, SIGSTORE_BUNDLE_MEDIA_TYPE_V03);
+        assert_eq!(
+            referrer.subject.digest, image_digest,
+            "referrer subject is the pushed OCI image manifest digest"
+        );
+        assert_eq!(referrer.subject.media_type, OCI_IMAGE_MANIFEST_MEDIA_TYPE);
+        assert_eq!(referrer.subject.size, manifest_bytes.len() as u64);
+        assert_eq!(referrer.layers.len(), 1);
+        assert_eq!(
+            referrer.layers[0].media_type,
+            SIGSTORE_BUNDLE_MEDIA_TYPE_V03
+        );
+        assert_eq!(referrer.layers[0].digest, sha256_digest(&bundle_bytes));
+        assert_eq!(referrer.layers[0].size, bundle_bytes.len() as u64);
+        assert_eq!(referrer.config.digest, OCI_EMPTY_CONFIG_DIGEST);
+        assert_eq!(
+            referrer.config.media_type,
+            limnifs_core::oci::MEDIA_TYPE_OCI_EMPTY_CONFIG
+        );
+        assert_eq!(referrer.config.size, 2);
+
+        // The bundle's in-toto statement subject is the .lim manifest
+        // (layer 0) digest — the image file that was signed.
+        let bundle =
+            SigstoreJsonBundle::from_json(std::str::from_utf8(&bundle_bytes).expect("bundle utf8"))
+                .expect("bundle parses");
+        let statement = bundle.statement_payload().expect("statement");
+        assert_eq!(
+            statement.subject[0]
+                .digest
+                .get("sha256")
+                .map(String::as_str),
+            Some(sha256_hex(&lim_file_bytes).as_str()),
+            "statement subject sha256 = .lim layer digest"
+        );
+        assert_eq!(
+            bundle.media_type, SIGSTORE_BUNDLE_MEDIA_TYPE_V03,
+            "bundle media type names the referrer artifactType"
+        );
+
+        // The bundle blob, the empty OCI config blob and the TOC blob
+        // are all in the repository.
+        let toc_digest = image_manifest
+            .annotations
+            .get(ANNOTATION_TOC_DIGEST)
+            .expect("toc digest annotation")
+            .clone();
+        reg.with_state(|s| {
+            let blobs = &s.blobs["attest/repo"];
+            assert_eq!(
+                blobs.get(&sha256_digest(&bundle_bytes)).map(Vec::as_slice),
+                Some(bundle_bytes.as_slice()),
+                "bundle blob stored under its sha256"
+            );
+            assert_eq!(
+                blobs.get(OCI_EMPTY_CONFIG_DIGEST).map(Vec::as_slice),
+                Some(OCI_EMPTY_CONFIG_BYTES),
+                "OCI 1.1 empty config blob stored"
+            );
+            assert!(blobs.contains_key(&toc_digest), "TOC blob stored");
+        });
+
+        // The referrers API lists both referrers of the image manifest:
+        // the TOC and the Sigstore attestation.
+        let client = RegistryClient::new(RegistryConfig {
+            plain_http: true,
+            ..RegistryConfig::default()
+        });
+        let parsed = parse_reference(&reference, true).expect("reference");
+        let index = client
+            .referrers(&parsed, &image_digest)
+            .expect("referrers request")
+            .expect("referrers API supported");
+        let attestation_entry = index
+            .manifests
+            .iter()
+            .find(|d| d.artifact_type.as_deref() == Some(SIGSTORE_BUNDLE_MEDIA_TYPE_V03))
+            .expect("attestation referrer listed by the referrers API");
+        assert_eq!(attestation_entry.digest, referrer_digest);
+        assert_eq!(
+            attestation_entry.media_type,
+            limnifs_core::oci::MEDIA_TYPE_OCI_MANIFEST
+        );
+        assert_eq!(attestation_entry.size, referrer_bytes.len() as u64);
+        assert!(
+            index
+                .manifests
+                .iter()
+                .any(|d| d.artifact_type.as_deref() == Some(MEDIA_TYPE_LIM_TOC)),
+            "TOC referrer still listed"
+        );
+
+        // The local bundle verifies against the image + public key.
+        let out = run(&[
+            "verify-provenance",
+            bundle_path.to_str().unwrap(),
+            fx.image.to_str().unwrap(),
+            "--pubkey",
+            pubkey.to_str().unwrap(),
+        ]);
+        assert_success(&out, "verify-provenance");
+
+        // The image still pulls cleanly: the attestation referrer is
+        // not mistaken for the TOC referrer.
+        let dest = fx.dir.join("pulled");
+        let out = run(&[
+            "pull",
+            &reference,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--plain-http",
+        ]);
+        assert_success(&out, "pull with attestation referrer");
+        assert!(stdout_string(&out).contains("via referrers API"));
+        assert_image_dir_matches(&fx, &dest);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn push_with_attestation_uses_referrer_tag_fallback() {
+        use limnifs_core::oci_referrer::OciReferrerManifest;
+        use limnifs_core::provenance::SIGSTORE_BUNDLE_MEDIA_TYPE_V03;
+
+        let fx = CliFixture::new("attest-fallback", false);
+        let (bundle_bytes, _pubkey) = sign_provenance_bundle(&fx.image, &fx.dir);
+        let bundle_path = fx.dir.join("image.lim.sigstore.json");
+        let reg = MockRegistry::start(|s| s.referrers_supported = false);
+        let reference = reg.reference("attest-fallback/repo", "v1");
+        // `--bundle` is the documented alias of `--with-attestation`.
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+        ]);
+        assert_success(&out, "push --bundle without referrers API");
+        let stdout = stdout_string(&out);
+        assert!(
+            stdout.contains("referrers:     fallback tag sha256-"),
+            "TOC fallback tag: {stdout}"
+        );
+        assert!(
+            stdout.contains("attestation referrers: fallback tag sha256-"),
+            "attestation fallback tag: {stdout}"
+        );
+
+        let manifest_bytes = reg.with_state(|s| s.manifests["attest-fallback/repo"]["v1"].clone());
+        let image_digest = sha256_digest(&manifest_bytes);
+        let tag = format!(
+            "sha256-{}",
+            image_digest.strip_prefix("sha256:").expect("prefix")
+        );
+        let index_bytes = reg.with_state(|s| s.manifests["attest-fallback/repo"][&tag].clone());
+        let index = OciIndex::from_json(&index_bytes).expect("fallback index");
+        // One fallback tag index carries both referrers: the TOC
+        // descriptor (written by the image push) and the attestation
+        // descriptor appended by the attestation push.
+        assert_eq!(index.manifests.len(), 2, "index: {:?}", index.manifests);
+        assert!(
+            index
+                .manifests
+                .iter()
+                .any(|d| d.artifact_type.as_deref() == Some(MEDIA_TYPE_LIM_TOC)),
+            "TOC descriptor survives in the fallback index"
+        );
+        let attestation = index
+            .manifests
+            .iter()
+            .find(|d| d.artifact_type.as_deref() == Some(SIGSTORE_BUNDLE_MEDIA_TYPE_V03))
+            .expect("attestation descriptor in the fallback index");
+        assert_eq!(
+            attestation.media_type,
+            limnifs_core::oci::MEDIA_TYPE_OCI_MANIFEST
+        );
+        let referrer_bytes =
+            reg.with_state(|s| s.manifests["attest-fallback/repo"][&attestation.digest].clone());
+        assert_eq!(sha256_digest(&referrer_bytes), attestation.digest);
+        assert_eq!(attestation.size, referrer_bytes.len() as u64);
+        let referrer =
+            OciReferrerManifest::from_json_bytes(&referrer_bytes).expect("referrer manifest");
+        assert_eq!(referrer.subject.digest, image_digest);
+        assert_eq!(
+            referrer.layers[0].digest,
+            sha256_digest(&bundle_bytes),
+            "referrer layer digest binds the pushed bundle bytes"
+        );
+
+        // The image still pulls through the same fallback tag (the
+        // TOC descriptor is still found next to the attestation one).
+        let dest = fx.dir.join("pulled");
+        let out = run(&[
+            "pull",
+            &reference,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--plain-http",
+        ]);
+        assert_success(&out, "pull via referrer tag");
+        assert!(
+            stdout_string(&out).contains("via referrer tag"),
+            "got: {}",
+            stdout_string(&out)
+        );
+        assert_image_dir_matches(&fx, &dest);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn push_with_attestation_refuses_tampered_or_mismatched_bundle() {
+        use limnifs_core::provenance::{base64_decode, base64_encode, SigstoreJsonBundle};
+
+        let fx = CliFixture::new("attest-tamper", false);
+        let reg = MockRegistry::start(|_| {});
+        let reference = reg.reference("attest-tamper/repo", "v1");
+        let repo_is_empty = || {
+            reg.with_state(|s| {
+                s.manifests
+                    .get("attest-tamper/repo")
+                    .is_none_or(std::collections::HashMap::is_empty)
+                    && s.blobs
+                        .get("attest-tamper/repo")
+                        .is_none_or(std::collections::HashMap::is_empty)
+            })
+        };
+
+        // 1. Malformed JSON fails closed before any upload.
+        let malformed = fx.dir.join("malformed.json");
+        std::fs::write(&malformed, b"{not json").expect("write malformed");
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--with-attestation",
+            malformed.to_str().unwrap(),
+        ]);
+        assert!(!out.status.success(), "malformed bundle must fail push");
+        let err = stderr_string(&out);
+        assert!(err.contains("bundle JSON"), "got: {err}");
+        assert!(repo_is_empty(), "nothing is pushed on a bad bundle");
+
+        // 2. A valid bundle signed for a different image: the statement
+        //    subject does not match the .lim manifest being pushed.
+        let other_src = fx.dir.join("other-src");
+        std::fs::create_dir_all(&other_src).expect("other src");
+        std::fs::write(other_src.join("different.txt"), b"another image\n").expect("write other");
+        let other_image = fx.dir.join("other.lim");
+        let out = run(&[
+            "limn",
+            other_src.to_str().unwrap(),
+            other_image.to_str().unwrap(),
+        ]);
+        assert_success(&out, "limn other image");
+        let (_other_bundle, _other_pub) = sign_provenance_bundle(&other_image, &fx.dir);
+        let other_bundle = fx.dir.join("other.lim.sigstore.json");
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--with-attestation",
+            other_bundle.to_str().unwrap(),
+        ]);
+        assert!(
+            !out.status.success(),
+            "bundle for another image must fail push"
+        );
+        let err = stderr_string(&out);
+        assert!(err.contains("subject does not match"), "got: {err}");
+        assert!(repo_is_empty(), "nothing is pushed on a subject mismatch");
+
+        // 3. A bundle with the statement payload tampered in place (the
+        //    subject sha256 rewritten) fails the same binding check.
+        let (good_bytes, pubkey) = sign_provenance_bundle(&fx.image, &fx.dir);
+        let good_bundle = fx.dir.join("image.lim.sigstore.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&good_bytes).expect("bundle JSON value");
+        let payload_b64 = value["dsseEnvelope"]["payload"]
+            .as_str()
+            .expect("dsse payload")
+            .to_owned();
+        let payload = base64_decode(&payload_b64).expect("payload base64");
+        let mut statement: serde_json::Value =
+            serde_json::from_slice(&payload).expect("statement JSON");
+        statement["subject"][0]["digest"]["sha256"] = serde_json::Value::String("0".repeat(64));
+        value["dsseEnvelope"]["payload"] =
+            serde_json::Value::String(base64_encode(&serde_json::to_vec(&statement).unwrap()));
+        let tampered = fx.dir.join("tampered.sigstore.json");
+        std::fs::write(&tampered, serde_json::to_vec(&value).unwrap()).expect("write tampered");
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--with-attestation",
+            tampered.to_str().unwrap(),
+        ]);
+        assert!(!out.status.success(), "tampered payload must fail push");
+        let err = stderr_string(&out);
+        assert!(err.contains("subject does not match"), "got: {err}");
+        assert!(repo_is_empty(), "nothing is pushed on a tampered payload");
+
+        // 4. A structurally broken bundle (missing dsseEnvelope) fails.
+        let mut broken: serde_json::Value =
+            serde_json::from_slice(&good_bytes).expect("bundle JSON value");
+        broken
+            .as_object_mut()
+            .expect("object")
+            .remove("dsseEnvelope");
+        let broken_path = fx.dir.join("broken.sigstore.json");
+        std::fs::write(&broken_path, serde_json::to_vec(&broken).unwrap()).expect("write broken");
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--with-attestation",
+            broken_path.to_str().unwrap(),
+        ]);
+        assert!(!out.status.success(), "bundle without DSSE must fail push");
+        assert!(
+            stderr_string(&out).contains("dsseEnvelope"),
+            "got: {}",
+            stderr_string(&out)
+        );
+        assert!(repo_is_empty(), "nothing is pushed on a broken bundle");
+
+        // 5. After a good push, the referrer manifest's layer digest
+        //    binds the stored bundle bytes: tampering the stored blob
+        //    breaks the digest, and verifying the tampered bytes fails.
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--with-attestation",
+            good_bundle.to_str().unwrap(),
+        ]);
+        assert_success(&out, "push with valid attestation");
+        let bundle_digest = sha256_digest(&good_bytes);
+        reg.with_state_mut(|s| {
+            let blob = s
+                .blobs
+                .get_mut("attest-tamper/repo")
+                .expect("repo blobs")
+                .get_mut(&bundle_digest)
+                .expect("bundle blob");
+            blob[0] ^= 0xff;
+        });
+        let stored = reg.with_state(|s| s.blobs["attest-tamper/repo"][&bundle_digest].clone());
+        assert_ne!(
+            sha256_digest(&stored),
+            bundle_digest,
+            "tampered stored bundle no longer matches the referrer layer digest"
+        );
+        let tampered_file = fx.dir.join("stored-tampered.json");
+        std::fs::write(&tampered_file, &stored).expect("write stored tampered");
+        let out = run(&[
+            "verify-provenance",
+            tampered_file.to_str().unwrap(),
+            fx.image.to_str().unwrap(),
+            "--pubkey",
+            pubkey.to_str().unwrap(),
+        ]);
+        assert!(
+            !out.status.success(),
+            "verification of tampered bundle bytes must fail"
+        );
+
+        // The untouched bundle still parses as the Sigstore bundle that
+        // was pushed.
+        let parsed =
+            SigstoreJsonBundle::from_json(std::str::from_utf8(&good_bytes).expect("bundle utf8"))
+                .expect("good bundle parses");
+        assert!(parsed.dsse_envelope.is_some());
     }
 
     #[test]
