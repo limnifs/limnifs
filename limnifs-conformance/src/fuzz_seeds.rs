@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn slab_seeds_parse_and_decode_every_drop() {
         let seeds = slab_decode_seeds();
-        assert!(!seeds.is_empty());
+        assert_ne!(seeds, Vec::new());
         for seed in seeds {
             let view = limnifs_core::parse_slab(&seed.bytes)
                 .unwrap_or_else(|e| panic!("{}: parse_slab: {e}", seed.name));
@@ -1135,10 +1135,10 @@ mod tests {
     #[test]
     fn metadata_blob_seeds_are_unique_and_bounded() {
         let seeds = metadata_blob_seeds();
-        assert!(!seeds.is_empty());
+        assert_ne!(seeds, Vec::new());
         let mut seen = HashSet::new();
         for seed in &seeds {
-            assert!(!seed.bytes.is_empty());
+            assert_ne!(seed.bytes, Vec::new());
             assert!(seed.bytes.len() <= 4096);
             assert!(seen.insert(seed.bytes.clone()));
         }
