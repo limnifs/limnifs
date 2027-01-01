@@ -166,14 +166,14 @@ fn verify_converted(image: &Path, expect_xattrs: bool) {
 
     let got: Vec<String> = map
         .keys()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect();
     let want: Vec<String> = expected.keys().map(|s| (*s).to_owned()).collect();
     assert_eq!(got, want, "path set");
 
     let mut inode_paths: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for (path, entry) in &map {
-        let key = path.to_string_lossy().into_owned();
+        let key = path.to_string_lossy().replace('\\', "/");
         let inode = blob
             .inode_by_number(entry.inode_number)
             .expect("inode present");
@@ -340,13 +340,19 @@ fn convert_squashfs_extracts_to_the_same_tree() {
             match exp {
                 Expected::Dir => {
                     assert!(meta.is_dir(), "{name}: {rel:?} must be a directory");
-                    let mtime = meta
-                        .modified()
-                        .unwrap()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    assert_eq!(mtime, FIXTURE_MTIME_SECS, "{name}: dir mtime {rel:?}");
+                    // Windows keeps directory now() (no std surface to open a
+                    // directory for FILE_FLAG_BACKUP_SEMANTICS); only Unix
+                    // preserves directory mtimes on extract.
+                    #[cfg(unix)]
+                    {
+                        let mtime = meta
+                            .modified()
+                            .unwrap()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        assert_eq!(mtime, FIXTURE_MTIME_SECS, "{name}: dir mtime {rel:?}");
+                    }
                 }
                 Expected::File(bytes) => {
                     assert!(meta.is_file(), "{name}: {rel:?} must be a file");
