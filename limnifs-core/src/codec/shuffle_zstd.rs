@@ -24,7 +24,9 @@ use omnizip::filters::Filter;
 
 use crate::codec::composite;
 use crate::codec::shuffle_xz::choose_item_size;
-use crate::codec::{Codec, CodecTunables, CoreError, CODEC_SHUFFLE_ZSTD, CODEC_ZSTD};
+use crate::codec::{
+    check_expected_len, Codec, CodecTunables, CoreError, CODEC_SHUFFLE_ZSTD, CODEC_ZSTD,
+};
 
 /// Below this the shuffle pass costs more than the zstd stage saves.
 const MIN_SHUFFLE_SIZE: usize = 512;
@@ -72,15 +74,16 @@ impl Codec for ShuffleZstdCodec {
         composite::filter_then_compress_with_tunables(plaintext, &filter, CODEC_ZSTD, tunables)
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         // The filter's decode reads the item size from the filtered
         // stream's header, so one decoder handles 2, 4 and 8.
-        composite::decompress_then_filter(
+        let out = composite::decompress_then_filter(
             compressed,
             &ByteShuffle::new(4),
             CODEC_ZSTD,
             "shuffle+zstd",
-        )
+        )?;
+        check_expected_len("shuffle+zstd", out, expected_len)
     }
 }
 

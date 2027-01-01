@@ -7,6 +7,7 @@
 //! Clean-room implementation from Matt Mahoney's public-domain
 //! ZPAQ specification. No GPL code in the source tree.
 
+use crate::codec::check_expected_len;
 use crate::codec::Codec;
 use crate::codec::CODEC_ZPAQ;
 use crate::error::CoreError;
@@ -29,9 +30,10 @@ impl Codec for ZpaqCodec {
         Ok(omnizip::zpaq::compress(plaintext))
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        omnizip::zpaq::decompress(compressed).map_err(|e| CoreError::Corrupt {
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+        let out = omnizip::zpaq::decompress(compressed).map_err(|e| CoreError::Corrupt {
             reason: format!("zpaq decompress: {e}"),
-        })
+        })?;
+        check_expected_len("zpaq", out, expected_len)
     }
 }

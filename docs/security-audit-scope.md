@@ -1,6 +1,7 @@
 # Security audit scope and internal pre-audit
 
 **Status:** internal pre-audit completed 2026-12-31 for v0.4.14 (`af210169`);
+follow-up fixes 2027-01-01 (v0.4.21: F-13 closed, F-18 hardened — see §10);
 external third-party audit still to be engaged (owner process, tracking
 issue [#491](https://github.com/limnifs/limnifs/issues/491)).
 **Audit target:** LimniFS v0.4.14 — workspace crates `limnifs-format`,
@@ -34,9 +35,20 @@ What this internal pass did:
 - Fixed the concrete findings that were safe to fix now in the same
   branch (`audit/491-internal-preaudit`); each fix has a regression test.
 - Ran the automated checks in §9 and recorded exact outcomes.
-- Left genuine product/spec decisions (wire ceilings, independent crypto
-  test vectors, threat-model statements) in the open findings register
-  (§10) rather than deciding them unilaterally.
+- Left genuine product/spec decisions (wire ceilings, threat-model
+  statements) in the open findings register (§10) rather than deciding
+  them unilaterally.
+
+Follow-up 2027-01-01 (v0.4.21): F-13 closed — the RFC 7253 Appendix A
+AES-256/TAGLEN=128 known-answer vector is pinned in `limnifs-ocb3` and
+in `limnifs-conformance/tests/ocb3_vectors.rs`; it caught a real
+`initial_offset` nonce-window bug in `limnifs-ocb3` (fixed). F-18
+hardened: XZ decodes through `xz_decompress_with_limit(expected_len)`,
+Snappy validates its declared-length preamble before the decoder
+allocates, Deflate64 and the other whole-`Vec` wrappers verify the
+decoded length equals `expected_len` (`codec::check_expected_len`,
+regression test `limnifs-core/tests/codec_expected_len.rs`). F-12
+remains an owner/spec decision (see §10).
 
 What is still required: engage an external auditor (owner), hand them this
 document plus the repository and spec, receive and triage the report, and
@@ -208,12 +220,19 @@ Bounds and defences added or confirmed in this pass:
   raised from 64 MiB by #544); slab ceiling 64 MiB default; seekable
   frames default 256 KiB.
 
-Residual risk for the auditor (F-18): most third-party/omnizip decoders
-decode first and compare length at the end (`expected_len` is a hint, not
-a hard stop). A crafted stream inside a legal 128 MiB drop can expand
-past the declared length before the post-check rejects it. The LZ4 and
-ZSTD in-tree paths were hardened in this pass; XZ/Brotli/DEFLATE/BZip2/
-PPMd and the transform/precomp inner decoders should be reviewed for
+Residual risk for the auditor (F-18, updated 2027-01-01): the LZ4 and
+ZSTD in-tree paths reject output past the declared length as it is
+produced; XZ passes `expected_len` as the upstream output ceiling
+(`xz_decompress_with_limit`); PPMd7/8 decode exactly the header-declared
+size (which must equal `expected_len`); DEFLATE/libdeflate decode under
+the upstream 1032×-input ratio cap. The Snappy wrapper validates the
+block preamble against `expected_len` before the upstream decoder
+allocates. Every codec wrapper verifies the decoded length equals
+`expected_len` (`codec::check_expected_len`). Still residual: Brotli
+(frozen `omnizip-brotli` and the unified `brotli-lw` decoder), BZip2,
+ZPAQ, GLZA, FLAC, Rice++, the Deflate64 wire decoder and the warm-start
+XZ prefix path decode a whole `Vec` before the caller can reject a
+length mismatch; the external auditor should review these for
 output-length caps or upstream-allocated dictionary sizes.
 
 ## 6. Cryptographic inventory
@@ -542,12 +561,12 @@ decision or work outside this pass.
 | F-10 | Low | `key_wrap::KeyPair` derived `Debug`, printing the 32-byte X25519 secret scalar in `{kp:?}` (other key types already redact). | `limnifs-core/src/key_wrap.rs:95` | **Fixed** — custom `Debug` prints public key + `<redacted>`; test `keypair_debug_redacts_secret` |
 | F-11 | Low (latent) | `limnifs-ocb3` precomputes 24 L-values; inputs ≥ 2^28 bytes (256 MiB) index past the table and panic. No product data path selects OCB3 today (public crate + `aead_ops` registry only; drop plaintext ceiling is 128 MiB), but the fallible AEAD registry accepted arbitrary lengths. | `limnifs-ocb3/src/lib.rs:58-59`; `limnifs-core/src/aead_ops.rs:180/206` | **Fixed (guard)** — exported `MAX_INPUT_BYTES`; `aead_ops` encrypt/decrypt reject oversized plaintext/AAD with `Corrupt`; doc comment corrected (was "≈1 GiB"). Direct `limnifs-ocb3` API still panics on oversized input by design (documented on the constant). |
 | F-12 | Medium (open) | Metadata reference v2 inline `uncompressed_len` is unbounded (u32, up to 4 GiB) and the 1 MiB ceiling covers only on-wire bytes (spec `bit-level/38` says so explicitly). A ≤ 1 MiB compressed inline blob can demand a multi-GiB decode; writer output can legitimately inline metadata whose compressed form is ≤ threshold but uncompressed is larger, so a reader-side ceiling is a wire-format/spec decision. F-07 caps the initial reserve to 128 MiB, but actual expansion is still codec-driven. | `limnifs-core/src/metadata_reference.rs:179-260` | **Open** — owner/spec decision needed: cap `uncompressed_len` (and document/version it in `bit-level/38`) or define a maximum expansion ratio; recommend auditing codec output caps alongside (F-18) |
-| F-13 | Informational (open) | `limnifs-ocb3` has round-trip/tamper unit tests only — no independent RFC 7253 known-answer vectors (AES-256, 96-bit nonce) and no conformance vector exercising the OCB3 path in `limnifs-conformance`. OCB3 is not on a product data path today, but it is a published crate. | `limnifs-ocb3/src/lib.rs` tests; `limnifs-conformance/` | **Open** — external auditor should verify against RFC 7253 Appendix A / an independent implementation; adding pinned vectors is recommended before 1.0 |
+| F-13 | Informational | `limnifs-ocb3` has round-trip/tamper unit tests only — no independent RFC 7253 known-answer vectors (AES-256, 96-bit nonce) and no conformance vector exercising the OCB3 path in `limnifs-conformance`. OCB3 is not on a product data path today, but it is a published crate. | `limnifs-ocb3/src/lib.rs` tests; `limnifs-conformance/` | **Fixed (2027-01-01, v0.4.21)** — pinned the RFC 7253 Appendix A "wider variety of inputs" AES-256/TAGLEN=128 output (`D90EB8E9C977C88B79DD793D7FFA161C`) in `limnifs-ocb3` (`rfc7253_appendix_a_aes256_tag128_wide_variety_kat`) and through the `AeadRegistry` path in `limnifs-conformance/tests/ocb3_vectors.rs` (independently cross-checked against PyCryptodome `AES.MODE_OCB`). The vector exposed a real bug: `initial_offset` extracted the `Stretch[1+bottom..128+bottom]` window with the tail shifted by `64-bottom` while it was already placed in the high 64 bits, corrupting every nonce with non-zero `bottom` bits while self-consistent round-trips passed; fixed and KAT-verified. |
 | F-14 | Informational (accepted) | Ordinary read paths (`cat`/`extract`/`mount`/`ImageReader`) do not recompute manifest root, slab BLAKE3, or drop BLAKE3; only `verify`, `verify --deep`, `check`, and vault scrub do. This is the documented design (content addressing is verified explicitly; decode errors fail closed). | `limnifs-core/src/verify.rs`, `read.rs`, `slab_store.rs` | **Accepted / document** — auditor should confirm the trust model matches caller expectations; consider documenting in the read API |
 | F-15 | Informational (accepted) | mmap-backed slabs/tar/sources assume files are not concurrently truncated; an external truncator causes SIGBUS. `create_extract_file` uses `openat(O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC)` without `O_NOFOLLOW`, relying on `validate_tree_name` + directory-tree construction (no symlink path components) for traversal safety. | `read.rs:778-788`, `slab_store.rs:430-460`, `live_tree.rs:123-145, 649-666` | **Accepted** — documented in SAFETY comments; auditor to review the symlink/path argument |
 | F-16 | Informational (accepted) | External metadata sidecars (`file:metadata-*.bin`) have no size ceiling by design (issue #191); inode counts are pre-checked against actual bytes after load, so parsing is bounded by the file's size. | `metadata_reference.rs::read_external_metadata` | **Accepted** — sidecar file size is the caller's bound |
 | F-17 | Informational | `VaultIndex::new` generates `vault_id` via `random_id()` (time/pid/counter splitmix64), not a CSPRNG. It is used as an identifier; no key material derives from it. | `limnifs-core/src/vault.rs:710-724` | **Accepted** — confirm no security property depends on unpredictability; consider renaming/documenting |
-| F-18 | Medium (open) | Codec expansion bounds: beyond the LZ4/ZSTD hardening (F-06/F-07), third-party/in-tree decoders (XZ, Brotli, DEFLATE, BZip2, PPMd/PPMd8, transform/precomp inner blobs, seekable-frame totals up to footer-declared lengths) allocate output based on stream content before the final `expected_len` check. A crafted stream inside a legal drop can expand past the declared length before rejection. | `limnifs-core/src/codec/*.rs` (e.g. `xz.rs:50-72`, `brotli.rs`, `deflate.rs`, `ppmd*.rs`, `precomp_*`) | **Open** — audit each decoder's output cap / upstream dictionary allocation; add an output-length ceiling where feasible; fuzzing does not catch memory blow-ups unless it OOMs |
+| F-18 | Medium | Codec expansion bounds: beyond the LZ4/ZSTD hardening (F-06/F-07), third-party/in-tree decoders (XZ, Brotli, DEFLATE, BZip2, PPMd/PPMd8, transform/precomp inner blobs, seekable-frame totals up to footer-declared lengths) allocate output based on stream content before the final `expected_len` check. A crafted stream inside a legal drop can expand past the declared length before rejection. | `limnifs-core/src/codec/*.rs` (e.g. `xz.rs:50-72`, `brotli.rs`, `deflate.rs`, `ppmd*.rs`, `precomp_*`) | **Partially fixed (2027-01-01, v0.4.21)** — XZ decodes through `xz_decompress_with_limit(expected_len)` (upstream chunk/block declared-size checks reject a bomb before allocation; test `xz::tests::decompress_rejects_output_beyond_expected_len`); Snappy validates the untrusted uncompressed-length preamble varint equals `expected_len` before the upstream `Vec::with_capacity(declared)` (tests `snappy::tests::rejects_declared_length_mismatch_before_decode`, `rejects_truncated_preamble`); PPMd7/8 decode exactly the container-declared size (header must equal `expected_len`); DEFLATE/libdeflate are bounded by the upstream 1032×-input ratio cap; every wrapper now verifies decoded length equals `expected_len` via `codec::check_expected_len` (FLAC, FSST+Brotli, GLZA, ZPAQ, Rice++, Deflate64, composite/shuffle wrappers; test `limnifs-core/tests/codec_expected_len.rs`). Residual for auditor/upstream: Brotli (frozen `omnizip-brotli` and unified `brotli-lw`), BZip2, ZPAQ, GLZA, FLAC, Rice++, Deflate64 wire path and warm-start XZ prefix decode a whole `Vec` without a caller-supplied output cap. |
 
 ## 11. Suggested external-audit engagement checklist
 

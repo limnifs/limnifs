@@ -56,11 +56,16 @@ impl Codec for XzCodec {
         // omnizip-rs#884), so a 32 MiB-dictionary solid group (#454)
         // decodes on the upstream path and the limnifs-side fallback
         // decoder that used to retry it here is gone (#525).
-        let result = omnizip::lzma::xz_container::xz_decompress(compressed).map_err(|e| {
-            CoreError::Corrupt {
+        //
+        // `expected_len` is the exact decoded length the drop record
+        // commits to, so pass it as the decoder's output ceiling (F-18,
+        // #491): chunk/block declared sizes are checked before decode,
+        // so an XZ bomb inside a legal drop is rejected without
+        // allocating its output.
+        let result = omnizip::lzma::xz_container::xz_decompress_with_limit(compressed, expected_us)
+            .map_err(|e| CoreError::Corrupt {
                 reason: format!("xz decompress failed: {e}"),
-            }
-        })?;
+            })?;
         if result.len() != expected_us {
             return Err(CoreError::Corrupt {
                 reason: format!(
@@ -637,5 +642,24 @@ mod tests {
                 "LIMNIFS_WARM_FAST={raw:?}"
             );
         }
+    }
+
+    /// F-18 (#491): `decompress` passes `expected_len` as the upstream
+    /// output ceiling, so an XZ stream that expands past the declared
+    /// drop size is rejected by the limit instead of being fully
+    /// decoded and length-checked afterwards.
+    #[test]
+    fn decompress_rejects_output_beyond_expected_len() {
+        // 64 KiB of zeros compresses to a tiny LZMA2 stream.
+        let plain = vec![0u8; 64 * 1024];
+        let compressed = compress_at_level(&plain, 1).expect("xz compress");
+        assert!(compressed.len() < 1024, "bomb fixture stays small");
+        let err = Codec::decompress(&XzCodec, &compressed, 16).expect_err("over-limit stream");
+        assert!(
+            format!("{err}").contains("limit"),
+            "error names the output limit: {err}"
+        );
+        let ok = Codec::decompress(&XzCodec, &compressed, 64 * 1024).expect("exact length");
+        assert_eq!(ok, plain);
     }
 }
