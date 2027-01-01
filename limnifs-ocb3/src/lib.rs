@@ -280,14 +280,22 @@ impl Ocb3Aes256 {
     }
 
     fn initial_offset(bottom: usize, stretch: &[u8; 24]) -> Block {
+        // Offset_0 = Stretch[1+bottom..128+bottom] (RFC 7253 §4.2): the
+        // 128-bit window of the 192-bit Stretch starting at bit index
+        // `bottom`. Stretch is big-endian: its first 128 bits are
+        // `stretch[..16]`, its last 64 bits are `stretch[16..24]`.
         let stretch_low = u128::from_be_bytes(stretch[..16].try_into().unwrap());
-        let stretch_hi = u128::from_be_bytes({
-            let mut hi = [0u8; 16];
-            hi[..8].copy_from_slice(&stretch[16..24]);
-            hi
+        let stretch_tail = u128::from_be_bytes({
+            let mut tail = [0u8; 16];
+            tail[8..].copy_from_slice(&stretch[16..24]);
+            tail
         });
 
-        let offset = (stretch_low << bottom) | (stretch_hi >> (64 - bottom));
+        let offset = if bottom == 0 {
+            stretch_low
+        } else {
+            (stretch_low << bottom) | (stretch_tail >> (64 - bottom))
+        };
         offset.to_be_bytes()
     }
 
@@ -518,6 +526,66 @@ mod tests {
         let result = dbl(&input);
         assert_eq!(result[0], 0x00);
         assert_eq!(result[15], GF128_POLY);
+    }
+
+    /// RFC 7253 Appendix A independent known-answer test: the
+    /// "wider variety of inputs" algorithm with KEYLEN = 256 and
+    /// TAGLEN = 128 (the parameter set this crate implements).
+    ///
+    /// K = zeros(KEYLEN-8) || num2str(TAGLEN,8), so the key is 24 zero
+    /// bytes followed by the big-endian u64 value 128. The published
+    /// output is the final tag (`AEAD_AES_256_OCB_TAGLEN128 Output`).
+    #[test]
+    fn rfc7253_appendix_a_aes256_tag128_wide_variety_kat() {
+        let mut key = [0u8; 32];
+        key[24..].copy_from_slice(&128u64.to_be_bytes());
+        let ocb = Ocb3Aes256::new(&key);
+
+        // num2str(value, 96): 96-bit big-endian integer.
+        let nonce96 = |value: u32| -> [u8; NONCE_SIZE] {
+            let mut n = [0u8; NONCE_SIZE];
+            n[8..].copy_from_slice(&value.to_be_bytes());
+            n
+        };
+
+        let mut ciphertext = Vec::new();
+        for i in 0u32..128 {
+            // S = zeros(8i) = i zero bytes.
+            let s = vec![0u8; i as usize];
+
+            let mut buf = s.clone();
+            let tag = ocb.encrypt_in_place_detached(&nonce96(3 * i + 1), &s, &mut buf);
+            ciphertext.extend_from_slice(&buf);
+            ciphertext.extend_from_slice(&tag);
+
+            let mut buf = s.clone();
+            let tag = ocb.encrypt_in_place_detached(&nonce96(3 * i + 2), &[], &mut buf);
+            ciphertext.extend_from_slice(&buf);
+            ciphertext.extend_from_slice(&tag);
+
+            let mut buf = Vec::new();
+            let tag = ocb.encrypt_in_place_detached(&nonce96(3 * i + 3), &s, &mut buf);
+            ciphertext.extend_from_slice(&buf);
+            ciphertext.extend_from_slice(&tag);
+        }
+        assert_eq!(ciphertext.len(), 22_400, "RFC 7253 C length for TAGLEN=128");
+
+        let mut empty = Vec::new();
+        let tag = ocb.encrypt_in_place_detached(&nonce96(385), &ciphertext, &mut empty);
+
+        // RFC 7253 Appendix A:
+        // AEAD_AES_256_OCB_TAGLEN128 Output: D90EB8E9C977C88B79DD793D7FFA161C
+        let expected = [
+            0xD9, 0x0E, 0xB8, 0xE9, 0xC9, 0x77, 0xC8, 0x8B, 0x79, 0xDD, 0x79, 0x3D, 0x7F, 0xFA,
+            0x16, 0x1C,
+        ];
+        assert_eq!(tag, expected);
+
+        // The same vector through the decrypt path (empty plaintext, AAD = C).
+        let mut plaintext = Vec::new();
+        ocb.decrypt_in_place_detached(&nonce96(385), &ciphertext, &mut plaintext, &tag)
+            .expect("RFC 7253 tag verifies");
+        assert_eq!(plaintext, [] as [u8; 0]);
     }
 
     #[test]

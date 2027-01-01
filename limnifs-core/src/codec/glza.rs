@@ -12,6 +12,7 @@
 //! Clean-room implementation from Gregory Smith's published format
 //! specification. No GPL code in the source tree.
 
+use crate::codec::check_expected_len;
 use crate::codec::Codec;
 use crate::codec::CODEC_GLZA;
 use crate::error::CoreError;
@@ -36,9 +37,10 @@ impl Codec for GlzaCodec {
         })
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        omnizip::glza::decompress(compressed).map_err(|e| CoreError::Corrupt {
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+        let out = omnizip::glza::decompress(compressed).map_err(|e| CoreError::Corrupt {
             reason: format!("glza decompress: {e}"),
-        })
+        })?;
+        check_expected_len("glza", out, expected_len)
     }
 }

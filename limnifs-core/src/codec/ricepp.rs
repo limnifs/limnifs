@@ -18,6 +18,7 @@
 //! the default codec uses 16-bit big-endian — matches the FITS
 //! default and works for any input whose byte count is even.
 
+use crate::codec::check_expected_len;
 use crate::codec::Codec;
 use crate::codec::CODEC_RICEPP;
 use crate::error::CoreError;
@@ -65,8 +66,9 @@ impl Codec for RiceppCodec {
         omnizip::ricepp::compress(plaintext, self.config).map_err(ricepp_err)
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        omnizip::ricepp::decompress(compressed).map_err(ricepp_err)
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+        let out = omnizip::ricepp::decompress(compressed).map_err(ricepp_err)?;
+        check_expected_len("ricepp", out, expected_len)
     }
 }
 

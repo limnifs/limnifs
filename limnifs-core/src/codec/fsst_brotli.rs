@@ -25,6 +25,7 @@
 //! this codec behind a content-sniffing heuristic.
 
 use crate::codec::brotli::DEFAULT_QUALITY;
+use crate::codec::check_expected_len;
 use crate::codec::CODEC_FSST_BROTLI;
 use crate::codec::{brotli, Codec};
 use crate::error::CoreError;
@@ -48,7 +49,7 @@ impl Codec for FsstBrotliCodec {
         compress_with_baseline(plaintext, None)
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         if compressed.len() < 4 {
             return Err(CoreError::Corrupt {
                 reason: "fsst+brotli: truncated header".into(),
@@ -60,7 +61,7 @@ impl Codec for FsstBrotliCodec {
         if fsst_len == 0 {
             // No-FSST form: the rest is plain Brotli.
             let brotli_bytes = &compressed[4..];
-            return brotli::decompress_at_quality(brotli_bytes, _expected_len);
+            return brotli::decompress_at_quality(brotli_bytes, expected_len);
         }
         if 4 + fsst_len > compressed.len() {
             return Err(CoreError::Corrupt {
@@ -78,7 +79,7 @@ impl Codec for FsstBrotliCodec {
         // u32::MAX to skip the length check (Brotli stops at stream end).
         let fsst_escaped = brotli::decompress_at_quality(brotli_bytes, u32::MAX)?;
         let plaintext = omnizip::fsst::decompress(&fsst_escaped).map_err(fsst_err)?;
-        Ok(plaintext)
+        check_expected_len("fsst+brotli", plaintext, expected_len)
     }
 }
 

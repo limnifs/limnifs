@@ -35,7 +35,10 @@
 
 use omnizip::filters::Filter;
 
-use crate::codec::{compress, compress_with_tunables, decompress, Codec, CodecTunables, CoreError};
+use crate::codec::{
+    check_expected_len, compress, compress_with_tunables, decompress, Codec, CodecTunables,
+    CoreError,
+};
 
 /// Apply `filter.encode(plaintext)` then `compress(inner_codec, ...)`,
 /// prefixing the result with the filtered-byte count so the decoder
@@ -151,8 +154,9 @@ impl<F: Filter> Codec for FilterCodecComposite<F> {
         filter_then_compress(plaintext, &self.filter, self.inner)
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
-        decompress_then_filter(compressed, &self.filter, self.inner, self.name)
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+        let out = decompress_then_filter(compressed, &self.filter, self.inner, self.name)?;
+        check_expected_len(self.name, out, expected_len)
     }
 }
 

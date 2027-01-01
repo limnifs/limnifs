@@ -613,6 +613,29 @@ where
     }
 }
 
+/// Candidate-registry dispatch validates the decoded length against the
+/// drop record's declared `plaintext_len` (`Codec::decompress`
+/// contract); codecs whose upstream decoder returns a whole `Vec`
+/// without that check call this at the wrapper boundary.
+pub(crate) fn check_expected_len(
+    codec: &str,
+    decoded: Vec<u8>,
+    expected_len: u32,
+) -> Result<Vec<u8>, CoreError> {
+    let expected_us = usize::try_from(expected_len).map_err(|_| CoreError::Corrupt {
+        reason: format!("{codec} decompress: expected_len {expected_len} exceeds usize"),
+    })?;
+    if decoded.len() != expected_us {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "{codec} decompress: result length {} does not match plaintext_len {expected_len}",
+                decoded.len()
+            ),
+        });
+    }
+    Ok(decoded)
+}
+
 impl CodecRegistry {
     /// Human-readable name for a registered codec id.
     pub fn codec_name(&self, codec_id: u8) -> Option<&'static str> {

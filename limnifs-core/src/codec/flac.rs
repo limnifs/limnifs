@@ -30,6 +30,7 @@
 //! drop id is BLAKE3 of the whole file, and containers with LIST/INFO
 //! chunks around the PCM data lost those bytes before.
 
+use crate::codec::check_expected_len;
 use crate::codec::Codec;
 use crate::codec::CODEC_FLAC;
 use crate::error::CoreError;
@@ -160,7 +161,7 @@ impl Codec for FlacCodec {
         )
     }
 
-    fn decompress(&self, compressed: &[u8], _expected_len: u32) -> Result<Vec<u8>, CoreError> {
+    fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         if compressed.starts_with(ENVELOPE_MAGIC) {
             let (prefix, tail, pcm_len, flac) = parse_envelope(compressed)?;
             let pcm = omnizip::flac::decompress(flac).map_err(flac_err)?;
@@ -176,10 +177,11 @@ impl Codec for FlacCodec {
             out.extend_from_slice(prefix);
             out.extend_from_slice(&pcm[..pcm_len]);
             out.extend_from_slice(tail);
-            return Ok(out);
+            return check_expected_len("flac", out, expected_len);
         }
         // Legacy payloads (pre-envelope) carried only PCM; decode as is.
-        omnizip::flac::decompress(compressed).map_err(flac_err)
+        let out = omnizip::flac::decompress(compressed).map_err(flac_err)?;
+        check_expected_len("flac", out, expected_len)
     }
 }
 

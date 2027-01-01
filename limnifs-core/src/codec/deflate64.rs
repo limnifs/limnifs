@@ -6,6 +6,7 @@
 
 use omnizip::codecs::{Codec as OmnizipCodec, CompressionLevel};
 
+use crate::codec::check_expected_len;
 use crate::codec::Codec;
 use crate::codec::CODEC_DEFLATE64;
 use crate::error::CoreError;
@@ -60,7 +61,9 @@ impl Codec for Deflate64Codec {
 
     fn decompress(&self, compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
         let codec = omnizip::deflate64::Deflate64Codec;
-        OmnizipCodec::decompress(&codec, compressed, expected_len).map_err(deflate64_err)
+        let out =
+            OmnizipCodec::decompress(&codec, compressed, expected_len).map_err(deflate64_err)?;
+        check_expected_len("deflate64", out, expected_len)
     }
 }
 
