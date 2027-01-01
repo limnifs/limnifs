@@ -237,3 +237,234 @@ pub fn run_many_small(root: &PathBuf) -> f64 {
     let _ = std::fs::remove_dir_all(&src);
     cpu_median
 }
+
+// ---------------------------------------------------------------------------
+// #663: ratio-tier create-cost budget and balanced create floor.
+// ---------------------------------------------------------------------------
+
+/// `balanced` moderate-file fixture: 8 files × 2 MiB of text-like
+/// content (16 MiB). Unlike the many-small-files canary (all inline),
+/// this exercises `balanced`'s 8 MiB solid-group ZSTD-6 path.
+pub const BALANCED_FILES: usize = 8;
+/// Per-file bytes of the balanced fixture.
+pub const BALANCED_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Gate: `balanced` create throughput floor, CPU MB/s (median of 3).
+/// Measured on the reference host: ~30–45 MB/s CPU depending on the
+/// fixture mix; the floor catches a lost fast path or an accidental
+/// second encode, not runner jitter.
+pub const BALANCED_GATE_MBPS: f64 = 15.0;
+
+/// `max-ratio` weight fixture: one file of synthetic float32-like
+/// weights. 16 MiB keeps the CI run short (one group, ~25 s CPU on a
+/// 2-core runner for both passes) while keeping the 2 MiB probe sample
+/// a small fraction of the group, so the measured probe saving is not
+/// diluted by the probe itself.
+pub const MAX_RATIO_WEIGHT_BYTES: usize = 16 * 1024 * 1024;
+/// Gate: `max-ratio` CPU budget in seconds per MiB on the weight
+/// fixture, probe on. Measured on the reference host: ≈0.6 s/MiB
+/// (probe on) against ≈0.9 s/MiB (full tournament) for the 16 MiB
+/// fixture. Generous enough for a slower CI runner (~3×), tight enough
+/// to catch a lost probe or an extra full xz pass.
+pub const MAX_RATIO_GATE_SECS_PER_MIB: f64 = 2.0;
+/// Gate: probe-on CPU must be at most this fraction of probe-off CPU
+/// on the same fixture and host. Host-speed independent: the probe
+/// skips the raw xz pass, so a working probe lands near 0.65–0.75 and
+/// the unprobed tournament is 1.0.
+pub const MAX_RATIO_PROBE_SAVING: f64 = 0.85;
+
+/// Result of the `max-ratio` weight-fixture budget run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaxRatioBudgetResult {
+    /// MiB of fixture input.
+    pub mib: f64,
+    /// CPU seconds of the probe-on write.
+    pub probe_on_secs: f64,
+    /// CPU seconds of the unprobed (`LIMNIFS_TOURNAMENT_PROBE=0`) write.
+    pub probe_off_secs: f64,
+    /// Whether both writes produced byte-identical manifest + slabs +
+    /// metadata sidecar.
+    pub bytes_identical: bool,
+}
+
+impl MaxRatioBudgetResult {
+    /// CPU seconds per MiB with the probe on.
+    #[must_use]
+    pub fn probe_on_secs_per_mib(&self) -> f64 {
+        if self.mib > 0.0 {
+            self.probe_on_secs / self.mib
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// The probe-on CPU as a fraction of the unprobed CPU.
+    #[must_use]
+    pub fn probe_saving_fraction(&self) -> f64 {
+        if self.probe_off_secs > 0.0 {
+            self.probe_on_secs / self.probe_off_secs
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Whether the budget, saving and determinism gates all pass.
+    #[must_use]
+    pub fn passes(&self) -> bool {
+        self.probe_on_secs_per_mib() <= MAX_RATIO_GATE_SECS_PER_MIB
+            && self.probe_saving_fraction() <= MAX_RATIO_PROBE_SAVING
+            && self.bytes_identical
+    }
+}
+
+/// Float32-like weight payload: random sign, a narrow exponent band
+/// around 2^-9..2^-2 and a random 23-bit mantissa — the distribution
+/// `shuffle+xz` wins on (gpt2-like: raw xz ≈93.4%, shuffled ≈86.0% on
+/// the 16 MiB fixture) and where the 0.4 wave paid a raw xz pass and a
+/// shuffled xz pass on every group.
+fn weight_like(bytes: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut out = Vec::with_capacity(bytes + 4);
+    while out.len() < bytes {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let sign = ((state >> 63) as u32) & 1;
+        let exp = 118 + (((state >> 55) as u32) & 0x07);
+        let mant = ((state >> 32) as u32) & 0x007F_FFFF;
+        let bits = (sign << 31) | (exp << 23) | mant;
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out.truncate(bytes);
+    out
+}
+
+/// Run one write with resource accounting; returns `(artifact, cpu_secs)`.
+fn timed_write(src: &PathBuf, config: &WriteConfig) -> (limnifs_write::WriteArtifact, f64) {
+    let before = ResourceSnapshot::now();
+    let art = write_directory_with_config(src, config).expect("pack fixture");
+    let after = ResourceSnapshot::now();
+    let cpu = ((after.user_secs + after.system_secs) - (before.user_secs + before.system_secs))
+        .max(f64::EPSILON);
+    (art, cpu)
+}
+
+/// Every byte the writer emits, in a stable order (manifest, slabs in
+/// order, metadata sidecar) — the determinism comparison for the
+/// max-ratio probe gate.
+fn artifact_digest(art: &limnifs_write::WriteArtifact) -> Vec<(String, Vec<u8>)> {
+    let mut out = vec![("manifest".to_string(), art.bytes.clone())];
+    for slab in &art.slabs {
+        out.push((slab.locator.clone(), slab.bytes.clone()));
+    }
+    if let Some(side) = &art.metadata_sidecar {
+        out.push((side.locator.clone(), side.bytes.clone()));
+    }
+    out
+}
+
+/// Run the `balanced` moderate-file create floor; returns CPU MB/s
+/// (median of three measured packs over input bytes).
+///
+/// # Panics
+///
+/// Panics on fixture or packer failure — the canary must fail loudly.
+pub fn run_balanced(root: &PathBuf) -> f64 {
+    let src = root.join("createperf-balanced");
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).expect("mkdir balanced src");
+    for i in 0..BALANCED_FILES {
+        let data = text_like(
+            BALANCED_FILE_BYTES,
+            0xD000 + u64::try_from(i).unwrap_or(0) * 131,
+        );
+        std::fs::write(src.join(format!("text{i}.txt")), &data).expect("write fixture");
+    }
+    let total_bytes = (BALANCED_FILES * BALANCED_FILE_BYTES) as u64;
+    let config = limnifs_write::profile::balanced();
+    // Warm-up pack to populate the page cache, then three measured
+    // packs judged by median CPU throughput.
+    let _ = write_directory_with_config(&src, &config).expect("warm-up pack");
+    let mib = total_bytes as f64 / (1024.0 * 1024.0);
+    let mut wall_samples = [0.0f64; 3];
+    let mut cpu_samples = [0.0f64; 3];
+    for (wall_slot, cpu_slot) in wall_samples.iter_mut().zip(cpu_samples.iter_mut()) {
+        let before = ResourceSnapshot::now();
+        let start = Instant::now();
+        let _ = write_directory_with_config(&src, &config).expect("pack balanced fixture");
+        let secs = start.elapsed().as_secs_f64();
+        let after = ResourceSnapshot::now();
+        let cpu_secs = ((after.user_secs + after.system_secs)
+            - (before.user_secs + before.system_secs))
+            .max(f64::EPSILON);
+        *wall_slot = mib / secs.max(f64::EPSILON);
+        *cpu_slot = mib / cpu_secs;
+    }
+    wall_samples.sort_by(|a, b| a.total_cmp(b));
+    cpu_samples.sort_by(|a, b| a.total_cmp(b));
+    let wall_median = wall_samples[1];
+    let cpu_median = cpu_samples[1];
+    let spread = if cpu_median > 0.0 {
+        (cpu_samples[2] - cpu_samples[0]) / cpu_median
+    } else {
+        0.0
+    };
+    println!(
+        "createperf: balanced {cpu_median:.1} MB/s CPU ({:.1}…{:.1}, spread {:.0}%), \
+         {wall_median:.1} MB/s wall (gate ≥ {BALANCED_GATE_MBPS:.1} CPU MB/s), \
+         {BALANCED_FILES} files × {BALANCED_FILE_BYTES} B",
+        cpu_samples[0],
+        cpu_samples[2],
+        spread * 100.0
+    );
+    let _ = std::fs::remove_dir_all(&src);
+    cpu_median
+}
+
+/// Run the `max-ratio` weight-fixture CPU budget: probe on vs probe off
+/// on the same host, asserting byte-identical output.
+///
+/// # Panics
+///
+/// Panics on fixture or packer failure — the canary must fail loudly.
+pub fn run_max_ratio_budget(root: &PathBuf) -> MaxRatioBudgetResult {
+    let src = root.join("createperf-max-ratio");
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).expect("mkdir max-ratio src");
+    std::fs::write(
+        src.join("weights.bin"),
+        weight_like(MAX_RATIO_WEIGHT_BYTES, 0xE000),
+    )
+    .expect("write weights fixture");
+    let config = limnifs_write::profile::max_ratio();
+    let mib = MAX_RATIO_WEIGHT_BYTES as f64 / (1024.0 * 1024.0);
+
+    // Preserve any caller-set value and restore it afterwards.
+    let previous = std::env::var_os("LIMNIFS_TOURNAMENT_PROBE");
+    std::env::set_var("LIMNIFS_TOURNAMENT_PROBE", "0");
+    let (off_art, off_secs) = timed_write(&src, &config);
+    match previous {
+        Some(v) => std::env::set_var("LIMNIFS_TOURNAMENT_PROBE", v),
+        None => std::env::remove_var("LIMNIFS_TOURNAMENT_PROBE"),
+    }
+    let (on_art, on_secs) = timed_write(&src, &config);
+    let bytes_identical = artifact_digest(&off_art) == artifact_digest(&on_art);
+    let _ = std::fs::remove_dir_all(&src);
+
+    let result = MaxRatioBudgetResult {
+        mib,
+        probe_on_secs: on_secs,
+        probe_off_secs: off_secs,
+        bytes_identical,
+    };
+    println!(
+        "createperf: max-ratio weight fixture {mib:.0} MiB — probe on {:.2} s CPU ({:.2} s/MiB, \
+         budget ≤ {MAX_RATIO_GATE_SECS_PER_MIB:.1} s/MiB), probe off {:.2} s CPU, \
+         ratio {:.2} (gate ≤ {MAX_RATIO_PROBE_SAVING:.2}), bytes identical: {}",
+        result.probe_on_secs,
+        result.probe_on_secs_per_mib(),
+        result.probe_off_secs,
+        result.probe_saving_fraction(),
+        bytes_identical
+    );
+    result
+}

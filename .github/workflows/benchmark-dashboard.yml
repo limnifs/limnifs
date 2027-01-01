@@ -1,0 +1,83 @@
+name: Benchmark dashboard
+
+# Informational, non-blocking refresh of the public proof artifacts (#666):
+#   - PRs that touch the dashboard inputs or script: unit tests + drift check.
+#     No heavy benchmark runs on the PR path.
+#   - Weekly schedule (after the Monday real-corpora scorecard job): rebuild the
+#     dashboard from the committed raw JSON, upload it as an artifact and put
+#     the dashboard summary in the job summary.
+#
+# The generated files under docs/prominence/ are committed; this workflow
+# verifies they match a fresh build and publishes the rendered artifact. It
+# never commits or pushes (the raw runs are refreshed by benchmark-scorecard.yml
+# and landed through a reviewed PR).
+
+on:
+  schedule:
+    - cron: "30 7 * * 1" # Mondays, after the 04:43 real-corpora scorecard run
+  pull_request:
+    paths:
+      - "benchmarks/build_dashboard.py"
+      - "benchmarks/run_it_yourself.sh"
+      - "benchmarks/tests/**"
+      - "benchmarks/matrix/**"
+      - "benchmarks/scorecard/**"
+      - "docs/prominence/**"
+      - ".github/workflows/benchmark-dashboard.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-dashboard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dashboard:
+    name: Benchmark dashboard (informational)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Non-blocking info job: a failure is visible as a warning but does not
+    # gate the PR or the schedule.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests (builder, tests, script)
+        run: python3 -m unittest discover -s benchmarks/tests -p "test_*.py" -v
+
+      - name: Drift check — committed dashboard matches a fresh build
+        run: python3 benchmarks/build_dashboard.py --check
+
+      - name: Upload dashboard
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-dashboard-${{ github.run_number }}
+          path: |
+            docs/prominence/benchmark-dashboard.md
+            docs/prominence/benchmark-dashboard.html
+            docs/prominence/benchmark-summary.json
+            docs/prominence/competitor-matrix.md
+            docs/prominence/competitor-matrix.json
+            docs/prominence/figures/
+          retention-days: 90
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Benchmark dashboard (informational)"
+            echo
+            if [ -f docs/prominence/benchmark-dashboard.md ]; then
+              cat docs/prominence/benchmark-dashboard.md
+            else
+              echo "docs/prominence/benchmark-dashboard.md is missing — see the job log."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

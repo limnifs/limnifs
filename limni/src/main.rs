@@ -21,10 +21,14 @@ pub mod webdav;
 
 mod convert;
 #[cfg(feature = "tar")]
+mod dwarfs;
+#[cfg(feature = "tar")]
 mod gzip;
 #[cfg(all(windows, feature = "mount-windows"))]
 pub mod projfs;
 mod remote;
+#[cfg(feature = "tar")]
+mod squashfs;
 #[cfg(test)]
 mod test_fixture;
 
@@ -570,6 +574,31 @@ enum Command {
         image: PathBuf,
         /// Output `.erofs` file (created or overwritten).
         out: PathBuf,
+    },
+    /// Export a `.lim` image as a composefs mountable image + object
+    /// store (pure-Rust EROFS metadata writer; no `mkcomposefs` needed).
+    ///
+    /// Writes `<out-dir>/image.cfs` — an EROFS image whose non-empty
+    /// regular files are overlayfs metacopy entries carrying each
+    /// file's fs-verity SHA-256 digest and a content-addressed
+    /// redirect — and `<out-dir>/objects/xx/<62 hex>` with the file
+    /// contents. Mount on Linux >= 6.4 (composefs overlayfs support)
+    /// via:
+    ///
+    /// ```text
+    /// mount.composefs -o basedir=<out-dir>/objects <out-dir>/image.cfs /mnt
+    /// ```
+    ///
+    /// The object files are written mode 0644 without fs-verity
+    /// enabled; the default mount does not verify them. For verified
+    /// mounts (`-o verity`), enable fs-verity on the objects with
+    /// `fsverity enable`.
+    ExportComposefs {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Output directory (created). Receives `image.cfs` and
+        /// `objects/`.
+        out_dir: PathBuf,
     },
     /// Export a network-first (manifest-only) `.lim` for an existing
     /// local image: every slab-index entry gains a remote locator
@@ -1176,20 +1205,6 @@ enum Command {
         shares: Vec<PathBuf>,
         output: PathBuf,
     },
-    /// Export a `.lim` image as a composefs mountable directory tree.
-    ///
-    /// Linux fast path: extracts the tree to `<out-dir>/rootfs/`, then
-    /// shells out to `mkcomposefs` (from composefs-utils) to produce
-    /// `<out-dir>/image.cfs` — an EROFS image backed by a fs-verity
-    /// content-addressed blob store. Mount on Linux ≥ 6.4 via:
-    ///
-    /// ```text
-    /// mount.composefs -o basedir=<out-dir>/objects <out-dir>/image.cfs /mnt
-    /// ```
-    ///
-    /// If `mkcomposefs` is not on PATH, the extracted rootfs is left
-    /// in place and a warning is printed; the user can install
-    /// composefs-utils and re-run.
     /// Mount a `.lim` image as a read-only filesystem.
     ///
     /// On Unix this requires the `fuse` feature (built with
@@ -1595,6 +1610,7 @@ fn run() -> Result<(), CliError> {
             bundle,
         } => export_oci(&image, &dest, bundle.as_deref()),
         Command::ExportErofs { image, out } => export_erofs(&image, &out),
+        Command::ExportComposefs { image, out_dir } => export_composefs(&image, &out_dir),
         Command::ExportManifest {
             image,
             out,
@@ -4887,12 +4903,13 @@ fn limn_from_tar(
 }
 
 /// `limni convert <INPUT> <OUTPUT.lim>`: detect the archive container
-/// and pack it through the tar streaming path.
+/// and pack it through the streaming writer path.
 ///
 /// tar → the mmap'd `--from-tar` path; tar.gz/tgz → gzip-decoded in
-/// memory (pure Rust, `gzip.rs`), then the same path. `SquashFS` and
-/// `DwarFS` are detected by magic and rejected: no reader for either
-/// ships.
+/// memory (pure Rust, `gzip.rs`), then the same path. SquashFS and
+/// DwarFS images are read by the in-tree pure-Rust readers
+/// (`squashfs.rs`, `dwarfs.rs`) and streamed through the same
+/// [`StreamWriter`](limnifs_write::stream::StreamWriter).
 #[cfg(feature = "tar")]
 #[allow(clippy::too_many_arguments)]
 fn convert_archive(
@@ -4943,14 +4960,33 @@ fn convert_archive(
                 None,
             )
         }
-        Some(unsupported) => Err(convert_unsupported(input, unsupported)),
+        Some(convert::ArchiveFormat::SquashFs) => convert_squashfs(
+            input,
+            output,
+            profile,
+            text_codec,
+            chunk_size,
+            sign_key,
+            slab_uri_prefix,
+            manifest_only,
+        ),
+        Some(convert::ArchiveFormat::DwarFs) => convert_dwarfs(
+            input,
+            output,
+            profile,
+            text_codec,
+            chunk_size,
+            sign_key,
+            slab_uri_prefix,
+            manifest_only,
+        ),
         None => Err(convert_unrecognized(input)),
     }
 }
 
 /// `limni convert` without the `tar` feature: detection still runs so
-/// SquashFS / DwarFS inputs get the precise message, then tar-family
-/// inputs report the missing feature.
+/// archive-family inputs report the missing feature instead of failing
+/// obscurely.
 #[cfg(not(feature = "tar"))]
 #[allow(clippy::too_many_arguments)]
 fn convert_archive(
@@ -4968,14 +5004,12 @@ fn convert_archive(
         source,
     })?;
     match format {
-        Some(unsupported @ (convert::ArchiveFormat::SquashFs | convert::ArchiveFormat::DwarFs)) => {
-            Err(convert_unsupported(input, unsupported))
-        }
-        Some(_) => Err(CliError::Unsupported {
+        Some(format) => Err(CliError::Unsupported {
             reason: format!(
-                "convert: {} is a tar-family archive; converting it requires a build with \
-                 the `tar` feature: {}",
+                "convert: {} is a {} archive; converting it requires a build with the \
+                 `tar` feature: {}",
                 input.display(),
+                format.name(),
                 "cargo build --features tar"
             ),
         }),
@@ -4983,26 +5017,12 @@ fn convert_archive(
     }
 }
 
-/// Rejection for a detected-but-unreadable archive container.
-fn convert_unsupported(input: &Path, format: convert::ArchiveFormat) -> CliError {
-    CliError::Unsupported {
-        reason: format!(
-            "convert: {} is a {} image; no {} reader ships in this build — convert supports \
-             tar and tar.gz/tgz (extract the image first and pack the directory with \
-             `limni limn` instead)",
-            input.display(),
-            format.name(),
-            format.name(),
-        ),
-    }
-}
-
 /// Rejection for an input that matches no known archive container.
 fn convert_unrecognized(input: &Path) -> CliError {
     CliError::Unsupported {
         reason: format!(
-            "convert: unrecognized archive format for {} — convert supports tar and \
-             tar.gz/tgz; squashfs and dwarfs images are detected but not supported",
+            "convert: unrecognized archive format for {} — convert supports tar, \
+             tar.gz/tgz, squashfs and dwarfs",
             input.display(),
         ),
     }
@@ -5027,19 +5047,7 @@ fn limn_from_tar_bytes(
     bundle: Option<&BundleSignOpts>,
 ) -> Result<(), CliError> {
     let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
-    let mut config = match &profile {
-        Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
-            eprintln!("warning: unknown profile '{name}', using balanced");
-            limnifs_write::profile::balanced()
-        }),
-        None => limnifs_write::WriteConfig::default_v0_1(),
-    };
-    if let Some(codec) = &text_codec {
-        config = config.with_text_codec(codec);
-    }
-    if let Some(size) = chunk_size {
-        config = config.with_chunk_size(size);
-    }
+    let config = convert_write_config(&profile, text_codec, chunk_size);
 
     let mut archive = tar::Archive::new(archive_bytes);
     let mut writer =
@@ -5180,10 +5188,55 @@ fn limn_from_tar_bytes(
         add.map_err(|source| CliError::WriteFailed { source })?;
     }
 
+    finish_convert(
+        writer,
+        output,
+        slab_uri_prefix.as_deref(),
+        manifest_only,
+        sign_key,
+    )
+}
+
+/// Resolve the writer knobs shared by every `limni convert` input
+/// format: profile name (falling back to balanced), text codec
+/// override, and average chunk size.
+#[cfg(feature = "tar")]
+fn convert_write_config(
+    profile: &Option<String>,
+    text_codec: Option<String>,
+    chunk_size: Option<u32>,
+) -> limnifs_write::WriteConfig {
+    let mut config = match profile {
+        Some(name) => limnifs_write::WriteConfig::from_profile(name).unwrap_or_else(|| {
+            eprintln!("warning: unknown profile '{name}', using balanced");
+            limnifs_write::profile::balanced()
+        }),
+        None => limnifs_write::WriteConfig::default_v0_1(),
+    };
+    if let Some(codec) = &text_codec {
+        config = config.with_text_codec(codec);
+    }
+    if let Some(size) = chunk_size {
+        config = config.with_chunk_size(size);
+    }
+    config
+}
+
+/// Shared tail of every `limni convert` input format: finish the
+/// stream, apply remote locators, write the manifest + sidecars, print
+/// the summary, and optionally sign.
+#[cfg(feature = "tar")]
+fn finish_convert(
+    writer: limnifs_write::stream::StreamWriter<'_>,
+    output: &Path,
+    slab_uri_prefix: Option<&str>,
+    manifest_only: bool,
+    sign_key: Option<&Path>,
+) -> Result<(), CliError> {
     let artifact = writer
         .finish()
         .map_err(|source| CliError::WriteFailed { source })?;
-    let artifact = with_remote_locators(artifact, slab_uri_prefix.as_deref())?;
+    let artifact = with_remote_locators(artifact, slab_uri_prefix)?;
     write_artifact_files(&artifact, output, manifest_only)?;
     println!(
         "{output}: wrote {len} bytes, {manifest_root}",
@@ -5202,17 +5255,237 @@ fn limn_from_tar_bytes(
     if let Some(key) = sign_key {
         sign_image(output, key)?;
     }
-    if let Some(bundle_opts) = bundle {
-        sign_bundle_for_artifact(
-            output,
-            &artifact,
-            &bundle_opts.key,
-            bundle_opts.predicate,
-            recorded_profile(&profile),
-            config.normalize_metadata,
-        )?;
-    }
     Ok(())
+}
+
+/// Map a SquashFS / DwarFS xattr list (full names + raw values) onto
+/// the LimniFS wire xattr form: the namespace tag is derived from the
+/// name prefix, the key stays the full host-visible name.
+#[cfg(feature = "tar")]
+fn interop_wire_xattrs(pairs: &[(String, Vec<u8>)]) -> Vec<limnifs_core::inode::XAttr> {
+    pairs
+        .iter()
+        .map(|(key, value)| {
+            let namespace = if key.starts_with("trusted.") {
+                limnifs_core::metadata_ext::XATTR_NS_TRUSTED
+            } else if key.starts_with("system.") {
+                limnifs_core::metadata_ext::XATTR_NS_SYSTEM
+            } else if key.starts_with("security.") {
+                limnifs_core::metadata_ext::XATTR_NS_SECURITY
+            } else {
+                limnifs_core::metadata_ext::XATTR_NS_USER
+            };
+            limnifs_core::inode::XAttr {
+                namespace,
+                key: key.clone(),
+                value: value.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Convert a SquashFS 4.0 image to a `.lim` image through the pure-Rust
+/// reader (`squashfs.rs`). The input is mmap'd read-only; file content
+/// streams block-by-block into the `StreamWriter`.
+#[cfg(feature = "tar")]
+#[allow(clippy::too_many_arguments)]
+fn convert_squashfs(
+    input: &Path,
+    output: &Path,
+    profile: Option<String>,
+    text_codec: Option<String>,
+    chunk_size: Option<u32>,
+    sign_key: Option<&Path>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
+) -> Result<(), CliError> {
+    let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
+    let file = std::fs::File::open(input).map_err(|source| CliError::ReadFailed {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    // SAFETY: read-only mmap of a caller-owned input file opened above,
+    // the same hazard class limn_from_tar accepts for its archive.
+    #[allow(unsafe_code)]
+    let bytes = unsafe { memmap2::Mmap::map(&file) }.map_err(|source| CliError::ReadFailed {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    let unsupported = |e: squashfs::SquashFsError| CliError::Unsupported {
+        reason: format!("convert: {}: {e}", input.display()),
+    };
+    let fs = squashfs::SquashFs::open(&bytes).map_err(unsupported)?;
+    let entries = fs.entries().map_err(unsupported)?;
+
+    let config = convert_write_config(&profile, text_codec, chunk_size);
+    let mut writer =
+        limnifs_write::stream::StreamWriter::new_with_profile(&config, recorded_profile(&profile))
+            .map_err(|source| CliError::WriteFailed { source })?;
+    let write_err = |source: limnifs_write::WriteError| CliError::WriteFailed { source };
+    for entry in &entries {
+        let meta = interop_entry_meta(entry.mtime, entry.mode, entry.uid, entry.gid);
+        let xattrs = interop_wire_xattrs(&entry.xattrs);
+        if entry.path.is_empty() {
+            writer.set_root(meta, &xattrs).map_err(write_err)?;
+            continue;
+        }
+        match &entry.entry_type {
+            squashfs::EntryType::Dir => {
+                writer
+                    .add_dir_with_xattrs(&entry.path, meta, &xattrs)
+                    .map_err(write_err)?;
+            }
+            squashfs::EntryType::File(data) => {
+                let mut reader = fs.file_reader(data);
+                writer
+                    .add_file_with_xattrs(&entry.path, meta, &xattrs, &mut reader)
+                    .map_err(write_err)?;
+            }
+            squashfs::EntryType::Symlink { target } => {
+                let target = std::str::from_utf8(target).map_err(|_| CliError::Unsupported {
+                    reason: format!(
+                        "convert: squashfs: symlink {} target is not valid UTF-8",
+                        entry.path
+                    ),
+                })?;
+                writer
+                    .add_symlink_with_xattrs(&entry.path, target, meta, &xattrs)
+                    .map_err(write_err)?;
+            }
+            squashfs::EntryType::Hardlink { target } => {
+                writer
+                    .add_hardlink(&entry.path, target)
+                    .map_err(write_err)?;
+            }
+            squashfs::EntryType::Device { .. }
+            | squashfs::EntryType::Fifo
+            | squashfs::EntryType::Socket => {
+                return Err(CliError::Unsupported {
+                    reason: format!(
+                        "convert: squashfs: {} is a special node (device/FIFO/socket) that \
+                         cannot be represented in a .lim image — refusing rather than dropping it",
+                        entry.path
+                    ),
+                });
+            }
+        }
+    }
+    finish_convert(
+        writer,
+        output,
+        slab_uri_prefix.as_deref(),
+        manifest_only,
+        sign_key,
+    )
+}
+
+/// Entry identity shared by the interop readers: seconds-resolution
+/// timestamps scaled to nanoseconds, permission bits, and owner.
+#[cfg(feature = "tar")]
+fn interop_entry_meta(
+    mtime_secs: u32,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+) -> limnifs_write::stream::EntryMeta {
+    limnifs_write::stream::EntryMeta::new(
+        u64::from(mtime_secs) * 1_000_000_000,
+        u32::from(mode & 0o7777),
+    )
+    .owner(uid, gid)
+}
+
+/// Convert a DwarFS image to a `.lim` image through the pure-Rust
+/// reader (`dwarfs.rs`). The input is mmap'd read-only; file content
+/// streams chunk-by-chunk from decoded block sections.
+#[cfg(feature = "tar")]
+#[allow(clippy::too_many_arguments)]
+fn convert_dwarfs(
+    input: &Path,
+    output: &Path,
+    profile: Option<String>,
+    text_codec: Option<String>,
+    chunk_size: Option<u32>,
+    sign_key: Option<&Path>,
+    slab_uri_prefix: Option<String>,
+    manifest_only: bool,
+) -> Result<(), CliError> {
+    let (slab_uri_prefix, manifest_only) = remote_locator_args(slab_uri_prefix, manifest_only)?;
+    let file = std::fs::File::open(input).map_err(|source| CliError::ReadFailed {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    // SAFETY: read-only mmap of a caller-owned input file opened above,
+    // the same hazard class limn_from_tar accepts for its archive.
+    #[allow(unsafe_code)]
+    let bytes = unsafe { memmap2::Mmap::map(&file) }.map_err(|source| CliError::ReadFailed {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    let unsupported = |e: dwarfs::DwarFsError| CliError::Unsupported {
+        reason: format!("convert: {}: {e}", input.display()),
+    };
+    let fs = dwarfs::DwarFs::open(&bytes).map_err(unsupported)?;
+    let entries = fs.entries().map_err(unsupported)?;
+
+    let config = convert_write_config(&profile, text_codec, chunk_size);
+    let mut writer =
+        limnifs_write::stream::StreamWriter::new_with_profile(&config, recorded_profile(&profile))
+            .map_err(|source| CliError::WriteFailed { source })?;
+    let write_err = |source: limnifs_write::WriteError| CliError::WriteFailed { source };
+    for entry in &entries {
+        let meta = limnifs_write::stream::EntryMeta::new(entry.mtime_ns, entry.mode & 0o7777)
+            .owner(entry.uid, entry.gid);
+        if entry.path.is_empty() {
+            writer.set_root(meta, &[]).map_err(write_err)?;
+            continue;
+        }
+        match &entry.entry_type {
+            dwarfs::EntryType::Dir => {
+                writer.add_dir(&entry.path, meta).map_err(write_err)?;
+            }
+            dwarfs::EntryType::File(data) => {
+                let mut reader = fs.file_reader(data);
+                writer
+                    .add_file(&entry.path, meta, &[], &mut reader)
+                    .map_err(write_err)?;
+            }
+            dwarfs::EntryType::Symlink { target } => {
+                let target = std::str::from_utf8(target).map_err(|_| CliError::Unsupported {
+                    reason: format!(
+                        "convert: dwarfs: symlink {} target is not valid UTF-8",
+                        entry.path
+                    ),
+                })?;
+                writer
+                    .add_symlink(&entry.path, target, meta)
+                    .map_err(write_err)?;
+            }
+            dwarfs::EntryType::Hardlink { target } => {
+                writer
+                    .add_hardlink(&entry.path, target)
+                    .map_err(write_err)?;
+            }
+            dwarfs::EntryType::Device { .. }
+            | dwarfs::EntryType::Fifo
+            | dwarfs::EntryType::Socket => {
+                return Err(CliError::Unsupported {
+                    reason: format!(
+                        "convert: dwarfs: {} is a special node (device/FIFO/socket) that \
+                         cannot be represented in a .lim image — refusing rather than dropping it",
+                        entry.path
+                    ),
+                });
+            }
+        }
+    }
+    finish_convert(
+        writer,
+        output,
+        slab_uri_prefix.as_deref(),
+        manifest_only,
+        sign_key,
+    )
 }
 
 #[cfg(not(feature = "tar"))]
@@ -5500,6 +5773,94 @@ fn export_erofs(image: &Path, out: &Path) -> Result<(), CliError> {
         stats.inodes,
         stats.blocks,
         stats.bytes
+    );
+    Ok(())
+}
+
+/// Export `image` as a composefs image (`<out-dir>/image.cfs`) plus
+/// its content-addressed object store (`<out-dir>/objects/`), through
+/// the pure-Rust composefs EROFS writer — no `mkcomposefs` needed.
+///
+/// Non-empty regular files are written to the object store under
+/// their fs-verity SHA-256 digest path (`xx/<62 hex>`) and referenced
+/// from the EROFS metadata by `trusted.overlay.metacopy` /
+/// `trusted.overlay.redirect`; small files (<= 64 bytes) are inlined
+/// in the metadata. Mount on Linux >= 6.4 via:
+///
+/// ```text
+/// mount.composefs -o basedir=<out-dir>/objects <out-dir>/image.cfs /mnt
+/// ```
+///
+/// # Errors
+/// Returns [`CliError`] when the image fails to load, the tree cannot
+/// be represented, or the image / object files cannot be written.
+fn export_composefs(image: &Path, out_dir: &Path) -> Result<(), CliError> {
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let map_err = |source: CoreError| CliError::FormatFailed {
+        path: image.to_path_buf(),
+        source,
+    };
+    let (blob, root_inode_number, slab_index, dict_section) =
+        load_image(&manifest_bytes, image, map_err)?;
+    let chain = load_slab_chain(image, &slab_index, dict_section.as_ref(), &[])?;
+    let store = chain
+        .as_ref()
+        .map(|c| c as &dyn limnifs_core::slab_source::SlabSource);
+
+    std::fs::create_dir_all(out_dir).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    let objects_dir = out_dir.join("objects");
+    std::fs::create_dir_all(&objects_dir).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+
+    let mut image_bytes = Vec::new();
+    let stats = limnifs_write::composefs::write_composefs(
+        &blob,
+        root_inode_number,
+        store,
+        &mut image_bytes,
+        Some(&objects_dir),
+    )
+    .map_err(|e| match e {
+        limnifs_write::composefs::ComposefsError::Core(core) => CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source: core,
+        },
+        limnifs_write::composefs::ComposefsError::Io(io) => CliError::WriteFailed {
+            source: limnifs_write::WriteError::Io(io),
+        },
+        limnifs_write::composefs::ComposefsError::Invalid(reason) => {
+            CliError::Unsupported { reason }
+        }
+    })?;
+    let cfs_path = out_dir.join("image.cfs");
+    std::fs::write(&cfs_path, &image_bytes).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    let digest = limnifs_write::composefs::fsverity_sha256_digest(&image_bytes);
+    println!(
+        "{}: composefs image — {} inodes, {} blocks ({} B)",
+        cfs_path.display(),
+        stats.inodes,
+        stats.blocks,
+        stats.bytes
+    );
+    println!(
+        "  objects: {} ({} B) in {}",
+        stats.objects,
+        stats.object_bytes,
+        objects_dir.display()
+    );
+    println!("  image fs-verity sha256: {}", hex(&digest));
+    println!(
+        "mount on Linux >= 6.4 via:\n  mount.composefs -o basedir={} {} /mnt",
+        objects_dir.display(),
+        cfs_path.display()
     );
     Ok(())
 }
@@ -6323,7 +6684,6 @@ impl std::io::Write for TeeWriter<'_> {
 }
 
 /// Lowercase hex of a digest.
-#[cfg(feature = "tar")]
 fn hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -10733,18 +11093,6 @@ fn getrandom_rng(out: &mut [u8]) -> Result<(), limnifs_core::shamir::ShamirError
         reason: format!("getrandom: {e}"),
     })
 }
-
-/// Export a `.lim` image as a composefs mountable directory tree.
-///
-/// This is the Linux fast path: extracts the tree to `<out-dir>/rootfs/`,
-/// then shells out to `mkcomposefs` (from composefs-utils) to produce
-/// `<out-dir>/image.cfs` — an EROFS image backed by a fs-verity
-/// content-addressed blob store.
-///
-/// If `mkcomposefs` is not on PATH, the extracted rootfs is left in
-/// place and a warning is printed. The user can install composefs-utils
-/// and re-run, or copy the rootfs to a Linux machine and run
-/// `mkcomposefs` there.
 
 /// Common loader: parses the manifest prefix, extracts the inlined
 /// metadata blob, and returns the parsed blob + root inode number +

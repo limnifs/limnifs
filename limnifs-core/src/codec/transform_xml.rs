@@ -520,6 +520,39 @@ pub fn prefix_view(plaintext: &[u8]) -> Vec<u8> {
     plaintext.to_vec()
 }
 
+/// True when the XML transform produces any candidate payload shorter
+/// than `plaintext` — the condition under which the encoder compresses
+/// a transform candidate at all (#568). Pure transform: scans the input
+/// for the word and tag dictionaries and builds the token payload(s),
+/// with no xz pass.
+///
+/// The writer's solid-group tournament probe (#663) uses this to veto
+/// skipping `xml-xform`: a bounded sample cannot predict the gain of a
+/// word/tag dictionary built from the full group, so a transform codec
+/// with a real candidate always competes in the full tournament.
+#[must_use]
+pub fn has_transform_candidate(plaintext: &[u8]) -> bool {
+    if plaintext.len() < MIN_TRANSFORM_LEN {
+        return false;
+    }
+    let (words, tags) = (select_words(plaintext), select_tags(plaintext));
+    if !words.is_empty() {
+        if let Ok((_, payload)) = encode_tokens(plaintext, &words, None) {
+            if payload.len() < plaintext.len() {
+                return true;
+            }
+        }
+    }
+    if !tags.is_empty() {
+        if let Ok((_, payload)) = encode_tokens(plaintext, &words, Some(&tags)) {
+            if payload.len() < plaintext.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Encode `plaintext` as an `XMF1` container.
 ///
 /// Three candidates are compressed with the caller's tunables and the
@@ -596,6 +629,42 @@ fn encode_inner_with_view(
 
 fn encode_inner(plaintext: &[u8], tunables: &CodecTunables) -> Result<Vec<u8>, CoreError> {
     encode_inner_with_view(plaintext, tunables, None)
+}
+
+/// The warm-started counterpart of a cold `XMF1` stream (#663).
+///
+/// The cold tournament already picked the winning candidate payload; the
+/// warm pass re-compresses *that* payload with the preset dictionary and
+/// keeps the warm stream when it is strictly smaller than the cold one.
+/// Decoding the cold stream recovers the payload byte-exactly, so the
+/// result is the exact stream [`compress_with_prefix_view`] produces
+/// with the same `prefix_view` — without repeating the candidate xz
+/// passes or the word/tag dictionaries. `None` when the cold stream
+/// stays the winner.
+pub(crate) fn warm_from_cold(
+    cold: &[u8],
+    tunables: &CodecTunables,
+    prefix_view: &[u8],
+) -> Result<Option<Vec<u8>>, CoreError> {
+    if cold.len() < HEADER_LEN || &cold[..4] != MAGIC {
+        return Err(corrupt("xml-xform: bad magic or truncated header"));
+    }
+    let mode = cold[4];
+    let plaintext_len = u32::from_le_bytes([cold[5], cold[6], cold[7], cold[8]]);
+    let payload_len = u32::from_le_bytes([cold[9], cold[10], cold[11], cold[12]]);
+    let stream = &cold[HEADER_LEN..];
+    let payload = crate::codec::decompress(CODEC_XZ, stream, payload_len)?;
+    let warm = crate::codec::xz::compress_with_prefix(&payload, tunables, prefix_view)?;
+    if warm.len() >= stream.len() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + warm.len());
+    out.extend_from_slice(MAGIC);
+    out.push(mode);
+    out.extend_from_slice(&plaintext_len.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&warm);
+    Ok(Some(out))
 }
 
 fn decode_inner_with_view(
@@ -998,5 +1067,65 @@ mod tests {
         bad_tag_dict.extend_from_slice(&5u16.to_le_bytes());
         bad_tag_dict.extend_from_slice(b"<a>b>");
         assert!(decode_tokens(&bad_tag_dict, 8, true).is_err());
+    }
+
+    #[test]
+    fn warm_from_cold_matches_the_full_warm_encode() {
+        let plain = sample_xml();
+        let source = {
+            let mut out = sample_xml();
+            while out.len() < 48 * 1024 {
+                out.extend_from_slice(&sample_xml());
+            }
+            out
+        };
+        let view = prefix_view(&source);
+        let tunables = CodecTunables::default();
+        let cold = encode_inner_with_view(&plain, &tunables, None).expect("cold");
+        let full_warm = encode_inner_with_view(&plain, &tunables, Some(&view)).expect("warm");
+        let derived = warm_from_cold(&cold, &tunables, &view).expect("derive");
+        if full_warm == cold {
+            assert!(derived.is_none(), "no warm stream smaller than cold");
+        } else {
+            assert_eq!(
+                derived.as_deref(),
+                Some(full_warm.as_slice()),
+                "the derived warm container must equal the full warm encode"
+            );
+            let back = decode_inner_with_view(
+                derived.as_deref().expect("warm present"),
+                plain.len() as u32,
+                Some(&view),
+            )
+            .expect("decode");
+            assert_eq!(back, plain);
+        }
+        assert!(
+            warm_from_cold(b"bogus", &tunables, &view).is_err(),
+            "a malformed cold stream is an error, not silent success"
+        );
+    }
+
+    #[test]
+    fn has_transform_candidate_tracks_the_payload_length_gate() {
+        assert!(
+            has_transform_candidate(&sample_xml()),
+            "markup with repeated words/tags has a shorter transform payload"
+        );
+        // High-entropy bytes with no repeated words: escaping makes the
+        // token payload longer than the plaintext, so no candidate.
+        let mut state = 0x663u64;
+        let mut binary = Vec::with_capacity(4096);
+        while binary.len() < 4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            binary.extend_from_slice(&state.to_le_bytes());
+        }
+        assert!(
+            !has_transform_candidate(&binary),
+            "random binary has no shorter transform payload"
+        );
+        assert!(!has_transform_candidate(b"tiny"));
     }
 }

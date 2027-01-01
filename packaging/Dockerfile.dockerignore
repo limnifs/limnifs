@@ -1,0 +1,13 @@
+# Build-context filter for packaging/Dockerfile (BuildKit).
+target/
+.git/
+.github/
+.scratch/
+TODO.*/
+docs/
+benchmarks/
+fuzz/
+bindings/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/

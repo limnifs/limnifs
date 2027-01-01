@@ -252,10 +252,20 @@ where
     loop {
         if previous0 {
             // Count 2-bit repeat codes (0b11 = "skip 3 more zeros").
+            // Every iteration consumes 24 bits and advances `charnum`
+            // by 36 symbols; a malformed stream whose window stays
+            // all-ones/all-zeros after the refill clamp must fail once
+            // the alphabet is exhausted rather than loop forever
+            // (same guard as omnizip-rs#998 / PR #1013).
             let inverted = !br.peek() | 0x8000_0000;
             let mut repeats = inverted.trailing_zeros() >> 1;
             while repeats >= 12 {
                 charnum = charnum.saturating_add(3 * 12).min(256);
+                if charnum > 255 {
+                    return Err(corrupt(
+                        "FSE table: zero run exceeds the 256-symbol alphabet".to_string(),
+                    ));
+                }
                 br.skip_bits(2 * 12)?;
                 repeats = (!br.peek() | 0x8000_0000).trailing_zeros() >> 1;
             }
@@ -1093,3 +1103,44 @@ pub(crate) fn decode_and_execute(
 
 /// The frame-start repeat offsets (`[1, 4, 8]`).
 pub(crate) const INITIAL_REPEAT_OFFSETS: [u32; 3] = DEFAULT_REPEAT_OFFSETS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_weights(src: &[u8]) -> Result<(usize, u8), ZstdError> {
+        let mut out: Vec<FseDecodedEntry> = Vec::new();
+        read_fse_weight_table(src, &mut out)
+    }
+
+    #[test]
+    fn fse_zero_run_terminates_with_error() {
+        // Regression (omnizip-rs#998 / PR #1013, CVE review #667): a
+        // malformed FSE normalized-counts header whose refill window
+        // stays all-zero/all-ones made the `previous0` 2-bit repeat
+        // loop recompute `repeats = 16` forever after the refill clamp
+        // — an infinite loop (DoS) reachable from a crafted frame's
+        // Huffman weights or sequences section. It must fail once the
+        // 256-symbol alphabet is exhausted.
+        assert!(parse_weights(&[0x10, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        let mut long = vec![0x10u8];
+        long.resize(32, 0);
+        assert!(parse_weights(&long).is_err());
+    }
+
+    #[test]
+    fn fse_tables_from_real_frames_still_parse() {
+        // The bound must not reject legitimate tables: every level's
+        // encoder emits FSE-compressed literals/sequences.
+        let data = b"the quick brown fox jumps over the lazy dog; ".repeat(64);
+        for level in [
+            omnizip::zstd::ZstdLevel::Fastest,
+            omnizip::zstd::ZstdLevel::Default,
+            omnizip::zstd::ZstdLevel::Best,
+        ] {
+            let frame = omnizip::zstd::compress(&data, level).expect("compress");
+            let decoded = crate::codec::zstd_fast::decompress(&frame).expect("decode");
+            assert_eq!(decoded, data, "level {level:?}");
+        }
+    }
+}

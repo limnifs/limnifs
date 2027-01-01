@@ -1,0 +1,12 @@
+# Python build/test artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Native library staged into the package for a platform wheel
+limnifs/_native/*.so
+limnifs/_native/*.dylib
+limnifs/_native/*.dll

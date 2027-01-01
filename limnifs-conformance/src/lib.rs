@@ -41,6 +41,7 @@
 
 pub mod builder;
 pub mod differential;
+pub mod fuzz_seeds;
 pub mod harness;
 pub mod pins;
 pub mod vectors;

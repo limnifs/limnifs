@@ -113,6 +113,7 @@ impl EntryMeta {
 /// directories created by a nested file path keep mtime 0 / root).
 struct StreamDir {
     meta: EntryMeta,
+    xattrs: Vec<limnifs_core::inode::XAttr>,
     children: BTreeMap<String, StreamNode>,
 }
 
@@ -120,6 +121,7 @@ impl Default for StreamDir {
     fn default() -> Self {
         Self {
             meta: EntryMeta::new(0, 0o755),
+            xattrs: Vec::new(),
             children: BTreeMap::new(),
         }
     }
@@ -264,6 +266,38 @@ impl<'a> StreamWriter<'a> {
         xattrs: &[(String, Vec<u8>)],
         reader: &mut dyn Read,
     ) -> Result<(), WriteError> {
+        let wire_xattrs = to_wire_xattrs(xattrs)?;
+        self.add_file_wire(name, meta, wire_xattrs, reader)
+    }
+
+    /// Like [`add_file`](Self::add_file), taking extended attributes
+    /// already in wire form (`namespace` + host-visible key + raw
+    /// value). The pax transport's NUL/newline restrictions do not
+    /// apply: binary values (POSIX ACLs, `security.capability`) ride
+    /// into the inode verbatim, bounded only by the metadata cap.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::Io`] if the name is invalid or conflicts with
+    /// an existing entry, an xattr is invalid, or the reader fails.
+    pub fn add_file_with_xattrs(
+        &mut self,
+        name: &str,
+        meta: EntryMeta,
+        xattrs: &[limnifs_core::inode::XAttr],
+        reader: &mut dyn Read,
+    ) -> Result<(), WriteError> {
+        let wire_xattrs = validate_wire_xattrs(xattrs)?;
+        self.add_file_wire(name, meta, wire_xattrs, reader)
+    }
+
+    fn add_file_wire(
+        &mut self,
+        name: &str,
+        meta: EntryMeta,
+        wire_xattrs: Vec<limnifs_core::inode::XAttr>,
+        reader: &mut dyn Read,
+    ) -> Result<(), WriteError> {
         let (parent, leaf) = descend(&mut self.tree, name)?;
         if parent.children.contains_key(leaf) {
             return Err(name_conflict(name));
@@ -279,7 +313,6 @@ impl<'a> StreamWriter<'a> {
             uid: meta.uid,
             gid: meta.gid,
         };
-        let wire_xattrs = to_wire_xattrs(xattrs)?;
         self.ctx.pending_files.push(pf.clone());
 
         let chunks = self.codecs.chunker.chunk_reader(reader)?;
@@ -331,6 +364,11 @@ impl<'a> StreamWriter<'a> {
                     tensor_drops: false,
                 },
             );
+            // The chunked inode is pushed without xattrs; register
+            // them through the side table `encode_inode` consults.
+            if !wire_xattrs.is_empty() {
+                self.ctx.inode_xattrs.insert(inode_number, wire_xattrs);
+            }
             // merge_chunked_file read file_len from the placeholder;
             // correct the just-pushed inode now that it is known.
             if let Some(inode) = self.ctx.inodes.last_mut() {
@@ -401,6 +439,32 @@ impl<'a> StreamWriter<'a> {
     /// [`WriteError::Io`] if the name is invalid or conflicts with
     /// a non-directory entry.
     pub fn add_dir(&mut self, name: &str, meta: EntryMeta) -> Result<(), WriteError> {
+        self.add_dir_wire(name, meta, Vec::new())
+    }
+
+    /// Like [`add_dir`](Self::add_dir), also carrying extended
+    /// attributes in wire form (namespaces 0..=3, raw values).
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::Io`] if the name is invalid or conflicts with
+    /// a non-directory entry, or an xattr is invalid.
+    pub fn add_dir_with_xattrs(
+        &mut self,
+        name: &str,
+        meta: EntryMeta,
+        xattrs: &[limnifs_core::inode::XAttr],
+    ) -> Result<(), WriteError> {
+        let wire_xattrs = validate_wire_xattrs(xattrs)?;
+        self.add_dir_wire(name, meta, wire_xattrs)
+    }
+
+    fn add_dir_wire(
+        &mut self,
+        name: &str,
+        meta: EntryMeta,
+        wire_xattrs: Vec<limnifs_core::inode::XAttr>,
+    ) -> Result<(), WriteError> {
         if name == "/" {
             return Ok(()); // the root is materialised at finish
         }
@@ -411,6 +475,7 @@ impl<'a> StreamWriter<'a> {
                     leaf.to_owned(),
                     StreamNode::Dir(StreamDir {
                         meta,
+                        xattrs: wire_xattrs,
                         children: BTreeMap::new(),
                     }),
                 );
@@ -418,10 +483,31 @@ impl<'a> StreamWriter<'a> {
             }
             Some(StreamNode::Dir(dir)) => {
                 dir.meta.mtime_ns = meta.mtime_ns;
+                if !wire_xattrs.is_empty() {
+                    dir.xattrs = wire_xattrs;
+                }
                 Ok(())
             }
             Some(_) => Err(name_conflict(name)),
         }
+    }
+
+    /// Stamp the root directory's identity and extended attributes.
+    /// The root is materialised implicitly at [`finish`]; archive
+    /// formats that record the source root's mtime, permissions,
+    /// owner, or xattrs set them here.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::Io`] if an xattr is invalid.
+    pub fn set_root(
+        &mut self,
+        meta: EntryMeta,
+        xattrs: &[limnifs_core::inode::XAttr],
+    ) -> Result<(), WriteError> {
+        self.tree.meta = meta;
+        self.tree.xattrs = validate_wire_xattrs(xattrs)?;
+        Ok(())
     }
 
     /// Add a hardlink at `name` referencing the file already added
@@ -463,6 +549,34 @@ impl<'a> StreamWriter<'a> {
         target: &str,
         meta: EntryMeta,
     ) -> Result<(), WriteError> {
+        self.add_symlink_wire(name, target, meta, Vec::new())
+    }
+
+    /// Like [`add_symlink`](Self::add_symlink), also carrying extended
+    /// attributes in wire form (namespaces 0..=3, raw values).
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::Io`] if the name is invalid or conflicts with
+    /// an existing entry, or an xattr is invalid.
+    pub fn add_symlink_with_xattrs(
+        &mut self,
+        name: &str,
+        target: &str,
+        meta: EntryMeta,
+        xattrs: &[limnifs_core::inode::XAttr],
+    ) -> Result<(), WriteError> {
+        let wire_xattrs = validate_wire_xattrs(xattrs)?;
+        self.add_symlink_wire(name, target, meta, wire_xattrs)
+    }
+
+    fn add_symlink_wire(
+        &mut self,
+        name: &str,
+        target: &str,
+        meta: EntryMeta,
+        wire_xattrs: Vec<limnifs_core::inode::XAttr>,
+    ) -> Result<(), WriteError> {
         let (parent, leaf) = descend(&mut self.tree, name)?;
         if parent.children.contains_key(leaf) {
             return Err(name_conflict(name));
@@ -474,7 +588,7 @@ impl<'a> StreamWriter<'a> {
             uid: meta.uid,
             gid: meta.gid,
             mtime_ns: meta.mtime_ns,
-            xattrs: Vec::new(),
+            xattrs: wire_xattrs,
             content: PendingContent::Symlink(target.to_owned()),
         });
         parent
@@ -617,7 +731,7 @@ impl<'a> StreamWriter<'a> {
             uid: dir.meta.uid,
             gid: dir.meta.gid,
             mtime_ns: dir.meta.mtime_ns,
-            xattrs: Vec::new(),
+            xattrs: dir.xattrs,
             content: PendingContent::Directory(entries),
         });
         Ok(inode_number)
@@ -773,6 +887,38 @@ fn to_wire_xattrs(
         });
     }
     Ok(out)
+}
+
+/// Validate caller-supplied wire-form xattrs: namespaces 0..=3 (the
+/// wire registry), keys NUL-free, and the same 64 KiB per-inode total
+/// cap `to_wire_xattrs` enforces (metadata DoS guard). Values are raw
+/// bytes — binary values are legal.
+fn validate_wire_xattrs(
+    raw: &[limnifs_core::inode::XAttr],
+) -> Result<Vec<limnifs_core::inode::XAttr>, WriteError> {
+    const TOTAL_CAP: usize = 64 * 1024;
+    let mut total = 0usize;
+    for xattr in raw {
+        if xattr.namespace > 0x03 {
+            return Err(WriteError::Io(std::io::Error::other(format!(
+                "xattr {:?}: namespace 0x{:02x} is outside the wire registry (0x00..=0x03)",
+                xattr.key, xattr.namespace
+            ))));
+        }
+        if xattr.key.contains('\0') {
+            return Err(WriteError::Io(std::io::Error::other(format!(
+                "xattr {:?}: key carries a NUL byte",
+                xattr.key
+            ))));
+        }
+        total += xattr.key.len() + xattr.value.len();
+        if total > TOTAL_CAP {
+            return Err(WriteError::Io(std::io::Error::other(format!(
+                "xattrs exceed the {TOTAL_CAP}-byte per-inode metadata cap"
+            ))));
+        }
+    }
+    Ok(raw.to_vec())
 }
 
 fn bad_name(name: &str) -> WriteError {

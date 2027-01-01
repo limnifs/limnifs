@@ -790,6 +790,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "limnifs-capi"
+version = "0.4.18"
+dependencies = [
+ "limnifs-core",
+ "limnifs-format",
+ "limnifs-write",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "limnifs-conformance"
 version = "0.4.18"
 dependencies = [
@@ -883,6 +894,7 @@ dependencies = [
  "omnizip",
  "rayon",
  "serde",
+ "sha2",
  "thiserror",
  "toml",
  "xattr",
@@ -987,9 +999,9 @@ dependencies = [
 
 [[package]]
 name = "omnizip"
-version = "0.21.158"
+version = "0.21.162"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d5bacd3dce14291113f3f1ed757c08b3aea37618f7d2a35f5c882782c6602ca"
+checksum = "caa707cc15f4dce75c898f8021444de48ed9c5baf22595e6d761c2af340e5330"
 dependencies = [
  "digest 0.11.3",
  "sha2",

@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "limnifs"
+# Derived from the workspace version in ../../Cargo.toml (limnifs._version)
+# so the wheel, liblimnifs and the release tag cannot drift apart.
+dynamic = ["version"]
+description = "Python bindings for LimniFS (.lim) images — open, list, stat, read, extract, verify, create"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0 OR MIT" }
+authors = [{ name = "LimniFS Project" }]
+keywords = ["limnifs", "filesystem", "archive", "compression", "content-addressed"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Filesystems",
+]
+# Stdlib only: the native library is bundled in the platform wheel (or
+# found via LIMNIFS_LIBRARY / a source build). The pure-Python fallback
+# covers manifest-level verification with zero dependencies.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://www.limnifs.org"
+Repository = "https://github.com/limnifs/limnifs"
+Issues = "https://github.com/limnifs/limnifs/issues"
+
+[project.scripts]
+limnifs-py = "limnifs.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["limnifs*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "limnifs._version.__version__" }
+
+[tool.setuptools.package-data]
+limnifs = ["_native/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "RUF"]
+ignore = ["E501"]

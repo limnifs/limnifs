@@ -5,6 +5,152 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Bindings CI, release publication and docs split (#665)** — `.github/workflows/python-wheels.yml` builds `liblimnifs` (`cargo build --release --locked -p limnifs-capi`), stages it into `bindings/python/limnifs/_native/`, builds the platform-tagged wheel (`pip wheel --no-deps --no-build-isolation`), checks the wheel carries a platform tag and the bundled native library, installs it and runs the Python test suite against the installed package — including the manifest-only `limnifs.open("x.lim")` check — on `{ubuntu-latest, macos-latest, windows-latest} × Python {3.11, 3.12}` (15-minute timeout, wheel uploaded as a workflow artifact). `release.yml` gains a `container` job that builds `packaging/Dockerfile` from the release commit, smoke-tests `limni --version` against the release version, logs in to GHCR with `GITHUB_TOKEN` (`packages: write`) and pushes `ghcr.io/limnifs/limni:<version>` and `:latest`; the release job renders `limnifs.rb` from the release's macOS/Linux `.sha256` assets with `scripts/render_homebrew_formula.py` and uploads it as the `limnifs.rb` release asset (the org has no Homebrew tap repo yet; `packaging/homebrew/limnifs.rb` is the rendered copy for 0.4.17). The Python wheel version is derived from the workspace `Cargo.toml` (`limnifs._version`) instead of a hand-synced copy, so the wheel, the bundled `liblimnifs` and the release tag cannot drift. Docs split into `docs/python.md` (install, API, manifest-only reads, pure-Python fallback, `python -m limnifs`, wheel building and CI matrix) and `docs/c-api.md` (C ABI surface, header usage, memory ownership, errors, thread safety, ABI versioning, embedding); `docs/bindings.md` is now the index plus packaging/release-publication guide; README, `bindings/python/README.md`, package docstrings and `limnifs-capi/src/lib.rs` link the new pages. No wire-format change.
+
+- **Language bindings and packaging (#665)** — a stable C ABI crate (`limnifs-capi`, workspace member; builds `liblimnifs` as cdylib + staticlib + rlib) with the versioned header `limnifs-capi/include/limnifs.h` (ABI version 1, `limnifs_abi_version()`): `limnifs_open` (full or manifest-only mode when local slab sidecars are absent), `limnifs_list_json` / `limnifs_stat_json`, `limnifs_read_file` / `limnifs_read_range`, `limnifs_extract` / `limnifs_extract_file`, `limnifs_verify_manifest` / `limnifs_verify_manifest_bytes` / `limnifs_verify_deep`, `limnifs_create_from_directory`, and the matching free helpers. Every entry point catches unwinding panics (`LIMNIFS_ERR_PANIC`) and reports per-thread errors via `limnifs_last_error()`; ownership rules (borrowed image root, heap out-strings/out-buffers) are documented in the header. Tests: `limnifs-capi/tests/ffi.rs` (create/open/list/stat/read/read_range/extract/verify round-trip, manifest-only degradation, corrupt-input and unknown-profile errors, corrupted-slab deep verify, Send+Sync handle assertion), a doctest, and the C smoke test `limnifs-capi/tests/c/smoke.c` driven by `limnifs-capi/tests/c/run.sh`. A production Python package (`bindings/python`, `pip install limnifs`) wraps the C ABI through stdlib `ctypes` (no runtime dependencies, platform-tagged wheels bundle the native library via `setup.py`) and adds a pure-Python manifest-level fallback (`limnifs._pure`: BLAKE3 reference implementation + manifest section parser) used when the library is unavailable or `LIMNIFS_PURE_PYTHON=1`; `python -m limnifs` provides `verify`/`ls`/`cat`/`extract`/`create`. Packaging recipes: `packaging/homebrew/limnifs.rb` (binary formula pinned to `limni-vX.Y.Z-<target>.tar.gz` + `.sha256`), `packaging/nfpm.yaml` (deb/apt + rpm), root `flake.nix` + `packaging/nix/limnifs.nix` (callPackage-compatible derivation), and a multi-stage `packaging/Dockerfile` (release feature set `tar,sparse-index,xattr,mount-windows`, non-root UID 10001 runtime on `debian:bookworm-slim`). Docs: `docs/bindings.md` (C ABI, Python package, packaging, versioning/ABI policy, offline guarantees) linked from the README. No wire-format change; `WriteConfig::default_v0_1()` output, `v1_freeze_pin` and MSRV 1.85 untouched.
+
+- **Benchmark dashboard — `benchmarks/build_dashboard.py` and `docs/prominence/benchmark-dashboard.{md,html}` (#666)** — reads the committed raw JSON only (`benchmarks/scorecard/*.json` raw `limnifs-bench` runs; `benchmarks/matrix/competitor-matrix-2026-12-28-*.json` raw `competitor_matrix.py` outputs; `benchmarks/scorecard/run-notes.json` engine/host notes) and deterministically emits `docs/prominence/benchmark-summary.json` (`limnifs-benchmark-summary/v1`), a static Markdown dashboard, a standalone HTML dashboard with SVG figures (`docs/prominence/figures/`), and the canonical competitor matrix (`docs/prominence/competitor-matrix.json`, `competitor-matrix.md`). Every table carries dates, hosts, exact flags and tool versions; losses are published alongside wins (ratio losses from the raw 2026-12-14 baseline and the strong-competitor matrix, create/extract throughput gaps vs tar+xz-6, and documented losses: text ratio vs brotli large-window, archive random read, ML extract, extract wall vs unsquashfs, ratio-tier create cost). `--check` detects drift; unit tests in `benchmarks/tests/test_build_dashboard.py`; `benchmarks/run_it_yourself.sh` prints and runs the reproduction commands. `.github/workflows/benchmark-dashboard.yml` runs an informational, non-blocking PR drift check and scheduled artifact refresh; `benchmark-scorecard.yml` builds a dashboard artifact from fresh raw runs. No hand-typed numbers: documented rows are transcribed from dated `docs/benchmark-scorecard.md` sections in `benchmarks/matrix/limnifs-rows.json` with their section citations.
+- **Canonical competitor matrix — `docs/prominence/competitor-matrix.md` (#666)** — one generated page with the strongest same-class settings (7z -mx9, xz -9e, brotli q11 large-window, zstd -22 --long; raw 2026-12-28 JSON, with exact flags/versions and raw v0.3.88 LimniFS rows) and the shipped-default scorecard formats (tar+xz-6, tar+zstd-1, SquashFS, DwarFS, EROFS; exact flags/versions), plus the latest 0.4.9 `max-ratio` rows and a "where LimniFS loses" short list. Raw matrix JSON committed under `benchmarks/matrix/` with `corpus-sizes.json`, `limnifs-rows.json`, `documented-losses.json` and a README. Cross-linked from README, `docs/benchmark-scorecard.md`, `docs/real-workloads.md` and the website `/compare/` page.
+- **Case studies and templates — `docs/prominence/case-studies/` (#666)** — a process doc and template for design-partner case studies (no invented customers; written consent required) plus three reproducible real-workload case studies built from the measured record in `docs/real-workloads.md`: OCI image layers, the crates.io package mirror, and Whisper-tiny in four serializations, each with numbers, method, limits and the losses named.
+- **Talk and paper drafts — `docs/prominence/talks/2027-content-addressed-images.md`, `docs/prominence/paper/paper-draft.md` (#666)** — talk abstract, timed outline and claim-to-source table for a 25-minute conference talk; a paper draft with abstract, design, methodology, results (including losses), limitations and references; both tied to the generated figures (`docs/prominence/figures/`) and the dated scorecard sections.
+- **Reproduction guide — `docs/prominence/reproduction.md`, `benchmarks/run_it_yourself.sh` (#666)** — prerequisites, exact commands, expected output shape, and the independent-reproduction checklist (second-person verification still open).
+
+- **SquashFS 4.0 reader for `limni convert` (#664)** —
+  `limni/src/squashfs.rs` reads little-endian SquashFS 4.0 images
+  (superblock, compressed metadata blocks, file data blocks and
+  fragments, id table, xattrs inline and out-of-line, symlinks,
+  hard links) with gzip/zlib, xz, lz4 and zstd blocks and streams them
+  through `StreamWriter` into a `.lim` image. Paths, contents, mode
+  bits, uid/gid, mtime (seconds → ns), symlinks, hard links (shared
+  inode, nlink) and xattrs are carried; big-endian images, other
+  versions, lzma/lzo compression, non-UTF-8 names and device / FIFO /
+  socket nodes are refused by name. Requires the `tar` feature (same
+  gate as tar conversion; release binaries ship it).
+- **DwarFS (Frozen2) reader for `limni convert` (#664)** —
+  `limni/src/dwarfs.rs` reads DwarFS 2.3–2.6 section streams (XXH3-64
+  fast + SHA-512/256 slow section hashes), parses the Thrift
+  compact-protocol schema and decodes the Frozen2 bit-packed metadata
+  schema-driven; unpacks the packed chunk/directory/shared-files tables,
+  compact string tables (optional FSST), sparse-file holes
+  (`sparsefiles` feature), and reads section payloads compressed with
+  none, zstd, lzma (xz), lz4/lz4hc or brotli. Content, modes, uid/gid,
+  mtime (time resolution + optional sub-second multiplier), symlinks
+  and hard links are carried; FLAC/Rice++ sections, unknown features
+  and special nodes are refused by name.
+- **Pure-Rust composefs writer — `limni export-composefs <image>
+  <out-dir>` (#664)** — `limnifs-write/src/composefs.rs` emits a
+  composefs format-version-1 EROFS metadata image (`image.cfs`: composefs
+  header, EROFS superblock, extended inodes with inline xattr bodies,
+  shared xattr area, overlayfs metacopy/redirect xattrs carrying each
+  file's fs-verity SHA-256 digest, inline small files, root opaque +
+  256 whiteout stubs, overlay whiteout and `trusted.overlay.*` xattr
+  escaping) plus the content-addressed `objects/xx/<62 hex>` store, with
+  no `mkcomposefs` on PATH. Deterministic; object dedup by digest;
+  LimniFS `limnifs.meta.*` metadata xattrs are not exported. Replaces
+  the removed shell-out command (default and `tar` builds).
+- **StreamWriter wire-xattr entry points** — `add_file_with_xattrs`,
+  `add_dir_with_xattrs`, `add_symlink_with_xattrs`, and `set_root`
+  accept wire-form xattrs (binary values, no pax text restrictions) and
+  root identity; `add_file` now also registers xattrs for
+  drop-backed (non-inline) files. Additive API.
+- **Pinned interop fixtures and tests** — `limni/tests/fixtures/interop/`
+  (one SquashFS image per supported compressor; DwarFS zstd/lzma/lz4),
+  `limni/tests/interop_cli.rs` (convert twice → byte-identical,
+  path-for-path verification against the fixture tree, extract round
+  trip, `export-composefs` with empty PATH + outside EROFS parse +
+  `fsck.erofs`), `limnifs-write/tests/issue_664_composefs.rs` (manifest
+  round trip, object store layout, whiteout/ACL/escaping), and unit
+  tests (XXH3-64 reference vectors, FSST, hand-built SquashFS image,
+  xxh32 + fs-verity digest vectors).
+
+- **Fuzz coverage for the 0.4 codecs/transforms (#667)** — new
+  `codec_decode` cargo-fuzz target: a decode-only direct-call harness
+  (`Codec::decompress` without the registry's `catch_unwind`, so a
+  decoder panic aborts the fuzzer) over `precomp-deflate`
+  (`PCD1`/`PCD2`), `precomp-jpeg` (`PCJ1`/`PCJ2`/`PCJ3`), `ml-xform`
+  (`MLF1`), `shuffle+xz`, `text-xform`, `xml-xform` and `brotli-lw`;
+  `lmsk_frames` now also selects the 0.4 transform codec ids (0x32–0x38)
+  reachable from a seekable-flagged malicious drop record. New
+  target-shaped seed generation
+  (`limnifs_conformance::fuzz_seeds`, `dump_fuzz_seeds`) and committed
+  seed vectors under `fuzz/seeds/<target>/` for `codec_decode`,
+  `slab_decode`, `lmsk_frames` and `metadata_blob` — valid containers
+  for every new codec/transform (incl. `PCD1`, `PCD2` exact/predictor/
+  stored, forward `PCD2` meta mode 2 from #657, `PCJ1`, `PCJ2`/`PCJ3`
+  raw and xz, `MLF1` canonical/raw, text/XML modes), valid `LIM1` slabs
+  carrying them and valid `LMSK` v1/v2 containers for every selector
+  codec. Nightly CI copies the committed seeds into each corpus and runs
+  the 18-target matrix; `fuzz/README.md` and
+  `docs/security-audit-scope.md` §8.2 updated. `codec::shuffle_xz` is
+  now a public module so the harness can call its decoder directly.
+- **Threat model (#667)** — `docs/threat-model.md`: assets, attacker
+  levels (malicious image author, malicious locator/server, SSRF via
+  manifest locators, compromised signing key, hostile registry, local
+  hostile process), trust boundaries, fail-closed guarantees, remote-read
+  trust model, crypto stack, unsafe-code surface, assurance, and
+  residual risks/open items linked to #491 and
+  `docs/security-audit-scope.md`. Linked from `README.md` and
+  `SECURITY.md`.
+- **2027 codec-advisory CVE review (#667)** — `docs/cve-review-2027.md`
+  plus a `SECURITY.md` section: per-advisory verdicts for zstd 1.6.0
+  (CVE-2026-124851 streaming uninitialised memory — not affected;
+  dictionary handling — not affected; sequence-context/FSE fixes — in-tree
+  `zstd_fast`/`zstd_seq` decoder fixed, `limnifs-reader` fixed by the
+  `omnizip` bump), Brotli 1.2.1 (not affected) and 7-Zip 26
+  (not applicable), cross-referenced with
+  [omnizip-rs#998](https://github.com/omnizip/omnizip-rs/issues/998) /
+  [PR #1013](https://github.com/omnizip/omnizip-rs/pull/1013).
+
+- **Deterministic tournament candidate probe for solid groups (#663)** — `limnifs-write/src/tournament_probe.rs` + `limnifs_core::codec::probe`: before the full solid-group tournament the writer compresses a bounded deterministic sample of the group (8 evenly spaced 128 KiB windows, 1 MiB total; pure function of the bytes) with each tournament codec (`probe_sizes`) and drops a candidate from the full encode loop only when its sample stream is more than 4 % larger than the sample leader's (`candidate_kept`); codecs whose sample fails to compress (the `precomp-*` signature scans on a group without containers) stay in, and a transform codec whose word/tag dictionary produces a payload shorter than the plaintext is vetoed back in (`transform_has_candidate`) because a full-group dictionary gain cannot be predicted from a sample. The kept codecs run the unchanged full encode loop — same inputs, tunables, comparison and short-circuit order — so when the probe ranks the same winner as the full comparison the output bytes are identical. Applies only to solid groups of at least 4 MiB. `LIMNIFS_TOURNAMENT_PROBE=0` (also `off`/`false`/`no`/`never`) disables the probe for measurement and bisection. Bounded measurements (shared host, CPU time): gpt2 32 MiB subtree `max-ratio` 33.74 → 19.97 s CPU (one same-load pair; final-build pair 36.78 → 23.32 s under heavier load, ≈ ×0.59–0.63), image bytes identical; a 16 MiB synthetic float32 weight fixture 15.84 → 8.75 s CPU (×0.55), identical; a synthetic xorshift stream whose 1 MiB sample misranks by 3.76 % (inside the 4 % margin) stays byte-identical by competing in full. See `docs/benchmark-scorecard.md` (#663 section).
+- **Per-group byte-budget gate for the solid-group pass (#663)** — `solid_budget::ByteBudgetGate` replaces the fixed encoder-count gate: each group encoder reserves `group_encoder_estimate_bytes(weight_class, profile_dict_mib, group_plaintext)` = `10 B × class dictionary + 2 B × group plaintext + 8 MiB`, where a weight-class group keeps the LZMA default 16 MiB dictionary and a text-class group uses the profile's dictionary (64 MiB for `max-ratio`). A 64 MiB weight group estimates 296 MiB (was charged 776 MiB), so a mixed corpus admits more encoders within the same `LIMNIFS_SOLID_GROUP_MEMORY_BUDGET_MB` budget and the estimate tracks the real footprint; the gate keeps the previous admission semantics (encoders enter while the reserved total is below the budget; the first always runs) and bounds concurrency only — output bytes are unchanged. Docs: `docs/configuration.md` ("Solid-group memory budget").
+- **`limnifs-bench createperf` gates: `balanced` create floor and `max-ratio` weight-fixture budget (#663)** — `createperf` now also measures `balanced` on a 16 MiB moderate-file fixture (8 × 2 MiB text-like, CPU MB/s floor ≥ 15) and `max-ratio` on a 16 MiB synthetic float32 weight fixture, probe off vs on: gate requires probe-on CPU ≤ 2.0 s/MiB, probe-on ≤ 0.85 × probe-off CPU (host-speed independent), and byte-identical manifest + slabs + metadata between the two writes. Runs inside the existing `createperf` invocation on PRs, main and releases.
+
+### Changed
+
+- **`omnizip` 0.21.158 → 0.21.162 (#667)** across `limnifs-core`,
+  `limnifs-write`, `limnifs-reader` and `limni` (and both lockfiles):
+  0.21.161 brings the zstd 1.6 decoder hardening from
+  [omnizip-rs PR #1013](https://github.com/omnizip/omnizip-rs/pull/1013)
+  (FSE zero-run hang fix, FSE/Huffman table validation,
+  `Frame_Content_Size` equality with the 4-byte FCS parser fix,
+  raw/RLE `Block_Maximum_Size`, bounded reserve) to the
+  `limnifs-reader` zstd path; 0.21.162 fixes the XZ block-header size
+  byte 0xFF overflow ([omnizip-rs#1024](https://github.com/omnizip/omnizip-rs/issues/1024),
+  found by the new `codec_decode` fuzz target). Decoder-only: encoder
+  output, `v1_freeze_pin` and MSRV 1.85 unchanged; no wire-format
+  change.
+
+- **Cross-group warm-start derived from the cold stream (`codec::warm_from_cold`, #663)** — the writer's warm candidate no longer re-runs the transform codec's full candidate tournament: `warm_from_cold` recovers the cold winner's payload by decoding the cold stream (`xml-xform` / `text-xform` `XMF1`/`TXF1` containers) and re-compresses it once with the source's canonical prefix view, producing byte-for-byte the `compress_with_prefix` result (falling back to the full warm encode when the cold stream is missing or undecodable). Measured on 4 MiB mid slices of the group dumps (old warm → new warm CPU, all streams identical): php 3.78 → 1.09 s, python 5.61 → 2.34 s, linux 6.18 → 2.28 s, enwik9 6.80 → 2.37 s (58–71 % of the warm pass removed); unit tests cover byte-equality for all four prefix codecs and the prefix-view warm path.
+- **`text-xform` / `xml-xform` expose `has_transform_candidate` (#663)** — pure-transform helpers (no xz pass) telling whether a word/tag dictionary produces a payload shorter than the plaintext; used by the tournament probe veto. Export: `limnifs_core::codec::transform_has_candidate(codec_id, plaintext)` plus `codec::probe::sample` / `codec::warm_from_cold`.
+- **Docs: `docs/configuration.md`** — new "Create-cost tournament probe (#663)" section (`LIMNIFS_TOURNAMENT_PROBE`), updated "Solid-group memory budget" (byte-budget gate, per-class estimate table) and "Cross-group warm-start" (derived warm candidate). `docs/benchmark-scorecard.md` gains the dated #663 section with the bounded before/after measurements and the honest shortfall against the full-corpus gpt2 ≤ 300 s and `balanced` ≥ 150 MB/s targets.
+
+### Fixed
+
+- **ZSTD decoder hardening from the 2027 advisory review (#667)** — the
+  in-tree `read_fse_table_mapped_into` replicated upstream's `previous0`
+  zero-run infinite loop on a malformed FSE normalized-counts header
+  whose refill window stays all-zero/all-ones (CPU DoS reachable from a
+  crafted frame's Huffman-weights or sequences table); it now fails once
+  the 256-symbol alphabet is exhausted (regression
+  `fse_zero_run_terminates_with_error`). Parity with upstream
+  PR #1013 in `zstd_fast`: raw and RLE blocks over
+  `Block_Maximum_Size = min(Window_Size, 128 KiB)` are rejected;
+  frames must decode to their declared `Frame_Content_Size`; one-shot
+  output reserve is bounded by the reachable block capacity. Tests
+  `raw_and_rle_blocks_over_block_max_size_are_rejected`,
+  `frame_content_size_mismatch_is_rejected`. The `codec_decode` fuzz
+  smoke run also found an XZ block-header size byte 0xFF `u8` overflow
+  panic in omnizip 0.21.161 (fixed upstream in 0.21.162, issue
+  [omnizip-rs#1024](https://github.com/omnizip/omnizip-rs/issues/1024));
+  the crash input is committed as
+  `fuzz/seeds/codec_decode/regression-xz-block-header-ff.bin` with
+  regression test `xz_block_header_size_byte_0xff_does_not_panic`.
+  Decoder-only: encoder output, `v1_freeze_pin` and MSRV are unchanged.
+
 ## [0.4.18] — 2027-01-01
 
 **Acceptance follow-ups: deflate-aware archive frames, HTTP/2 remote reads, provenance CI/referrers, and Windows ProjFS CI.** `archive` text-class frames now use the new `precomp-deflate-lw` codec (`0x3A`, `PDL1`; spec limnifs/spec#62) closing the python archive ratio gap (+0.27/+0.14 pp over `max-ratio` on bounded trees, gpt2 −0.18 pp) with the deflate-heavy-frame latency caveat documented (#658). HTTP/2 multiplexing lands behind opt-in `http2`/`http2-tls` features (`h2`/`tokio` only in those features; `--http2`, single-connection parallel ranged reads, 12 local h2 server tests, benchmark in scorecard) (#660). Provenance gains `limni push --with-attestation`, a CI `provenance-cosign` job, verified v0.4.17 release attestation, fixed release asset names and explained reproducibility diff (#661). Windows release binaries ship with `mount-windows`; `projfs.rs` loads `ProjectedFSLib.dll` dynamically; a live ProjFS mount smoke test runs on the Windows runner (#662). `WriteConfig::default_v0_1()` output, `v1_freeze_pin` and MSRV 1.85 untouched.

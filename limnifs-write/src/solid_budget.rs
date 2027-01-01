@@ -14,6 +14,19 @@
 //! `RAYON_NUM_THREADS` stays the manual override (it bounds the whole
 //! process, not just this pass).
 //!
+//! # Per-group byte budget (#663)
+//!
+//! The gate is a byte budget, not a fixed encoder count: each encoder
+//! acquires its own estimate ([`solid_encoder_estimate_bytes`]) for the
+//! dictionary its class actually uses — a weight-class group keeps the
+//! LZMA default 16 MiB dictionary, while a text-class group uses the
+//! profile's dictionary (64 MiB for `max-ratio`) — and the group's own
+//! plaintext length. Weight groups therefore no longer reserve as much
+//! as text groups, so a mixed corpus admits more encoders at the same
+//! budget (and the estimate tracks the real encoder footprint). One
+//! encoder is always admitted, even when a single estimate exceeds the
+//! whole budget.
+//!
 //! When the knob is unset the budget follows the machine: half of the
 //! installed RAM, clamped to `2..=8 GiB` (#553). A fixed 8 GiB default
 //! admitted 11 encoders on every host — 9 GB of peak RSS on a 10-core
@@ -123,75 +136,89 @@ pub(crate) fn solid_encoder_estimate_bytes(dict_bytes: usize, group_bytes: usize
         .saturating_add(FIXED)
 }
 
-/// How many group encoders may run at once: `budget / per-encoder`,
-/// clamped to `1..=threads`. Never 0 — one encoder must always be
-/// allowed to run or the pass could never make progress.
-pub(crate) fn solid_encoder_limit(
-    threads: usize,
-    budget_bytes: usize,
-    dict_bytes: usize,
-    group_bytes: usize,
+/// The encoded-byte budget for one group encoder: the dictionary its
+/// class actually uses (`LZMA_DEFAULT_DICT_MIB` for weight-class groups,
+/// the profile's `xz_dict_mb` — floored at the LZMA default — otherwise)
+/// and the group's plaintext length.
+pub(crate) fn group_encoder_estimate_bytes(
+    weight_class: bool,
+    profile_dict_mib: u32,
+    group_plaintext_bytes: usize,
 ) -> usize {
-    let per_encoder = solid_encoder_estimate_bytes(dict_bytes, group_bytes).max(1);
-    budget_bytes.div_ceil(per_encoder).clamp(1, threads.max(1))
+    let dict_mib = if weight_class {
+        LZMA_DEFAULT_DICT_MIB
+    } else {
+        profile_dict_mib.max(LZMA_DEFAULT_DICT_MIB)
+    };
+    let dict_bytes = usize::try_from(dict_mib)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(MIB);
+    solid_encoder_estimate_bytes(dict_bytes, group_plaintext_bytes)
 }
 
-/// Counting gate over the solid-group pass: at most `limit` encoders are
-/// inside it at any moment.
+/// Byte-budget gate over the solid-group pass: the estimates of the
+/// encoders inside it at any moment sum to at most `budget` (the first
+/// encoder is always admitted, even when its own estimate exceeds the
+/// budget).
 ///
 /// A gate rather than a smaller rayon pool: the pass stays on the global
-/// pool, so no threads are created, nothing changes when the cap does not
-/// bind, and rayon's work stealing is untouched (fixed batches would
+/// pool, so no threads are created, nothing changes when the budget does
+/// not bind, and rayon's work stealing is untouched (fixed batches would
 /// bring back #386's per-batch barrier). Parking a worker on the gate is
 /// safe because the pass is the only rayon work in flight — the metadata
 /// blob compresses on a `std` thread — so no parked worker ever holds
 /// work another one needs.
-pub(crate) struct EncoderGate {
-    limit: usize,
+pub(crate) struct ByteBudgetGate {
+    budget: usize,
     held: std::sync::Mutex<usize>,
     released: std::sync::Condvar,
 }
 
-impl EncoderGate {
-    pub(crate) fn new(limit: usize) -> Self {
+impl ByteBudgetGate {
+    pub(crate) fn new(budget: usize) -> Self {
         Self {
-            limit: limit.max(1),
+            budget,
             held: std::sync::Mutex::new(0),
             released: std::sync::Condvar::new(),
         }
     }
 
-    /// Block until a slot is free. The guard releases its slot on drop,
-    /// so a panicking encoder cannot leak one.
-    pub(crate) fn acquire(&self) -> GateGuard<'_> {
+    /// Block until `need` more budget bytes fit. The guard releases its
+    /// reservation on drop, so a panicking encoder cannot leak it.
+    pub(crate) fn acquire(&self, need: usize) -> BudgetGuard<'_> {
         let mut held = self
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *held >= self.limit {
+        // Admit while the reserved total is still below the budget: the
+        // encoder that crosses it still enters (as the pre-#663 count
+        // limit did with `budget.div_ceil(per_encoder)`), and the next
+        // one waits until a reservation is released.
+        while *held > 0 && *held >= self.budget {
             held = self
                 .released
                 .wait(held)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *held += 1;
-        GateGuard { gate: self }
+        *held = held.saturating_add(need);
+        BudgetGuard { gate: self, need }
     }
 }
 
-/// One held encoder slot; released on drop.
-pub(crate) struct GateGuard<'a> {
-    gate: &'a EncoderGate,
+/// One held encoder reservation; released on drop.
+pub(crate) struct BudgetGuard<'a> {
+    gate: &'a ByteBudgetGate,
+    need: usize,
 }
 
-impl Drop for GateGuard<'_> {
+impl Drop for BudgetGuard<'_> {
     fn drop(&mut self) {
         let mut held = self
             .gate
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *held -= 1;
+        *held = held.saturating_sub(self.need);
         drop(held);
         self.gate.released.notify_one();
     }
@@ -204,32 +231,50 @@ mod tests {
     const GIB: usize = 1024 * MIB;
 
     #[test]
-    fn limit_is_never_zero_and_never_above_threads() {
-        for threads in [0usize, 1, 2, 8, 64] {
-            for budget in [0usize, 1, 4096, GIB, 8 * GIB] {
-                let limit = solid_encoder_limit(threads, budget, 64 * MIB, 64 * MIB);
-                assert!(limit >= 1, "limit {limit} must be at least 1");
-                assert!(
-                    limit <= threads.max(1),
-                    "limit {limit} exceeds the thread count {threads}"
-                );
-            }
-        }
+    fn byte_gate_admits_until_the_budget_binds() {
+        let gate = ByteBudgetGate::new(3 * 1_000);
+        let a = gate.acquire(1_000);
+        let b = gate.acquire(1_000);
+        let c = gate.acquire(1_000);
+        // A fourth reservation of 1000 must wait: spawn a thread that
+        // releases one slot and check it then proceeds.
+        let handle = std::thread::scope(|scope| {
+            let gate_ref = &gate;
+            let waiter = scope.spawn(move || {
+                let d = gate_ref.acquire(1_000);
+                d.need
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(a);
+            waiter.join().expect("waiter joins")
+        });
+        assert_eq!(handle, 1_000);
+        drop(b);
+        drop(c);
     }
 
     #[test]
-    fn limit_shrinks_with_the_budget() {
-        let dict = 64 * MIB;
-        let group = 64 * MIB;
-        let per_encoder = solid_encoder_estimate_bytes(dict, group);
-        let unbounded = solid_encoder_limit(10, usize::MAX, dict, group);
-        assert_eq!(unbounded, 10, "an unlimited budget keeps every thread");
-        let two = solid_encoder_limit(10, per_encoder * 2, dict, group);
-        assert_eq!(two, 2, "a two-encoder budget admits exactly two");
-        let one = solid_encoder_limit(10, per_encoder, dict, group);
-        assert_eq!(one, 1, "a one-encoder budget admits exactly one");
-        let tight = solid_encoder_limit(10, 1, dict, group);
-        assert_eq!(tight, 1, "a 1-byte budget still admits one encoder");
+    fn byte_gate_always_admits_the_first_encoder() {
+        let gate = ByteBudgetGate::new(1);
+        let _only = gate.acquire(usize::MAX / 2);
+    }
+
+    #[test]
+    fn per_group_estimate_follows_the_class_dictionary() {
+        // Weight-class groups keep the 16 MiB LZMA default; text-class
+        // groups use the profile's dictionary (64 MiB for max-ratio).
+        let weight = group_encoder_estimate_bytes(true, 64, 64 * MIB);
+        let text = group_encoder_estimate_bytes(false, 64, 64 * MIB);
+        assert!(weight < text, "weight estimate {weight} < text {text}");
+        assert_eq!(weight, group_encoder_estimate_bytes(true, 16, 64 * MIB));
+        assert_eq!(
+            group_encoder_estimate_bytes(false, 0, 64 * MIB),
+            group_encoder_estimate_bytes(false, LZMA_DEFAULT_DICT_MIB, 64 * MIB),
+            "a zero profile dictionary floors at the LZMA default"
+        );
+        // A partial group plaintext is charged its own length.
+        let small = group_encoder_estimate_bytes(false, 64, 8 * MIB);
+        assert!(small < text);
     }
 
     #[test]
@@ -263,9 +308,9 @@ mod tests {
         let huge = solid_encoder_estimate_bytes(usize::MAX, usize::MAX);
         assert_eq!(huge, usize::MAX, "saturation, not wrap-around");
         assert_eq!(
-            solid_encoder_limit(4, usize::MAX, usize::MAX, usize::MAX),
-            1,
-            "an unsatisfiable estimate still admits one encoder"
+            group_encoder_estimate_bytes(false, u32::MAX, usize::MAX),
+            usize::MAX,
+            "an unsatisfiable estimate saturates"
         );
     }
 

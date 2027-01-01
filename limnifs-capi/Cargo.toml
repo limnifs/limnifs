@@ -1,0 +1,28 @@
+[package]
+name = "limnifs-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Stable C ABI for LimniFS (.lim) images — open, list, stat, read, extract, verify, create"
+# Distributed as a C shared/static library (liblimnifs.so/.dylib, limnifs.dll,
+# liblimnifs.a) and bundled into the Python wheels — never on crates.io (same
+# policy as limnifs-wasm / limnifs-reader). The C ABI has its own version
+# constant (`LIMNIFS_ABI_VERSION` in include/limnifs.h).
+publish = false
+
+[lib]
+name = "limnifs"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+limnifs-core.workspace = true
+limnifs-format.workspace = true
+limnifs-write.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

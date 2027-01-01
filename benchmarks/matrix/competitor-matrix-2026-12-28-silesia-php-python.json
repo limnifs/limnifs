@@ -1,0 +1,117 @@
+{
+  "platform": "macOS-14.1.1-arm64-arm-64bit",
+  "versions": {
+    "xz-9e": "xz (XZ Utils) 5.8.4",
+    "7z-mx9": "7-Zip [64] 17.05 : Copyright (c) 1999-2021 Igor Pavlov : 201",
+    "zstd-22-long": "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***",
+    "brotli-q11-lw": "brotli 1.2.1",
+    "zpaq-m5": "not installed"
+  },
+  "rows": [
+    {
+      "corpus": "silesia",
+      "tool": "xz-9e",
+      "bytes": 48766852,
+      "wall": 161.9,
+      "plain": 211938580
+    },
+    {
+      "corpus": "silesia",
+      "tool": "7z-mx9",
+      "bytes": 48738847,
+      "wall": 93.7,
+      "plain": 211938580
+    },
+    {
+      "corpus": "silesia",
+      "tool": "zstd-22-long",
+      "bytes": 52271285,
+      "wall": 191.8,
+      "plain": 211938580
+    },
+    {
+      "corpus": "silesia",
+      "tool": "brotli-q11-lw",
+      "bytes": 49543315,
+      "wall": 808.4,
+      "plain": 211938580
+    },
+    {
+      "corpus": "silesia",
+      "tool": "zpaq-m5",
+      "bytes": null,
+      "wall": null,
+      "plain": 211938580
+    },
+    {
+      "corpus": "php",
+      "tool": "xz-9e",
+      "bytes": 12396812,
+      "wall": 58.2,
+      "plain": 0
+    },
+    {
+      "corpus": "php",
+      "tool": "7z-mx9",
+      "bytes": 12291531,
+      "wall": 50.1,
+      "plain": 0
+    },
+    {
+      "corpus": "php",
+      "tool": "zstd-22-long",
+      "bytes": 12614130,
+      "wall": 161.5,
+      "plain": 0
+    },
+    {
+      "corpus": "php",
+      "tool": "brotli-q11-lw",
+      "bytes": 12166155,
+      "wall": 266.6,
+      "plain": 0
+    },
+    {
+      "corpus": "php",
+      "tool": "zpaq-m5",
+      "bytes": null,
+      "wall": null,
+      "plain": 0
+    },
+    {
+      "corpus": "python",
+      "tool": "xz-9e",
+      "bytes": 19991044,
+      "wall": 117.8,
+      "plain": 0
+    },
+    {
+      "corpus": "python",
+      "tool": "7z-mx9",
+      "bytes": 19911372,
+      "wall": 41.7,
+      "plain": 0
+    },
+    {
+      "corpus": "python",
+      "tool": "zstd-22-long",
+      "bytes": 20261018,
+      "wall": 96.2,
+      "plain": 0
+    },
+    {
+      "corpus": "python",
+      "tool": "brotli-q11-lw",
+      "bytes": 19831963,
+      "wall": 329.7,
+      "plain": 0
+    },
+    {
+      "corpus": "python",
+      "tool": "zpaq-m5",
+      "bytes": null,
+      "wall": null,
+      "plain": 0
+    }
+  ]
+}
