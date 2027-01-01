@@ -620,7 +620,8 @@ mod erofs {
 
     impl Image<'_> {
         pub fn inode(&self, nid: u64) -> Inode {
-            let offset = self.meta_blkaddr as usize * BLOCK + nid as usize * 32;
+            let offset = self.meta_blkaddr as usize * BLOCK
+                + usize::try_from(nid).expect("nid fits usize") * 32;
             let b = &self.data[offset..];
             let i_format = le16(b, 0);
             assert_eq!(i_format & 1, 1, "extended inode (nid {nid})");
@@ -686,7 +687,7 @@ mod erofs {
             let start = inode.i_u as usize * BLOCK;
             let mut out = HashMap::new();
             let mut block = start;
-            while block < start + inode.size as usize {
+            while block < start + usize::try_from(inode.size).expect("inode size fits usize") {
                 let b = &self.data[block..block + BLOCK];
                 let first_nameoff = le16(b, 8) as usize;
                 let n = first_nameoff / 12;
@@ -714,7 +715,7 @@ mod erofs {
 
         /// Read a `FlatInline` or `FlatPlain` inode's data.
         pub fn read_data(&self, inode: &Inode) -> Vec<u8> {
-            let size = inode.size as usize;
+            let size = usize::try_from(inode.size).expect("inode size fits usize");
             match inode.layout {
                 0 => {
                     let start = inode.i_u as usize * BLOCK;
@@ -810,7 +811,7 @@ fn export_composefs_writes_pure_rust_image_and_objects() {
 
     // Root directory: opaque marker, `.` `..`, real children, and the
     // 256 two-hex-digit whiteout stubs.
-    let root = img.inode(img.root_nid as u64);
+    let root = img.inode(u64::from(img.root_nid));
     assert_eq!(root.mode & 0o170_000, 0o040_000, "root is a directory");
     assert_eq!(
         img.xattr(&root, "trusted.overlay.opaque"),
@@ -884,10 +885,14 @@ fn export_composefs_writes_pure_rust_image_and_objects() {
         use std::os::unix::fs::MetadataExt;
         assert_eq!(big_inode.uid, big_meta.uid(), "big.txt uid");
         assert_eq!(big_inode.gid, big_meta.gid(), "big.txt gid");
-        assert_eq!(big_inode.mtime, big_meta.mtime() as u64, "big.txt mtime");
+        assert_eq!(
+            big_inode.mtime,
+            u64::try_from(big_meta.mtime()).expect("mtime non-negative"),
+            "big.txt mtime"
+        );
         assert_eq!(
             big_inode.mtime_nsec,
-            big_meta.mtime_nsec() as u32,
+            u32::try_from(big_meta.mtime_nsec()).expect("mtime_nsec fits u32"),
             "big.txt mtime nsec"
         );
         assert_eq!(big_inode.nlink, 2, "big.txt/hard.txt nlink");
