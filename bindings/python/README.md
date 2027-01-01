@@ -76,6 +76,24 @@ Errors derive from `limnifs.LimnifsError` and mirror the C ABI status codes:
 `UnsupportedError`, `ConfigError`, `PanicError`, `AllocationError`,
 `NativeLibraryUnavailable`.
 
+### fsspec adapter (optional)
+
+With the optional `fsspec` extra (`pip install "limnifs[fsspec]"`), a
+`.lim` image is exposed as a read-only fsspec filesystem for pandas,
+Polars, DuckDB and PyArrow datasets:
+
+```python
+import fsspec
+import limnifs.fsspec  # registers the "lim" protocol
+
+fs = fsspec.filesystem("lim", image="image.lim")
+fs.ls("/")
+fs.cat_file("/src/hello.txt")
+with fs.open("/src/big.bin", "rb") as f:
+    f.seek(1024)
+    print(f.read(4096))
+```
+
 ## Command line
 
 ```bash

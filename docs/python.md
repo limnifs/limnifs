@@ -138,6 +138,35 @@ EC/DMS-sectioned manifests rather than guessing a root. `limnifs.create`
 always requires the native library and raises
 `NativeLibraryUnavailable` without it.
 
+### fsspec filesystem adapter (optional)
+
+`limnifs.fsspec` exposes a `.lim` image as a read-only
+`fsspec.AbstractFileSystem` (`lim` protocol, #690), so pandas, Polars,
+DuckDB, PyArrow datasets and data loaders can list and range-read files
+inside the image without extracting it. Install the optional extra
+(`pip install "limnifs[fsspec]"`), then:
+
+```python
+import fsspec
+import limnifs.fsspec  # registers the "lim" protocol
+
+fs = fsspec.filesystem("lim", image="model.lim", block_size=1 << 20, cache_size=32)
+fs.ls("/")
+fs.cat_file("/config.json")
+with fs.open("/weights.bin", "rb") as f:
+    f.seek(1024)
+    chunk = f.read(4096)
+```
+
+`LimniFSFileSystem(image, block_size=..., cache_size=...)` can also be
+constructed directly; `ls` / `info` / `exists` / `isfile` / `isdir` /
+`cat_file` (with `start`/`end` byte ranges) and seekable `open("rb")`
+are supported. Reads go through `Image.read_range` with a bounded LRU
+block cache, so repeated window reads reuse decoded blocks. The
+adapter is read-only (`mkdir`, `rm`, write modes raise) and uses the
+same native library discovery / manifest-only behaviour as the rest of
+the package.
+
 ## Command line
 
 ```bash
