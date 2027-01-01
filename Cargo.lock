@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "limnifs-capi"
-version = "0.4.17"
+version = "0.4.18"
 dependencies = [
  "limnifs-core",
  "limnifs-format",
