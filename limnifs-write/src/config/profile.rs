@@ -574,6 +574,15 @@ pub fn max_speed() -> WriteConfig {
 ///   project 88% / 77% / 49% of the 64 KiB section overhead) while
 ///   training + validation cost 26% / 24% / 3% of create CPU; the
 ///   ratio-tier profiles keep trained dictionaries
+/// - Metadata: flat xz preset 1 (#680). The unified omnizip ZSTD
+///   `Fast` tier that the old `zstd` q3 metadata floor now selects
+///   compresses metadata ~18% larger (tiny-files balanced 46.10% →
+///   54.54%, over the 5% baseline gate). Flat `xz` at preset 1
+///   restores (and beats) the old metadata floor within the fast band
+///   (378,580 B on the tiny-files 3.34 MB metadata blob, 42.1% image
+///   ratio) while keeping the default writer's metadata codec readable
+///   by older readers (0x03; columnar `metadata-xform` 0x29 is opt-in
+///   only and unsupported by older readers)
 /// - Chunks: 64 KB average (#384)
 #[must_use]
 pub fn balanced() -> WriteConfig {
@@ -581,8 +590,8 @@ pub fn balanced() -> WriteConfig {
         defaults: Defaults {
             text_codec: "zstd".into(),
             binary_codec: "lz4".into(),
-            metadata_codec: "zstd".into(),
-            metadata_quality: 3,
+            metadata_codec: "xz".into(),
+            metadata_quality: 1,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,
             max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
@@ -726,6 +735,10 @@ pub fn embedded() -> WriteConfig {
     cfg.solid_group_bytes = 0;
     cfg.codec_tunables.zstd.quality = 2;
     cfg.tournament.short_circuit_threshold = 400;
+    // #680: `balanced` moved to xz metadata; the embedded preset keeps
+    // the low-tier ZSTD q3 metadata floor (no xz decode path).
+    cfg.defaults.metadata_codec = "zstd".into();
+    cfg.defaults.metadata_quality = 3;
     cfg
 }
 
@@ -1614,6 +1627,22 @@ mod tests {
         // max-ratio-fast itself is untouched.
         assert_eq!(fast.defaults.metadata_codec, "brotli");
         assert_eq!(fast.defaults.metadata_quality, 7);
+    }
+
+    #[test]
+    fn balanced_uses_xz_preset_one_metadata_after_the_zstd_fast_regression() {
+        // #680: the unified omnizip ZSTD Fast tier (q3) compresses the
+        // metadata blob ~18% larger than the old floor (tiny-files
+        // balanced 46.10% → 54.54%, over the 5% baseline gate).
+        // balanced takes flat xz preset 1 metadata (378,580 B on the
+        // 3.34 MB blob, 42.1% image ratio) — codec 0x03, which older
+        // readers already decode — while its group codec stays ZSTD 6.
+        let cfg = select(BALANCED).expect("balanced exists");
+        assert_eq!(cfg.defaults.metadata_codec, "xz");
+        assert_eq!(cfg.defaults.metadata_quality, 1);
+        assert_eq!(cfg.codec_tunables.zstd.quality, 6);
+        assert_eq!(cfg.solid_group_bytes, 8 * 1024 * 1024);
+        cfg.validate().expect("balanced validates");
     }
 
     #[test]

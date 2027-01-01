@@ -51,17 +51,23 @@ brew install --formula ./packaging/homebrew/limnifs.rb
 Each release renders the formula from the release's own `.sha256`
 assets with `scripts/render_homebrew_formula.py` and attaches it to the
 GitHub Release as the `limnifs.rb` asset (the release workflow does
-this; see below). Install the published formula for a release with:
+this; see below). Install from the tap (`limnifs/homebrew-tap`, formula
+0.4.19 initially and updated by the release workflow when
+`HOMEBREW_TAP_ENABLED=true` + `HOMEBREW_TAP_TOKEN` are configured):
 
 ```bash
-curl -LO https://github.com/limnifs/limnifs/releases/download/limni-v0.4.17/limnifs.rb
+brew tap limnifs/tap
+brew install limnifs
+```
+
+or install the release asset directly:
+
+```bash
+curl -LO https://github.com/limnifs/limnifs/releases/download/limni-v0.4.19/limnifs.rb
 brew install --formula ./limnifs.rb
 ```
 
-The repository has no Homebrew tap (`limnifs/homebrew-tap`) yet, so the
-release asset is the published formula; if a tap is created later the
-same rendered `limnifs.rb` is the file to copy into it. The checked-in
-`packaging/homebrew/limnifs.rb` is the copy for the most recent release
+The checked-in `packaging/homebrew/limnifs.rb` is the copy for the most recent release
 and can be verified against its checksums:
 
 ```bash
@@ -161,9 +167,14 @@ these publication jobs alongside the GitHub Release upload:
 The Python wheel matrix runs on PR/push CI
 (`.github/workflows/python-wheels.yml`, see
 [`docs/python.md`](python.md#wheel-build-matrix-in-ci)) and uploads
-wheels as workflow artifacts; there is no PyPI publish job in the
-release workflow yet (publishing needs a PyPI trusted publisher owned by
-the project).
+wheels as workflow artifacts. The release workflow also builds the
+release wheels + sdist and has a `publish-pypi` job using PyPI Trusted
+Publishing (OIDC, `pypa/gh-action-pypi-publish`). It is gated on the
+repository variable `PYPI_TRUSTED_PUBLISHING=true` and the environment
+`pypi`; the PyPI pending trusted publisher must be configured by the
+owner with: PyPI project `limnifs`, owner `limnifs`, repository
+`limnifs`, workflow `release.yml`, environment `pypi`. Once configured,
+`pip install limnifs` installs the wheel from PyPI.
 
 ## Versioning and ABI policy
 

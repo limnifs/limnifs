@@ -898,6 +898,12 @@ fn parse_and_verify(stream: &[u8], max_raw: usize) -> Option<ParsedStream> {
 struct FoundStream {
     /// Input ranges whose concatenation is the compressed stream.
     slices: Vec<(usize, usize)>,
+    /// Enclosing container bytes (`[start, end)`: ZIP local header,
+    /// GZIP member including header/trailer, or PNG signature through
+    /// the last IDAT chunk plus the next chunk header). A frame split
+    /// must keep this envelope intact so the scanner can rediscover
+    /// the stream (#679).
+    envelope: (usize, usize),
     payload: Vec<u8>,
     meta: Vec<u8>,
     meta_mode: u8,
@@ -955,6 +961,8 @@ fn try_contiguous_stream(
     buf: &[u8],
     start: usize,
     len: usize,
+    envelope_start: usize,
+    envelope_end: usize,
     budget: &mut ScanBudget,
     out: &mut Vec<FoundStream>,
 ) -> bool {
@@ -972,6 +980,7 @@ fn try_contiguous_stream(
     budget.raw_left = budget.raw_left.saturating_sub(parsed.payload.len());
     out.push(FoundStream {
         slices: vec![(start, len)],
+        envelope: (envelope_start, envelope_end),
         payload: parsed.payload,
         meta: parsed.meta,
         meta_mode: parsed.meta_mode,
@@ -1017,8 +1026,18 @@ fn scan_zip(buf: &[u8], budget: &mut ScanBudget, out: &mut Vec<FoundStream>) {
                                 if dd_ok {
                                     budget.raw_left =
                                         budget.raw_left.saturating_sub(parsed.payload.len());
+                                    let descriptor_len =
+                                        if buf.get(end..end + 4) == Some(b"PK\x07\x08") {
+                                            16
+                                        } else {
+                                            12
+                                        };
                                     out.push(FoundStream {
                                         slices: vec![(ds, parsed.consumed)],
+                                        envelope: (
+                                            i,
+                                            end.saturating_add(descriptor_len).min(buf.len()),
+                                        ),
                                         payload: parsed.payload,
                                         meta: parsed.meta,
                                         meta_mode: parsed.meta_mode,
@@ -1030,7 +1049,7 @@ fn scan_zip(buf: &[u8], budget: &mut ScanBudget, out: &mut Vec<FoundStream>) {
                     } else if csize >= 2 {
                         if let Some(end) = ds.checked_add(csize) {
                             if end <= buf.len()
-                                && try_contiguous_stream(buf, ds, csize, budget, out)
+                                && try_contiguous_stream(buf, ds, csize, i, end, budget, out)
                             {
                                 next = end;
                             }
@@ -1072,6 +1091,7 @@ fn scan_gzip(buf: &[u8], budget: &mut ScanBudget, out: &mut Vec<FoundStream>) {
                                         budget.raw_left.saturating_sub(parsed.payload.len());
                                     out.push(FoundStream {
                                         slices: vec![(hdr_end, parsed.consumed)],
+                                        envelope: (i, trailer + 8),
                                         payload: parsed.payload,
                                         meta: parsed.meta,
                                         meta_mode: parsed.meta_mode,
@@ -1228,6 +1248,7 @@ fn try_png_at(buf: &[u8], i: usize, budget: &mut ScanBudget) -> Option<(FoundStr
     Some((
         FoundStream {
             slices,
+            envelope: (i, end_pos.saturating_add(12).min(buf.len())),
             payload: parsed.payload,
             meta: parsed.meta,
             meta_mode: parsed.meta_mode,
@@ -1255,6 +1276,60 @@ fn find_deflate_streams(buf: &[u8]) -> Vec<FoundStream> {
         accepted.push(cand);
     }
     accepted
+}
+
+/// One stream-carrier span for seekable frame splitting (#679, #680).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameSplitSpan {
+    /// Enclosing container range `[start, end)` in the frame plaintext.
+    pub start: usize,
+    pub end: usize,
+    /// Decoded payload bytes contributed by the stream's transform
+    /// (`raw` + `meta` pools).
+    pub raw_plus_meta: usize,
+    /// Compressed stream bytes within the frame (replaced by the raw
+    /// pool in the transformed payload).
+    pub slice_bytes: usize,
+}
+
+/// Byte spans of the accepted deflate streams inside `buf`, in
+/// ascending order (see [`find_deflate_streams`], #679).
+///
+/// The seekable writer uses these spans to split a frame that carries
+/// transformed deflate streams into small stream-aligned frames, so a
+/// cold window never pays the rebuild cost of a whole 4 MiB frame.
+/// The envelope covers the enclosing container bytes (ZIP local
+/// header, GZIP member, PNG signature through the IDAT run) so a split
+/// never cuts a stream envelope across frames; `raw_plus_meta` and
+/// `slice_bytes` let the splitter keep a high-expansion stream's
+/// frame large enough for `max_frame_payload_len`.
+pub(crate) fn frame_split_spans(buf: &[u8]) -> Vec<FrameSplitSpan> {
+    if buf.len() < MIN_TRANSFORM_LEN {
+        return Vec::new();
+    }
+    let mut spans: Vec<FrameSplitSpan> = find_deflate_streams(buf)
+        .iter()
+        .map(|s| FrameSplitSpan {
+            start: s.envelope.0,
+            end: s.envelope.1,
+            raw_plus_meta: s.payload.len().saturating_add(s.meta.len()),
+            slice_bytes: s.stream_len(),
+        })
+        .collect();
+    spans.sort_unstable_by_key(|s| s.start);
+    let mut merged: Vec<FrameSplitSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut() {
+            if span.start < last.end {
+                last.end = last.end.max(span.end);
+                last.raw_plus_meta = last.raw_plus_meta.saturating_add(span.raw_plus_meta);
+                last.slice_bytes = last.slice_bytes.saturating_add(span.slice_bytes);
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    merged
 }
 
 /// Build the transformed payload described in the module docs.
@@ -2643,6 +2718,7 @@ mod predictor_tests {
         );
         let stream = FoundStream {
             slices: vec![(ds, ZLIB_L6_RAW.len())],
+            envelope: (0, buf.len()),
             payload: parsed.payload,
             meta: parsed.meta,
             meta_mode: META_MODE_EXACT,
