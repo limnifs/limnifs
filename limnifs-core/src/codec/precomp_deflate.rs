@@ -1278,33 +1278,56 @@ fn find_deflate_streams(buf: &[u8]) -> Vec<FoundStream> {
     accepted
 }
 
-/// Byte spans `[start, end)` of the accepted deflate streams inside
-/// `buf`, in ascending order (see [`find_deflate_streams`], #679).
+/// One stream-carrier span for seekable frame splitting (#679, #680).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameSplitSpan {
+    /// Enclosing container range `[start, end)` in the frame plaintext.
+    pub start: usize,
+    pub end: usize,
+    /// Decoded payload bytes contributed by the stream's transform
+    /// (`raw` + `meta` pools).
+    pub raw_plus_meta: usize,
+    /// Compressed stream bytes within the frame (replaced by the raw
+    /// pool in the transformed payload).
+    pub slice_bytes: usize,
+}
+
+/// Byte spans of the accepted deflate streams inside `buf`, in
+/// ascending order (see [`find_deflate_streams`], #679).
 ///
 /// The seekable writer uses these spans to split a frame that carries
 /// transformed deflate streams into small stream-aligned frames, so a
 /// cold window never pays the rebuild cost of a whole 4 MiB frame.
-/// Streams can have gaps between slices (PNG IDAT chunks, ZIP data
-/// descriptors); the span is the enclosing range so a split never cuts
-/// a stream across frames.
-pub(crate) fn frame_split_spans(buf: &[u8]) -> Vec<(usize, usize)> {
+/// The envelope covers the enclosing container bytes (ZIP local
+/// header, GZIP member, PNG signature through the IDAT run) so a split
+/// never cuts a stream envelope across frames; `raw_plus_meta` and
+/// `slice_bytes` let the splitter keep a high-expansion stream's
+/// frame large enough for `max_frame_payload_len`.
+pub(crate) fn frame_split_spans(buf: &[u8]) -> Vec<FrameSplitSpan> {
     if buf.len() < MIN_TRANSFORM_LEN {
         return Vec::new();
     }
-    let mut spans: Vec<(usize, usize)> = find_deflate_streams(buf)
+    let mut spans: Vec<FrameSplitSpan> = find_deflate_streams(buf)
         .iter()
-        .map(|s| s.envelope)
+        .map(|s| FrameSplitSpan {
+            start: s.envelope.0,
+            end: s.envelope.1,
+            raw_plus_meta: s.payload.len().saturating_add(s.meta.len()),
+            slice_bytes: s.stream_len(),
+        })
         .collect();
-    spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
+    spans.sort_unstable_by_key(|s| s.start);
+    let mut merged: Vec<FrameSplitSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
         if let Some(last) = merged.last_mut() {
-            if start < last.1 {
-                last.1 = last.1.max(end);
+            if span.start < last.end {
+                last.end = last.end.max(span.end);
+                last.raw_plus_meta = last.raw_plus_meta.saturating_add(span.raw_plus_meta);
+                last.slice_bytes = last.slice_bytes.saturating_add(span.slice_bytes);
                 continue;
             }
         }
-        merged.push((start, end));
+        merged.push(span);
     }
     merged
 }

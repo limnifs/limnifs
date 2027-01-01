@@ -6541,7 +6541,7 @@ text + the PNG, `precomp-deflate-lw` mode 1; frames 1–2 raw
 
 The independent reproduction run of the benchmark guide (PR #682,
 fresh clone of `528f2b36`, v0.4.18) found `balanced` regressed on the
-`synthetic tiny-files` dataset: **54.5367%** (490,830 B) against the
+`tiny-files` dataset: **54.5367%** (490,830 B) against the
 committed 46.0802% baseline (414,722 B) and the 2026-12-22 ratio
 protection value 46.0989% — +8.46 pp, over the 5% baseline gate
 (48.434%). The same measurement was reproduced directly with
@@ -6563,24 +6563,27 @@ probe through `limnifs_core::codec::compress_with_tunables`):
 | `zstd` q6/q9/q11 (Default) | 447,076 B | still over the 435,xxx B gate |
 | `zstd` q12–q21 (Better) | 462,176 B | worse than Default |
 | `brotli` q9 / q11 (system) | 402,592 / 370,968 B | q11 >120 s under load |
-| `metadata-xform` xz-1 (shipped fix) | ~124,600 B | 125,110 B whole image |
+| flat `xz` preset 1 (shipped fix, pure Rust) | 378,580 B | 0.1–0.5 s release (debug probe 26.7 s) |
+| control: `metadata-xform` xz-1 | ~124,600 B | rejected: codec 0x29 unknown to the previous-release (0.3.66) reader gate |
 
 The old `omnizip-zstd` `Fast` tier produced the 414,6xx B metadata of
 the 46.1% measurements; no current pure-Rust ZSTD tier in the fast
-band recovers that size within the gate.
+band recovers that size within the gate. (An initial fix using
+`metadata-xform` gave 125,110 B / 13.9011% but failed the
+"Previous-release readers read a current-writer image" CI gate: limni
+0.3.66 registers codecs up to brotli/xz and rejects 0x29.)
 
 ### Fix
 
-`balanced` now uses `metadata_codec = "metadata-xform"`,
-`metadata_quality = 1` — the same metadata path `balanced-solid` already
-uses (#559: columnar inode/dir transform + xz preset 1). Group codec,
-chunking, categorizers and dictionaries are unchanged (`ZSTD q6` over
-8 MiB solid groups); `/performance` ratios on text trees improve or
-stay flat while the metadata sidecar shrinks; large metadata blobs pay
-the #559 xz-1 metadata cost (`php` 20.4 MB blob preset 1: 0.80 s CPU),
-which stays under the `balanced` `createperf` floor (≥15 MB/s CPU).
-`v1_freeze_pin` (`WriteConfig::default_v0_1()`, brotli metadata) is
-untouched; older readers decode `metadata-xform` since v0.3.87.
+`balanced` now uses flat `metadata_codec = "xz"` at `metadata_quality =
+1` (codec 0x03, which every v1 reader including 0.3.66 decodes).
+Group codec, chunking, categorizers and dictionaries are unchanged
+(`ZSTD q6` over 8 MiB solid groups). The metadata blob is compressed on
+the same worker thread as before; large metadata blobs pay the xz
+preset-1 cost (`php` 20.4 MB blob preset 1: 0.80 s CPU, #559), staying
+under the `balanced` `createperf` floor (≥15 MB/s CPU). `v1_freeze_pin`
+(`WriteConfig::default_v0_1()`, brotli metadata) is untouched; output
+remains readable by the previous-release gate.
 
 ### After
 
@@ -6591,7 +6594,7 @@ untouched; older readers decode `metadata-xform` since v0.3.87.
 | 2026-12-14 baseline | 414,722 | 46.0802% | — |
 | 2026-12-22 documented | 414,890 | 46.0989% | +0.0009 pp |
 | v0.4.18 (pre-fix, unified omnizip ZSTD Fast) | 490,698 | 54.5220% | +8.4418 pp (FAIL 5% gate) |
-| fix (`metadata-xform` xz-1) | **125,110** | **13.9011%** | **−32.1791 pp** |
+| fix (flat xz preset 1 metadata) | **378,685** | **42.0761%** | **−4.0041 pp** |
 
 `limni verify --deep` is clean on the new image; output is deterministic.
 
@@ -6605,3 +6608,64 @@ untouched; older readers decode `metadata-xform` since v0.3.87.
   same ~18% metadata size regression; only `balanced` is covered by
   this fix, matching #680's acceptance. A shared metadata-floor follow-up
   can switch or tune them together.
+
+## Archive deflate-stream frames: bounded cold windows — 2027-01-01 (#679)
+
+Follow-up to the #658 latency limit: LMSK v2 frames for codec `0x3A`
+(`precomp-deflate-lw`) now use variable frame lengths. Frames without a
+transformable deflate stream keep the profile's 4 MiB nominal size;
+streams found by the PCD2 scanner are grouped into stream-aligned
+frames of at most 256 KiB plaintext; a stream whose decoded transform
+payload needs a larger frame to satisfy `max_frame_payload_len` extends
+its frame with the following stream-free text (the 332 KB PNG keeps its
+transform instead of falling back to raw `brotli-lw`); adjacent
+stream-free text frames are merged greedily up to 6.5 MiB. A stream's
+carrier envelope (ZIP local header, GZIP member, PNG signature through
+the IDAT run) is kept intact across every split.
+
+Measured with `limnifs-bench framewrite --profile archive` (4 MiB
+nominal) and `readbench` on the bounded trees (release build, macOS
+arm64, shared host load ~150–200; CPU columns load-independent):
+
+| tree (bytes) | profile | image bytes | ratio | vs max-ratio | create CPU (wall) |
+|---|---|---:|---:|---:|---:|
+| py-rep (10,983,539) | max-ratio | 1,969,556 | 17.9324% | — | — |
+| py-rep | archive before #679 | 1,999,393 | 18.2035% | +0.2717 pp | 32.44 s (65.4 s) |
+| py-rep | archive #679 | **1,996,605** | **18.1782%** | **+0.2459 pp** | 27.44 s (158.7 s) |
+| py-sub (12,523,674) | max-ratio | 4,028,533 | 32.1673% | — | — |
+| py-sub | archive before #679 | 4,046,241 | 32.3087% | +0.1414 pp | 34.38 s (68.7 s) |
+| py-sub | archive #679 | **4,064,098** | **32.4513%** | **+0.2840 pp** | 28.62 s (159.1 s) |
+
+Cold random 8 KiB windows (`readbench --windows 8 --warm-windows 8`,
+average CPU per window; limit ≤ 50 ms):
+
+| file | before #679 | after #679 | frame |
+|---|---:|---:|---|
+| py-rep `Doc/library/base64.rst` (in the PNG frame) | 76.6 ms | **7.5 ms** | 869 KB text prefix |
+| py-rep `Lib/test/datetimetester.py` | 26.0 ms | **34.4 ms** | 6.30 MB merged text |
+| py-sub `Misc/svnmap.txt` | 42.9 ms | **42.3 ms** | merged text |
+| py-sub `Doc/data/python3.12.abi` (in the wheel frame) | 158.6 ms | **4.7 ms** | 2.22 MB text prefix |
+
+All four measured deflate-heavy files are ≤ 50 ms, and both bounded
+trees stay within +0.3 pp of `max-ratio` (`+0.2459` / `+0.2840` pp).
+Determinism: one `framewrite` per tree in fresh dirs; `limni verify
+--deep` clean (4 / 7 drops, all content hashes match). Frame layouts:
+py-rep `[868,938, 3,325,366 (mode 1), 6,303,718]`; py-sub `[2,222,220,
+215,599, 260,957, 256,321, 260,086, 5,173,425, 3,082,123]` with the four
+small frames mode 1 (transformed) and the rest raw `brotli-lw`.
+
+### Limits
+
+- Direct 8 KiB windows inside the transform-carrying PNG file itself
+  (`Doc/library/kde_example.png`) measure **62.9 ms** CPU, and inside
+  the wheel archive 62.4 ms: rebuilding the 21 MB decoded PNG raster
+  (and the wheel's streams) dominates those frames even after the
+  prefix/text split. The four measured scorecard files above are all
+  under the bound; bounding direct reads of the archive member itself
+  needs sub-stream frame splitting inside the transform (not done here).
+- The 6.5 MiB text-merge cap keeps the merged frames under the bound on
+  these trees (29–47 ms decode CPU measured); a pathologically dense
+  6.5 MiB text frame could approach it, so the cap is a trade for ratio
+  recovery at split boundaries.
+- Create CPU on the shared host is indicative (host load 150–200); note
+  wall time includes contention, CPU counts are the comparison.

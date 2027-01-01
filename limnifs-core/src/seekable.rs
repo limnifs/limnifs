@@ -254,6 +254,33 @@ fn encode_one_frame(
 /// keep the nominal profile frame size.
 const PRECOMP_DEFLATE_LW_DENSE_FRAME_BYTES: usize = 256 * 1024;
 
+/// Maximum plaintext length of a merged stream-free text frame for
+/// codec `0x3A` (#679). Splitting a nominal frame around a deflate
+/// stream leaves adjacent pure-text frames; merging them back up to
+/// this bound recovers Brotli ratio lost at the split boundary while
+/// keeping the cold 8 KiB decode under the 50 ms CPU budget (measured
+/// 29 ms for a 6.3 MiB py-rep text frame and 47 ms for a 5.2 MiB
+/// py-sub text frame).
+const PRECOMP_DEFLATE_LW_TEXT_MERGE_MAX_BYTES: usize = 6_500 * 1024;
+
+/// Minimum frame plaintext length that satisfies `max_frame_payload_len`
+/// for a frame carrying streams whose transformed pools total
+/// `raw_plus_meta` after replacing `slice_bytes` of plaintext (#679):
+/// the transformed payload is `raw_plus_meta + (frame_len - slice_bytes)`
+/// and must be `<= 8 × frame_len + 1 MiB`, i.e.
+/// `frame_len >= (raw_plus_meta - slice_bytes - 1 MiB) / 7`. The 64 KiB
+/// margin covers the stream table.
+fn min_frame_len_for_payload(raw_plus_meta: usize, slice_bytes: usize) -> usize {
+    let excess = raw_plus_meta
+        .saturating_sub(slice_bytes)
+        .saturating_sub(1 << 20);
+    if excess == 0 {
+        0
+    } else {
+        excess.div_ceil(7).saturating_add(64 * 1024)
+    }
+}
+
 /// Split `plaintext` into seekable frame ranges for codec `0x3A`
 /// (`precomp-deflate-lw`, #679).
 ///
@@ -263,15 +290,20 @@ const PRECOMP_DEFLATE_LW_DENSE_FRAME_BYTES: usize = 256 * 1024;
 /// runs stay in one large frame, sets of streams are grouped into
 /// stream-aligned frames of at most
 /// [`PRECOMP_DEFLATE_LW_DENSE_FRAME_BYTES`] plaintext bytes, and a
-/// single stream larger than that bound gets its own frame (keeping
-/// the stream intact so the transform still engages).
+/// stream whose decoded transform payload needs a larger frame keeps
+/// enough following stream-free text to satisfy the payload bound
+/// (otherwise the transform would fall back to raw `brotli-lw` and
+/// lose the deflate ratio win). Adjacent stream-free frames are then
+/// merged greedily up to
+/// [`PRECOMP_DEFLATE_LW_TEXT_MERGE_MAX_BYTES`] to recover the Brotli
+/// ratio lost at split boundaries.
 fn precomp_deflate_lw_frame_ranges(plaintext: &[u8], frame_size: usize) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
+    let mut raw_ranges: Vec<(usize, usize, bool)> = Vec::new();
     let mut base = 0usize;
     for nom in plaintext.chunks(frame_size) {
         let spans = crate::codec::precomp_deflate::frame_split_spans(nom);
         if spans.is_empty() {
-            ranges.push((base, base + nom.len()));
+            raw_ranges.push((base, base + nom.len(), true));
             base += nom.len();
             continue;
         }
@@ -279,30 +311,18 @@ fn precomp_deflate_lw_frame_ranges(plaintext: &[u8], frame_size: usize) -> Vec<(
         let mut pos = 0usize;
         let mut idx = 0usize;
         while pos < nom.len() {
-            while idx < spans.len() && spans[idx].1 <= pos {
+            while idx < spans.len() && spans[idx].end <= pos {
                 idx += 1;
             }
             if idx >= spans.len() {
-                ranges.push((base + pos, base + nom.len()));
+                raw_ranges.push((base + pos, base + nom.len(), true));
                 break;
             }
-            let (start, end) = spans[idx];
+            let start = spans[idx].start;
             if start > pos && start - pos >= limit {
                 // A long stream-free gap keeps the large Brotli frame.
-                ranges.push((base + pos, base + start));
+                raw_ranges.push((base + pos, base + start, true));
                 pos = start;
-                continue;
-            }
-            if end - start > limit {
-                // An oversized single stream keeps its own (intact)
-                // frame so the transform still applies.
-                if start > pos {
-                    ranges.push((base + pos, base + start));
-                    pos = start;
-                }
-                ranges.push((base + pos, base + end));
-                pos = end;
-                idx += 1;
                 continue;
             }
             // Group consecutive streams into stream-aligned frames of
@@ -310,24 +330,52 @@ fn precomp_deflate_lw_frame_ranges(plaintext: &[u8], frame_size: usize) -> Vec<(
             // leading gap).
             let group_start = pos;
             let max_end = group_start + limit;
-            let mut group_end = end;
+            let mut group_end = spans[idx].end;
+            let mut group_raw = spans[idx].raw_plus_meta;
+            let mut group_slices = spans[idx].slice_bytes;
             let mut next = idx + 1;
-            while next < spans.len() {
-                let (_, next_end) = spans[next];
-                if next_end <= max_end {
-                    group_end = next_end;
-                    next += 1;
+            while next < spans.len() && spans[next].end <= max_end {
+                group_end = spans[next].end;
+                group_raw = group_raw.saturating_add(spans[next].raw_plus_meta);
+                group_slices = group_slices.saturating_add(spans[next].slice_bytes);
+                next += 1;
+            }
+            let group_len = group_end - group_start;
+            let required = min_frame_len_for_payload(group_raw, group_slices);
+            let mut frame_end = group_end;
+            let mut next_idx = next;
+            if required > group_len {
+                // Give the frame enough trailing stream-free text to fit
+                // its transformed payload bound; failing that, absorb
+                // the rest of the nominal frame.
+                let boundary = spans.get(next).map_or(nom.len(), |s| s.start);
+                if boundary.saturating_sub(group_start) >= required {
+                    frame_end = boundary;
                 } else {
-                    break;
+                    frame_end = nom.len();
+                    next_idx = spans.len();
                 }
             }
-            ranges.push((base + group_start, base + group_end));
-            pos = group_end;
-            idx = next;
+            raw_ranges.push((base + group_start, base + frame_end, false));
+            pos = frame_end;
+            idx = next_idx;
         }
         base += nom.len();
     }
-    ranges
+    let mut merged: Vec<(usize, usize, bool)> = Vec::with_capacity(raw_ranges.len());
+    for (start, end, text_only) in raw_ranges {
+        if let Some(last) = merged.last_mut() {
+            if last.2
+                && text_only
+                && end.saturating_sub(last.0) <= PRECOMP_DEFLATE_LW_TEXT_MERGE_MAX_BYTES
+            {
+                last.1 = end;
+                continue;
+            }
+        }
+        merged.push((start, end, text_only));
+    }
+    merged.into_iter().map(|(s, e, _)| (s, e)).collect()
 }
 
 fn encode_container(
