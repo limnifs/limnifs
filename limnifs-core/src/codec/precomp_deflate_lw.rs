@@ -411,4 +411,52 @@ mod tests {
         bad_mode[4] = 9;
         assert!(decompress(CODEC_PRECOMP_DEFLATE_LW, &bad_mode, text.len() as u32).is_err());
     }
+
+    #[test]
+    fn seekable_frames_split_stream_spans_into_bounded_frames() {
+        // #679: a 4 MiB nominal frame carrying a deflate stream is split
+        // into stream-aligned frames of at most 256 KiB plaintext while
+        // long stream-free text runs stay in one large frame. Every
+        // frame must still round-trip byte-exactly through LMSK v2.
+        let mut data = vec![b'A'; 5 * 1024 * 1024];
+        let member = gzip_member(&long_repeat_text(160 * 1024));
+        let stream_len = member.len();
+        let at = 1_500_000;
+        data[at..at + stream_len].copy_from_slice(&member);
+        assert!(
+            stream_len <= 256 * 1024,
+            "fixture stream fits the dense bound"
+        );
+
+        let container = crate::seekable::encode_seekable_v2_with_frame_size(
+            CODEC_PRECOMP_DEFLATE_LW,
+            &data,
+            &tunables(),
+            4 * 1024 * 1024,
+        )
+        .expect("encode seekable v2");
+        let footer = crate::seekable::parse_seek_footer(&container).expect("footer");
+        assert!(
+            footer.uncomp_lens.len() >= 3,
+            "stream-carrying frame is split while the text run stays whole"
+        );
+        assert!(
+            footer.uncomp_lens.iter().any(|&len| len > 1024 * 1024),
+            "stream-free text keeps a large frame"
+        );
+        let stream_len_u32 = u32::try_from(stream_len).expect("stream len fits u32");
+        assert!(
+            footer
+                .uncomp_lens
+                .iter()
+                .any(|&len| len <= 256 * 1024 && len >= stream_len_u32),
+            "stream frame is bounded by the dense limit: frames {:?}, stream {stream_len}",
+            footer.uncomp_lens
+        );
+        let expected_len = u32::try_from(data.len()).expect("fixture len fits u32");
+        let decoded =
+            crate::seekable::decode_seekable(CODEC_PRECOMP_DEFLATE_LW, &container, expected_len)
+                .expect("decode");
+        assert_eq!(decoded, data);
+    }
 }

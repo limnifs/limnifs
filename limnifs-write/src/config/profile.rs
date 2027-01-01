@@ -574,6 +574,13 @@ pub fn max_speed() -> WriteConfig {
 ///   project 88% / 77% / 49% of the 64 KiB section overhead) while
 ///   training + validation cost 26% / 24% / 3% of create CPU; the
 ///   ratio-tier profiles keep trained dictionaries
+/// - Metadata: `metadata-xform` (0x29 columnar transform) at xz
+///   preset 1 (#680). The unified omnizip ZSTD `Fast` tier that the
+///   old `zstd` q3 metadata floor now selects compresses metadata
+///   ~18% larger (tiny-files balanced 46.10% → 54.54%, over the 5%
+///   baseline gate); `metadata-xform` at xz-1 restores (and beats)
+///   the old metadata floor while staying in the fast tier — the same
+///   metadata path `balanced-solid` uses (#559)
 /// - Chunks: 64 KB average (#384)
 #[must_use]
 pub fn balanced() -> WriteConfig {
@@ -581,8 +588,8 @@ pub fn balanced() -> WriteConfig {
         defaults: Defaults {
             text_codec: "zstd".into(),
             binary_codec: "lz4".into(),
-            metadata_codec: "zstd".into(),
-            metadata_quality: 3,
+            metadata_codec: "metadata-xform".into(),
+            metadata_quality: 1,
             metadata_externalize_threshold: crate::METADATA_EXTERNALIZE_THRESHOLD,
             shared_inline: true,
             max_drop_size: crate::config::DEFAULT_MAX_DROP_SIZE,
@@ -1614,6 +1621,22 @@ mod tests {
         // max-ratio-fast itself is untouched.
         assert_eq!(fast.defaults.metadata_codec, "brotli");
         assert_eq!(fast.defaults.metadata_quality, 7);
+    }
+
+    #[test]
+    fn balanced_uses_metadata_xform_at_preset_one_after_the_zstd_fast_regression() {
+        // #680: the unified omnizip ZSTD Fast tier (q3) compresses the
+        // metadata blob ~18% larger than the old floor (tiny-files
+        // balanced 46.10% → 54.54%, over the 5% baseline gate).
+        // balanced takes the existing metadata-xform path at xz preset
+        // 1 (the same metadata path balanced-solid uses), restoring and
+        // beating the old metadata floor; its group codec stays ZSTD 6.
+        let cfg = select(BALANCED).expect("balanced exists");
+        assert_eq!(cfg.defaults.metadata_codec, "metadata-xform");
+        assert_eq!(cfg.defaults.metadata_quality, 1);
+        assert_eq!(cfg.codec_tunables.zstd.quality, 6);
+        assert_eq!(cfg.solid_group_bytes, 8 * 1024 * 1024);
+        cfg.validate().expect("balanced validates");
     }
 
     #[test]

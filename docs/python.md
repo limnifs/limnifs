@@ -186,8 +186,12 @@ every pull request:
 
 The matrix is `{ubuntu-latest, macos-latest, windows-latest} ×
 Python {3.11, 3.12}` with a 15-minute per-job timeout. Wheels built there
-are host-tagged for the runner's OS/architecture; publishing to PyPI is
-not wired into the release workflow yet (see
+are host-tagged for the runner's OS/architecture. The release workflow
+also builds release wheels + sdist and publishes them to PyPI through
+Trusted Publishing (`publish-pypi` job, OIDC) once the owner configures
+the pending trusted publisher (project `limnifs`, owner `limnifs`,
+repository `limnifs`, workflow `release.yml`, environment `pypi`) and
+sets the repository variable `PYPI_TRUSTED_PUBLISHING=true` (see
 [`docs/bindings.md`](bindings.md#release-workflow-publication)).
 
 ## Offline operation

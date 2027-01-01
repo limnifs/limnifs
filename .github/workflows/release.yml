@@ -348,6 +348,111 @@ jobs:
           docker push "ghcr.io/limnifs/limni:${{ steps.release.outputs.version }}"
           docker push "ghcr.io/limnifs/limni:latest"
 
+  pypi-wheels:
+    name: PyPI wheel ${{ matrix.os }} / py${{ matrix.python }}
+    needs: context
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || needs.context.outputs.tag != '') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-wheels-release
+
+      - name: Build liblimnifs (C ABI cdylib)
+        run: cargo build --release --locked -p limnifs-capi
+
+      - name: Stage native library into bindings/python/limnifs/_native
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) lib=liblimnifs.so ;;
+            macOS) lib=liblimnifs.dylib ;;
+            Windows) lib=limnifs.dll ;;
+            *) echo "unexpected runner OS: $RUNNER_OS" >&2; exit 1 ;;
+          esac
+          src="target/release/$lib"
+          test -f "$src"
+          cp "$src" "bindings/python/limnifs/_native/$lib"
+          ls -l bindings/python/limnifs/_native/
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install wheel build tooling
+        run: python -m pip install --upgrade "setuptools>=64" wheel
+
+      - name: Build wheel
+        run: python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist bindings/python
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limnifs-wheel-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/limnifs-*.whl
+          if-no-files-found: error
+
+  pypi-sdist:
+    name: PyPI sdist
+    needs: context
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || needs.context.outputs.tag != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install sdist build tooling
+        run: python -m pip install --upgrade build "setuptools>=64" wheel
+      - name: Build sdist
+        run: python -m build --sdist --no-isolation --outdir dist bindings/python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limnifs-sdist
+          path: dist/limnifs-*.tar.gz
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish Python package (PyPI)
+    needs: [context, perf-gate, pypi-wheels, pypi-sdist]
+    # Trusted publishing needs the PyPI pending publisher configured by the
+    # owner (GitHub / limnifs / limnifs / release.yml / environment `pypi`)
+    # and the repository variable PYPI_TRUSTED_PUBLISHING=true.
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || needs.context.outputs.tag != '') && needs.perf-gate.result == 'success' && needs.pypi-wheels.result == 'success' && needs.pypi-sdist.result == 'success' && vars.PYPI_TRUSTED_PUBLISHING == 'true' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/limnifs/
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          pattern: limnifs-*
+          path: dist
+          merge-multiple: true
+      - name: List distributions
+        run: ls -l dist
+      - name: Publish distributions to PyPI (trusted publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
   release:
     name: Publish GitHub Release
     needs: [license-scan, sbom, build, context, perf-gate]
@@ -507,3 +612,27 @@ jobs:
           gh release upload "$tag" release/homebrew/limnifs.rb --clobber
           gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'limnifs.rb'
           echo "release $tag carries limnifs.rb ($(grep -m1 'version ' release/homebrew/limnifs.rb))"
+      # Optional Homebrew tap publication: enable by creating the
+      # limnifs/homebrew-tap repository, setting the repository variable
+      # HOMEBREW_TAP_ENABLED=true and the secret HOMEBREW_TAP_TOKEN (a
+      # fine-grained PAT with contents: write on limnifs/homebrew-tap).
+      - name: Push formula to limnifs/homebrew-tap (optional)
+        if: ${{ vars.HOMEBREW_TAP_ENABLED == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          content="$(base64 < release/homebrew/limnifs.rb | tr -d '\n')"
+          path="Formula/limnifs.rb"
+          sha="$(gh api "repos/limnifs/homebrew-tap/contents/$path" --jq .sha 2>/dev/null || true)"
+          if [ -n "$sha" ]; then
+            gh api -X PUT "repos/limnifs/homebrew-tap/contents/$path" \
+              -f message="limnifs $(grep -m1 'version ' release/homebrew/limnifs.rb | tr -d ' \"')" \
+              -f content="$content" -f sha="$sha" >/dev/null
+          else
+            gh api -X PUT "repos/limnifs/homebrew-tap/contents/$path" \
+              -f message="limnifs $(grep -m1 'version ' release/homebrew/limnifs.rb | tr -d ' \"')" \
+              -f content="$content" >/dev/null
+          fi
+          echo "updated limnifs/homebrew-tap $path"

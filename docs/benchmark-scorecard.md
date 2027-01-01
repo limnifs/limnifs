@@ -6536,3 +6536,72 @@ text + the PNG, `precomp-deflate-lw` mode 1; frames 1–2 raw
   by the transform rebuild, not by cache state. The follow-up is
   variable frame sizing that splits deflate-stream spans into
   ≤ 256 KiB frames (measured 29–44 ms per 256 KiB wheel frame).
+
+## balanced metadata floor restored after the unified omnizip ZSTD Fast tier — 2027-01-01 (#680)
+
+The independent reproduction run of the benchmark guide (PR #682,
+fresh clone of `528f2b36`, v0.4.18) found `balanced` regressed on the
+`synthetic tiny-files` dataset: **54.5367%** (490,830 B) against the
+committed 46.0802% baseline (414,722 B) and the 2026-12-22 ratio
+protection value 46.0989% — +8.46 pp, over the 5% baseline gate
+(48.434%). The same measurement was reproduced directly with
+`limni limn --profile balanced` (490,698 B, 54.5220%).
+
+### Cause
+
+The metadata blob is unchanged (`50,002` inodes, `3,339,098` B, all
+inline, `drops = 0`, `slabs = 0`), and the `balanced` profile metadata
+knob is still ZSTD q3. Since the unified omnizip migration (#631,
+`omnizip::zstd`), `quality 3` selects the `Fast` tier, which compresses
+this blob to **490,593 B**. Measured on the same raw blob (release
+probe through `limnifs_core::codec::compress_with_tunables`):
+
+| encoder / quality | compressed metadata | note |
+|---|---:|---|
+| `zstd` q2 (Fastest) | 533,975 B | 13 ms |
+| `zstd` q3 (balanced's old knob) | 490,593 B | 0.50 s |
+| `zstd` q6/q9/q11 (Default) | 447,076 B | still over the 435,xxx B gate |
+| `zstd` q12–q21 (Better) | 462,176 B | worse than Default |
+| `brotli` q9 / q11 (system) | 402,592 / 370,968 B | q11 >120 s under load |
+| `metadata-xform` xz-1 (shipped fix) | ~124,600 B | 125,110 B whole image |
+
+The old `omnizip-zstd` `Fast` tier produced the 414,6xx B metadata of
+the 46.1% measurements; no current pure-Rust ZSTD tier in the fast
+band recovers that size within the gate.
+
+### Fix
+
+`balanced` now uses `metadata_codec = "metadata-xform"`,
+`metadata_quality = 1` — the same metadata path `balanced-solid` already
+uses (#559: columnar inode/dir transform + xz preset 1). Group codec,
+chunking, categorizers and dictionaries are unchanged (`ZSTD q6` over
+8 MiB solid groups); `/performance` ratios on text trees improve or
+stay flat while the metadata sidecar shrinks; large metadata blobs pay
+the #559 xz-1 metadata cost (`php` 20.4 MB blob preset 1: 0.80 s CPU),
+which stays under the `balanced` `createperf` floor (≥15 MB/s CPU).
+`v1_freeze_pin` (`WriteConfig::default_v0_1()`, brotli metadata) is
+untouched; older readers decode `metadata-xform` since v0.3.87.
+
+### After
+
+`limni limn --profile balanced` on the same 900,000 B `tiny-files` tree:
+
+| state | image bytes | ratio | vs baseline |
+|---|---:|---:|---:|
+| 2026-12-14 baseline | 414,722 | 46.0802% | — |
+| 2026-12-22 documented | 414,890 | 46.0989% | +0.0009 pp |
+| v0.4.18 (pre-fix, unified omnizip ZSTD Fast) | 490,698 | 54.5220% | +8.4418 pp (FAIL 5% gate) |
+| fix (`metadata-xform` xz-1) | **125,110** | **13.9011%** | **−32.1791 pp** |
+
+`limni verify --deep` is clean on the new image; output is deterministic.
+
+### Limits
+
+- The local host was under load average ~200 during this run, so only
+  byte counts/ratios (exact and load-independent) are reported; create
+  CPU for the metadata path is the #559 measurement above.
+- Other metadata-floor profiles (`max-speed`, `competitive`, `web`,
+  `max-write`, RW variants) still use ZSTD `Fast` metadata and show the
+  same ~18% metadata size regression; only `balanced` is covered by
+  this fix, matching #680's acceptance. A shared metadata-floor follow-up
+  can switch or tune them together.

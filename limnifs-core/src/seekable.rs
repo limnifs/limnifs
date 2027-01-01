@@ -247,6 +247,89 @@ fn encode_one_frame(
     Ok((compressed, hash))
 }
 
+/// Maximum plaintext length of an `archive` (`precomp-deflate-lw`,
+/// codec `0x3A`) frame that carries deflate streams (#679): a cold
+/// 8 KiB window on such a frame must rebuild only a bounded number of
+/// streams to stay under the 50 ms CPU budget. Frames without streams
+/// keep the nominal profile frame size.
+const PRECOMP_DEFLATE_LW_DENSE_FRAME_BYTES: usize = 256 * 1024;
+
+/// Split `plaintext` into seekable frame ranges for codec `0x3A`
+/// (`precomp-deflate-lw`, #679).
+///
+/// Frames without a transformable deflate stream stay at the nominal
+/// profile frame size (large Brotli frames preserve ratio on text).
+/// Inside a nominal frame that contains streams, long stream-free
+/// runs stay in one large frame, sets of streams are grouped into
+/// stream-aligned frames of at most
+/// [`PRECOMP_DEFLATE_LW_DENSE_FRAME_BYTES`] plaintext bytes, and a
+/// single stream larger than that bound gets its own frame (keeping
+/// the stream intact so the transform still engages).
+fn precomp_deflate_lw_frame_ranges(plaintext: &[u8], frame_size: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut base = 0usize;
+    for nom in plaintext.chunks(frame_size) {
+        let spans = crate::codec::precomp_deflate::frame_split_spans(nom);
+        if spans.is_empty() {
+            ranges.push((base, base + nom.len()));
+            base += nom.len();
+            continue;
+        }
+        let limit = frame_size.min(PRECOMP_DEFLATE_LW_DENSE_FRAME_BYTES);
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < nom.len() {
+            while idx < spans.len() && spans[idx].1 <= pos {
+                idx += 1;
+            }
+            if idx >= spans.len() {
+                ranges.push((base + pos, base + nom.len()));
+                break;
+            }
+            let (start, end) = spans[idx];
+            if start > pos && start - pos >= limit {
+                // A long stream-free gap keeps the large Brotli frame.
+                ranges.push((base + pos, base + start));
+                pos = start;
+                continue;
+            }
+            if end - start > limit {
+                // An oversized single stream keeps its own (intact)
+                // frame so the transform still applies.
+                if start > pos {
+                    ranges.push((base + pos, base + start));
+                    pos = start;
+                }
+                ranges.push((base + pos, base + end));
+                pos = end;
+                idx += 1;
+                continue;
+            }
+            // Group consecutive streams into stream-aligned frames of
+            // at most `limit` plaintext bytes (including any small
+            // leading gap).
+            let group_start = pos;
+            let max_end = group_start + limit;
+            let mut group_end = end;
+            let mut next = idx + 1;
+            while next < spans.len() {
+                let (_, next_end) = spans[next];
+                if next_end <= max_end {
+                    group_end = next_end;
+                    next += 1;
+                } else {
+                    break;
+                }
+            }
+            ranges.push((base + group_start, base + group_end));
+            pos = group_end;
+            idx = next;
+        }
+        base += nom.len();
+    }
+    ranges
+}
+
 fn encode_container(
     codec_id: u8,
     plaintext: &[u8],
@@ -261,6 +344,11 @@ fn encode_container(
     }
     let chunks: Vec<&[u8]> = if plaintext.is_empty() {
         vec![&[][..]]
+    } else if codec_id == codec::CODEC_PRECOMP_DEFLATE_LW {
+        precomp_deflate_lw_frame_ranges(plaintext, frame_size)
+            .into_iter()
+            .map(|(start, end)| &plaintext[start..end])
+            .collect()
     } else {
         plaintext.chunks(frame_size).collect()
     };
