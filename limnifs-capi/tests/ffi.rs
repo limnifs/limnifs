@@ -160,14 +160,14 @@ fn version_abi_and_null_arguments() {
     // NULL out_image is rejected before any work.
     let status = unsafe { limnifs_open(ptr::null(), ptr::null_mut()) };
     assert_eq!(status, 1);
-    assert!(!last_error().is_empty());
+    assert!(!last_error().is_empty(), "last error must be set");
 
     // NULL path with a valid out slot leaves the slot NULL.
     let mut image: *mut LimnifsImage = ptr::null_mut();
     let status = unsafe { limnifs_open(ptr::null(), &mut image) };
     assert_eq!(status, 1);
     assert!(image.is_null());
-    assert!(!last_error().is_empty());
+    assert!(!last_error().is_empty(), "last error must be set");
 
     // NULL image / NULL out slots.
     let mut out: *mut c_char = ptr::null_mut();
@@ -577,7 +577,7 @@ fn rejects_corrupt_input_and_unknown_profile() {
     let status = unsafe { limnifs_open(missing_c.as_ptr(), &mut image) };
     assert_eq!(status, 2);
     assert!(image.is_null());
-    assert!(!last_error().is_empty());
+    assert!(!last_error().is_empty(), "last error must be set");
 
     // Junk manifest bytes -> CORRUPT (3).
     let junk = b"not a limnifs manifest";
@@ -585,7 +585,7 @@ fn rejects_corrupt_input_and_unknown_profile() {
     let status = unsafe { limnifs_verify_manifest_bytes(junk.as_ptr(), junk.len(), &mut root_ptr) };
     assert_eq!(status, 3);
     assert!(root_ptr.is_null());
-    assert!(!last_error().is_empty());
+    assert!(!last_error().is_empty(), "last error must be set");
 
     // Junk manifest on disk -> open fails CORRUPT (3).
     let bad_path = dir.path().join("bad.lim");
@@ -614,7 +614,7 @@ fn rejects_corrupt_input_and_unknown_profile() {
     };
     assert_eq!(status, 6);
     assert!(root_ptr.is_null());
-    assert!(!last_error().is_empty());
+    assert!(!last_error().is_empty(), "last error must be set");
     assert!(!out.exists());
 
     // A named profile works and round-trips through deep verification.
@@ -679,7 +679,7 @@ fn deep_verify_reports_a_corrupted_slab() {
         // Corrupting the payload may already fail eager slab parsing; that
         // is still a correct rejection.
         assert!(image.is_null());
-        assert!(!last_error().is_empty());
+        assert!(!last_error().is_empty(), "last error must be set");
         return;
     }
     assert_eq!(borrowed_root(image), root);
