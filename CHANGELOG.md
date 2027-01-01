@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.18] — 2027-01-01
+
+**Acceptance follow-ups: deflate-aware archive frames, HTTP/2 remote reads, provenance CI/referrers, and Windows ProjFS CI.** `archive` text-class frames now use the new `precomp-deflate-lw` codec (`0x3A`, `PDL1`; spec limnifs/spec#62) closing the python archive ratio gap (+0.27/+0.14 pp over `max-ratio` on bounded trees, gpt2 −0.18 pp) with the deflate-heavy-frame latency caveat documented (#658). HTTP/2 multiplexing lands behind opt-in `http2`/`http2-tls` features (`h2`/`tokio` only in those features; `--http2`, single-connection parallel ranged reads, 12 local h2 server tests, benchmark in scorecard) (#660). Provenance gains `limni push --with-attestation`, a CI `provenance-cosign` job, verified v0.4.17 release attestation, fixed release asset names and explained reproducibility diff (#661). Windows release binaries ship with `mount-windows`; `projfs.rs` loads `ProjectedFSLib.dll` dynamically; a live ProjFS mount smoke test runs on the Windows runner (#662). `WriteConfig::default_v0_1()` output, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
