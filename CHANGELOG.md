@@ -5,7 +5,9 @@ All notable changes to LimniFS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.19] — 2027-01-01
+
+**Adoption, interop, security and prominence wave.** Pure-Rust SquashFS/DwarFS readers and a pure-Rust composefs writer back `limni convert`/`export-composefs` (#664); a stable C ABI (`limnifs-capi`), pure-Python + native Python bindings, wheel CI matrix, Nix/deb/rpm/Homebrew/Docker packaging recipes with release GHCR container and formula publishing, and `docs/python.md`/`docs/c-api.md` (#665); create-cost budget work (tournament candidate probe, warm-start from cold, per-group byte-budget gate, createperf CI gates) with dated scorecard (#663); benchmark dashboard, competitor matrix, case studies, talk/paper drafts and independent reproduction guide (#666); `codec_decode` fuzz target with committed seeds, XZ block-header fix via omnizip 0.21.162, zstd 1.6.0 CVE review and `docs/threat-model.md` (#667). Default writer output, `v1_freeze_pin` and MSRV 1.85 untouched.
 
 ### Added
 
