@@ -430,7 +430,7 @@ The 2027 roadmap milestone: 0.4.0 collects the v0.3.94 roadmap wave (#499 — pr
 
 ## [0.3.94] — 2026-12-25
 
-The SOTA 2027 roadmap wave (limnifs#499): v0.4 profiles + network-first reader, the v1.0 freeze + API stability + 230 conformance vectors + Silesia parity, and the v2.0 primitives — self-healing, post-quantum signatures, WASM ops, timestamp anchoring, proof-of-replication, selective disclosure, cryptographic erasure.
+The 2027 roadmap wave (limnifs#499): v0.4 profiles + network-first reader, the v1.0 freeze + API stability + 230 conformance vectors + Silesia parity, and the v2.0 primitives — self-healing, post-quantum signatures, WASM ops, timestamp anchoring, proof-of-replication, selective disclosure, cryptographic erasure.
 
 ### Added
 
