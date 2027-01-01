@@ -165,7 +165,9 @@ are supported. Reads go through `Image.read_range` with a bounded LRU
 block cache, so repeated window reads reuse decoded blocks. The
 adapter is read-only (`mkdir`, `rm`, write modes raise) and uses the
 same native library discovery / manifest-only behaviour as the rest of
-the package.
+the package. Runnable examples live in `bindings/python/examples/`:
+`fsspec_demo.py` (stdlib + fsspec), `fsspec_pyarrow.py` (Parquet dataset
+scan) and `fsspec_torch.py` (PyTorch DataLoader over lazy reads).
 
 ## Command line
 
