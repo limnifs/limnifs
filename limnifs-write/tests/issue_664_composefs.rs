@@ -58,9 +58,13 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// value size) + suffix + value, padded to 4 bytes.
 fn xattr_entry(prefix_index: u8, suffix: &str, value: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.push(suffix.len() as u8);
+    out.push(u8::try_from(suffix.len()).expect("suffix fits u8"));
     out.push(prefix_index);
-    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(
+        &u16::try_from(value.len())
+            .expect("value fits u16")
+            .to_le_bytes(),
+    );
     out.extend_from_slice(suffix.as_bytes());
     out.extend_from_slice(value);
     while out.len() % 4 != 0 {
@@ -215,8 +219,9 @@ fn root_dir_names(image: &[u8]) -> Vec<(String, u8)> {
     let size = u64::from_le_bytes(image[inode_off + 8..inode_off + 16].try_into().unwrap());
     let start_block = u32::from_le_bytes(image[inode_off + 16..inode_off + 20].try_into().unwrap());
     let mut out = Vec::new();
-    let mut block = start_block as usize * 4096;
-    while block < start_block as usize * 4096 + size as usize {
+    let start = usize::try_from(start_block).expect("start block fits usize");
+    let mut block = start * 4096;
+    while block < start * 4096 + usize::try_from(size).expect("size fits usize") {
         let b = &image[block..block + 4096];
         let first = u16::from_le_bytes([b[8], b[9]]) as usize;
         let n = first / 12;
