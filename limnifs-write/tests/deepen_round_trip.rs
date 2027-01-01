@@ -6,6 +6,7 @@
 //! manifest root recomputes cleanly, a `HistoryOp::Deepen` entry is
 //! appended, and the pass is deterministic and slab-idempotent.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use limnifs_core::codec::{CODEC_LZ4, CODEC_TEXT_XFORM, CODEC_XML_XFORM, CODEC_XZ, CODEC_ZSTD};
@@ -19,10 +20,14 @@ use limnifs_write::deepen::{deepen_image, DeepenError};
 use limnifs_write::slab_hints::SlabHintClassifier;
 use limnifs_write::{profile, write_directory_with_config, write_layer, WriteArtifact};
 
+/// Disambiguates scratch dirs created in the same clock tick by parallel tests.
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn scratch(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "limnifs-deepen-src-{tag}-{}-{}",
+        "limnifs-deepen-src-{tag}-{}-{}-{}",
         std::process::id(),
+        SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos())
@@ -91,8 +96,9 @@ fn materialize(
     tag: &str,
 ) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "limnifs-deepen-img-{tag}-{}-{}",
+        "limnifs-deepen-img-{tag}-{}-{}-{}",
         std::process::id(),
+        SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos())

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Windows deepen test flake** — `limnifs-write/tests/deepen_round_trip.rs` scratch directories now include an atomic sequence counter, so parallel tests sharing the `"fast"` tag cannot collide in the same Windows clock tick (observed in CI as `deepen_lz4_image_replaces_codecs_and_keeps_identity` reading another test's `doc.txt`).
 - **PyPI Linux wheel platform tag** — `release.yml` and `python-wheels.yml` build the Linux wheel inside `quay.io/pypa/manylinux_2_28_x86_64` and run `auditwheel repair --plat manylinux_2_28_x86_64`, producing `manylinux_2_28_x86_64` wheels PyPI accepts; the CI wheel matrix asserts the `manylinux` tag. `docs/python.md` updated.
 - **limnifs-ocb3: RFC 7253 known-answer vector and nonce-offset fix (F-13, #491)** — pinned the RFC 7253 Appendix A AES-256/TAGLEN=128 wide-variety output (`D90EB8E9C977C88B79DD793D7FFA161C`) in `limnifs-ocb3` and `limnifs-conformance`; fixed `initial_offset` `Stretch[1+bottom..128+bottom]` tail extraction; cross-checked against PyCryptodome `AES.MODE_OCB`.
 - **Codec decode bounds and expected-length verification (F-18, #491)** — XZ limited decode; Snappy preamble validation; `codec::check_expected_len` wired into FLAC, FSST+Brotli, GLZA, ZPAQ, Rice++, Deflate64, composite and shuffle wrappers; regression tests in `limnifs-core/tests/codec_expected_len.rs`; upstream bounded-decode request omnizip/omnizip-rs#1116.
