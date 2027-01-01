@@ -735,6 +735,10 @@ pub fn embedded() -> WriteConfig {
     cfg.solid_group_bytes = 0;
     cfg.codec_tunables.zstd.quality = 2;
     cfg.tournament.short_circuit_threshold = 400;
+    // #680: `balanced` moved to xz metadata; the embedded preset keeps
+    // the low-tier ZSTD q3 metadata floor (no xz decode path).
+    cfg.defaults.metadata_codec = "zstd".into();
+    cfg.defaults.metadata_quality = 3;
     cfg
 }
 
