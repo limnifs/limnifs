@@ -1138,7 +1138,7 @@ mod tests {
         assert_ne!(seeds, Vec::new());
         let mut seen = HashSet::new();
         for seed in &seeds {
-            assert_ne!(seed.bytes, Vec::new());
+            assert_ne!(seed.bytes, Vec::<u8>::new());
             assert!(seed.bytes.len() <= 4096);
             assert!(seen.insert(seed.bytes.clone()));
         }
