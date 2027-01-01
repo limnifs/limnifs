@@ -6,7 +6,8 @@ class Limnifs < Formula
 
   # Prebuilt release binaries: limni-vX.Y.Z-<target>.tar.gz with a matching
   # .sha256 published on the GitHub release for the limni-vX.Y.Z tag.
-  # Every release bumps `version` and the four sha256 values below.
+  # Rendered by scripts/render_homebrew_formula.py from the release
+  # checksums; the copy attached to the release is `limnifs.rb`.
   on_macos do
     on_arm do
       url "https://github.com/limnifs/limnifs/releases/download/limni-v#{version}/limni-v#{version}-aarch64-apple-darwin.tar.gz"

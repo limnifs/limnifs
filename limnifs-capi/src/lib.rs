@@ -40,7 +40,7 @@
 //! Rust modules ([`image`], [`create`], [`error`]); `ffi.rs` only
 //! marshals pointers into and out of those safe types.
 //!
-//! See `docs/bindings.md` for usage, building and the C smoke test.
+//! See `docs/c-api.md` for usage, building and the C smoke test.
 //!
 //! # Examples
 //!

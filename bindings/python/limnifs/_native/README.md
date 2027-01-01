@@ -13,5 +13,5 @@ built library fall back to `../target/{release,debug}/`, and if no
 library is found the package still imports and serves manifest-level
 verification through the pure-Python fallback (`limnifs._pure`).
 
-See `docs/bindings.md` in the limnifs repository for the wheel build
-instructions and the full binding guide.
+See `docs/python.md` in the limnifs repository for the wheel build
+instructions and the full Python guide.

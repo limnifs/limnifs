@@ -25,7 +25,7 @@ pure-Python manifest-only handle for :func:`open` and
 :func:`verify_manifest` (see ``limnifs._pure``); content and metadata
 operations then raise :class:`NativeLibraryUnavailable`.
 
-See ``docs/bindings.md`` in the limnifs repository for the full guide.
+See ``docs/python.md`` in the limnifs repository for the full guide.
 """
 
 from __future__ import annotations
@@ -51,8 +51,7 @@ from ._image import (
     verify_manifest,
     verify_manifest_bytes,
 )
-
-__version__ = "0.4.17"
+from ._version import __version__
 
 
 def native_available() -> bool:

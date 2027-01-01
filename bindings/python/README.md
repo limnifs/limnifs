@@ -94,8 +94,9 @@ The full-featured CLI remains the Rust `limni` binary.
 PYTHONPATH=bindings/python python3 -m pytest bindings/python/tests
 ```
 
-See `docs/bindings.md` in the limnifs repository for the C ABI, packaging
-recipes, versioning policy and the full guide.
+See `docs/python.md` in the limnifs repository for the full Python guide,
+`docs/c-api.md` for the C ABI, and `docs/bindings.md` for the packaging
+recipes (Homebrew, deb/rpm, Nix, container) and release publication.
 
 ## License
 
