@@ -17,6 +17,10 @@ tagged `py3-none-<platform>` (see `bindings/python/setup.py`) so pip only
 installs a wheel whose bundled library matches the host; on
 interpreters/platforms without a wheel the package still imports and
 serves manifest-level verification through the pure-Python fallback.
+Release Linux wheels are tagged `manylinux_2_28_x86_64`: they are built
+inside the `quay.io/pypa/manylinux_2_28_x86_64` container and repaired
+with `auditwheel` so PyPI accepts them (PyPI rejects the bare
+`linux_x86_64` tag a host build produces).
 
 ### Build a wheel from a checkout
 
@@ -174,18 +178,22 @@ with startup, set `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`.
 every pull request:
 
 1. builds `liblimnifs` (`cargo build --release --locked -p limnifs-capi`);
+   the Linux leg does this inside the `quay.io/pypa/manylinux_2_28_x86_64`
+   container and repairs the wheel with `auditwheel --plat
+   manylinux_2_28_x86_64`, so the published Linux wheel carries a
+   `manylinux` tag rather than the PyPI-rejected `linux_x86_64`;
 2. stages the library into `bindings/python/limnifs/_native/`;
 3. builds the platform-tagged wheel with
    `python -m pip wheel --no-deps --no-build-isolation`;
-4. checks the wheel carries a platform tag (not `none-any`) and the
-   bundled native library;
+4. checks the wheel carries a platform tag (not `none-any`; `manylinux` on
+   Linux) and the bundled native library;
 5. installs the wheel and runs the Python test suite against the
    installed package — including the manifest-only
    `limnifs.open("x.lim")` check;
 6. uploads the wheel as a workflow artifact.
 
 The matrix is `{ubuntu-latest, macos-latest, windows-latest} ×
-Python {3.11, 3.12}` with a 15-minute per-job timeout. Wheels built there
+Python {3.11, 3.12}` with a 15-minute per-job timeout. Non-Linux wheels
 are host-tagged for the runner's OS/architecture. The release workflow
 also builds release wheels + sdist and publishes them to PyPI through
 Trusted Publishing (`publish-pypi` job, OIDC) once the owner configures
