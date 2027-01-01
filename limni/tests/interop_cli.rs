@@ -9,6 +9,7 @@
 //! The pinned fixtures live in `tests/fixtures/interop/` and were built
 //! from one source tree (see the README there). The expected tree is
 //! reconstructed below from the same bytes and metadata.
+#![allow(dead_code, unused_imports)]
 #![cfg(feature = "tar")]
 
 use std::collections::BTreeMap;
