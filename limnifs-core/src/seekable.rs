@@ -255,13 +255,17 @@ fn encode_one_frame(
 const PRECOMP_DEFLATE_LW_DENSE_FRAME_BYTES: usize = 256 * 1024;
 
 /// Maximum plaintext length of a merged stream-free text frame for
-/// codec `0x3A` (#679). Splitting a nominal frame around a deflate
-/// stream leaves adjacent pure-text frames; merging them back up to
-/// this bound recovers Brotli ratio lost at the split boundary while
-/// keeping the cold 8 KiB decode under the 50 ms CPU budget (measured
-/// 29 ms for a 6.3 MiB py-rep text frame and 47 ms for a 5.2 MiB
-/// py-sub text frame).
-const PRECOMP_DEFLATE_LW_TEXT_MERGE_MAX_BYTES: usize = 6_500 * 1024;
+/// codec `0x3A` (#679): 13/8 of the nominal profile frame size (6.5 MiB
+/// for the archive profile's 4 MiB frames). Splitting a nominal frame
+/// around a deflate stream leaves adjacent pure-text frames; merging
+/// them back up to this bound recovers Brotli ratio lost at the split
+/// boundary while keeping the cold 8 KiB decode under the 50 ms CPU
+/// budget (measured 29 ms for a 6.3 MiB py-rep text frame and 47 ms for
+/// a 5.2 MiB py-sub text frame). A smaller configured frame size keeps
+/// a proportionally smaller cap (512 KiB test frames stay unmerged).
+fn text_merge_max_bytes(frame_size: usize) -> usize {
+    frame_size.saturating_mul(13) / 8
+}
 
 /// Minimum frame plaintext length that satisfies `max_frame_payload_len`
 /// for a frame carrying streams whose transformed pools total
@@ -362,13 +366,11 @@ fn precomp_deflate_lw_frame_ranges(plaintext: &[u8], frame_size: usize) -> Vec<(
         }
         base += nom.len();
     }
+    let merge_cap = text_merge_max_bytes(frame_size);
     let mut merged: Vec<(usize, usize, bool)> = Vec::with_capacity(raw_ranges.len());
     for (start, end, text_only) in raw_ranges {
         if let Some(last) = merged.last_mut() {
-            if last.2
-                && text_only
-                && end.saturating_sub(last.0) <= PRECOMP_DEFLATE_LW_TEXT_MERGE_MAX_BYTES
-            {
+            if last.2 && text_only && end.saturating_sub(last.0) <= merge_cap {
                 last.1 = end;
                 continue;
             }
