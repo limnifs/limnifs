@@ -42,6 +42,9 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const A_TEXT: &[u8] = b"hello projfs\n";
 /// Nested file content.
 const B_TEXT: &[u8] = b"world";
+/// File deliberately left unhydrated until after the provider exits
+/// (see `unmount`).
+const COLD_TEXT: &[u8] = b"cold: hydrated only after unmount\n";
 /// Symlink target: `ProjFS` projects a symlink as a read-only regular
 /// file whose content is the target path.
 const LINK_TARGET: &str = "a.txt";
@@ -129,6 +132,9 @@ impl Fixture {
             writer
                 .stage_file("big.bin", EntryMeta::new(MTIME_NS, 0o644), &[], &big)
                 .expect("stage big.bin");
+            writer
+                .stage_file("cold.txt", EntryMeta::new(MTIME_NS, 0o644), &[], COLD_TEXT)
+                .expect("stage cold.txt");
             writer
                 .add_symlink("link", LINK_TARGET, EntryMeta::new(MTIME_NS, 0o777))
                 .expect("add link");
@@ -242,21 +248,23 @@ impl LiveMount {
     /// process exits (the same lifecycle as a foreground FUSE mount).
     fn unmount(mut self) {
         self.stop_provider();
-        // Once the provider is gone the root refuses I/O
-        // (ERROR_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE); wait for the
-        // kernel to finish tearing the instance down.
-        let probe = self.fixture.mountpoint.join("a.txt");
+        // Once the provider is gone, hydrating a placeholder that was
+        // never read before the exit must fail (the ProjFS kernel may
+        // still serve already-hydrated files from its cache, so probe
+        // `cold.txt`, which the test deliberately never reads until
+        // here). The provider's abrupt termination leaves the instance
+        // inactive; a read that needs the provider returns an error.
+        let probe = self.fixture.mountpoint.join("cold.txt");
         let deadline = Instant::now() + UNMOUNT_TIMEOUT;
         loop {
-            let Ok(bytes) = fs::read(&probe) else {
+            if let Err(_error) = fs::read(&probe) {
                 return;
-            };
+            }
             assert!(
                 Instant::now() < deadline,
-                "projection at {} still served a.txt ({} bytes) {UNMOUNT_TIMEOUT:?} \
-                 after the provider exited",
-                self.fixture.mountpoint.display(),
-                bytes.len()
+                "projection at {} still hydrated an unread placeholder \
+                 {UNMOUNT_TIMEOUT:?} after the provider exited",
+                self.fixture.mountpoint.display()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -389,10 +397,18 @@ fn projfs_mount_read_only_round_trip() {
                 .into_owned()
         })
         .collect();
-    let expected: BTreeSet<String> = ["a.txt", "big.bin", "emptydir", "empty.txt", "link", "sub"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let expected: BTreeSet<String> = [
+        "a.txt",
+        "big.bin",
+        "cold.txt",
+        "emptydir",
+        "empty.txt",
+        "link",
+        "sub",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     assert_eq!(names, expected, "projected root listing");
     assert!(!names.contains(COLON_NAME));
 
