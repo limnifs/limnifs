@@ -1,7 +1,7 @@
 # Custom transports — the `Locator` extension point (#594)
 
 LimniFS resolves slab bytes through a small public trait, `Locator`.
-The built-in backends (`file:`, `http:`/`https:`, `s3:`, `ipfs:`) are
+The built-in backends (`file:`, `http:`/`https:`, `s3:`, `ipfs:`, `hf:`) are
 implementations of it; a third-party transport (a cloud object store
 with its own SDK, an in-memory fixture, a peer-to-peer fetch layer)
 plugs in the same way — no engine changes, no fork.
@@ -17,7 +17,7 @@ budgeted, ranged by frame, verified, and classified on failure.
 | `limnifs_core::fetch::Locator` | The transport trait: `fetch(uri)`, `fetch_range(uri, offset, length)`, `scheme()`, `supports_scheme(scheme)`. Implement it for each backend. |
 | `limnifs_core::fetch::MultiLocator` | Dispatcher over registered locators: `new()`, `with(Box<dyn Locator>)`, `register(&mut self, Box<dyn Locator>)`. It implements `Locator` itself (`scheme()` → `"multi"`), delegating `fetch`, `fetch_range` and `supports_scheme` to the first registered locator that supports the URI's scheme. |
 | `limnifs_core::locator` | Manifest slab-locator URI parsing. **Any RFC 3986 scheme** is accepted (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`, e.g. `gs:`, `az:`, `mem://`, `limni-p2p:`) — there is no reserved-scheme list, so a manifest can carry custom-scheme locators from any writer. |
-| `ImageReader::open_manifest_only_with_locator` / `from_parts_manifest_only_with_locator` | Manifest-only opens that take a caller-supplied `Arc<dyn Locator>`. The supplied locator serves `http://`, `https://` (when `supports_scheme("https")`), **every custom scheme its `supports_scheme` answers true for**, and `s3:` when it claims that scheme (`supports_scheme("s3")`, e.g. a `MultiLocator` carrying a signing `S3Locator`), ahead of the endpoints-built public S3 locator. `ipfs:` still resolves through `RemoteLocatorEndpoints`. |
+| `ImageReader::open_manifest_only_with_locator` / `from_parts_manifest_only_with_locator` | Manifest-only opens that take a caller-supplied `Arc<dyn Locator>`. The supplied locator serves `http://`, `https://` (when `supports_scheme("https")`), **every custom scheme its `supports_scheme` answers true for**, `hf:` when it claims that scheme (`supports_scheme("hf")`), and `s3:` when it claims that scheme (`supports_scheme("s3")`, e.g. a `MultiLocator` carrying a signing `S3Locator`), ahead of the endpoints-built public S3 locator. `ipfs:` still resolves through `RemoteLocatorEndpoints`. |
 | `limnifs_core::fetch::LocatorPositionedReader` | `PositionedReader` glue over a `Locator` + URI: every `read_at` routes to `Locator::fetch_range`. |
 | `limnifs_core::fetch::{FailoverPositionedReader, FailoverTarget}` | Ordered multi-locator failover (#612): composes one `PositionedReader` per locator URI (`FailoverTarget::new(uri, reader)`), retries transient failures, and advances to the next locator. Manifest-only opens use it for every remote read; it is reusable directly over any `PositionedReader`s. |
 | `limnifs_core::paged_slab::{PagedSlabSet, PagedSlab, PagedBytes, PositionedReader}` | The paged-slab layer. `PagedSlabSet` implements `limnifs_core::slab_source::SlabSource`, so `verify::verify_drops` / `verify_drop` run directly over a custom locator. |
@@ -129,7 +129,7 @@ manifest's custom scheme.
 A slab entry may list several locators (mirrors, local + remote,
 several schemes). The manifest-only open tries every supported remote
 locator on the entry in manifest order — local sidecar first, then
-`http://` / `https://` / `s3://` / `ipfs://` — and any custom scheme
+`http://` / `https://` / `s3://` / `ipfs://` / `hf://` — and any custom scheme
 the caller-supplied locator answers true for — through
 `FailoverPositionedReader`. Every ranged read (the record-table parse
 at open, drop payload pages, and seekable `LMSK` per-frame fetches)

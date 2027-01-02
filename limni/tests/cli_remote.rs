@@ -571,6 +571,10 @@ enum LocatorStyle {
     /// `ipfs://cid/slabs/<name>`, served at `ipfs/cid/slabs/<name>`
     /// (driven by `--ipfs-gateway`).
     Ipfs,
+    /// `hf://datasets/org/repo/slabs/<name>@v1`, served at
+    /// `datasets/org/repo/resolve/v1/slabs/<name>` (driven by
+    /// `--hf-endpoint`).
+    Hf,
     /// `https://127.0.0.1:9/<name>` — an unreachable TLS endpoint
     /// (port 9 is never served); proves `--ca-cert` accepts the bundle
     /// and selects the TLS-capable locator.
@@ -661,6 +665,10 @@ fn build_fixture(tag: &str, style: LocatorStyle, corrupt_slab: bool) -> Fixture 
                 format!("ipfs://cid/slabs/{name}"),
                 format!("ipfs/cid/slabs/{name}"),
             ),
+            LocatorStyle::Hf => (
+                format!("hf://datasets/org/repo/slabs/{name}@v1"),
+                format!("datasets/org/repo/resolve/v1/slabs/{name}"),
+            ),
             LocatorStyle::HttpsDead => (format!("https://127.0.0.1:9/{name}"), name.to_owned()),
         }
     };
@@ -722,9 +730,10 @@ fn limni() -> String {
     std::env::var("CARGO_BIN_EXE_limni").expect("limni binary path")
 }
 
-/// AWS environment variables cleared from every child process so tests
-/// stay hermetic on machines with ambient credentials (#644, #660).
-const AWS_ENV_VARS: [&str; 16] = [
+/// AWS and Hugging Face environment variables cleared from every
+/// child process so tests stay hermetic on machines with ambient
+/// credentials (#644, #660, #689).
+const AWS_ENV_VARS: [&str; 19] = [
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
@@ -741,6 +750,9 @@ const AWS_ENV_VARS: [&str; 16] = [
     "AWS_ROLE_ARN",
     "AWS_ROLE_SESSION_NAME",
     "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "HF_TOKEN",
+    "HF_TOKEN_PATH",
+    "HF_HOME",
 ];
 
 fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
@@ -757,6 +769,10 @@ fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     command.env("AWS_SHARED_CREDENTIALS_FILE", &no_such_file);
     command.env("AWS_CONFIG_FILE", &no_such_file);
     command.env("AWS_EC2_METADATA_DISABLED", "true");
+    command.env(
+        "HF_HOME",
+        std::env::temp_dir().join("limnifs-test-no-such-hf-home"),
+    );
     for (name, value) in env {
         command.env(name, value);
     }
@@ -1070,6 +1086,32 @@ fn s3_and_ipfs_endpoint_flags_route_scheme_locators() {
     ]);
     assert_success(&out, "cat --remote --ipfs-gateway");
     assert_eq!(out.stdout, fx.file("text.txt"));
+}
+
+#[test]
+fn hf_endpoint_flag_routes_hf_locators_and_never_prints_the_token() {
+    let fx = build_fixture("hf", LocatorStyle::Hf, false);
+    let img = fx.image.to_str().expect("utf8 path");
+    let hf_args = format!("http://{}", fx.server.addr);
+    // The mock server is unauthenticated; the point here is that the
+    // locator chain routes `hf://` through `--hf-endpoint` and that a
+    // token in the environment never appears in stdout/stderr.
+    let secret = "hf_supersecret_cli_token_value";
+    let out = run_with_env(
+        &[
+            "cat",
+            img,
+            "/big.bin",
+            "--remote",
+            "--hf-endpoint",
+            &hf_args,
+        ],
+        &[("HF_TOKEN", secret)],
+    );
+    assert_success(&out, "cat --remote --hf-endpoint");
+    assert_eq!(out.stdout, fx.file("big.bin"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(secret));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
 }
 
 /// A self-signed test CA certificate (public certificate only; the

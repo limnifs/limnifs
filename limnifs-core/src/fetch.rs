@@ -12,8 +12,9 @@
 //! | `file:` | [`FileLocator`] | Local path relative to manifest |
 //! | `http:` | [`crate::http_locator::HttpLocator`] | HTTP range streaming (08-locators) |
 //! | `https:` | [`crate::http_locator::HttpLocator`] | Same client over rustls — needs the `http-tls` feature (#515) |
-//! | `s3:` | _future_ | S3 GetObject (08-locators) |
-//! | `ipfs:` | _future_ | IPFS CAR (Phase 3) |
+//! | `s3:` | [`crate::s3_locator::S3Locator`] | S3-compatible object store via HTTP range requests |
+//! | `ipfs:` | [`crate::ipfs_locator::IpfsLocator`] | IPFS HTTP gateway + CARv1 codec |
+//! | `hf:` | [`crate::hf_locator::HfLocator`] | Hugging Face Hub resolve endpoint (+ read-only lazy reads, #689) |
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

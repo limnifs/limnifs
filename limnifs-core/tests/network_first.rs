@@ -1377,6 +1377,148 @@ fn ipfs_locator_path_enforces_the_fetch_budget_before_network() {
     );
 }
 
+#[test]
+fn manifest_only_image_reads_byte_exact_over_hf_locators() {
+    // Locators are `hf://datasets/org/repo/<name>@v1`; the HfLocator
+    // fetches `{endpoint}/datasets/org/repo/resolve/v1/<name>` from the
+    // local fixture server.
+    let fx = build_fixture_with("datasets/org/repo/resolve/v1/", |_server, name| {
+        format!("hf://datasets/org/repo/{name}@v1")
+    });
+    let mut endpoints = RemoteLocatorEndpoints::default();
+    endpoints.hf_endpoint = Some(format!("http://{}", fx.server.addr));
+    let reader = ImageReader::open_manifest_only_with_endpoints(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+        &endpoints,
+    )
+    .expect("open through hf: locator");
+    assert!(
+        fx.server.requests() > 0,
+        "opening must fetch the slab record tables through the HF endpoint"
+    );
+    assert_files_byte_exact(&reader, &fx.files);
+    assert!(fx.server.served_bytes() > 0);
+}
+
+#[test]
+fn manifest_only_hf_routes_to_a_caller_supplied_hf_locator() {
+    // The endpoints default to the public Hub; success proves a
+    // caller-supplied locator claiming `hf` is routed the scheme ahead
+    // of the endpoints-built one.
+    let fx = build_fixture_with("datasets/org/repo/resolve/main/", |_server, name| {
+        format!("hf://datasets/org/repo/{name}")
+    });
+    let supplied: Arc<dyn limnifs_core::fetch::Locator> = Arc::new(
+        limnifs_core::hf_locator::HfLocator::with_endpoint(format!("http://{}", fx.server.addr)),
+    );
+    let reader = ImageReader::open_manifest_only_with_locator(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+        &RemoteLocatorEndpoints::default(),
+        supplied,
+    )
+    .expect("open through the caller-supplied hf locator");
+    assert!(fx.server.requests() > 0);
+    assert_files_byte_exact(&reader, &fx.files);
+}
+
+#[test]
+fn hf_locator_path_enforces_the_fetch_budget_before_network() {
+    let fx = build_fixture_with("datasets/org/repo/resolve/main/", |_server, name| {
+        format!("hf://datasets/org/repo/{name}")
+    });
+    let mut endpoints = RemoteLocatorEndpoints::default();
+    endpoints.hf_endpoint = Some(format!("http://{}", fx.server.addr));
+    let budget = RemoteFetchBudget::new(
+        usize::try_from(limnifs_core::paged_slab::PAGED_PAGE_SIZE).expect("page fits usize"),
+        limnifs_core::paged_slab::DEFAULT_REMOTE_MAX_TOTAL_BYTES,
+    );
+    let reader = ImageReader::open_manifest_only_with_endpoints(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        budget,
+        &endpoints,
+    )
+    .expect("open");
+    let requests_after_open = fx.server.requests();
+    let noise = reader.file("/noise.bin").expect("file");
+    let mut buf = vec![0u8; 4096];
+    let err = noise
+        .read_at(0, &mut buf)
+        .expect_err("over-budget fetch must fail closed");
+    match &err {
+        limnifs_core::CoreError::Corrupt { reason } => {
+            assert!(
+                reason.contains("per-fetch budget"),
+                "expected per-fetch budget message, got: {reason}"
+            );
+        }
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+    assert_eq!(
+        fx.server.requests(),
+        requests_after_open,
+        "an over-budget fetch must never reach the HF endpoint"
+    );
+}
+
+#[test]
+fn hf_locator_cold_read_stays_below_full_image() {
+    // Cold-read scorecard probe (#689): a tiny one-file image whose
+    // 3 MiB text payload is chunked into seekable zstd drops, opened
+    // manifest-only through the HF locator. Reading the first 8 KiB
+    // must fetch only the record-table page, the LMSK footer page and
+    // the covering frame — far below the full slab. Counts are
+    // deterministic (no timing assertions).
+    let files = vec![SourceFile {
+        name: "big.txt",
+        bytes: patterned_text(3 * 1024 * 1024),
+    }];
+    let fx = build_fixture_from(
+        files,
+        &prefetch_write_config(),
+        "datasets/org/repo/resolve/main/",
+        |_server, name| format!("hf://datasets/org/repo/{name}@main"),
+        SlabServer::start,
+    );
+    assert!(fx.has_seekable_drop, "fixture must contain a seekable drop");
+    let mut endpoints = RemoteLocatorEndpoints::default();
+    endpoints.hf_endpoint = Some(format!("http://{}", fx.server.addr));
+    fx.server.reset_counters();
+    let reader = ImageReader::open_manifest_only_with_endpoints(
+        &fx.manifest_path,
+        ReadConfig::default(),
+        RemoteFetchBudget::default(),
+        &endpoints,
+    )
+    .expect("open");
+    let file = reader.file("/big.txt").expect("big.txt");
+    let mut buf = vec![0u8; 8192];
+    let n = file.read_at(0, &mut buf).expect("cold read");
+    let expected = &fx.files[0].bytes;
+    assert_eq!(&buf[..n], &expected[..8192]);
+    let requests = fx.server.requests();
+    let served = fx.server.served_bytes();
+    eprintln!(
+        "HF_COLD_READ tiny-fixture requests={requests} served_bytes={served} slab_total_bytes={} manifest_bytes={}",
+        fx.slab_total_bytes,
+        fx.manifest_bytes.len()
+    );
+    assert!(requests > 0);
+    assert!(
+        requests <= 4,
+        "cold read issued {requests} requests; expected a bounded handful of pages"
+    );
+    assert!(
+        served < fx.slab_total_bytes,
+        "cold read fetched {served} bytes, expected less than the {} slab bytes",
+        fx.slab_total_bytes
+    );
+}
+
 // -------------------- writer-emitted remote locators --------------------
 
 #[test]
