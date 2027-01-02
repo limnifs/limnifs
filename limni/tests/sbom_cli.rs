@@ -72,7 +72,9 @@ fn package_fixture(work: &Path, tag: &str) -> (PathBuf, Vec<u8>) {
     let src = work.join(format!("{tag}-src"));
     std::fs::create_dir_all(src.join("sub")).expect("mkdir src");
     std::fs::write(src.join("hello.txt"), b"hello sbom world\n").expect("hello");
-    let payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0..8192)
+        .map(|i| u8::try_from(i % 251).expect("mod 251 fits u8"))
+        .collect();
     std::fs::write(src.join("sub").join("data.bin"), &payload).expect("data");
     std::fs::write(
         src.join("package.json"),
@@ -199,13 +201,6 @@ fn sbom_generates_cyclonedx_and_spdx_from_image_contents() {
     assert_ok(&epoch, "sbom cyclonedx epoch");
     let cdx_epoch: Value = serde_json::from_slice(&epoch.stdout).expect("cyclonedx JSON");
     assert_eq!(cdx_epoch["metadata"]["timestamp"], "2023-11-14T22:13:20Z");
-    let default_epoch = run(
-        &["sbom", path_str(&image), "--format", "cyclonedx"],
-        &[("SOURCE_DATE_EPOCH", "")],
-    );
-    // Empty SOURCE_DATE_EPOCH is rejected by the shared helper; an
-    // unset variable yields the fixed Unix epoch.
-    let _ = default_epoch;
     let no_env = Command::new(env!("CARGO_BIN_EXE_limni"))
         .args(["sbom", path_str(&image), "--format", "cyclonedx"])
         .env_remove("SOURCE_DATE_EPOCH")
