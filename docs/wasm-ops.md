@@ -21,7 +21,10 @@ metadata; external-metadata sidecars and cross-layer drop resolution
 are out of scope (see [Limits](#limits)).
 
 The full JS API reference and JSON shapes live in
-[`limnifs-wasm/README.md`](../limnifs-wasm/README.md).
+[`limnifs-wasm/README.md`](../limnifs-wasm/README.md). The higher-level
+JavaScript/TypeScript SDK (URL loading, TypeScript declarations, Node
+entry, browser demo, packaging and npm trusted publishing) is documented
+in [docs/wasm-sdk.md](wasm-sdk.md).
 
 ## Ops
 
@@ -97,12 +100,21 @@ const { manifest, packedSlabs, merkleRoot } = builder.finish();
 - `limnifs-wasm/src/lib.rs` — `wasm-bindgen` exports; the op wrappers
   are thin `JsValue` shims over `ops` / `create`.
 - `limnifs-wasm/examples/make_smoke_fixture.rs` — builds the JS smoke
-  fixture.
+  fixture, including `served/a/` and `served/b/` (manifest + slab
+  sidecars) for the SDK URL smoke.
+- `limnifs-wasm/examples/browser-demo.html` — browser demo of the SDK
+  (`open(url)`, local files, `ls`, `stat`, `cat`/ranged read, `verify`).
 - `limnifs-wasm/js/smoke.cjs` — Node smoke test: list, cat (byte-exact),
   verify, stats, diff, the reader path (`openPacked`, `readFile`,
   `listJson`), and the creator round-trip (create → list → cat →
   verify, determinism, mode/mtime, profiles, errors) against the
   fixture.
+- `limnifs-wasm/js/sdk-core.mjs`, `sdk.mjs`, `sdk-node.mjs`, `sdk.d.ts`,
+  `prepare-pkg.mjs` — the JS SDK, its browser/bundler and Node entries,
+  TypeScript declarations, and npm package preparation (#691).
+- `limnifs-wasm/js/sdk-smoke.cjs` and `package-smoke.mjs` — Node smoke
+  tests for the SDK core (URL/object/bundle/inline inputs, ranges) and
+  for the packed npm tarball (exports map + Node condition).
 
 ## Brotli decode on wasm32
 
@@ -151,9 +163,11 @@ overrides and the fixed default mtime `0`, both profiles, and error
 paths including the inline-metadata ceiling.
 
 `cargo check -p limnifs-wasm --target wasm32-unknown-unknown` plus the
-Node smoke test run in CI (`.github/workflows/ci.yml`, `wasm` job);
-the release pipeline (`.github/workflows/wasm.yml`) runs them again
-before publishing the npm package.
+Node smoke tests (`smoke.cjs`, `sdk-smoke.cjs`) and the packed npm
+tarball smoke (`package-smoke.mjs`, against the web-target build after
+`prepare-pkg.mjs` + `npm pack`) run in CI (`.github/workflows/ci.yml`,
+`wasm` job); the release pipeline (`.github/workflows/wasm.yml`) runs
+them again before publishing the npm package.
 
 ## Limits
 

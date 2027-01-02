@@ -65,27 +65,26 @@ jobs:
         if: steps.wasm_crate.outputs.present == 'true'
         run: |
           wasm-pack build limnifs-wasm \
-            --target bundler \
+            --target web \
             --release \
             --scope limnifs
 
-      - name: Set the npm package name
-        if: steps.wasm_crate.outputs.present == 'true'
-        # wasm-pack names the package after the crate (@limnifs/limnifs-wasm);
-        # the published name is @limnifs/limni-wasm (limnifs-wasm/README.md,
-        # docs/wasm-ops.md).
-        run: npm pkg set name=@limnifs/limni-wasm
-        working-directory: limnifs-wasm/pkg
-
-      - name: Inspect package
-        if: steps.wasm_crate.outputs.present == 'true'
-        run: ls -la limnifs-wasm/pkg/
-
-      - name: Set up Node.js (JS smoke)
+      - name: Set up Node.js
         if: steps.wasm_crate.outputs.present == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: "24"
+
+      - name: Prepare npm package
+        if: steps.wasm_crate.outputs.present == 'true'
+        # Adds the JS SDK files, sets the published name @limnifs/limni-wasm
+        # (wasm-pack names it @limnifs/limnifs-wasm), the exports map, and
+        # checks package.version against the workspace Cargo.toml version.
+        run: node limnifs-wasm/js/prepare-pkg.mjs limnifs-wasm/pkg
+
+      - name: Inspect package
+        if: steps.wasm_crate.outputs.present == 'true'
+        run: ls -la limnifs-wasm/pkg/
 
       - name: Build nodejs package for JS smoke
         if: steps.wasm_crate.outputs.present == 'true'
@@ -102,12 +101,39 @@ jobs:
         if: steps.wasm_crate.outputs.present == 'true'
         run: node limnifs-wasm/js/smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
 
+      - name: JS SDK smoke test
+        if: steps.wasm_crate.outputs.present == 'true'
+        run: node limnifs-wasm/js/sdk-smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
+
+      - name: Pack npm tarball
+        if: steps.wasm_crate.outputs.present == 'true'
+        run: |
+          mkdir -p target/npm-tarball
+          npm pack limnifs-wasm/pkg --pack-destination target/npm-tarball
+
+      - name: Smoke packed npm tarball (Node exports + auto-init)
+        if: steps.wasm_crate.outputs.present == 'true'
+        run: |
+          mkdir -p target/npm-smoke/node_modules/@limnifs/limni-wasm
+          tar -xzf target/npm-tarball/limnifs-limni-wasm-*.tgz \
+            -C target/npm-smoke/node_modules/@limnifs/limni-wasm --strip-components=1
+          cp limnifs-wasm/js/package-smoke.mjs target/npm-smoke/package-smoke.mjs
+          node target/npm-smoke/package-smoke.mjs target/wasm-smoke-fixture
+
       - name: Upload artifact
         if: steps.wasm_crate.outputs.present == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: limnifs-wasm-pkg
           path: limnifs-wasm/pkg/
+
+      - name: Upload npm tarball artifact
+        if: steps.wasm_crate.outputs.present == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: limnifs-wasm-npm
+          path: target/npm-tarball/*.tgz
+          if-no-files-found: error
 
   publish-npm:
     needs: build-wasm

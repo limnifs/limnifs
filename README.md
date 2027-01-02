@@ -211,9 +211,13 @@ cargo build --release
   and creates images in the browser/edge: deterministic one-shot ops —
   `list`, `cat`, `verify`, `stats`, `diff` — over in-memory manifest +
   slabs bytes, and an `ImageBuilder` that packs `(path, bytes)` entries
-  into that same image shape (no filesystem, no threads, no clock). See
-  [limnifs-wasm/README.md](limnifs-wasm/README.md) and
-  [docs/wasm-ops.md](docs/wasm-ops.md).
+  into that same image shape (no filesystem, no threads, no clock). The
+  npm package also ships a TypeScript-typed JS SDK (`open(url | bytes |
+  unpacked)`, `ls`, `stat`, `cat`/ranged reads, `verify`, `close`) with
+  browser/bundler and Node entries and a browser demo. See
+  [limnifs-wasm/README.md](limnifs-wasm/README.md),
+  [docs/wasm-ops.md](docs/wasm-ops.md), and
+  [docs/wasm-sdk.md](docs/wasm-sdk.md).
 
 ## Codec portfolio
 
