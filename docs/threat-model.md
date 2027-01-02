@@ -70,6 +70,7 @@ document. Levels are additive: every higher level also has the lower ones.
 | Image file bytes | `.lim` manifest, metadata blob, slab sidecars, EC shards | `limnifs-core/src/{header,feature_flags,metadata_reference,metadata,slab,drop_record,slab_reader,slab_index,ec_params,dms_policy,history,delta_linkage,profile_descriptor,dictionary_section,slab_hints,vault}.rs`, `verify.rs` | Every section parser is fail-closed; wire lengths are pre-checked against remaining bytes before allocation. |
 | Codec / transform streams | Drop window bytes (compressed with any registered codec id, 44 ids), LMSK frames, metadata-reference v2 payload | `limnifs-core/src/codec/*` (44 codecs/transforms incl. precomp-deflate `PCD1`/`PCD2`, precomp-jpeg `PCJ1`/`PCJ2`/`PCJ3`, ml-xform `MLF1`, shuffle+xz, text/xform, brotli-lw), `seekable.rs` | Registry dispatch fails closed on unknown codec ids; `codec_call` converts a decoder panic into `Corrupt`; `expected_len` must match exactly. |
 | Remote HTTP responses | Range response bytes/headers | `http_locator.rs`, `fetch.rs`, `paged_slab.rs`, `remote_cache.rs` | Bounded headers/body/chunk sizes, `206` body ≤ requested range, `RemoteFetchBudget` (per-request 64 MiB, lifetime 1 GiB default). |
+| HTTP server requests (`limni serve`) | Request line/headers/body, `/cas` paths, bearer tokens | `limni/src/webdav.rs`, `limni/src/cas.rs`, `limnifs-core/src/cas.rs` | WebDAV read-only (405 on mutations); `/cas/<algo>/<64-hex>` parsed strictly (no traversal, no percent-decoding); PUT digest verified before rename; per-entry ceiling + quota; bounded header/body drains; optional bearer token; loopback default; one connection per request with 20 s timeouts. |
 | Locator URIs | Manifest-supplied URIs | `locator.rs`, `http_locator.rs`, `s3_locator.rs`, `ipfs_locator.rs`, custom locator trait | RFC 3986 scheme grammar; control bytes/authority space rejected; `file:` flat-name join only (CWE-22 gate). Host allowlisting is caller policy (not built in). |
 | Encrypted blobs / envelopes | Sealed drops, `.lkey`, `.limsig`, metadata v3 external-key formats | `vault_crypto.rs`, `key_wrap.rs`, `key_wrap_pq.rs`, `signing.rs`, `external_key.rs`, `aead_ops.rs` | Magic/version/length/UTF-8 validated before use; AEAD tags and signature schemes fail closed; wrong key length/scheme → error. |
 | Local vault state | `<vault>/` checkpoint + WAL | `vault.rs` | Treated as untrusted bytes; counted allocations have minimum-width guards. |
@@ -151,6 +152,46 @@ Verified by inspection, conformance negative vectors and the fuzz corpus
 - **Caching.** Decoded drops/frames and parsed seekable footers live in
   bounded SIEVE caches (frame-cache byte budget default 32 MiB, footer
   cache byte-bounded since F-08).
+
+### Local serving surfaces (`limni serve`, `--cas`)
+
+`limni serve` is a local HTTP server, not a network client: it adds no
+egress and no dependency, and default builds stay air-gapped apart from
+the listener. Two surfaces share the listener:
+
+- **WebDAV (read-only).** Unauthenticated, loopback (`127.0.0.1:8080`)
+  by default; binding another address exposes the image to anyone who
+  can reach it. Every mutating method is refused (405). Path targets
+  are percent-decoded into validated single components with `..`
+  rejected (`webdav.rs`).
+- **Content-addressed cache endpoint (`--cas <DIR>`).** Accepts `PUT`
+  on `/cas/<algo>/<64-hex>` (`blake3` or `sha256`), `GET`/`HEAD` (with
+  single-range `GET`) and `OPTIONS`. Controls:
+  - the only filesystem names derived from a request are `<algo>`
+    (`blake3`/`sha256` literal match) and the 64-hex digest (`[0-9a-f]`
+    only); every other `/cas` target is 400 — no traversal, no
+    percent-decoding, no caller text reaches the path;
+  - a `PUT` hashes the uploaded body and rejects `digest(body) != key`
+    (400) before the entry becomes visible; entries are written to a
+    per-process temp file and renamed atomically; readers never see a
+    partial entry;
+  - `Content-Length` is required (411) and bounded by `--cas-max-mb`
+    (413) before the body is read; a refused body is drained up to
+    16 MiB then the connection closes; the total store is bounded by
+    `--cas-quota-mb` with LRU eviction; uploads stream to disk (never
+    buffered in memory);
+  - an optional bearer token (`--cas-token`) is required on every
+    `/cas` request (401 + `WWW-Authenticate`), compared in constant
+    time; without a token the endpoint is open to anyone who can reach
+    the listener, and `serve` prints a warning when bound beyond
+    loopback without one;
+  - the server speaks plain HTTP; for remote access front it with a
+    TLS-terminating proxy (`http-tls` is the client-side read feature,
+    not a server feature). The token is passed as a CLI argument
+    (visible in the process list) — run under a restricted supervisor;
+  - clients must verify downloaded bytes against the digest they asked
+    for (content addressing is the end-to-end integrity check; the
+    server's PUT-side verification keeps an honest store consistent).
 
 ## 7. Cryptographic stack
 

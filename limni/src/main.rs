@@ -14,6 +14,7 @@
 #![deny(unsafe_code)]
 #![allow(warnings)]
 
+pub mod cas;
 pub mod mount_core;
 pub mod projfs_core;
 pub mod vfs;
@@ -1298,13 +1299,21 @@ enum Command {
         /// Mount point directory (must exist and be empty).
         mountpoint: PathBuf,
     },
-    /// Serve a `.lim` image read-only over WebDAV on localhost.
+    /// Serve a `.lim` image read-only over WebDAV on localhost, and
+    /// optionally a content-addressed build cache (`--cas`).
     ///
     /// The macFUSE-free path: no FUSE, kernel extension, or mount
     /// helper is needed. Mount the printed URL with the operating
     /// system's own WebDAV client (Finder / `mount_webdav` on macOS,
     /// Explorer / `net use` on Windows, davfs2 or GVfs on Linux).
     /// Every mutating WebDAV method is refused with `405`.
+    ///
+    /// With `--cas <DIR>` the same listener also exposes
+    /// `GET/HEAD/PUT /cas/<algo>/<hex>` (algo `blake3` or `sha256`),
+    /// a content-addressed build cache backed by `<DIR>` with
+    /// digest verification, per-entry size ceilings, quota/LRU
+    /// eviction and optional bearer auth (`--cas-token`). See
+    /// `docs/cas.md`.
     Serve {
         /// Path to the `.lim` image to serve.
         image: PathBuf,
@@ -1312,6 +1321,24 @@ enum Command {
         /// authentication, so a non-loopback bind exposes the image).
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
+        /// Directory backing the content-addressed cache endpoint
+        /// (`/cas/<algo>/<hex>`). Without it the server is WebDAV-only.
+        #[arg(long, value_name = "DIR")]
+        cas: Option<PathBuf>,
+        /// Per-entry size ceiling for the CAS endpoint, in MiB
+        /// (default 512).
+        #[arg(long, value_name = "MIB", requires = "cas")]
+        cas_max_mb: Option<u64>,
+        /// Total size quota for the CAS endpoint, in MiB (default
+        /// 8192); least-recently-used entries are evicted to stay
+        /// under it. Must be at least `--cas-max-mb`.
+        #[arg(long, value_name = "MIB", requires = "cas")]
+        cas_quota_mb: Option<u64>,
+        /// Bearer token for the CAS endpoint: every `/cas` request must
+        /// send `Authorization: Bearer <TOKEN>`. Strongly recommended
+        /// when the server is reachable beyond loopback.
+        #[arg(long, value_name = "TOKEN", requires = "cas")]
+        cas_token: Option<String>,
     },
     /// Produce a selective-disclosure proof for a file in an image.
     ///
@@ -2017,7 +2044,21 @@ fn run() -> Result<(), CliError> {
         Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
         #[cfg(all(windows, feature = "mount-windows"))]
         Command::Mount { image, mountpoint } => mount(&image, &mountpoint),
-        Command::Serve { image, bind } => serve(&image, &bind),
+        Command::Serve {
+            image,
+            bind,
+            cas,
+            cas_max_mb,
+            cas_quota_mb,
+            cas_token,
+        } => serve(
+            &image,
+            &bind,
+            cas.as_deref(),
+            cas_max_mb,
+            cas_quota_mb,
+            cas_token.as_deref(),
+        ),
     }
 }
 
@@ -8062,8 +8103,24 @@ fn mount(image: &Path, mountpoint: &Path) -> Result<(), CliError> {
     }
 }
 
-/// Serve a `.lim` image read-only over WebDAV (`limni serve`).
-fn serve(image: &Path, bind: &str) -> Result<(), CliError> {
+/// Serve a `.lim` image read-only over WebDAV (`limni serve`), plus the
+/// content-addressed cache endpoint when `cas` is given (#695).
+#[allow(clippy::too_many_lines)]
+fn serve(
+    image: &Path,
+    bind: &str,
+    cas: Option<&Path>,
+    cas_max_mb: Option<u64>,
+    cas_quota_mb: Option<u64>,
+    cas_token: Option<&str>,
+) -> Result<(), CliError> {
+    if let Some(token) = cas_token {
+        if token.is_empty() {
+            return Err(CliError::Unsupported {
+                reason: "serve: --cas-token must not be empty".to_owned(),
+            });
+        }
+    }
     let vfs = open_vfs(image)?;
     let listener = std::net::TcpListener::bind(bind).map_err(|source| CliError::Unsupported {
         reason: format!("serve: cannot bind {bind}: {source}"),
@@ -8073,6 +8130,59 @@ fn serve(image: &Path, bind: &str) -> Result<(), CliError> {
         .map_err(|source| CliError::Unsupported {
             reason: format!("serve: cannot read listener address: {source}"),
         })?;
+    let mut server = crate::webdav::Server::new(std::sync::Arc::new(crate::webdav::WebDav::new(
+        crate::mount_core::MountFs::new(vfs),
+    )));
+    if let Some(dir) = cas {
+        let max_mb = cas_max_mb.unwrap_or(512);
+        let quota_mb = cas_quota_mb.unwrap_or(8192);
+        let mib = 1024u64 * 1024;
+        let max_bytes = max_mb
+            .checked_mul(mib)
+            .ok_or_else(|| CliError::Unsupported {
+                reason: format!("serve: --cas-max-mb {max_mb} overflows"),
+            })?;
+        let quota_bytes = quota_mb
+            .checked_mul(mib)
+            .ok_or_else(|| CliError::Unsupported {
+                reason: format!("serve: --cas-quota-mb {quota_mb} overflows"),
+            })?;
+        if max_bytes == 0 || quota_bytes == 0 {
+            return Err(CliError::Unsupported {
+                reason: "serve: --cas-max-mb and --cas-quota-mb must be at least 1".to_owned(),
+            });
+        }
+        if quota_bytes < max_bytes {
+            return Err(CliError::Unsupported {
+                reason: format!(
+                    "serve: --cas-quota-mb ({quota_mb}) must be at least --cas-max-mb ({max_mb})"
+                ),
+            });
+        }
+        let store =
+            limnifs_core::cas::CasStore::open(dir, max_bytes, quota_bytes).map_err(|source| {
+                CliError::Unsupported {
+                    reason: format!(
+                        "serve: cannot open CAS directory {}: {source}",
+                        dir.display()
+                    ),
+                }
+            })?;
+        server = server.with_cas(std::sync::Arc::new(crate::cas::CasHttp::new(
+            store,
+            cas_token.map(str::to_owned),
+        )));
+        eprintln!(
+            "limni: content-addressed cache at http://{addr}/cas/<algo>/<hex> (algo blake3|sha256; dir {}, quota {quota_mb} MiB, max entry {max_mb} MiB, auth {})",
+            dir.display(),
+            if cas_token.is_some() { "bearer" } else { "none" }
+        );
+        if !addr.ip().is_loopback() && cas_token.is_none() {
+            eprintln!(
+                "limni: warning: --cas is bound beyond loopback without --cas-token: anyone who can reach this address can read and write cache entries"
+            );
+        }
+    }
     eprintln!(
         "limni: serving {} read-only over WebDAV at http://{addr}/",
         image.display()
@@ -8080,11 +8190,10 @@ fn serve(image: &Path, bind: &str) -> Result<(), CliError> {
     eprintln!(
         "limni: mount it with your OS WebDAV client (macOS: Finder > Connect to Server, or mount_webdav; Windows: Explorer / net use; Linux: davfs2 or GVfs); press Ctrl-C to stop"
     );
-    let webdav = std::sync::Arc::new(crate::webdav::WebDav::new(crate::mount_core::MountFs::new(
-        vfs,
-    )));
-    crate::webdav::serve_forever(&listener, webdav).map_err(|source| CliError::Unsupported {
-        reason: format!("serve: listener failed: {source}"),
+    crate::webdav::serve_server_forever(&listener, std::sync::Arc::new(server)).map_err(|source| {
+        CliError::Unsupported {
+            reason: format!("serve: listener failed: {source}"),
+        }
     })
 }
 
