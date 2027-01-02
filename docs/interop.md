@@ -8,6 +8,8 @@ Pure-Rust bridges between LimniFS and the read-only image formats of the
 | SquashFS 4.0 → `.lim` | `limni convert foo.squashfs out.lim` | `limni/src/squashfs.rs` |
 | DwarFS (Frozen2) → `.lim` | `limni convert foo.dwarfs out.lim` | `limni/src/dwarfs.rs` |
 | `.lim` → composefs image + object store | `limni export-composefs image.lim out-dir` | `limnifs-write/src/composefs.rs` |
+| `.lim` ↔ OCFL 1.1 object | `limni export-ocfl image.lim dir` / `limni import dir out.lim` | `limnifs-core/src/preservation.rs` |
+| `.lim` ↔ BagIt 1.0 bag | `limni export-bagit image.lim dir` / `limni import dir out.lim` | `limnifs-core/src/preservation.rs` |
 
 `limni convert` requires a build with the `tar` feature (the release
 binaries ship it — the same feature gate as tar/tar.gz conversion);
