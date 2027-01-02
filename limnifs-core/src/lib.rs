@@ -98,6 +98,7 @@ pub mod oci;
 pub mod oci_referrer;
 pub mod paged_slab;
 pub mod por;
+pub mod preservation;
 pub mod profile_descriptor;
 pub mod prove;
 #[cfg(feature = "signing")]

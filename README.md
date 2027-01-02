@@ -138,6 +138,16 @@ cargo build --release
   document into a Sigstore bundle (`--sign-key` /
   `limni provenance --sbom`), and `limni push --with-sbom` attaches it
   as an OCI 1.1 referrer; see [docs/sbom.md](docs/sbom.md).
+- **OCFL 1.1 and BagIt 1.0 preservation interop.** `limni export-ocfl
+  <image.lim> <dir>` writes an OCFL 1.1 object (`0=ocfl_object_1.1`,
+  `inventory.json` + sha256 sidecars, `v1/content/`, and a BLAKE3
+  fixity log under `logs/`); `limni export-bagit` writes a BagIt 1.0
+  bag (`bagit.txt`, `bag-info.txt`, `manifest-sha256.txt`,
+  `tagmanifest-sha256.txt`, `data/`). `limni import <dir> <image.lim>`
+  (or `limni convert --ocfl|--bagit`) verifies fixity and paths before
+  writing a byte-exact `.lim` image; a standalone validator is in
+  `scripts/validate-ocfl-bagit.py`. See
+  [docs/ocfl-bagit.md](docs/ocfl-bagit.md).
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
   (mmap'd, staged, packed across cores — nothing materialised);
   `limni tar` streams an image back out as a tar. Unix modes,

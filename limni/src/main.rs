@@ -119,6 +119,18 @@ enum ProvenancePredicateArg {
     Slsa,
 }
 
+/// Input preservation-package format for `limni import` and
+/// `limni convert --ocfl|--bagit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ImportFormatArg {
+    /// Detect OCFL or BagIt automatically.
+    Auto,
+    /// OCFL 1.1 object (`0=ocfl_object_1.1`).
+    Ocfl,
+    /// BagIt 1.0 bag (`bagit.txt`).
+    Bagit,
+}
+
 /// Document format emitted by `limni sbom`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum SbomFormatArg {
@@ -309,6 +321,14 @@ enum Command {
         /// sidecars. Requires `--slab-uri-prefix`.
         #[arg(long)]
         manifest_only: bool,
+        /// Import an OCFL 1.1 object directory (same as `limni import
+        /// --format ocfl`).
+        #[arg(long, conflicts_with = "bagit")]
+        ocfl: bool,
+        /// Import a BagIt 1.0 bag directory (same as `limni import
+        /// --format bagit`).
+        #[arg(long, conflicts_with = "ocfl")]
+        bagit: bool,
     },
     /// Validate a manifest and compute its `ManifestRoot`.
     ///
@@ -589,6 +609,60 @@ enum Command {
         /// added to `index.json`.
         #[arg(long, value_name = "BUNDLE")]
         bundle: Option<PathBuf>,
+    },
+    /// Export a `.lim` image as an OCFL 1.1 object (#693).
+    ///
+    /// Writes `<dir>/0=ocfl_object_1.1`, `<dir>/inventory.json` and
+    /// `inventory.json.sha256` (root and `v1/`), `v1/content/<tree>`,
+    /// and `logs/limnifs-blake3.txt` (BLAKE3 fixity per logical path).
+    /// Content addressing uses the OCFL-mandated `sha256` digest
+    /// algorithm; BLAKE3 is kept in the optional OCFL `logs` directory
+    /// because OCFL 1.1's inventory vocabulary does not include BLAKE3.
+    ExportOcfl {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Output OCFL object root directory (must not exist or be
+        /// empty).
+        dest: PathBuf,
+        /// OCFL object id (default `urn:limnifs:<manifest root hex>`).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Version message recorded in `versions.v1.message`.
+        #[arg(long, value_name = "TEXT")]
+        message: Option<String>,
+        /// RFC 3339 creation timestamp for `versions.v1.created`
+        /// (default `SOURCE_DATE_EPOCH` or the Unix epoch).
+        #[arg(long, value_name = "RFC3339")]
+        created: Option<String>,
+    },
+    /// Export a `.lim` image as a BagIt 1.0 bag (#693).
+    ///
+    /// Writes `bagit.txt`, `bag-info.txt`, `manifest-sha256.txt`,
+    /// `tagmanifest-sha256.txt`, and the payload tree under `data/`.
+    ExportBagit {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Output bag root directory (must not exist or be empty).
+        dest: PathBuf,
+        /// RFC 3339 creation timestamp; its date becomes `Bagging-Date`
+        /// (default `SOURCE_DATE_EPOCH` or the Unix epoch).
+        #[arg(long, value_name = "RFC3339")]
+        created: Option<String>,
+    },
+    /// Import an OCFL 1.1 object or BagIt 1.0 bag into a `.lim`
+    /// image (#693).
+    ///
+    /// Verifies the package's declaration, inventories/manifests,
+    /// digests, path safety, and tag fixity before writing the image.
+    Import {
+        /// OCFL object root or BagIt bag directory.
+        input: PathBuf,
+        /// Output `.lim` image path (sidecars are written next to it).
+        output: PathBuf,
+        /// Package format (default: auto-detect from `0=ocfl_object_1.1`
+        /// / `bagit.txt`).
+        #[arg(long, value_enum)]
+        format: Option<ImportFormatArg>,
     },
     /// Export a `.lim` image as an EROFS filesystem image (plain,
     /// uncompressed profile — clean-room pure-Rust writer).
@@ -1524,7 +1598,17 @@ fn run() -> Result<(), CliError> {
             sign_key,
             slab_uri_prefix,
             manifest_only,
+            ocfl,
+            bagit,
         } => {
+            if ocfl || bagit {
+                let format = if ocfl {
+                    ImportFormatArg::Ocfl
+                } else {
+                    ImportFormatArg::Bagit
+                };
+                return import_preservation_cmd(&input, &output, Some(format));
+            }
             let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if verbose {
                 limnifs_write::progress::set_sink(std::sync::Arc::new(RateLimitedReporter::new(
@@ -1713,6 +1797,29 @@ fn run() -> Result<(), CliError> {
             dest,
             bundle,
         } => export_oci(&image, &dest, bundle.as_deref()),
+        Command::ExportOcfl {
+            image,
+            dest,
+            id,
+            message,
+            created,
+        } => export_ocfl_cmd(
+            &image,
+            &dest,
+            id.as_deref(),
+            message.as_deref(),
+            created.as_deref(),
+        ),
+        Command::ExportBagit {
+            image,
+            dest,
+            created,
+        } => export_bagit_cmd(&image, &dest, created.as_deref()),
+        Command::Import {
+            input,
+            output,
+            format,
+        } => import_preservation_cmd(&input, &output, format),
         Command::ExportErofs { image, out } => export_erofs(&image, &out),
         Command::ExportComposefs { image, out_dir } => export_composefs(&image, &out_dir),
         Command::ExportManifest {
@@ -4354,6 +4461,209 @@ fn content_handle_tag(handle: &ContentHandle) -> u8 {
         ContentHandle::Symlink(_) => 4,
         ContentHandle::Device(_) => 5,
         ContentHandle::Pipe(_) => 6,
+    }
+}
+
+/// RFC 3339 timestamp used by OCFL/BagIt exports: explicit `--created`,
+/// else `SOURCE_DATE_EPOCH`, else the fixed Unix epoch.
+fn preservation_created(explicit: Option<&str>) -> Result<String, CliError> {
+    if let Some(value) = explicit {
+        return Ok(value.to_owned());
+    }
+    let seconds = effective_source_date_epoch(None)?.unwrap_or(0);
+    Ok(limnifs_core::sbom::rfc3339_from_unix(seconds))
+}
+
+fn preservation_date(created: &str) -> Result<String, CliError> {
+    let date = created.get(..10).unwrap_or("");
+    let bytes = date.as_bytes();
+    let valid = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit());
+    if !valid {
+        return Err(CliError::Unsupported {
+            reason: format!("invalid RFC 3339 timestamp {created:?}"),
+        });
+    }
+    Ok(date.to_owned())
+}
+
+fn preservation_prepare_dir(dest: &Path) -> Result<(), CliError> {
+    if dest.exists() {
+        let meta = std::fs::symlink_metadata(dest).map_err(|source| CliError::ReadFailed {
+            path: dest.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_dir() {
+            return Err(CliError::Unsupported {
+                reason: format!(
+                    "{}: destination exists and is not a directory",
+                    dest.display()
+                ),
+            });
+        }
+        let mut entries = std::fs::read_dir(dest).map_err(|source| CliError::ReadFailed {
+            path: dest.to_path_buf(),
+            source,
+        })?;
+        if entries.next().is_some() {
+            return Err(CliError::Unsupported {
+                reason: format!("{}: destination directory must be empty", dest.display()),
+            });
+        }
+    } else {
+        std::fs::create_dir_all(dest).map_err(|source| CliError::WriteFailed {
+            source: limnifs_write::WriteError::Io(source),
+        })?;
+    }
+    Ok(())
+}
+
+fn export_ocfl_cmd(
+    image: &Path,
+    dest: &Path,
+    id: Option<&str>,
+    message: Option<&str>,
+    created: Option<&str>,
+) -> Result<(), CliError> {
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let report = limnifs_core::verify::manifest_root(&manifest_bytes).map_err(|source| {
+        CliError::FormatFailed {
+            path: image.to_path_buf(),
+            source,
+        }
+    })?;
+    let root_hex = limnifs_core::anchor::hex_encode(report.root.as_bytes());
+    let id = id.map_or_else(|| format!("urn:limnifs:{root_hex}"), str::to_owned);
+    let created = preservation_created(created)?;
+    preservation_prepare_dir(dest)?;
+    let content_dir = dest.join("v1").join("content");
+    extract(image, &content_dir, &[], None, false, None)?;
+    let summary = limnifs_core::preservation::write_ocfl_metadata(dest, &id, &created, message)
+        .map_err(|source| CliError::FormatFailed {
+            path: dest.to_path_buf(),
+            source,
+        })?;
+    println!(
+        "OCFL object: {} (id {}, created {}, {} files, {} bytes, inventory sha256 {})",
+        dest.display(),
+        summary.id,
+        summary.created,
+        summary.file_count,
+        summary.byte_count,
+        summary.inventory_sha256
+    );
+    Ok(())
+}
+
+fn export_bagit_cmd(image: &Path, dest: &Path, created: Option<&str>) -> Result<(), CliError> {
+    let created = preservation_created(created)?;
+    let bagging_date = preservation_date(&created)?;
+    preservation_prepare_dir(dest)?;
+    let data_dir = dest.join("data");
+    extract(image, &data_dir, &[], None, false, None)?;
+    let summary = limnifs_core::preservation::write_bagit_metadata(dest, &bagging_date).map_err(
+        |source| CliError::FormatFailed {
+            path: dest.to_path_buf(),
+            source,
+        },
+    )?;
+    println!(
+        "BagIt bag: {} ({} files, {} bytes, oxum {}, bagging date {})",
+        dest.display(),
+        summary.file_count,
+        summary.byte_count,
+        summary.payload_oxum,
+        summary.bagging_date
+    );
+    Ok(())
+}
+
+fn import_preservation_cmd(
+    input: &Path,
+    output: &Path,
+    format: Option<ImportFormatArg>,
+) -> Result<(), CliError> {
+    if !input.is_dir() {
+        return Err(CliError::Unsupported {
+            reason: format!("{}: import input is not a directory", input.display()),
+        });
+    }
+    let format = match format.unwrap_or(ImportFormatArg::Auto) {
+        ImportFormatArg::Ocfl => ImportFormatArg::Ocfl,
+        ImportFormatArg::Bagit => ImportFormatArg::Bagit,
+        ImportFormatArg::Auto => {
+            if input
+                .join(limnifs_core::preservation::OCFL_DECLARATION_FILE)
+                .is_file()
+            {
+                ImportFormatArg::Ocfl
+            } else if input.join("bagit.txt").is_file() {
+                ImportFormatArg::Bagit
+            } else {
+                return Err(CliError::Unsupported {
+                    reason: format!(
+                        "{}: neither an OCFL 1.1 object (0=ocfl_object_1.1) nor a BagIt 1.0 bag (bagit.txt)",
+                        input.display()
+                    ),
+                });
+            }
+        }
+    };
+    match format {
+        ImportFormatArg::Ocfl => {
+            let head = limnifs_core::preservation::read_ocfl_object(input).map_err(|source| {
+                CliError::FormatFailed {
+                    path: input.to_path_buf(),
+                    source,
+                }
+            })?;
+            if head.identity_mapped {
+                return limn(&head.content_root, output);
+            }
+            let name = output
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image");
+            let stage = output
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(".{name}.ocfl-import-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&stage);
+            limnifs_core::preservation::materialize_ocfl(&head, &stage).map_err(|source| {
+                CliError::FormatFailed {
+                    path: input.to_path_buf(),
+                    source,
+                }
+            })?;
+            let result = limn(&stage, output);
+            let _ = std::fs::remove_dir_all(&stage);
+            result
+        }
+        ImportFormatArg::Bagit => {
+            let summary = limnifs_core::preservation::read_bagit(input).map_err(|source| {
+                CliError::FormatFailed {
+                    path: input.to_path_buf(),
+                    source,
+                }
+            })?;
+            println!(
+                "BagIt verified: {} ({} files, {} bytes, oxum {})",
+                input.display(),
+                summary.file_count,
+                summary.byte_count,
+                summary.payload_oxum
+            );
+            limn(&input.join("data"), output)
+        }
+        ImportFormatArg::Auto => unreachable!("auto format resolved above"),
     }
 }
 
