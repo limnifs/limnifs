@@ -1,0 +1,84 @@
+# Example workflow: a content-addressed build cache backed by
+# `limni serve <image> --cas <dir>` (#695). See docs/cas.md.
+#
+# The cache server is a `limni serve` process reachable from the runner
+# (a self-hosted runner on the cache host or on the same network), e.g.:
+#
+#   limni serve image.lim --bind 0.0.0.0:8080 --cas /srv/limnifs-cache \
+#       --cas-quota-mb 32768 --cas-max-mb 2048 --cas-token "$CAS_TOKEN"
+#
+# Configure the repository variable CAS_URL (e.g. http://cache.internal:8080)
+# and the repository secret CAS_TOKEN.
+#
+# How the cache is used here:
+#   - `build` builds the artifact, hashes it (the key IS its content
+#     digest), checks HEAD (404 = miss, 200 = already stored) and PUTs
+#     it (201 = stored, 200 = duplicate PUT deduplicated).
+#   - `test` (a second job, possibly on another runner) restores the
+#     artifact by digest (GET 200) and verifies the bytes before use.
+#   - Running the workflow again on the same commit uploads the same
+#     digest: the PUT is deduplicated (X-Cas-Dedup: hit, no new bytes)
+#     and `test` hits the cache.
+name: build with limnifs cas
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  CAS_URL: ${{ vars.CAS_URL }}
+
+jobs:
+  build:
+    runs-on: self-hosted
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build artifact
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # ... the real build, producing out/app.tar ...
+          tar -cf out/app.tar -C . README.md
+      - name: Upload to the content-addressed cache
+        id: upload
+        env:
+          CAS_TOKEN: ${{ secrets.CAS_TOKEN }}
+        run: |
+          set -euo pipefail
+          digest=$(sha256sum out/app.tar | awk '{print $1}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          # HEAD first: 404 = miss (not stored yet), 200 = already there.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $CAS_TOKEN" \
+            "$CAS_URL/cas/sha256/$digest")
+          echo "HEAD /cas/sha256/$digest -> HTTP $code"
+          # PUT: 201 stored, 200 already present (deduplicated).
+          code=$(curl -sS -D put.headers -o /dev/null -w '%{http_code}' \
+            -X PUT -H "Authorization: Bearer $CAS_TOKEN" \
+            --data-binary @out/app.tar \
+            "$CAS_URL/cas/sha256/$digest")
+          echo "PUT /cas/sha256/$digest -> HTTP $code"
+          grep -i '^X-Cas-Dedup:' put.headers || true
+          test "$code" = 201 -o "$code" = 200
+
+  test:
+    needs: build
+    runs-on: self-hosted
+    steps:
+      - name: Restore the artifact by digest
+        env:
+          CAS_TOKEN: ${{ secrets.CAS_TOKEN }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          code=$(curl -sS -o out/app.tar -w '%{http_code}' \
+            -H "Authorization: Bearer $CAS_TOKEN" \
+            "$CAS_URL/cas/sha256/$DIGEST")
+          echo "GET /cas/sha256/$DIGEST -> HTTP $code"
+          test "$code" = 200
+          # Verify the downloaded bytes against the digest before use.
+          echo "$DIGEST  out/app.tar" | sha256sum -c -
+          # ... run the tests against out/app.tar ...

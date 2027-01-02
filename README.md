@@ -30,6 +30,9 @@ cargo build --release
 
 # macFUSE-free / all-platform read-only browse: serve over WebDAV on localhost
 ./target/release/limni serve my-project.lim   # http://127.0.0.1:8080/
+
+# Same listener, plus a content-addressed build cache at /cas/<algo>/<hex>
+./target/release/limni serve my-project.lim --cas ./cache-store --cas-token "$CACHE_TOKEN"
 ```
 
 ## Features
@@ -98,6 +101,14 @@ cargo build --release
   read-only WebDAV server on localhost (no dependency, no kernel
   extension; mount the URL with the OS WebDAV client). See
   [docs/platform-mounts.md](docs/platform-mounts.md).
+- **Content-addressed build cache.** `limni serve <image> --cas <dir>`
+  adds `GET/HEAD/PUT /cas/<algo>/<hex>` (`blake3` or `sha256`) to the
+  same listener: CI jobs upload and fetch artifacts by digest with
+  digest verification on every `PUT`, duplicate-`PUT` dedup, per-entry
+  size ceilings, quota/LRU eviction, optional bearer token auth and
+  range `GET`. A GitHub Actions workflow and a runnable local demo
+  (`scripts/cas-demo.sh`) show cache hits/misses and dedup across two
+  jobs. See [docs/cas.md](docs/cas.md).
 - **OCI artifacts and registry push/pull.** A `.lim` image distributes
   through OCI registries without image conversion: `limni push
   <image.lim> <reference>` uploads the `.lim` manifest and slab sidecars
@@ -372,8 +383,9 @@ minimal independent reader — is [docs/format-spec.md](docs/format-spec.md).
 
 Official release binaries are built with `tar`, `sparse-index`, `xattr`,
 and `mount-windows` enabled (`mount-windows` is inert off Windows); the
-default `cargo build` stays minimal. `limni serve` (WebDAV) is always
-compiled and needs no dependency or feature; the mount backends
+default `cargo build` stays minimal. `limni serve` (WebDAV and the
+`--cas` content-addressed cache endpoint) is always compiled and needs
+no dependency or feature; the mount backends
 (`fuse`, `mount-windows`) are opt-in when building from source. See
 [docs/platform-mounts.md](docs/platform-mounts.md).
 

@@ -71,7 +71,7 @@ impl Request {
         self
     }
 
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -88,7 +88,7 @@ pub struct Response {
 }
 
 impl Response {
-    fn new(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Self {
+    pub(crate) fn new(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Self {
         let mut headers = Vec::new();
         if let Some(content_type) = content_type {
             headers.push(("Content-Type".to_owned(), content_type.to_owned()));
@@ -100,12 +100,12 @@ impl Response {
         }
     }
 
-    fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+    pub(crate) fn header(mut self, name: &str, value: impl Into<String>) -> Self {
         self.headers.push((name.to_owned(), value.into()));
         self
     }
 
-    fn header_value(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header_value(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -315,6 +315,35 @@ impl WebDav {
     }
 }
 
+/// The HTTP surface served by `limni serve`: the read-only WebDAV
+/// view of the image, optionally plus the content-addressed cache
+/// endpoint (#695) on `/cas/...`.
+pub struct Server {
+    webdav: Arc<WebDav>,
+    cas: Option<Arc<crate::cas::CasHttp>>,
+}
+
+impl Server {
+    /// A WebDAV-only server (the default `limni serve`).
+    #[must_use]
+    pub fn new(webdav: Arc<WebDav>) -> Self {
+        Self { webdav, cas: None }
+    }
+
+    /// Attach the content-addressed cache endpoint.
+    #[must_use]
+    pub fn with_cas(mut self, cas: Arc<crate::cas::CasHttp>) -> Self {
+        self.cas = Some(cas);
+        self
+    }
+
+    /// The attached CAS endpoint, if any.
+    #[must_use]
+    pub fn cas(&self) -> Option<&Arc<crate::cas::CasHttp>> {
+        self.cas.as_ref()
+    }
+}
+
 /// Serve `webdav` on `listener` until `shutdown` is set. Each
 /// connection handles one request and closes with `Connection:
 /// close`, so a slow client cannot pin the accept loop.
@@ -328,6 +357,21 @@ pub fn serve(
     webdav: Arc<WebDav>,
     shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
+    serve_server(listener, Arc::new(Server::new(webdav)), shutdown)
+}
+
+/// Serve a [`Server`] (WebDAV plus optional CAS) on `listener` until
+/// `shutdown` is set.
+///
+/// # Errors
+///
+/// Returns the listener's fatal I/O error, if any. Per-connection
+/// errors are contained to that connection.
+pub fn serve_server(
+    listener: &TcpListener,
+    server: Arc<Server>,
+    shutdown: &AtomicBool,
+) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -335,9 +379,9 @@ pub fn serve(
         }
         match listener.accept() {
             Ok((stream, _peer)) => {
-                let webdav = Arc::clone(&webdav);
+                let server = Arc::clone(&server);
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, &webdav);
+                    let _ = handle_connection(stream, &server);
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -359,21 +403,41 @@ pub fn serve_forever(listener: &TcpListener, webdav: Arc<WebDav>) -> std::io::Re
     serve(listener, webdav, &shutdown)
 }
 
-fn handle_connection(mut stream: TcpStream, webdav: &WebDav) -> std::io::Result<()> {
+/// Accept connections forever on `listener` for a [`Server`] (WebDAV
+/// plus optional CAS).
+///
+/// # Errors
+///
+/// Returns the listener's fatal I/O error, if any.
+pub fn serve_server_forever(listener: &TcpListener, server: Arc<Server>) -> std::io::Result<()> {
+    let shutdown = AtomicBool::new(false);
+    serve_server(listener, server, &shutdown)
+}
+
+fn handle_connection(mut stream: TcpStream, server: &Server) -> std::io::Result<()> {
     // Accepted sockets can inherit non-blocking mode from some
     // platforms' accept(); force blocking mode with bounded timeouts.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let Some(request) = read_request(&mut stream)? else {
+    let Some((request, leftover)) = read_request(&mut stream)? else {
         return Ok(());
     };
+    if let Some(cas) = server.cas() {
+        if crate::cas::is_cas_request(&request.target) {
+            return cas.handle_connection(&mut stream, &request, &leftover);
+        }
+    }
+    drain_body(&mut stream, &request, &leftover);
     let is_head = request.method == "HEAD";
-    let response = webdav.handle(&request);
+    let response = server.webdav.handle(&request);
     write_response(&mut stream, &response, is_head)
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
+/// Read a request head (request line + headers) from `stream` and
+/// return it together with any body bytes that arrived in the same
+/// read.
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(Request, Vec<u8>)>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -397,6 +461,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
         buf.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let leftover = buf[header_end + 4..].to_vec();
     let mut lines = head.split("\r\n");
     let Some(request_line) = lines.next() else {
         return Ok(None);
@@ -404,10 +469,10 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     let mut parts = request_line.split_whitespace();
     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
     else {
-        return Ok(Some(Request::new("", "")));
+        return Ok(Some((Request::new("", ""), Vec::new())));
     };
     if !version.starts_with("HTTP/1.") {
-        return Ok(Some(Request::new("", "")));
+        return Ok(Some((Request::new("", ""), Vec::new())));
     }
     let mut request = Request {
         method: method.to_ascii_uppercase(),
@@ -422,33 +487,62 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
             .headers
             .push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
-    // Drain a bounded request body (PROPFIND XML) so the response is
-    // not lost to a TCP reset on close.
-    if let Some(length) = request
+    Ok(Some((request, leftover)))
+}
+
+/// Drain a bounded WebDAV request body (PROPFIND XML) so the response
+/// is not lost to a TCP reset on close.
+fn drain_body(stream: &mut TcpStream, request: &Request, leftover: &[u8]) {
+    let Some(length) = request
         .header("content-length")
         .and_then(|value| value.parse::<usize>().ok())
-    {
-        if length <= MAX_BODY_BYTES {
-            let have = buf.len().saturating_sub(header_end + 4);
-            let mut remaining = length.saturating_sub(have);
-            while remaining > 0 {
-                let want = remaining.min(chunk.len());
-                match stream.read(&mut chunk[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => remaining -= n,
-                    Err(_) => break,
-                }
-            }
+    else {
+        return;
+    };
+    if length > MAX_BODY_BYTES {
+        return;
+    }
+    let mut remaining = length.saturating_sub(leftover.len());
+    let mut chunk = [0u8; 4096];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => remaining -= n,
+            Err(_) => break,
         }
     }
-    Ok(Some(request))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn write_response(
+/// Write a response's status line and headers and flush. Used by
+/// streaming handlers (the CAS endpoint's file-body `GET`) that write
+/// the body themselves after the head.
+pub(crate) fn write_head(stream: &mut TcpStream, response: &Response) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(256);
+    let reason = reason_phrase(response.status);
+    out.extend_from_slice(format!("HTTP/1.1 {} {reason}\r\n", response.status).as_bytes());
+    out.extend_from_slice(b"Server: limni\r\n");
+    out.extend_from_slice(b"Connection: close\r\n");
+    let mut has_length = false;
+    for (name, value) in &response.headers {
+        if name.eq_ignore_ascii_case("Content-Length") {
+            has_length = true;
+        }
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    if !has_length {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", response.body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    stream.write_all(&out)?;
+    stream.flush()
+}
+
+pub(crate) fn write_response(
     stream: &mut TcpStream,
     response: &Response,
     is_head: bool,
@@ -476,18 +570,23 @@ fn write_response(
     stream.flush()
 }
 
-fn reason_phrase(status: u16) -> &'static str {
+pub(crate) fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         206 => "Partial Content",
         207 => "Multi-Status",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        507 => "Insufficient Storage",
         _ => "OK",
     }
 }
@@ -661,12 +760,12 @@ fn content_type_for(name: &str) -> &'static str {
 /// bytes. `None` from [`parse_range`] means "ignore the header"
 /// (malformed or multi-range → serve the full representation).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum RangeSpec {
+pub(crate) enum RangeSpec {
     Satisfiable { start: u64, end: u64 },
     Unsatisfiable,
 }
 
-fn parse_range(header: &str, total: u64) -> Option<RangeSpec> {
+pub(crate) fn parse_range(header: &str, total: u64) -> Option<RangeSpec> {
     let spec = header.trim().strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None; // multi-range: serve the whole file

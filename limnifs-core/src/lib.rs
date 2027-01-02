@@ -41,6 +41,7 @@ pub mod aead_ops;
 pub mod anchor;
 #[cfg(feature = "s3-auth")]
 pub mod aws_credentials;
+pub mod cas;
 pub mod categorization_policy;
 pub mod chunking_config;
 pub mod codec;
@@ -133,6 +134,10 @@ pub mod verify;
 pub use anchor::{
     AnchorAttestation, AnchorError, AnchorOp, AnchorProof, AnchorReport, AnchorStatus,
     BitcoinHeader, ANCHOR_PROOF_FORMAT, BITCOIN_HEADER_LEN, OTS_MAGIC,
+};
+pub use cas::{
+    hex_digest, parse_hex_digest, CasError, CasStore, DigestAlgo, DigestHasher, PutOutcome,
+    DEFAULT_MAX_ENTRY_BYTES, DEFAULT_QUOTA_BYTES, DIGEST_HEX_LEN,
 };
 pub use cursor::ManifestCursor;
 pub use directory_node::{parse_directory_node, DirEntry, DirectoryNode, DIRECTORY_NODE_VERSION};
