@@ -69,6 +69,8 @@ pub mod feature_flags;
 pub mod fetch;
 pub mod gf256;
 pub mod header;
+#[cfg(feature = "http")]
+pub mod hf_locator;
 pub mod history;
 #[cfg(feature = "key-wrap")]
 pub(crate) mod hkdf;
@@ -209,6 +211,8 @@ pub use toc::{
     build_toc, read_file_via_locator, Toc, TocDrop, TocFile, TocSlab, TocSlice, TOC_FORMAT,
 };
 
+#[cfg(feature = "http")]
+pub use hf_locator::{HfLocator, DEFAULT_HF_ENDPOINT};
 #[cfg(feature = "http")]
 pub use http_locator::HttpLocator;
 #[cfg(feature = "http")]

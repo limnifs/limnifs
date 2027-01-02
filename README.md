@@ -58,14 +58,14 @@ cargo build --release
   per-slab redundancy, offline repair, and `verify --deep --repair`
   self-healing.
 - **Remote locators (network-first).** HTTP range streaming, S3, IPFS/CAR,
-  and `https://` (opt-in `http-tls`) — slabs can live anywhere.
+  Hugging Face Hub (`hf://`), and `https://` (opt-in `http-tls`) — slabs can live anywhere.
   `ImageReader::open_manifest_only` reads a manifest whose slab sidecars
   are absent, fetching only the bytes a read touches, bounded by
   `RemoteFetchBudget`. The CLI reads manifest-only images directly:
   `limni ls/stat/tree/cat/cat-multi/extract/diff/verify --deep --remote`
   resolves the slab locators through the same reader (`--max-fetch-bytes`,
   `--max-total-bytes`, `--s3-endpoint`, `--s3-auth`, `--s3-region`,
-  `--ipfs-gateway`, `--cache-dir`
+  `--ipfs-gateway`, `--hf-endpoint`, `--cache-dir`
   with `--cache-max-bytes` for a persistent on-disk cache of fetched
   remote slab ranges, `--ca-cert <PEM>` with `http-tls`, and `--http2`
   with the opt-in `http2` / `http2-tls` features to multiplex ranged

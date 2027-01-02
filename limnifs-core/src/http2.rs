@@ -465,6 +465,7 @@ async fn exchange(conn: &H2Conn, req: &Http2Request) -> Result<RawResponse, Exch
     let status = response.status().as_u16();
     let mut header_bytes = 0usize;
     let mut content_length: Option<usize> = None;
+    let mut location: Option<String> = None;
     for (name, value) in response.headers() {
         let value_bytes = value.as_bytes();
         // Serialized length of the equivalent HTTP/1.1 header line
@@ -500,6 +501,8 @@ async fn exchange(conn: &H2Conn, req: &Http2Request) -> Result<RawResponse, Exch
                 }
             }
             content_length = Some(parsed);
+        } else if name.as_str().eq_ignore_ascii_case("location") {
+            location = Some(String::from_utf8_lossy(value_bytes).into_owned());
         }
     }
     let body = read_body(
@@ -513,7 +516,11 @@ async fn exchange(conn: &H2Conn, req: &Http2Request) -> Result<RawResponse, Exch
         &conn.alive,
     )
     .await?;
-    Ok(RawResponse { status, body })
+    Ok(RawResponse {
+        status,
+        body,
+        location,
+    })
 }
 
 /// Build the `http::Request` for one HTTP/2 stream: HTTP/2 request

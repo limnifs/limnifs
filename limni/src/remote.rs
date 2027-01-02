@@ -92,6 +92,13 @@ pub struct RemoteReadArgs {
     /// Defaults to the public ipfs.io gateway.
     #[arg(long, value_name = "URL", requires = "remote")]
     pub ipfs_gateway: Option<String>,
+    /// Remote reads only: Hugging Face Hub endpoint URL for `hf://` slab
+    /// locators (`hf://datasets/org/repo/path@rev` ->
+    /// `<endpoint>/datasets/org/repo/resolve/rev/path`). Defaults to the
+    /// public huggingface.co Hub. The token is read from `HF_TOKEN` or
+    /// the Hugging Face token file — never from the command line.
+    #[arg(long, value_name = "URL", requires = "remote")]
+    pub hf_endpoint: Option<String>,
     /// Remote reads only: PEM bundle of CA certificates for `https://`
     /// slab locators (and signed `s3://` locators under `s3-auth`),
     /// trusted on top of the built-in webpki roots. Requires a build
@@ -235,6 +242,7 @@ impl RemoteReadArgs {
             let mut endpoints = limnifs_core::read::RemoteLocatorEndpoints::default();
             endpoints.s3_endpoint = self.s3_endpoint.clone();
             endpoints.ipfs_gateway = self.ipfs_gateway.clone();
+            endpoints.hf_endpoint = self.hf_endpoint.clone();
             let cache = match &self.cache_dir {
                 Some(dir) => {
                     let max_bytes = self
@@ -306,25 +314,34 @@ impl RemoteReadArgs {
         Ok(locator)
     }
 
-    /// Build the remote locator chain: the HTTP(S) locator, plus — with
-    /// the `s3-auth` feature and credentials resolved from the AWS
-    /// credential chain — a signing `S3Locator` registered beside it in
-    /// a `MultiLocator` so `s3://` slab locators are signed with SigV4
-    /// (#644, #660). The chain is environment → shared profile files →
-    /// web identity / IRSA → IMDSv2 (see
+    /// Build the remote locator chain: the HTTP(S) locator, the Hugging
+    /// Face Hub locator (`hf://`, using `--hf-endpoint` / default Hub,
+    /// the shared HTTP transport for `--ca-cert` / `--http2`, and a
+    /// token from `HF_TOKEN` or the Hugging Face token file), plus —
+    /// with the `s3-auth` feature and credentials resolved from the AWS
+    /// credential chain — a signing `S3Locator` registered in a
+    /// `MultiLocator` so `s3://` slab locators are signed with SigV4
+    /// (#644, #660). The AWS chain is environment → shared profile
+    /// files → web identity / IRSA → IMDSv2 (see
     /// `limnifs_core::aws_credentials`). Without credentials the `s3://`
     /// path is unchanged (unsigned public bucket); `--s3-auth` /
     /// `--s3-region` in a build without the `s3-auth` feature are
     /// refused by `resolve`.
     #[cfg(feature = "http")]
     fn build_locator(&self) -> Result<std::sync::Arc<dyn limnifs_core::fetch::Locator>, CliError> {
-        let http = self.build_http_locator()?;
-        #[cfg(feature = "s3-auth")]
-        {
-            use limnifs_core::fetch::MultiLocator;
-            use limnifs_core::s3_locator::S3Locator;
+        use limnifs_core::fetch::MultiLocator;
+        use limnifs_core::hf_locator::{HfLocator, DEFAULT_HF_ENDPOINT};
 
-            let s3 = S3Locator::from_credential_chain_with_overrides(
+        let http = self.build_http_locator()?;
+        let hf_endpoint = self
+            .hf_endpoint
+            .clone()
+            .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());
+        let hf = HfLocator::with_endpoint_and_locator(hf_endpoint, http.clone()).with_env_token();
+        #[cfg(feature = "s3-auth")]
+        let s3 = {
+            use limnifs_core::s3_locator::S3Locator;
+            S3Locator::from_credential_chain_with_overrides(
                 self.s3_region.as_deref(),
                 self.s3_endpoint.as_deref(),
                 http.clone(),
@@ -333,23 +350,21 @@ impl RemoteReadArgs {
                 reason: format!(
                     "S3 request signing: {e}; provide credentials via AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN) and AWS_REGION or AWS_DEFAULT_REGION, or pass --s3-region — or configure AWS_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, or IMDSv2"
                 ),
-            })?;
-            let Some(s3) = s3 else {
-                if self.s3_auth {
-                    return Err(CliError::Unsupported {
-                        reason: "--s3-auth needs S3 signing credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN, AWS_REGION or AWS_DEFAULT_REGION) in the environment, or configure AWS_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, or IMDSv2; secrets are never accepted on the command line".to_owned(),
-                    });
-                }
-                return Ok(std::sync::Arc::new(http));
-            };
-            let mut chain = MultiLocator::new();
-            chain.register(Box::new(http));
+            })?
+        };
+        #[cfg(feature = "s3-auth")]
+        if self.s3_auth && s3.is_none() {
+            return Err(CliError::Unsupported {
+                reason: "--s3-auth needs S3 signing credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (optional AWS_SESSION_TOKEN, AWS_REGION or AWS_DEFAULT_REGION) in the environment, or configure AWS_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, or IMDSv2; secrets are never accepted on the command line".to_owned(),
+            });
+        }
+        let mut chain = MultiLocator::new();
+        chain.register(Box::new(http));
+        chain.register(Box::new(hf));
+        #[cfg(feature = "s3-auth")]
+        if let Some(s3) = s3 {
             chain.register(Box::new(s3));
-            return Ok(std::sync::Arc::new(chain));
         }
-        #[cfg(not(feature = "s3-auth"))]
-        {
-            Ok(std::sync::Arc::new(http))
-        }
+        Ok(std::sync::Arc::new(chain))
     }
 }

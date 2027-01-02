@@ -27,11 +27,11 @@ corrupt slabs fail at `open`, never mid-read.
 |---|---|
 | `ImageReader::open(path, config)` | Open an image from disk. |
 | `ImageReader::from_parts(bytes, dir, config)` | Open from in-memory manifest bytes plus the sidecar directory. |
-| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://`, `s3://`, and `ipfs://` locators (`http` feature; `https://` with `http-tls`). See [Manifest-only mode](#manifest-only-mode-network-first). |
-| `ImageReader::open_manifest_only_with_endpoints(path, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints (`RemoteLocatorEndpoints`). |
+| `ImageReader::open_manifest_only(path, config, budget)` | Open a manifest-only (network-first) image: fetch slab bytes on demand through `http://`, `s3://`, `ipfs://`, and `hf://` locators (`http` feature; `https://` with `http-tls`). See [Manifest-only mode](#manifest-only-mode-network-first). |
+| `ImageReader::open_manifest_only_with_endpoints(path, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` / `hf:` endpoints (`RemoteLocatorEndpoints`). |
 | `ImageReader::open_manifest_only_with_locator(path, config, budget, endpoints, locator)` / `from_parts_manifest_only_with_locator(bytes, dir, config, budget, endpoints, locator)` | The same with a caller-supplied locator for `http://` / `https://` slab locators and **any custom scheme its `Locator::supports_scheme` answers true for** — the seam for `https://` behind a private CA (`HttpLocator::with_root_store`) or a third-party transport (`MultiLocator::register`). See [TLS](#tls-https-locators-http-tls-feature) and [Custom transports](custom-locators.md). |
 | `ImageReader::from_parts_manifest_only(bytes, dir, config, budget)` | The same from in-memory manifest bytes (external metadata sidecar still read from `dir`). |
-| `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` endpoints. |
+| `ImageReader::from_parts_manifest_only_with_endpoints(bytes, dir, config, budget, endpoints)` | The same with explicit `s3:` / `ipfs:` / `hf:` endpoints. |
 | `open_manifest_only_store_with_locator(manifest, dir, config, budget, endpoints, locator)` | The slab-source seam behind the manifest-only opens: builds the `CachedSlabStore` without installing dictionaries; takes a shared `Arc<FetchBudget>` so one lifetime byte cap can cover several stores (the CLI's layer + `--base` chains). |
 | `open_manifest_only_store_with_locator_and_cache(manifest, dir, config, budget, endpoints, locator, cache)` | The same seam with an optional shared `Arc<RemoteSlabCache>`: installs the persistent disk cache per remote slab. See [Persistent remote slab cache](#persistent-remote-slab-cache-cache_dir). |
 | `open_manifest_only_store_with_tuning(manifest, dir, config, budget, tuning, endpoints, locator, cache)` | The same seam with explicit `RemoteTuning` (#660): per-locator retry attempt bound and deterministic exponential backoff (`retry_base_delay_ms`, `retry_max_delay_ms`), readahead prefetch depth, and the bound on concurrent prefetch fetches (`prefetch_concurrency`). `RemoteTuning::from_budget(&RemoteFetchBudget)` derives it from a budget. |
@@ -199,6 +199,8 @@ How it works:
    entry is a failover target, in manifest order: `http://`
    (`HttpLocator`; `https://` too with the `http-tls` feature),
    `s3://bucket/key` (`S3Locator`), `ipfs://cid/path` (`IpfsLocator`),
+   `hf://[datasets/]org/repo/path@rev` (`HfLocator`; see
+   [hf-locator.md](hf-locator.md)),
    or any custom scheme the caller-supplied locator serves — each a
    `LocatorPositionedReader` over HTTP byte ranges over persistent
    connections (by default each locator keeps a bounded idle pool of
@@ -523,12 +525,14 @@ stable way to map remote failures to alert kinds. The extension point
 contract, a worked example, and the error-class table live in
 [docs/custom-locators.md](custom-locators.md).
 
-### s3: / ipfs: endpoints
+### s3: / ipfs: / hf: endpoints
 
-`s3://bucket/key` and `ipfs://cid/path` are scheme shorthands — they
-name a bucket/key or CID, not a host. `RemoteLocatorEndpoints`
-(`#[non_exhaustive]`, default upstream endpoints) supplies the
-endpoint the locator turns them into over HTTP range requests:
+`s3://bucket/key`, `ipfs://cid/path`, and
+`hf://[datasets/]org/repo/path@rev` are scheme shorthands — they
+name a bucket/key, a CID, or a Hub repository path, not a host.
+`RemoteLocatorEndpoints` (`#[non_exhaustive]`, default upstream
+endpoints) supplies the endpoint the locator turns them into over
+HTTP range requests:
 
 ```rust
 use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocatorEndpoints};
@@ -536,6 +540,7 @@ use limnifs_core::read::{ImageReader, ReadConfig, RemoteFetchBudget, RemoteLocat
 let mut endpoints = RemoteLocatorEndpoints::default();
 endpoints.s3_endpoint = Some("http://localhost:9000".into());   // MinIO / proxy
 endpoints.ipfs_gateway = Some("http://localhost:8080".into());  // Kubo gateway
+endpoints.hf_endpoint = Some("https://huggingface.co".into());  // or a Hub mirror
 let reader = ImageReader::open_manifest_only_with_endpoints(
     std::path::Path::new("manifest.lim"),
     ReadConfig::default(),
@@ -544,17 +549,21 @@ let reader = ImageReader::open_manifest_only_with_endpoints(
 )?;
 ```
 
-The defaults are the public `https://s3.us-east-1.amazonaws.com` and
-`https://ipfs.io` endpoints. They need the `http-tls` feature (the
-locators delegate to an `HttpLocator` with the webpki roots); without
-it they fail to connect — point them at plain-`http://` gateways to
-use `s3:` / `ipfs:` locators.
+The defaults are the public `https://s3.us-east-1.amazonaws.com`,
+`https://ipfs.io`, and `https://huggingface.co` endpoints. They need
+the `http-tls` feature (the locators delegate to an `HttpLocator`
+with the webpki roots); without it they fail to connect — point them
+at plain-`http://` gateways to use `s3:` / `ipfs:` / `hf:` locators.
+The HF locator reads a token from `HF_TOKEN`, `HF_TOKEN_PATH`, or the
+standard Hugging Face token file (never the command line) and follows
+the Hub's resolve redirects while stripping the token on cross-origin
+redirects; see [hf-locator.md](hf-locator.md).
 
-A caller-supplied locator that claims the `s3` scheme
-(`supports_scheme("s3")`, e.g. a `MultiLocator` carrying a signing
-`S3Locator`, #644) is routed `s3://` slab locators ahead of the
-endpoints-built public one; `ipfs://` still resolves through
-`ipfs_gateway`.
+A caller-supplied locator that claims the `s3` or `hf` scheme
+(`supports_scheme("s3")` / `supports_scheme("hf")`, e.g. a
+`MultiLocator` carrying a signing `S3Locator` or an `HfLocator`, #644)
+is routed those slab locators ahead of the endpoints-built public one;
+`ipfs://` still resolves through `ipfs_gateway`.
 
 ### S3 request signing (`s3-auth` feature)
 
@@ -763,7 +772,10 @@ the webpki roots too — unless a caller-supplied locator claims `s3`
 via `supports_scheme("s3")`: pass a signing `S3Locator` (built with
 `S3Locator::with_credentials_and_locator` and a private-CA
 `HttpLocator`) to `open_manifest_only_with_locator` / the store
-builder, or use the CLI's `--ca-cert` with `s3-auth`.)
+builder, or use the CLI's `--ca-cert` with `s3-auth`. `hf:` resolves
+through `endpoints.hf_endpoint`; the CLI's chain registers an
+`HfLocator` built over the same private-CA `HttpLocator`, so
+`--ca-cert` applies to `hf://` as well.)
 
 **The aws-lc-rs caveat.** `aws-lc-rs` builds C and assembly (AWS-LC,
 via the `cc` crate — no CMake needed for non-FIPS builds), so enabling
@@ -875,7 +887,10 @@ limni verify image.lim --deep --remote
 - **Endpoint overrides** map onto `RemoteLocatorEndpoints`:
   `--s3-endpoint <URL>` for `s3://` locators (defaulting to
   `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the public AWS
-  endpoint) and `--ipfs-gateway <URL>` for `ipfs://` locators.
+  endpoint), `--ipfs-gateway <URL>` for `ipfs://` locators, and
+  `--hf-endpoint <URL>` for `hf://` locators (default
+  `https://huggingface.co`; token from `HF_TOKEN` or the Hugging Face
+  token file).
 - **S3 request signing (`s3-auth` feature, #644).** With `s3-auth`
   compiled in, `s3://` slab locators are signed with AWS SigV4 when
   `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (optional
@@ -890,7 +905,8 @@ limni verify image.lim --deep --remote
   webpki roots for `https://` slab locators
   (`HttpLocator::with_extra_trust_anchors_pem`); signed `s3://`
   locators (`s3-auth`) use the same transport. The `ipfs:` locator
-  still uses the default webpki roots.
+  still uses the default webpki roots; the CLI's `hf:` locator uses
+  the same transport as the HTTP locator.
 - **`--cache-dir <PATH>`** enables the persistent on-disk cache for
   remote slab ranges (shared by the layer and its `--base` chain);
   **`--cache-max-bytes <BYTES>`** sets its cap (default 256 MiB;
@@ -968,15 +984,15 @@ with any `PositionedReader`.
 
 ### Limits
 
-- **TLS is opt-in.** `http://`, `s3://`, and `ipfs://` slab locators
-  are wired into manifest-only open; `https://` locators need the
-  `http-tls` feature (rustls over the webpki roots, private CAs via
+- **TLS is opt-in.** `http://`, `s3://`, `ipfs://`, and `hf://` slab
+  locators are wired into manifest-only open; `https://` locators need
+  the `http-tls` feature (rustls over the webpki roots, private CAs via
   `HttpLocator::with_root_store`) and otherwise fail closed with
   `UnsupportedFeature` — see
   [TLS](#tls-https-locators-http-tls-feature) for the reverse-proxy
   alternative. Without the feature, point the `s3_endpoint` /
-  `ipfs_gateway` overrides at plain-`http://` gateways for the scheme
-  shorthands.
+  `ipfs_gateway` / `hf_endpoint` overrides at plain-`http://` gateways
+  for the scheme shorthands.
 - **Writer/CLI emission.** `limni limn` and `limni layer` accept
   `--slab-uri-prefix <uri>` (appends the remote locator beside the
   local `file:` one) and `--manifest-only` (skips writing the local

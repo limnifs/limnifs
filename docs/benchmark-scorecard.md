@@ -6669,3 +6669,33 @@ small frames mode 1 (transformed) and the rest raw `brotli-lw`.
   recovery at split boundaries.
 - Create CPU on the shared host is indicative (host load 150–200); note
   wall time includes contention, CPU counts are the comparison.
+
+## Hugging Face `hf://` locator — cold read on a tiny fixture — 2027-01-02 (#689)
+
+Manifest-only lazy read through the new `hf://` locator against an
+in-process HTTP range mock (the same serve/redirect/token machinery
+is exercised by `limnifs-core/src/hf_locator.rs` unit tests and
+`limni/tests/cli_remote.rs`). Fixture: one 3 MiB patterned text file
+written with the zstd-only prefetch chunking config (600 KiB–1 MiB
+chunks, LMSK v2 seekable drops, 256 KiB frames); manifest 485 B;
+one slab 604,172 B. Counts are deterministic (no timing assertions,
+debug test build); measured by
+`hf_locator_cold_read_stays_below_full_image` in
+`limnifs-core/tests/network_first.rs` on 2027-01-02:
+
+| Metric (open + cold 8 KiB read of `/big.txt`) | Measured |
+|---|---:|
+| Range requests | 1 |
+| Bytes served | 262,144 B (one 256 KiB page) |
+| Slab bytes | 604,172 B |
+| Bytes fetched / slab | 43.4 % |
+| Manifest bytes | 485 B |
+
+The test asserts `requests <= 4` and `served_bytes < slab_total_bytes`;
+the cold window pulls one 256 KiB page (record table + seekable
+footer/covering frame) rather than the 604 KiB slab. Full behavior,
+URI forms, token sources (never logged, redacted in `Debug`), and the
+redirect-strips-Authorization rule are documented in
+[`docs/hf-locator.md`](hf-locator.md). Limits: debug-build local
+counts only (no WAN timing on the shared host); TLS (`https://`
+huggingface.co) needs `http-tls`.

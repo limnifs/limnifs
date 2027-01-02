@@ -102,6 +102,10 @@ pub(crate) const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 /// Largest total status-line + header block accepted from a server.
 pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// Maximum number of redirects followed by
+/// [`HttpLocator::fetch_following_redirects`].
+const MAX_REDIRECTS: usize = 5;
+
 /// Largest error-response body kept for an error message.
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
@@ -377,6 +381,145 @@ impl HttpLocator {
             body: response.body_string(),
         })
     }
+
+    /// Fetch `uri` (or a byte range of it) through the ordinary
+    /// keep-alive HTTP transport, following `301`/`302`/`303`/`307`/`308`
+    /// redirects (up to [`MAX_REDIRECTS`] hops) and sending `headers`
+    /// verbatim on the request. Used by scheme locators whose upstream
+    /// answers with a signed-URL redirect (the Hugging Face resolve
+    /// endpoint redirects to its CDN).
+    ///
+    /// Security rules:
+    /// - `Authorization` is stripped as soon as a redirect leaves the
+    ///   original origin (`scheme`, host, port), so a bearer token is
+    ///   only ever sent to the endpoint the caller trusted.
+    /// - An `https://` URI never follows a redirect to `http://`.
+    /// - Header names/values and redirect `Location` values are
+    ///   rejected if they contain control characters.
+    pub(crate) fn fetch_following_redirects(
+        &self,
+        uri: &str,
+        range: Option<(u64, u64)>,
+        headers: &[(String, String)],
+    ) -> Result<Vec<u8>, LocatorError> {
+        validate_headers(headers)?;
+        let origin = origin_of(uri)?;
+        let mut current = uri.to_owned();
+        let mut current_headers = headers.to_vec();
+        for hop in 0..=MAX_REDIRECTS {
+            let mut req = HttpRequest::new(&current, self.agent.clone(), self.timeout)?;
+            if let Some((offset, length)) = range {
+                req = req.with_range(range_header(offset, length)?, length);
+            }
+            req.extra_headers = current_headers.clone();
+            let response = req.send(self)?;
+            if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                let Some(location) = response.location.as_deref() else {
+                    return Err(LocatorError::Status {
+                        code: response.status,
+                        body: response.body_string(),
+                    });
+                };
+                if hop == MAX_REDIRECTS {
+                    return Err(LocatorError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("HTTP redirect chain exceeds {MAX_REDIRECTS} hops"),
+                    )));
+                }
+                let next = resolve_redirect_uri(&current, location)?;
+                let next_origin = origin_of(&next)?;
+                if origin.scheme == Scheme::Https && next_origin.scheme == Scheme::Http {
+                    return Err(LocatorError::InvalidUri {
+                        reason: "refusing an https-to-http redirect".into(),
+                    });
+                }
+                if next_origin != origin {
+                    current_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                }
+                current = next;
+                continue;
+            }
+            if let Some((offset, length)) = range {
+                return self.range_response(response, &current, offset, length);
+            }
+            return response.into_body(&current);
+        }
+        Err(LocatorError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP redirect chain did not terminate",
+        )))
+    }
+}
+
+/// The origin of an `http(s)://` URI: scheme, lowercase host, and
+/// effective port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    scheme: Scheme,
+    host: String,
+    port: u16,
+}
+
+fn origin_of(uri: &str) -> Result<Origin, LocatorError> {
+    let (scheme, host, port, _) = parse_http_url(uri)?;
+    Ok(Origin {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port,
+    })
+}
+
+/// Validate extra request headers before they reach the wire:
+/// non-empty names, no control characters or spaces (and no `:`), and
+/// no control characters in values.
+fn validate_headers(headers: &[(String, String)]) -> Result<(), LocatorError> {
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b':')
+            || value.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(LocatorError::InvalidUri {
+                reason: format!("invalid HTTP header name or value for {name:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a redirect `Location` header against the request URI
+/// `base`. Supports absolute `http(s)://` URLs, scheme-relative
+/// `//host/path`, origin-relative `/path`, and query-only `?query`
+/// references. Control characters in `location` are rejected.
+pub(crate) fn resolve_redirect_uri(base: &str, location: &str) -> Result<String, LocatorError> {
+    if location.is_empty() || location.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(LocatorError::InvalidUri {
+            reason: "redirect Location is empty or contains a control character".into(),
+        });
+    }
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(location.to_owned());
+    }
+    let (scheme, host, port, path) = parse_http_url(base)?;
+    let scheme_prefix = match scheme {
+        Scheme::Http => "http",
+        Scheme::Https => "https",
+    };
+    let authority = host_header_value(scheme, &host, port);
+    if location.starts_with("//") {
+        return Ok(format!("{scheme_prefix}:{location}"));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{scheme_prefix}://{authority}{location}"));
+    }
+    if location.starts_with('?') {
+        let path_only = path.split('?').next().unwrap_or("/");
+        return Ok(format!(
+            "{scheme_prefix}://{authority}{path_only}{location}"
+        ));
+    }
+    Err(LocatorError::InvalidUri {
+        reason: format!("unsupported redirect Location {location:?}"),
+    })
 }
 
 /// The `Range` header value for `[offset, offset + length)`.
@@ -1423,10 +1566,16 @@ fn read_response(
     range_len: Option<usize>,
 ) -> Result<(RawResponse, bool), LocatorError> {
     let captured = read_response_capturing(reader, max_response_bytes, range_len, false)?;
+    let location = captured
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        .map(|(_, value)| value.clone());
     Ok((
         RawResponse {
             status: captured.status,
             body: captured.body,
+            location,
         },
         captured.keep_alive,
     ))
@@ -1549,10 +1698,12 @@ fn parse_status_line(line: &str) -> Result<StatusLine, LocatorError> {
     })
 }
 
-/// Raw HTTP response: status code + body bytes.
+/// Raw HTTP response: status code + body bytes (+ redirect `Location`).
 pub(crate) struct RawResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+    /// The `Location` response header, when present (redirects).
+    pub(crate) location: Option<String>,
 }
 
 impl RawResponse {

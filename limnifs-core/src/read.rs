@@ -289,18 +289,21 @@ impl Default for RemoteTuning {
 }
 
 /// Endpoint overrides for the scheme-shorthand remote slab locators
-/// (`s3://bucket/key`, `ipfs://cid/path`) resolved by manifest-only
-/// opens. Those URIs name a bucket/key or a CID — not a host — so the
-/// reader needs an endpoint to turn them into HTTP range requests.
+/// (`s3://bucket/key`, `ipfs://cid/path`, `hf://[datasets/]org/repo/path`)
+/// resolved by manifest-only opens. Those URIs name a bucket/key, a
+/// CID, or a Hub repository path — not a host — so the reader needs an
+/// endpoint to turn them into HTTP range requests.
 ///
 /// The defaults are the public upstream endpoints
-/// (`https://s3.us-east-1.amazonaws.com` and `https://ipfs.io`). They
-/// need the `http-tls` feature (TLS through the webpki roots); without
-/// it those `https://` defaults fail to connect, so point
-/// `s3_endpoint` at a plain-`http://` S3-compatible gateway (`MinIO`, a
-/// local proxy) and `ipfs_gateway` at a plain-`http://` IPFS gateway
-/// (a local Kubo node, a proxy) to use `s3:` / `ipfs:` locators.
-/// `http://` / `https://` slab locators never consult this struct.
+/// (`https://s3.us-east-1.amazonaws.com`, `https://ipfs.io`, and
+/// `https://huggingface.co`). They need the `http-tls` feature (TLS
+/// through the webpki roots); without it those `https://` defaults
+/// fail to connect, so point `s3_endpoint` at a plain-`http://`
+/// S3-compatible gateway (`MinIO`, a local proxy), `ipfs_gateway` at a
+/// plain-`http://` IPFS gateway (a local Kubo node, a proxy), and
+/// `hf_endpoint` at a plain-`http://` Hub mirror to use `s3:` / `ipfs:`
+/// / `hf:` locators. `http://` / `https://` slab locators never consult
+/// this struct.
 ///
 /// The struct is `#[non_exhaustive]`: build it with
 /// [`RemoteLocatorEndpoints::default`] or a `mut` default whose public
@@ -315,6 +318,10 @@ pub struct RemoteLocatorEndpoints {
     /// IPFS HTTP gateway URL (e.g. `http://localhost:8080`).
     /// `None` uses [`crate::ipfs_locator::DEFAULT_IPFS_GATEWAY`].
     pub ipfs_gateway: Option<String>,
+    /// Hugging Face Hub endpoint URL (e.g. `http://localhost:8080`).
+    /// `None` uses [`crate::hf_locator::DEFAULT_HF_ENDPOINT`]. A token
+    /// is read from `HF_TOKEN` / the Hugging Face token file.
+    pub hf_endpoint: Option<String>,
 }
 
 /// The remote locator schemes manifest-only opens resolve, for
@@ -322,9 +329,9 @@ pub struct RemoteLocatorEndpoints {
 #[cfg(feature = "http")]
 fn supported_remote_schemes() -> &'static str {
     if cfg!(feature = "http-tls") {
-        "http://, https://, s3://, ipfs://"
+        "http://, https://, s3://, ipfs://, hf://"
     } else {
-        "http://, s3://, ipfs://"
+        "http://, s3://, ipfs://, hf://"
     }
 }
 
@@ -488,7 +495,8 @@ impl ImageReader {
     /// ([`crate::fetch::FailoverPositionedReader`]): `http://`
     /// ([`crate::http_locator::HttpLocator`]), `https://` with the
     /// `http-tls` feature, `s3://` ([`crate::s3_locator::S3Locator`]),
-    /// `ipfs://` ([`crate::ipfs_locator::IpfsLocator`]), and any custom
+    /// `ipfs://` ([`crate::ipfs_locator::IpfsLocator`]),
+    /// `hf://` ([`crate::hf_locator::HfLocator`]), and any custom
     /// scheme the caller-supplied locator supports. A transient
     /// transport failure (`RemoteErrorClass::Unavailable`: timeout,
     /// connection reset, truncated response, HTTP 408/429/5xx) is
@@ -913,7 +921,7 @@ fn open_local_slab(path: &Path) -> Result<crate::slab_store::SlabSource, CoreErr
 /// entry resolves to an existing local sidecar in `image_dir` when one
 /// is present (same precedence as [`ImageReader::open`]), otherwise to
 /// **every** supported remote locator on the entry (`http://`,
-/// `https://` with `http-tls`, `s3://`, `ipfs://`, or a scheme the
+/// `https://` with `http-tls`, `s3://`, `ipfs://`, `hf://`, or a scheme the
 /// caller-supplied `http` locator accepts — including `s3://` when the
 /// supplied locator claims it, e.g. a signing `S3Locator`), composed as a
 /// failover reader in manifest order (#612), behind the shared
@@ -1071,8 +1079,8 @@ pub fn open_manifest_only_store_with_tuning(
     }
 
     // One locator per supported scheme, all sharing the single fetch
-    // budget. `s3:` / `ipfs:` translate the shorthand into an HTTP
-    // range request against the configured endpoint.
+    // budget. `s3:` / `ipfs:` / `hf:` translate the shorthand into an
+    // HTTP range request against the configured endpoint.
     let s3: Arc<dyn Locator> = Arc::new(match endpoints.s3_endpoint.as_deref() {
         Some(endpoint) => crate::s3_locator::S3Locator::with_endpoint(endpoint),
         None => crate::s3_locator::S3Locator::new(),
@@ -1081,6 +1089,9 @@ pub fn open_manifest_only_store_with_tuning(
         Some(gateway) => crate::ipfs_locator::IpfsLocator::with_gateway(gateway),
         None => crate::ipfs_locator::IpfsLocator::new(),
     });
+    let hf: Arc<dyn Locator> = Arc::new(crate::hf_locator::HfLocator::from_env_with_endpoint(
+        endpoints.hf_endpoint.as_deref(),
+    ));
     let max_attempts = tuning.max_attempts_per_locator.max(1);
     let mut local_sources: Vec<crate::slab_store::SlabSource> = Vec::new();
     let mut remote_readers: Vec<Arc<dyn PositionedReader>> = Vec::new();
@@ -1138,6 +1149,16 @@ pub fn open_manifest_only_store_with_tuning(
                 }
                 Some("ipfs") => {
                     selected.push((Arc::clone(&ipfs), locator.uri.as_str()));
+                }
+                Some("hf") if http.supports_scheme("hf") => {
+                    // A caller-supplied locator that claims `hf` (e.g. the
+                    // CLI's HfLocator registered in a `MultiLocator` with
+                    // `--hf-endpoint` / `--ca-cert` / HTTP/2 settings) wins
+                    // over the endpoints-built locator.
+                    selected.push((Arc::clone(&http), locator.uri.as_str()));
+                }
+                Some("hf") => {
+                    selected.push((Arc::clone(&hf), locator.uri.as_str()));
                 }
                 Some("https") => {
                     https_without_tls.get_or_insert(locator.uri.as_str());
