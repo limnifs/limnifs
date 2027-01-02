@@ -277,7 +277,7 @@ jobs:
       - name: Pack npm tarball
         run: |
           mkdir -p target/npm-tarball
-          npm pack limnifs-wasm/pkg --pack-destination target/npm-tarball
+          npm pack ./limnifs-wasm/pkg --pack-destination target/npm-tarball
       - name: Smoke packed npm tarball (Node exports + auto-init)
         run: |
           mkdir -p target/npm-smoke/node_modules/@limnifs/limni-wasm

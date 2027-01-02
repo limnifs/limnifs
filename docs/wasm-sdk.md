@@ -219,7 +219,7 @@ serve `.wasm` as `application/wasm` so streaming instantiation is used.
 # Web package (browsers, bundlers, Node) + npm tarball
 wasm-pack build limnifs-wasm --target web --release --scope limnifs
 node limnifs-wasm/js/prepare-pkg.mjs limnifs-wasm/pkg
-npm pack limnifs-wasm/pkg --pack-destination target/npm-tarball
+npm pack ./limnifs-wasm/pkg --pack-destination target/npm-tarball
 
 # Node smoke of the wasm-pack nodejs target + SDK core
 wasm-pack build limnifs-wasm --target nodejs --dev --scope limnifs \

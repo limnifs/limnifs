@@ -331,7 +331,7 @@ node limnifs-wasm/js/sdk-smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixtur
 
 wasm-pack build limnifs-wasm --target web --release --scope limnifs
 node limnifs-wasm/js/prepare-pkg.mjs limnifs-wasm/pkg
-npm pack limnifs-wasm/pkg --pack-destination target/npm-tarball
+npm pack ./limnifs-wasm/pkg --pack-destination target/npm-tarball
 mkdir -p target/npm-smoke/node_modules/@limnifs/limni-wasm
 tar -xzf target/npm-tarball/limnifs-limni-wasm-*.tgz \
   -C target/npm-smoke/node_modules/@limnifs/limni-wasm --strip-components=1

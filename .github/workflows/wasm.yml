@@ -109,7 +109,7 @@ jobs:
         if: steps.wasm_crate.outputs.present == 'true'
         run: |
           mkdir -p target/npm-tarball
-          npm pack limnifs-wasm/pkg --pack-destination target/npm-tarball
+          npm pack ./limnifs-wasm/pkg --pack-destination target/npm-tarball
 
       - name: Smoke packed npm tarball (Node exports + auto-init)
         if: steps.wasm_crate.outputs.present == 'true'
