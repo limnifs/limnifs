@@ -118,6 +118,18 @@ enum ProvenancePredicateArg {
     Slsa,
 }
 
+/// Document format emitted by `limni sbom`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SbomFormatArg {
+    /// CycloneDX 1.5 JSON.
+    Cyclonedx,
+    /// SPDX 2.3 JSON.
+    Spdx,
+    /// Both documents (requires `--out <DIR>`; writes `sbom.cdx.json`
+    /// and `sbom.spdx.json`).
+    Both,
+}
+
 /// Options for `limni limn --sign-bundle`: key PEM + predicate.
 #[derive(Clone, Debug)]
 struct BundleSignOpts {
@@ -197,6 +209,15 @@ struct PushArgs {
     /// `--bundle` is an alias.
     #[arg(long, visible_alias = "bundle", value_name = "BUNDLE")]
     with_attestation: Option<PathBuf>,
+    /// Attach a signed SBOM Sigstore bundle (from `limni sbom --sign-key`
+    /// or `limni provenance --sbom`) to the pushed `.lim` image manifest
+    /// as an OCI 1.1 referrer, using the bundle's Sigstore media type.
+    /// The bundle must parse as a Sigstore bundle whose in-toto subject
+    /// matches the `.lim` manifest and whose `predicateType` is a
+    /// CycloneDX 1.5 (`https://cyclonedx.org/bom`) or SPDX 2.3
+    /// (`https://spdx.dev/Document`) SBOM document.
+    #[arg(long, value_name = "BUNDLE")]
+    with_sbom: Option<PathBuf>,
     /// Fail-closed ceiling on one blob's size in bytes (default 128 MiB).
     #[arg(long, value_name = "BYTES")]
     max_blob_bytes: Option<u64>,
@@ -681,6 +702,53 @@ enum Command {
         #[arg(long, value_name = "DIR", requires = "oci_artifact")]
         layout: Option<PathBuf>,
     },
+    /// Generate a deterministic software bill of materials (SBOM) for
+    /// a `.lim` image (#696): CycloneDX 1.5 and/or SPDX 2.3 JSON built
+    /// from the live file inventory (SHA-256 + BLAKE3 digests) and
+    /// recognised package manifests (`package.json`, `Cargo.lock`,
+    /// `requirements.txt`, `go.mod`). Unrecognised trees still produce
+    /// a valid minimal inventory. With `--sign-key`, emit a Sigstore
+    /// bundle (in-toto statement, subject = the `.lim` manifest,
+    /// predicate = the SBOM) ready for `limni push --with-sbom` and
+    /// `limni verify-provenance`.
+    Sbom {
+        /// Path to the `.lim` image.
+        image: PathBuf,
+        /// Document format: `cyclonedx`, `spdx`, or `both` (default
+        /// `cyclonedx`; ignored with `--input`, whose document type is
+        /// detected). `both` requires `--out <DIR>`.
+        #[arg(long, value_enum)]
+        format: Option<SbomFormatArg>,
+        /// Output file (single format / signed bundle) or directory
+        /// (`--format both`, writes `sbom.cdx.json` and
+        /// `sbom.spdx.json`). Without `--out`, a single unsigned
+        /// document is printed to stdout; `--sign-key` defaults to
+        /// `<image>.sbom.sigstore.json`.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Embed a supplied SBOM JSON document (CycloneDX 1.5 or
+        /// SPDX 2.3) instead of generating one; combine with
+        /// `--sign-key` to sign the supplied document.
+        #[arg(long, value_name = "FILE")]
+        input: Option<PathBuf>,
+        /// Sign the SBOM into a Sigstore bundle with this PEM key
+        /// (Ed25519 PKCS#8 or scheme-tagged ML-DSA).
+        #[arg(long, value_name = "KEY")]
+        sign_key: Option<PathBuf>,
+        /// Image name recorded in the generated document (default:
+        /// the `.lim` file name).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Explicit RFC 3339 UTC timestamp for the generated document
+        /// (default: `SOURCE_DATE_EPOCH` rendered as RFC 3339, else
+        /// `1970-01-01T00:00:00Z`).
+        #[arg(long, value_name = "RFC3339")]
+        created: Option<String>,
+        /// Unix seconds for the generated document timestamp,
+        /// overriding `SOURCE_DATE_EPOCH`.
+        #[arg(long, value_name = "SECONDS")]
+        source_date_epoch: Option<u64>,
+    },
     /// Push a `.lim` image to an OCI-compatible registry as an OCI
     /// artifact: the `.lim` manifest, slab sidecars (and external
     /// metadata sidecar when present) go up as content-addressed blobs
@@ -932,6 +1000,15 @@ enum Command {
         /// Build invocation id for `--predicate slsa`.
         #[arg(long)]
         invocation_id: Option<String>,
+        /// Sign a supplied SBOM JSON document (CycloneDX 1.5 or
+        /// SPDX 2.3) for this image instead of a build provenance
+        /// predicate: the SBOM becomes the in-toto predicate
+        /// (`predicateType` `https://cyclonedx.org/bom` or
+        /// `https://spdx.dev/Document`) and the subject is the `.lim`
+        /// manifest. The resulting Sigstore bundle attaches with
+        /// `limni push --with-sbom`.
+        #[arg(long, value_name = "SBOM")]
+        sbom: Option<PathBuf>,
     },
     /// Verify a Sigstore-format provenance bundle offline (#661).
     ///
@@ -1633,6 +1710,25 @@ fn run() -> Result<(), CliError> {
             subject_size,
             layout.as_deref(),
         ),
+        Command::Sbom {
+            image,
+            format,
+            out,
+            input,
+            sign_key,
+            name,
+            created,
+            source_date_epoch,
+        } => sbom_cmd(
+            &image,
+            format,
+            out.as_deref(),
+            input.as_deref(),
+            sign_key.as_deref(),
+            name.as_deref(),
+            created.as_deref(),
+            source_date_epoch,
+        ),
         Command::Push(args) => push_cmd(&args),
         Command::Pull(args) => pull_cmd(&args),
         Command::Extract {
@@ -1783,6 +1879,7 @@ fn run() -> Result<(), CliError> {
             metadata_normalized,
             builder_id,
             invocation_id,
+            sbom,
         } => provenance_cmd(
             &image,
             &sign_key,
@@ -1794,6 +1891,7 @@ fn run() -> Result<(), CliError> {
             metadata_normalized,
             builder_id.as_deref(),
             invocation_id.as_deref(),
+            sbom.as_deref(),
         ),
         Command::VerifyProvenance {
             bundle,
@@ -3525,6 +3623,217 @@ fn write_provenance_bundle(
     Ok(())
 }
 
+/// Sign an SBOM JSON document for `image` into a Sigstore bundle
+/// (`in-toto` statement: subject = the `.lim` manifest, predicate =
+/// the SBOM) and write it to `out_path`.
+fn sign_sbom_bundle(
+    manifest_bytes: &[u8],
+    image: &Path,
+    sbom_text: &str,
+    predicate_type: &str,
+    sign_key: &Path,
+    out_path: &Path,
+) -> Result<(), CliError> {
+    use limnifs_core::provenance::{sign_statement_with_key_pem, Statement, Subject};
+    let predicate: serde_json::Value =
+        serde_json::from_str(sbom_text).map_err(|e| CliError::ProvenanceFailed {
+            reason: format!("SBOM document is not valid JSON: {e}"),
+        })?;
+    let subject_name = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image.lim")
+        .to_owned();
+    let statement = Statement::new(
+        vec![Subject::from_bytes(subject_name, manifest_bytes)],
+        predicate_type,
+        &predicate,
+    )
+    .map_err(provenance_cli_err)?;
+    let pem = std::fs::read_to_string(sign_key).map_err(|source| CliError::ReadFailed {
+        path: sign_key.to_path_buf(),
+        source,
+    })?;
+    let bundle = sign_statement_with_key_pem(&statement, &pem).map_err(provenance_cli_err)?;
+    let text = bundle.to_json().map_err(provenance_cli_err)?;
+    std::fs::write(out_path, text).map_err(|source| CliError::WriteFailed {
+        source: limnifs_write::WriteError::Io(source),
+    })?;
+    println!(
+        "sbom bundle: {} ({}, subject {})",
+        out_path.display(),
+        predicate_type,
+        statement
+            .subject
+            .first()
+            .map_or("-", |subject| subject.name.as_str())
+    );
+    Ok(())
+}
+
+fn sbom_label(predicate_type: &str) -> &'static str {
+    if predicate_type == limnifs_core::sbom::PREDICATE_TYPE_CYCLONEDX_V1_5 {
+        "cyclonedx 1.5"
+    } else {
+        "spdx 2.3"
+    }
+}
+
+fn sbom_document_filename(predicate_type: &str) -> &'static str {
+    if predicate_type == limnifs_core::sbom::PREDICATE_TYPE_CYCLONEDX_V1_5 {
+        "sbom.cdx.json"
+    } else {
+        "sbom.spdx.json"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sbom_cmd(
+    image: &Path,
+    format: Option<SbomFormatArg>,
+    out: Option<&Path>,
+    input: Option<&Path>,
+    sign_key: Option<&Path>,
+    name: Option<&str>,
+    created: Option<&str>,
+    source_date_epoch: Option<u64>,
+) -> Result<(), CliError> {
+    use limnifs_core::sbom::{
+        cyclonedx_json, file_hashes, predicate_type_for_sbom_json, rfc3339_from_unix, spdx_json,
+        SbomInventory, PREDICATE_TYPE_CYCLONEDX_V1_5, PREDICATE_TYPE_SPDX_2_3,
+    };
+    if input.is_some() && format.is_some() {
+        return Err(CliError::Unsupported {
+            reason: "--input and --format are mutually exclusive (the supplied document type is detected)".to_owned(),
+        });
+    }
+    let manifest_bytes = std::fs::read(image).map_err(|source| CliError::ReadFailed {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    // (document text, predicateType)
+    let documents: Vec<(String, &'static str)> = match input {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|source| CliError::ReadFailed {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let predicate =
+                predicate_type_for_sbom_json(&text).map_err(|source| CliError::FormatFailed {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            vec![(text, predicate)]
+        }
+        None => {
+            let fmt = format.unwrap_or(SbomFormatArg::Cyclonedx);
+            if fmt == SbomFormatArg::Both && out.is_none() {
+                return Err(CliError::Unsupported {
+                    reason: "--format both requires --out <DIR>".to_owned(),
+                });
+            }
+            if fmt == SbomFormatArg::Both && sign_key.is_some() {
+                return Err(CliError::Unsupported {
+                    reason: "--sign-key signs one document: use --format cyclonedx or --format spdx, not both".to_owned(),
+                });
+            }
+            let reader = limnifs_core::read::ImageReader::open(
+                image,
+                limnifs_core::read::ReadConfig::default(),
+            )
+            .map_err(|source| CliError::FormatFailed {
+                path: image.to_path_buf(),
+                source,
+            })?;
+            let inventory =
+                SbomInventory::from_reader(&reader).map_err(|source| CliError::FormatFailed {
+                    path: image.to_path_buf(),
+                    source,
+                })?;
+            let report =
+                limnifs_core::verify::manifest_root(&manifest_bytes).map_err(|source| {
+                    CliError::FormatFailed {
+                        path: image.to_path_buf(),
+                        source,
+                    }
+                })?;
+            let root_hex = limnifs_core::anchor::hex_encode(report.root.as_bytes());
+            let (manifest_sha256, _) = file_hashes(&manifest_bytes);
+            let image_name = name.map(str::to_owned).unwrap_or_else(|| {
+                image
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.lim")
+                    .to_owned()
+            });
+            let created = match created {
+                Some(value) => value.to_owned(),
+                None => {
+                    let seconds = source_date_epoch
+                        .or(effective_source_date_epoch(None)?)
+                        .unwrap_or(0);
+                    rfc3339_from_unix(seconds)
+                }
+            };
+            let input = inventory.into_input(image_name, root_hex, manifest_sha256, created);
+            let mut docs = Vec::new();
+            if matches!(fmt, SbomFormatArg::Cyclonedx | SbomFormatArg::Both) {
+                let text = cyclonedx_json(&input).map_err(|source| CliError::FormatFailed {
+                    path: image.to_path_buf(),
+                    source,
+                })?;
+                docs.push((text, PREDICATE_TYPE_CYCLONEDX_V1_5));
+            }
+            if matches!(fmt, SbomFormatArg::Spdx | SbomFormatArg::Both) {
+                let text = spdx_json(&input).map_err(|source| CliError::FormatFailed {
+                    path: image.to_path_buf(),
+                    source,
+                })?;
+                docs.push((text, PREDICATE_TYPE_SPDX_2_3));
+            }
+            docs
+        }
+    };
+    if let Some(key) = sign_key {
+        let (text, predicate) = &documents[0];
+        let out_path = out
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(format!("{}.sbom.sigstore.json", image.display())));
+        return sign_sbom_bundle(&manifest_bytes, image, text, predicate, key, &out_path);
+    }
+    match out {
+        None => {
+            if documents.len() != 1 {
+                return Err(CliError::Unsupported {
+                    reason: "--format both requires --out <DIR>".to_owned(),
+                });
+            }
+            println!("{}", documents[0].0);
+        }
+        Some(dest) => {
+            if documents.len() > 1 || dest.is_dir() {
+                std::fs::create_dir_all(dest).map_err(|source| CliError::WriteFailed {
+                    source: limnifs_write::WriteError::Io(source),
+                })?;
+                for (text, predicate) in &documents {
+                    let path = dest.join(sbom_document_filename(predicate));
+                    std::fs::write(&path, text).map_err(|source| CliError::WriteFailed {
+                        source: limnifs_write::WriteError::Io(source),
+                    })?;
+                    println!("sbom: {} ({})", path.display(), sbom_label(predicate));
+                }
+            } else {
+                let (text, predicate) = &documents[0];
+                std::fs::write(dest, text).map_err(|source| CliError::WriteFailed {
+                    source: limnifs_write::WriteError::Io(source),
+                })?;
+                println!("sbom: {} ({})", dest.display(), sbom_label(predicate));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn provenance_cmd(
     image: &Path,
@@ -3537,6 +3846,7 @@ fn provenance_cmd(
     metadata_normalized: bool,
     builder_id: Option<&str>,
     invocation_id: Option<&str>,
+    sbom_file: Option<&Path>,
 ) -> Result<(), CliError> {
     use limnifs_core::provenance::{
         sign_statement_with_key_pem, Builder, ImageProvenanceInputs, ReproducibleBuildRecipe,
@@ -3560,6 +3870,42 @@ fn provenance_cmd(
         }
     })?;
     let root = *report.root.as_bytes();
+    if let Some(sbom_path) = sbom_file {
+        if builder_id.is_some()
+            || invocation_id.is_some()
+            || !source_uri.is_empty()
+            || !source_digest.is_empty()
+            || metadata_normalized
+            || source_date_epoch.is_some()
+            || predicate != ProvenancePredicateArg::Image
+        {
+            return Err(CliError::Unsupported {
+                reason: "--sbom signs a supplied SBOM document; it cannot be combined with --predicate, --source-*, --builder-id, --invocation-id, --metadata-normalized, or --source-date-epoch".to_owned(),
+            });
+        }
+        let text = std::fs::read_to_string(sbom_path).map_err(|source| CliError::ReadFailed {
+            path: sbom_path.to_path_buf(),
+            source,
+        })?;
+        let predicate_type =
+            limnifs_core::sbom::predicate_type_for_sbom_json(&text).map_err(|source| {
+                CliError::FormatFailed {
+                    path: sbom_path.to_path_buf(),
+                    source,
+                }
+            })?;
+        let out_path = out
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| sigstore_bundle_path(image));
+        return sign_sbom_bundle(
+            &manifest_bytes,
+            image,
+            &text,
+            predicate_type,
+            sign_key,
+            &out_path,
+        );
+    }
     let map_err = |source: CoreError| CliError::FormatFailed {
         path: image.to_path_buf(),
         source,
@@ -6401,6 +6747,7 @@ fn push_cmd(args: &PushArgs) -> Result<(), CliError> {
 struct PreparedAttestation {
     bytes: Vec<u8>,
     media_type: String,
+    predicate_type: String,
 }
 
 /// Read and validate a `--with-attestation <bundle.json>` file before
@@ -6435,6 +6782,7 @@ fn prepare_attestation(
         });
     }
     let statement = bundle.statement_payload().map_err(provenance_cli_err)?;
+    let predicate_type = statement.predicate_type.clone();
     verify_subject_bytes(&statement, None, manifest_bytes).map_err(|error| {
         CliError::ProvenanceFailed {
             reason: format!(
@@ -6446,6 +6794,7 @@ fn prepare_attestation(
     Ok(PreparedAttestation {
         bytes,
         media_type: bundle.media_type,
+        predicate_type,
     })
 }
 
@@ -6460,6 +6809,26 @@ fn push_cmd_http(args: &PushArgs) -> Result<(), CliError> {
     // one whose statement attests another image, fails before upload.
     let attestation = match &args.with_attestation {
         Some(path) => Some(prepare_attestation(path, &material.manifest_bytes)?),
+        None => None,
+    };
+    let sbom = match &args.with_sbom {
+        Some(path) => {
+            let prepared = prepare_attestation(path, &material.manifest_bytes)?;
+            if !matches!(
+                prepared.predicate_type.as_str(),
+                limnifs_core::sbom::PREDICATE_TYPE_CYCLONEDX_V1_5
+                    | limnifs_core::sbom::PREDICATE_TYPE_SPDX_2_3
+            ) {
+                return Err(CliError::ProvenanceFailed {
+                    reason: format!(
+                        "{}: --with-sbom bundle predicateType {:?} is not a CycloneDX 1.5 or SPDX 2.3 SBOM predicate",
+                        path.display(),
+                        prepared.predicate_type
+                    ),
+                });
+            }
+            Some(prepared)
+        }
         None => None,
     };
     let (toc, toc_json) = build_local_toc(&material, &args.image)?;
@@ -6538,6 +6907,35 @@ fn push_cmd_http(args: &PushArgs) -> Result<(), CliError> {
         match &attest.referrer_tag {
             Some(tag) => println!("  attestation referrers: fallback tag {tag}"),
             None => println!("  attestation referrers: registry referrers API"),
+        }
+    }
+    if let Some(sbom) = &sbom {
+        let attach = client
+            .push_attestation(
+                &reference,
+                &lim.descriptor(),
+                &sbom.media_type,
+                &sbom.media_type,
+                &sbom.bytes,
+            )
+            .map_err(map_oci)?;
+        println!(
+            "  sbom referrer: {} (artifactType {}, subject {})",
+            attach.referrer_manifest_digest, sbom.media_type, attach.subject_digest
+        );
+        println!(
+            "  sbom blob:     {} ({} B, predicateType {})",
+            attach.bundle_digest,
+            sbom.bytes.len(),
+            sbom.predicate_type
+        );
+        println!(
+            "  sbom blobs:    {} uploaded, {} mounted, {} already present",
+            attach.blobs_uploaded, attach.blobs_mounted, attach.blobs_existing
+        );
+        match &attach.referrer_tag {
+            Some(tag) => println!("  sbom referrers: fallback tag {tag}"),
+            None => println!("  sbom referrers: registry referrers API"),
         }
     }
     Ok(())

@@ -115,9 +115,18 @@ cargo build --release
   (alias `--bundle`) attaches a Sigstore provenance bundle as an OCI
   1.1 referrer of the pushed image manifest (validated against the `.lim`
   manifest before upload; referrers API with `sha256-<hex>` fallback
-  tag); the network client is feature-gated behind `http`
+  tag); `limni push --with-sbom <bundle.json>` attaches a signed
+  CycloneDX/SPDX SBOM bundle the same way; the network client is
+  feature-gated behind `http`
   (`http-tls` for `https://`), so default builds stay air-gapped. See
   [docs/oci-lazy-pull.md](docs/oci-lazy-pull.md).
+- **SBOM generation.** `limni sbom <image.lim>` emits deterministic
+  CycloneDX 1.5 and SPDX 2.3 JSON from the file inventory (SHA-256 +
+  BLAKE3) and recognised package manifests (`package.json`,
+  `Cargo.lock`, `requirements.txt`, `go.mod`), optionally signs the
+  document into a Sigstore bundle (`--sign-key` /
+  `limni provenance --sbom`), and `limni push --with-sbom` attaches it
+  as an OCI 1.1 referrer; see [docs/sbom.md](docs/sbom.md).
 - **Tar streaming.** `limn --from-tar` packs archives entry-by-entry
   (mmap'd, staged, packed across cores — nothing materialised);
   `limni tar` streams an image back out as a tar. Unix modes,
@@ -412,6 +421,11 @@ first). CI verifies an emitted bundle with the independent `cosign`
 (`cosign verify-blob-attestation`, pinned v3.1.3) and rejects a
 tampered image. Key-based only: keyless/Fulcio and Rekor verification
 are explicitly unsupported; see [docs/provenance.md](docs/provenance.md).
+`limni sbom <IMAGE>` generates CycloneDX 1.5 / SPDX 2.3 SBOMs, and
+`limni provenance --sbom <SBOM.json>` / `limni sbom --sign-key` sign
+them into the same Sigstore bundle format; `limni push --with-sbom`
+attaches the signed SBOM as an OCI 1.1 referrer — see
+[docs/sbom.md](docs/sbom.md).
 
 ## Installation
 
