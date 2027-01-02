@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn token_sources_resolve_in_priority_order() {
         use std::collections::HashMap;
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
 
         let make_env = |pairs: &[(&str, &str)]| {
             let map: HashMap<String, String> = pairs
@@ -528,26 +528,29 @@ mod tests {
                 .collect();
             move |name: &str| map.get(name).cloned()
         };
-        let files: HashMap<&str, &str> = [
-            ("/tmp/token-path", "  hf_from_token_path\n"),
-            ("/hfhome/token", "hf_from_hf_home\n"),
-            ("/home/u/.cache/huggingface/token", "hf_from_home_cache\n"),
-            ("/tmp/empty-token", " \n"),
-        ]
-        .into_iter()
-        .collect();
-        let read_file = |path: &Path| {
-            files
-                .get(path.to_str().unwrap_or(""))
-                .map(|v| (*v).to_owned())
-        };
+        let token_path = PathBuf::from("/tmp/token-path");
+        let hf_home = PathBuf::from("/hfhome");
+        let home = PathBuf::from("/home/u");
+        let empty_token = PathBuf::from("/tmp/empty-token");
+        let hf_home_token = hf_home.join("token");
+        let home_token = home.join(".cache").join("huggingface").join("token");
+        let mut files: HashMap<PathBuf, &str> = HashMap::new();
+        files.insert(token_path.clone(), "  hf_from_token_path\n");
+        files.insert(hf_home_token, "hf_from_hf_home\n");
+        files.insert(home_token, "hf_from_home_cache\n");
+        files.insert(empty_token.clone(), " \n");
+        let read_file = |path: &Path| files.get(path).map(|v| (*v).to_owned());
+        let token_path = token_path.to_str().expect("utf-8 path");
+        let hf_home = hf_home.to_str().expect("utf-8 path");
+        let home = home.to_str().expect("utf-8 path");
+        let empty_token = empty_token.to_str().expect("utf-8 path");
 
         // HF_TOKEN wins over every file source.
         let env = make_env(&[
             ("HF_TOKEN", " hf_env_token \n"),
-            ("HF_TOKEN_PATH", "/tmp/token-path"),
-            ("HF_HOME", "/hfhome"),
-            ("HOME", "/home/u"),
+            ("HF_TOKEN_PATH", token_path),
+            ("HF_HOME", hf_home),
+            ("HOME", home),
         ]);
         assert_eq!(
             read_token_with(env, read_file).as_deref(),
@@ -557,8 +560,8 @@ mod tests {
         // Empty HF_TOKEN falls through to HF_TOKEN_PATH.
         let env = make_env(&[
             ("HF_TOKEN", "  "),
-            ("HF_TOKEN_PATH", "/tmp/token-path"),
-            ("HF_HOME", "/hfhome"),
+            ("HF_TOKEN_PATH", token_path),
+            ("HF_HOME", hf_home),
         ]);
         assert_eq!(
             read_token_with(env, read_file).as_deref(),
@@ -566,21 +569,21 @@ mod tests {
         );
 
         // An unreadable HF_TOKEN_PATH falls through to HF_HOME/token.
-        let env = make_env(&[("HF_TOKEN_PATH", "/nonexistent"), ("HF_HOME", "/hfhome")]);
+        let env = make_env(&[("HF_TOKEN_PATH", "/nonexistent"), ("HF_HOME", hf_home)]);
         assert_eq!(
             read_token_with(env, read_file).as_deref(),
             Some("hf_from_hf_home")
         );
 
         // Without HF_HOME, the standard ~/.cache/huggingface/token is used.
-        let env = make_env(&[("HOME", "/home/u")]);
+        let env = make_env(&[("HOME", home)]);
         assert_eq!(
             read_token_with(env, read_file).as_deref(),
             Some("hf_from_home_cache")
         );
 
         // Empty token files and no env yield no token.
-        let env = make_env(&[("HF_TOKEN_PATH", "/tmp/empty-token")]);
+        let env = make_env(&[("HF_TOKEN_PATH", empty_token)]);
         assert_eq!(read_token_with(env, read_file), None);
         let env = make_env(&[]);
         assert_eq!(read_token_with(env, read_file), None);
