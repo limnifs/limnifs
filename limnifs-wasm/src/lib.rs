@@ -245,6 +245,47 @@ pub fn verify_manifest(manifest: &[u8]) -> Result<String, JsValue> {
     Ok(report.root.to_string())
 }
 
+/// `slabNames(manifest)` — JSON array of local slab sidecar file names
+/// parsed from the manifest's slab index (`file:` locators), in slab
+/// ordinal order. Used by the JS SDK's `open(url)` to fetch the sidecars
+/// next to a manifest URL.
+///
+/// # Errors
+///
+/// Returns a JS string error if the manifest is malformed or a slab
+/// index entry has no local flat-file locator.
+#[wasm_bindgen(js_name = slabNames)]
+pub fn slab_names(manifest: &[u8]) -> Result<String, JsValue> {
+    use limnifs_core::{
+        parse_feature_flags_section, parse_manifest_header, parse_metadata_reference,
+        parse_slab_index, ManifestCursor,
+    };
+    let err = |message: String| JsValue::from_str(&message);
+    let mut cursor = ManifestCursor::new(manifest);
+    parse_manifest_header(&mut cursor).map_err(|e| err(e.to_string()))?;
+    parse_feature_flags_section(&mut cursor).map_err(|e| err(e.to_string()))?;
+    parse_metadata_reference(&mut cursor).map_err(|e| err(e.to_string()))?;
+    let slab_index = parse_slab_index(&mut cursor).map_err(|e| err(e.to_string()))?;
+    let mut names = Vec::with_capacity(slab_index.entries.len());
+    for entry in &slab_index.entries {
+        let mut found = None;
+        for locator in &entry.locators {
+            if let Ok(name) = limnifs_core::locator::local_sidecar_name(&locator.uri) {
+                found = Some(name.to_owned());
+                break;
+            }
+        }
+        let name = found.ok_or_else(|| {
+            err(format!(
+                "slab {} has no local file locator",
+                entry.slab_id.ordinal
+            ))
+        })?;
+        names.push(name);
+    }
+    serde_json::to_string(&names).map_err(|e| err(format!("slab names JSON: {e}")))
+}
+
 /// `list(image)` — every live path with its logical size, as a JSON
 /// array `[{"path","size","kind"}]` sorted by path (the root
 /// directory is omitted).
@@ -484,6 +525,19 @@ mod tests {
         let artifact = limnifs_write::write_directory(&dir).expect("pack");
         let slabs: Vec<Vec<u8>> = artifact.slabs.iter().map(|s| s.bytes.clone()).collect();
         let packed = pack_slabs(&slabs);
+        let names: Vec<String> =
+            serde_json::from_str(&slab_names(&artifact.bytes).expect("slab names"))
+                .expect("names JSON");
+        let expected_names: Vec<String> = artifact
+            .slabs
+            .iter()
+            .map(|slab| {
+                limnifs_core::locator::local_sidecar_name(&slab.locator)
+                    .expect("flat slab locator")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(names, expected_names, "slabNames matches slab order");
         let unpacked = WasmImage::unpack_slabs(&packed).expect("unpack");
         assert_eq!(unpacked.len(), slabs.len());
 

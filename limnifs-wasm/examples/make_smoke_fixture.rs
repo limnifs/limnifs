@@ -4,7 +4,8 @@
 //! `cargo run -p limnifs-wasm --example make_smoke_fixture -- <out-dir>`
 //!
 //! Writes `<out-dir>/a.lim` + `a.packed`, `b.lim` + `b.packed`,
-//! `big.bin` (the expected bytes of `sub/big.bin`), and `expect.json`.
+//! `big.bin` (the expected bytes of `sub/big.bin`), `expect.json`, and
+//! `served/{a,b}/` (manifest + sidecar files) for the SDK URL smoke.
 //! `limnifs-wasm/js/smoke.cjs` consumes the directory from Node.
 
 use std::path::{Path, PathBuf};
@@ -45,6 +46,22 @@ fn write_tree(root: &Path, files: &[(&str, &[u8])]) {
             std::fs::create_dir_all(parent).expect("mkdir parent");
         }
         std::fs::write(full, content).expect("write file");
+    }
+}
+
+fn write_served(out: &Path, tag: &str, artifact: &limnifs_write::WriteArtifact) {
+    let served = out.join("served").join(tag);
+    std::fs::create_dir_all(&served).expect("mkdir served");
+    std::fs::write(served.join("image.lim"), &artifact.bytes).expect("write served manifest");
+    for slab in &artifact.slabs {
+        let name =
+            limnifs_core::locator::local_sidecar_name(&slab.locator).expect("flat slab locator");
+        std::fs::write(served.join(name), &slab.bytes).expect("write served slab");
+    }
+    if let Some(sidecar) = &artifact.metadata_sidecar {
+        let name = limnifs_core::locator::local_sidecar_name(&sidecar.locator)
+            .expect("flat metadata locator");
+        std::fs::write(served.join(name), &sidecar.bytes).expect("write served metadata");
     }
 }
 
@@ -117,6 +134,10 @@ fn main() {
     )
     .expect("write b.packed");
     std::fs::write(out.join("big.bin"), &big).expect("write big.bin");
+    // URL-loading fixture: a manifest plus its slab sidecars in a
+    // subdirectory, so the SDK's open(url) can fetch them over HTTP.
+    write_served(&out, "a", &art_a);
+    write_served(&out, "b", &art_b);
 
     let expected = Expected {
         a_paths: vec![

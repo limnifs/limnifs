@@ -11,12 +11,43 @@ the manifest and slab sidecars as bytes and hands them in.
 ## Build
 
 ```sh
-wasm-pack build limnifs-wasm --target bundler --release --scope limnifs
+wasm-pack build limnifs-wasm --target web --release --scope limnifs
+node limnifs-wasm/js/prepare-pkg.mjs limnifs-wasm/pkg
 ```
 
-The npm package is published by the tag pipeline
-(`.github/workflows/wasm.yml`); the crate is `publish = false` on
-crates.io.
+The npm package (`@limnifs/limni-wasm`) is prepared from the wasm-pack
+output by `js/prepare-pkg.mjs` (adds the JS SDK files, npm name, `exports`
+map, and checks the package version against the workspace `Cargo.toml`).
+It is published by the tag pipeline (`.github/workflows/wasm.yml`); the
+crate is `publish = false` on crates.io.
+
+## JS SDK (#691)
+
+The package root exports a worker-friendly SDK alongside the raw
+wasm-bindgen surface. Both browser/bundler (`sdk.mjs`) and Node
+(`sdk-node.mjs`, selected by the `node` export condition) entries
+initialize WASM on import, so a plain ESM import works without a manual
+`init()` call:
+
+```js
+import { open, ls, stat, cat, readRange, verify, close } from '@limnifs/limni-wasm';
+
+const img = await open('https://cdn.example.com/images/demo.lim'); // manifest + sidecars
+for (const entry of ls(img)) console.log(entry.kind, entry.size, entry.path);
+console.log(stat(img, 'hello.txt'));
+console.log(cat(img, 'hello.txt'));                                  // Uint8Array
+console.log(cat(img, 'sub/big.bin', { offset: 4096, length: 512 })); // ranged
+console.log(verify(img));                                            // parsed report
+close(img);
+
+// or bytes / object inputs
+const img2 = await open({ manifest, packedSlabs });
+const img3 = await open(packImage(manifest, slabs)); // bundled bytes
+```
+
+Full API, TypeScript declarations, URL/pack options, worker pattern,
+browser demo (`examples/browser-demo.html`), npm trusted publishing
+requirements, and limitations: [docs/wasm-sdk.md](../docs/wasm-sdk.md).
 
 ## Image inputs
 
@@ -35,8 +66,7 @@ on self-contained images.
 ## Reader — `WasmImage`
 
 ```js
-import init, { WasmImage, verifyManifest } from '@limnifs/limni-wasm';
-await init();
+import { WasmImage, verifyManifest } from '@limnifs/limni-wasm';
 
 const img = WasmImage.openPacked(manifest, packedSlabs);
 img.merkleRoot;                         // "b3:..." recomputed ManifestRoot
@@ -66,8 +96,7 @@ produce byte-identical outputs on every platform (every list sorted,
 JSON field order fixed by the result structs).
 
 ```js
-import init, { list, cat, verify, stats, diff } from '@limnifs/limni-wasm';
-await init();
+import { list, cat, verify, stats, diff } from '@limnifs/limni-wasm';
 
 const entries = JSON.parse(list(manifest, packedSlabs));
 // [{"path":"hello.txt","size":20,"kind":"file"}, ...]
@@ -178,8 +207,7 @@ Build a `.lim` image in memory from `(path, bytes)` entries and feed
 the result straight into the reader and the ops (#616):
 
 ```js
-import init, { ImageBuilder, list, cat, verify } from '@limnifs/limni-wasm';
-await init();
+import { ImageBuilder, list, cat, verify } from '@limnifs/limni-wasm';
 
 const builder = new ImageBuilder();          // default profile: 'max-speed'
 builder.addFile('hello.txt', new TextEncoder().encode('hello\n'));
@@ -290,15 +318,31 @@ inline-metadata ceiling).
 JS smoke (Node ≥ 18; runs the compiled wasm against a generated fixture
 and checks list / cat / verify / stats / diff, the reader path, and a
 create → list → cat → verify round-trip plus determinism, mode/mtime,
-balanced profile, and error paths):
+balanced profile, and error paths), the SDK smoke (URL open over a local
+HTTP server, object/bundle/inline inputs, range reads, pack helpers), and
+the packed npm tarball smoke (exports map + Node condition):
 
 ```sh
 wasm-pack build limnifs-wasm --target nodejs --dev --scope limnifs \
   --out-dir ../target/wasm-pkg-node
 cargo run -p limnifs-wasm --example make_smoke_fixture -- target/wasm-smoke-fixture
 node limnifs-wasm/js/smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
+node limnifs-wasm/js/sdk-smoke.cjs target/wasm-pkg-node target/wasm-smoke-fixture
+
+wasm-pack build limnifs-wasm --target web --release --scope limnifs
+node limnifs-wasm/js/prepare-pkg.mjs limnifs-wasm/pkg
+npm pack ./limnifs-wasm/pkg --pack-destination target/npm-tarball
+mkdir -p target/npm-smoke/node_modules/@limnifs/limni-wasm
+tar -xzf target/npm-tarball/limnifs-limni-wasm-*.tgz \
+  -C target/npm-smoke/node_modules/@limnifs/limni-wasm --strip-components=1
+cp limnifs-wasm/js/package-smoke.mjs target/npm-smoke/package-smoke.mjs
+node target/npm-smoke/package-smoke.mjs target/wasm-smoke-fixture
 ```
 
-The same steps run on every pull request in `.github/workflows/ci.yml`
-(`wasm` job) and in the release pipeline
-(`.github/workflows/wasm.yml`).
+The same steps (plus `cargo test -p limnifs-wasm` and the wasm32 check)
+run on every pull request in `.github/workflows/ci.yml` (`wasm` job),
+which uploads the packed tarball as the `limnifs-wasm-npm` artifact; the
+release pipeline (`.github/workflows/wasm.yml`) runs them again before
+publishing the npm package. The browser demo is
+`limnifs-wasm/examples/browser-demo.html` (see
+[docs/wasm-sdk.md](../docs/wasm-sdk.md)).
