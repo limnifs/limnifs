@@ -2495,4 +2495,144 @@ mod registry_tests {
             stderr_string(&out)
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn push_with_sbom_attaches_signed_sbom_referrer() {
+        use limnifs_core::oci_referrer::OciReferrerManifest;
+        use limnifs_core::provenance::SIGSTORE_BUNDLE_MEDIA_TYPE_V03;
+
+        let fx = CliFixture::new("sbom-push", false);
+        let keys = fx.dir.join("sbom-keys");
+        std::fs::create_dir_all(&keys).expect("keys");
+        let out = run(&["sign-keygen", "--out-dir", keys.to_str().unwrap()]);
+        assert_success(&out, "sign-keygen");
+        let bundle_path = fx.dir.join("image.lim.sbom.sigstore.json");
+        let out = run(&[
+            "sbom",
+            fx.image.to_str().unwrap(),
+            "--format",
+            "cyclonedx",
+            "--sign-key",
+            keys.join("signing.pem").to_str().unwrap(),
+            "--out",
+            bundle_path.to_str().unwrap(),
+        ]);
+        assert_success(&out, "sbom --sign-key");
+        let bundle_bytes = std::fs::read(&bundle_path).expect("bundle bytes");
+
+        let reg = MockRegistry::start(|_| {});
+        let reference = reg.reference("sbom/repo", "v1");
+        let out = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference,
+            "--plain-http",
+            "--with-sbom",
+            bundle_path.to_str().unwrap(),
+        ]);
+        assert_success(&out, "push --with-sbom");
+        let stdout = stdout_string(&out);
+        assert!(stdout.contains("sbom referrer:"), "got: {stdout}");
+        assert!(
+            stdout.contains("predicateType https://cyclonedx.org/bom"),
+            "got: {stdout}"
+        );
+
+        let manifest_bytes = reg.with_state(|s| s.manifests["sbom/repo"]["v1"].clone());
+        let image_digest = sha256_digest(&manifest_bytes);
+        let bundle_digest = sha256_digest(&bundle_bytes);
+        let (referrer_digest, referrer_bytes) = reg.with_state(|s| {
+            for (digest, bytes) in &s.manifests["sbom/repo"] {
+                let Ok(manifest) = OciReferrerManifest::from_json_bytes(bytes) else {
+                    continue;
+                };
+                if manifest.artifact_type == SIGSTORE_BUNDLE_MEDIA_TYPE_V03
+                    && manifest
+                        .layers
+                        .iter()
+                        .any(|layer| layer.digest == bundle_digest)
+                {
+                    return (digest.clone(), bytes.clone());
+                }
+            }
+            panic!("no signed-SBOM referrer manifest in sbom/repo");
+        });
+        assert_eq!(referrer_digest, sha256_digest(&referrer_bytes));
+        let referrer =
+            OciReferrerManifest::from_json_bytes(&referrer_bytes).expect("referrer manifest");
+        assert_eq!(referrer.artifact_type, SIGSTORE_BUNDLE_MEDIA_TYPE_V03);
+        assert_eq!(referrer.subject.digest, image_digest);
+        assert_eq!(referrer.layers.len(), 1);
+        assert_eq!(
+            referrer.layers[0].media_type,
+            SIGSTORE_BUNDLE_MEDIA_TYPE_V03
+        );
+        assert_eq!(referrer.layers[0].digest, bundle_digest);
+        assert_eq!(referrer.layers[0].size, bundle_bytes.len() as u64);
+        reg.with_state(|s| {
+            assert_eq!(
+                s.blobs["sbom/repo"].get(&bundle_digest).map(Vec::as_slice),
+                Some(bundle_bytes.as_slice()),
+                "signed SBOM bundle blob stored under its sha256"
+            );
+        });
+        let client = RegistryClient::new(RegistryConfig {
+            plain_http: true,
+            ..RegistryConfig::default()
+        });
+        let parsed = parse_reference(&reference, true).expect("reference");
+        let index = client
+            .referrers(&parsed, &image_digest)
+            .expect("referrers request")
+            .expect("referrers API supported");
+        assert!(
+            index
+                .manifests
+                .iter()
+                .any(|d| d.artifact_type.as_deref() == Some(SIGSTORE_BUNDLE_MEDIA_TYPE_V03)),
+            "signed SBOM referrer listed by the referrers API"
+        );
+        // The bundle verifies against the image + public key with the
+        // CycloneDX predicate type.
+        let out = run(&[
+            "verify-provenance",
+            bundle_path.to_str().unwrap(),
+            fx.image.to_str().unwrap(),
+            "--pubkey",
+            keys.join("signing-pub.pem").to_str().unwrap(),
+            "--predicate-type",
+            "https://cyclonedx.org/bom",
+        ]);
+        assert_success(&out, "verify-provenance sbom bundle");
+
+        // A provenance bundle (wrong predicateType) is refused by
+        // --with-sbom before anything is uploaded.
+        let (prov_bytes, _pubkey) = sign_provenance_bundle(&fx.image, &fx.dir);
+        let prov_path = fx.dir.join("image.lim.sigstore.json");
+        std::fs::write(&prov_path, &prov_bytes).expect("write provenance bundle");
+        let reg2 = MockRegistry::start(|_| {});
+        let reference2 = reg2.reference("sbom/bad", "v1");
+        let bad = run(&[
+            "push",
+            fx.image.to_str().unwrap(),
+            &reference2,
+            "--plain-http",
+            "--with-sbom",
+            prov_path.to_str().unwrap(),
+        ]);
+        assert!(
+            !bad.status.success(),
+            "--with-sbom accepted a provenance bundle"
+        );
+        assert!(
+            stderr_string(&bad).contains("predicateType"),
+            "got: {}",
+            stderr_string(&bad)
+        );
+        assert!(
+            reg2.with_state(|s| s.requests.is_empty()),
+            "rejected --with-sbom must fail before any upload"
+        );
+    }
 }

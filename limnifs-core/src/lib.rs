@@ -108,6 +108,7 @@ pub mod reed_solomon;
 pub mod remote_cache;
 #[cfg(feature = "http")]
 pub mod s3_locator;
+pub mod sbom;
 pub mod seekable;
 pub(crate) mod serde_hex;
 pub mod shamir;
