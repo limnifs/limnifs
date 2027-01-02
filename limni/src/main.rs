@@ -4617,53 +4617,49 @@ fn import_preservation_cmd(
             }
         }
     };
-    match format {
-        ImportFormatArg::Ocfl => {
-            let head = limnifs_core::preservation::read_ocfl_object(input).map_err(|source| {
-                CliError::FormatFailed {
-                    path: input.to_path_buf(),
-                    source,
-                }
-            })?;
-            if head.identity_mapped {
-                return limn(&head.content_root, output);
+    if format == ImportFormatArg::Ocfl {
+        let head = limnifs_core::preservation::read_ocfl_object(input).map_err(|source| {
+            CliError::FormatFailed {
+                path: input.to_path_buf(),
+                source,
             }
-            let name = output
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("image");
-            let stage = output
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(".{name}.ocfl-import-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&stage);
-            limnifs_core::preservation::materialize_ocfl(&head, &stage).map_err(|source| {
-                CliError::FormatFailed {
-                    path: input.to_path_buf(),
-                    source,
-                }
-            })?;
-            let result = limn(&stage, output);
-            let _ = std::fs::remove_dir_all(&stage);
-            result
+        })?;
+        if head.identity_mapped {
+            return limn(&head.content_root, output);
         }
-        ImportFormatArg::Bagit => {
-            let summary = limnifs_core::preservation::read_bagit(input).map_err(|source| {
-                CliError::FormatFailed {
-                    path: input.to_path_buf(),
-                    source,
-                }
-            })?;
-            println!(
-                "BagIt verified: {} ({} files, {} bytes, oxum {})",
-                input.display(),
-                summary.file_count,
-                summary.byte_count,
-                summary.payload_oxum
-            );
-            limn(&input.join("data"), output)
-        }
-        ImportFormatArg::Auto => unreachable!("auto format resolved above"),
+        let name = output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image");
+        let stage = output
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".{name}.ocfl-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        limnifs_core::preservation::materialize_ocfl(&head, &stage).map_err(|source| {
+            CliError::FormatFailed {
+                path: input.to_path_buf(),
+                source,
+            }
+        })?;
+        let result = limn(&stage, output);
+        let _ = std::fs::remove_dir_all(&stage);
+        result
+    } else {
+        let summary = limnifs_core::preservation::read_bagit(input).map_err(|source| {
+            CliError::FormatFailed {
+                path: input.to_path_buf(),
+                source,
+            }
+        })?;
+        println!(
+            "BagIt verified: {} ({} files, {} bytes, oxum {})",
+            input.display(),
+            summary.file_count,
+            summary.byte_count,
+            summary.payload_oxum
+        );
+        limn(&input.join("data"), output)
     }
 }
 
